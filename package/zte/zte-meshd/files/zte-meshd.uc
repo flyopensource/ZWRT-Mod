@@ -327,6 +327,16 @@ function record_pair_progress(step, brand, mac, stage, msg) {
 		shift(state.pair_progress);
 }
 
+function utf8_truncate(str, max_bytes) {
+	const s = '' + (str ?? '');
+	if (length(s) <= max_bytes)
+		return s;
+	let cut = max_bytes;
+	while (cut > 0 && (ord(s, cut) & 0xc0) == 0x80)
+		cut--;
+	return substr(s, 0, cut);
+}
+
 function derive_bh_ap_ssid(profile) {
 	const p = profile || state.cfg || {};
 	if (length(p.bh_ssid || '') > 0)
@@ -820,16 +830,6 @@ function prune_roam_caches() {
 		if ((now - ts) > 120)
 			delete state.btm_cooldown[mac];
 	}
-}
-
-function utf8_truncate(str, max_bytes) {
-	const s = '' + (str ?? '');
-	if (length(s) <= max_bytes)
-		return s;
-	let cut = max_bytes;
-	while (cut > 0 && (ord(s, cut) & 0xc0) == 0x80)
-		cut--;
-	return substr(s, 0, cut);
 }
 
 function derive_vap_bssid_hex(base_mac, band_idx) {
@@ -1878,6 +1878,66 @@ function tp_power_level_label(val) {
 }
 
 /* Compile & apply /etc/config/wireless with signature diffing & 45s Anti-Lockout Timer (R2-046..R2-052, R2-086) */
+/* ucode does not hoist functions: keep these above apply_local_wireless() */
+function is_wireless_bridge_port(ifname) {
+	if (ifname == 'mesh0' || ifname == 'bat0' || index(ifname, '.sta') > 0)
+		return true;
+	for (let pfx in [ 'zmesh_', 'apcli', 'ra', 'phy', 'wlan', 'ath', 'mld', 'wds' ]) {
+		if (index(ifname, pfx) == 0)
+			return true;
+	}
+	return access(`/sys/class/net/${ifname}/phy80211`) ||
+	       access(`/sys/class/net/${ifname}/wireless`);
+}
+
+function detect_controller_wired_port() {
+	const ctrl_hex = sanitize_hex_mac(state.controller_id);
+	if (length(ctrl_hex) != 12)
+		return null;
+
+	const raw = readfile('/sys/class/net/br-lan/brforward');
+	if (!raw || length(raw) < 16)
+		return null;
+
+	const m0 = hex(substr(ctrl_hex, 0, 2));
+	const m1 = hex(substr(ctrl_hex, 2, 2));
+	const m2 = hex(substr(ctrl_hex, 4, 2));
+	const m3 = hex(substr(ctrl_hex, 6, 2));
+	const m4 = hex(substr(ctrl_hex, 8, 2));
+	const m5 = hex(substr(ctrl_hex, 10, 2));
+
+	let fdb_port = -1;
+	let age_jiffies = 999999;
+	for (let off = 0; off + 16 <= length(raw); off += 16) {
+		if (ord(raw, off + 7) != 0)
+			continue;
+		if (ord(raw, off) == m0 && ord(raw, off + 1) == m1 &&
+		    ord(raw, off + 2) == m2 && ord(raw, off + 3) == m3 &&
+		    ord(raw, off + 4) == m4 && ord(raw, off + 5) == m5) {
+			fdb_port = ord(raw, off + 6) | (ord(raw, off + 12) << 8);
+			age_jiffies = ord(raw, off + 8) |
+				      (ord(raw, off + 9) << 8) |
+				      (ord(raw, off + 10) << 16) |
+				      (ord(raw, off + 11) << 24);
+			break;
+		}
+	}
+	if (fdb_port <= 0 || age_jiffies > 850)
+		return null;
+
+	for (let bp in glob('/sys/class/net/br-lan/brif/*')) {
+		const pno = hex(trim(readfile(`${bp}/port_no`) || '0'));
+		if (pno != fdb_port)
+			continue;
+		const ifname = basename(bp);
+		if (is_wireless_bridge_port(ifname))
+			return null;
+		if (trim(readfile(`/sys/class/net/${ifname}/carrier`) || '0') == '1')
+			return ifname;
+	}
+	return null;
+}
+
 function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload) {
 	if (state.role == 'master')
 		return;
@@ -2545,65 +2605,6 @@ function confirm_agent_onboarding() {
 }
 
 /* ---------------- Backhaul Loop Guard & Roaming Telemetry (R2-047..R2-051, S2-PRE-02/09/10) ---------------- */
-
-function is_wireless_bridge_port(ifname) {
-	if (ifname == 'mesh0' || ifname == 'bat0' || index(ifname, '.sta') > 0)
-		return true;
-	for (let pfx in [ 'zmesh_', 'apcli', 'ra', 'phy', 'wlan', 'ath', 'mld', 'wds' ]) {
-		if (index(ifname, pfx) == 0)
-			return true;
-	}
-	return access(`/sys/class/net/${ifname}/phy80211`) ||
-	       access(`/sys/class/net/${ifname}/wireless`);
-}
-
-function detect_controller_wired_port() {
-	const ctrl_hex = sanitize_hex_mac(state.controller_id);
-	if (length(ctrl_hex) != 12)
-		return null;
-
-	const raw = readfile('/sys/class/net/br-lan/brforward');
-	if (!raw || length(raw) < 16)
-		return null;
-
-	const m0 = hex(substr(ctrl_hex, 0, 2));
-	const m1 = hex(substr(ctrl_hex, 2, 2));
-	const m2 = hex(substr(ctrl_hex, 4, 2));
-	const m3 = hex(substr(ctrl_hex, 6, 2));
-	const m4 = hex(substr(ctrl_hex, 8, 2));
-	const m5 = hex(substr(ctrl_hex, 10, 2));
-
-	let fdb_port = -1;
-	let age_jiffies = 999999;
-	for (let off = 0; off + 16 <= length(raw); off += 16) {
-		if (ord(raw, off + 7) != 0)
-			continue;
-		if (ord(raw, off) == m0 && ord(raw, off + 1) == m1 &&
-		    ord(raw, off + 2) == m2 && ord(raw, off + 3) == m3 &&
-		    ord(raw, off + 4) == m4 && ord(raw, off + 5) == m5) {
-			fdb_port = ord(raw, off + 6) | (ord(raw, off + 12) << 8);
-			age_jiffies = ord(raw, off + 8) |
-				      (ord(raw, off + 9) << 8) |
-				      (ord(raw, off + 10) << 16) |
-				      (ord(raw, off + 11) << 24);
-			break;
-		}
-	}
-	if (fdb_port <= 0 || age_jiffies > 850)
-		return null;
-
-	for (let bp in glob('/sys/class/net/br-lan/brif/*')) {
-		const pno = hex(trim(readfile(`${bp}/port_no`) || '0'));
-		if (pno != fdb_port)
-			continue;
-		const ifname = basename(bp);
-		if (is_wireless_bridge_port(ifname))
-			return null;
-		if (trim(readfile(`/sys/class/net/${ifname}/carrier`) || '0') == '1')
-			return ifname;
-	}
-	return null;
-}
 
 function resolve_wireless_bh_ifname() {
 	if (access('/sys/class/net/zmesh_bsta'))

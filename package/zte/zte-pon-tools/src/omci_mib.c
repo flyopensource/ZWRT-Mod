@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/timex.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1928,6 +1929,61 @@ static size_t resp_result_only(struct zte_pond_ctx *ctx, uint16_t tci,
 				&res, 1U, tx, tx_cap);
 }
 
+/* The OLT sends whole seconds, so a smaller difference says nothing */
+#define OLT_TIME_MIN_STEP_S	2
+
+/*
+ * ONU-G Synchronize Time: year (2 bytes), month, day, hour, minute, second in
+ * the local time of the OLT, which is taken to be our own time zone. Some OLTs
+ * also send it empty, or before their own clock is set.
+ */
+static bool olt_time_parse(const uint8_t *p, size_t len, time_t *out)
+{
+	struct tm tm = { 0 }, want;
+
+	if (len < 7U || get_be16(p) < 2026U || get_be16(p) > 2099U)
+		return false;
+	tm.tm_year = (int)get_be16(p) - 1900;
+	tm.tm_mon = (int)p[2] - 1;
+	tm.tm_mday = p[3];
+	tm.tm_hour = p[4];
+	tm.tm_min = p[5];
+	tm.tm_sec = p[6];
+	tm.tm_isdst = -1;
+	want = tm;
+	*out = mktime(&tm);
+	/* mktime() turns 30 February into 2 March instead of failing */
+	return *out != (time_t)-1 && tm.tm_mon == want.tm_mon &&
+	       tm.tm_mday == want.tm_mday && tm.tm_hour == want.tm_hour &&
+	       tm.tm_min == want.tm_min && tm.tm_sec == want.tm_sec;
+}
+
+/* There is no RTC, and a bridging ONU may have no route to an NTP server */
+static void olt_time_apply(struct zte_pond_ctx *ctx, const uint8_t *p, size_t len)
+{
+	struct timex tx = { 0 };
+	struct timespec ts = { 0 };
+	time_t olt, now = time(NULL);
+	long long off;
+
+	if (!ctx->cfg.olt_time || !olt_time_parse(p, len, &olt))
+		return;
+	off = (long long)olt - (long long)now;
+	if (off > -OLT_TIME_MIN_STEP_S && off < OLT_TIME_MIN_STEP_S)
+		return;
+	/* NTP is more precise, and right even when the clock of the OLT is not */
+	if (adjtimex(&tx) >= 0 && !(tx.status & STA_UNSYNC))
+		return;
+	ts.tv_sec = olt;
+	if (clock_settime(CLOCK_REALTIME, &ts) != 0) {
+		zte_pond_log_event(ctx, "omci", "Setting the clock from the OLT failed: %s",
+				   strerror(errno));
+		return;
+	}
+	zte_pond_log_event(ctx, "omci", "Clock set from the OLT, was off by %lld s",
+			   -off);
+}
+
 int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 			size_t rx_len, uint8_t *tx, size_t tx_cap,
 			size_t *tx_len_out)
@@ -2549,6 +2605,8 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 		/* ITU-T G.988 §11.2.9.2: Result (1B) + Success_results (1B = 0x00) */
 		static const uint8_t sync_body[2] = { OMCI_RES_SUCCESS, 0x00U };
 
+		if (class_id == 256U)
+			olt_time_apply(ctx, payload, payload_len);
 		ctx->last_tx = (struct zte_pond_last_tx){
 			true, tci, class_id, entity_id, action, OMCI_RES_SUCCESS
 		};

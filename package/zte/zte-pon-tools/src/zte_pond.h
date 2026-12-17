@@ -326,6 +326,7 @@ struct zte_uci_cfg {
 	uint8_t ctc_oui[3];
 	uint8_t ge_ports;
 	uint8_t mcast_gem; /* enum zte_mcast_gem */
+	bool olt_time; /* set the clock from the OLT */
 };
 
 const char *zte_get_net_cfg_path(void);

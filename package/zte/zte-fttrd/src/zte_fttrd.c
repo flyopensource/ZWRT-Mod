@@ -343,6 +343,15 @@ static void omci_fd_cb(struct uloop_fd *u, unsigned int events)
 		omci_olt_handle_rx(&g_ctx);
 }
 
+/* Repeats OMCI requests that went unanswered while a slave is provisioned */
+static void prov_timer_cb(struct uloop_timeout *t)
+{
+	if (omci_olt_provision_tick(&g_ctx))
+		uloop_timeout_set(t, 250);
+}
+
+static struct uloop_timeout g_prov_timer = { .cb = prov_timer_cb };
+
 static void poll_timer_cb(struct uloop_timeout *t)
 {
 	int next_ms = 2000;
@@ -375,6 +384,8 @@ static void poll_timer_cb(struct uloop_timeout *t)
 	}
 	zx201_led_update(&g_ctx);
 	fttr_sync_datapath_sysfs(&g_ctx, false);
+	if (!g_prov_timer.pending)
+		uloop_timeout_set(&g_prov_timer, 250);
 	uloop_timeout_set(t, next_ms);
 }
 

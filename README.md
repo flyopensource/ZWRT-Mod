@@ -6,7 +6,7 @@
 > **这里是 ZWRT-Mod**：[fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支（`ba90ad2c4f`）的修改版。本节以下是上游的原文。
 >
 > **比上游多的功能**
-> - **同一 PON 口下的 ONU 列表**：OLT 分配 ONU-ID 时会向整个 PON 口广播，本机把听到的 ONU 按序列号去重后记录下来，重启和升级都保留。在 LuCI「PON → 诊断」页面或用 `zte-ponctl peers` 查看。只被动监听，不发送任何内容；一直在线、没有重新注册的 ONU 看不到，所以台数是下限。EPON 模式不支持。
+> - **同一 PON 口下的 ONU 列表**：OLT 分配 ONU-ID 时会向整个 PON 口广播，本机把听到的 ONU 按序列号去重后记录下来，重启和升级都保留。在 LuCI「PON 光口接入 → 诊断与备份」页面或用 `zte-ponctl peers` 查看。只被动监听，不发送任何内容；一直在线、没有重新注册的 ONU 看不到，所以台数是下限。EPON 模式不支持。
 > - **从 OLT 自动校时**：光猫没有 RTC，桥接时也可能连不上 NTP。每次向 OLT 注册时，用 OLT 下发的时间校准时钟；NTP 已同步时以 NTP 为准。关闭方法：`uci set pon.main.olt_time=0; uci commit pon; /etc/init.d/zte-pond restart`。
 >
 > **预编译固件**：见 [Releases](https://github.com/vhu231/ZWRT-Mod/releases)，目前有 F7005MV3。G7615AV5（含 FTTR mini-OLT 的 Full / Lite 版）还在测试，完成后也在这里发布。

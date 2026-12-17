@@ -416,6 +416,12 @@ return view.extend({
 		o.forcewrite = true;
 		o.rmempty = false;
 
+		o = s.taboption('general', form.Flag, 'fttr_slave', _('FTTR Slave Mode'),
+			_('For a unit whose PON port is connected to the FTTR port of another ZWRT unit. Once that master is recognised, this unit joins its LAN: the PON port is bridged with the LAN ports, the LAN address is obtained by DHCP and the DHCP server of this unit is turned off. The previous network settings return when this is turned off or the fibre is moved to a different OLT.'));
+		o.depends('mode', 'gpon');
+		o.default = '0';
+		o.rmempty = true;
+
 		o = s.taboption('general', form.Value, 'device', _('PON Network Interface'),
 			_('Leave blank to auto-detect from Device Tree / sysfs (%s).').format(ponName));
 		o.placeholder = ponName;

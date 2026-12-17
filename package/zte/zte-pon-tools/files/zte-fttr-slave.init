@@ -1,0 +1,25 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=96
+USE_PROCD=1
+PROG=/usr/sbin/zte-fttr-slave
+
+start_service() {
+	if ! "$PROG" enabled; then
+		"$PROG" sync
+		return 0
+	fi
+	procd_open_instance
+	procd_set_param command "$PROG" run
+	procd_set_param respawn 3600 5 5
+	procd_close_instance
+}
+
+reload_service() {
+	restart
+}
+
+service_triggers() {
+	procd_add_reload_trigger "pon"
+}

@@ -1354,6 +1354,9 @@ void zte_omci_mib_reset(struct zte_pond_ctx *ctx)
 	ctx->avc_count = 0;
 	ctx->test_res_head = 0;
 	ctx->test_res_count = 0;
+	/* Most OLTs never set these: do not report those of the previous one */
+	ctx->olt_equipment_id[0] = '\0';
+	ctx->olt_version[0] = '\0';
 	ctx->esc_active_mode = ctx->cfg.enh_row_mode;
 	ctx->esc_active_crypto =
 		(ctx->cfg.enh_row_mode == ZTE_ENH_ROW_ITU_HMAC_SHA256) ?

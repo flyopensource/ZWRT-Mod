@@ -1,0 +1,285 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Join the LAN of a ZWRT FTTR master (zte-fttrd) over the PON port.
+#
+# The master names itself in the OMCI OLT-G ME. Once that name shows up on a
+# link in service, the PON port becomes a port of the LAN bridge, the LAN
+# address comes from the master's DHCP server and the local DHCP/RA servers are
+# turned off, so that everything behind this unit is in the master's network.
+#
+# The change is written to /etc/config, or else a rebooted slave would answer
+# DHCP requests of its own clients until the PON link is up. The original files
+# are kept in $STATE. They come back when the mode is turned off, or when the
+# fibre is moved to an OLT that is not a ZWRT master. A lost link alone changes
+# nothing: clients keep their leases and the slave resumes when it returns.
+
+MASTER_ID='ZWRT-FTTR'
+STATE='/etc/zte-fttr-slave'
+CONF='/etc/config'
+POLL=5
+JOIN_POLLS=2
+LEAVE_POLLS=3
+RETRY_POLLS=60
+FIBRE_PRIO=16
+
+log() {
+	logger -t zte-fttr-slave -p daemon.notice "$*"
+	[ ! -t 1 ] || echo "$*"
+}
+
+pon_dev() {
+	local dev
+
+	dev=$(uci -q get pon.main.device)
+	echo "${dev:-pon}"
+}
+
+enabled() {
+	[ "$(uci -q get pon.main.fttr_slave)" = 1 ] &&
+		[ "$(uci -q get pon.main.enabled)" = 1 ]
+}
+
+# Stored with the rest of the network configuration, so both change in one step
+joined() {
+	[ "$(uci -q get network.lan.fttr_slave)" = 1 ]
+}
+
+# master: in service behind a ZWRT master, other: behind some other OLT
+link_state() {
+	local st
+
+	st=$(pondctl status --json 2>/dev/null)
+	if [ "$(jsonfilter -s "$st" -e '@.backend_state' 2>/dev/null)" != ready ]; then
+		echo none
+	elif [ "$(jsonfilter -s "$st" -e '@.olt_equipment_id' 2>/dev/null)" = "$MASTER_ID" ]; then
+		echo master
+	else
+		echo other
+	fi
+}
+
+# Config section of the bridge below the LAN interface
+lan_bridge() {
+	local dev i=0 name
+
+	dev=$(uci -q get network.lan.device)
+	[ -n "$dev" ] || return 1
+	while name=$(uci -q get "network.@device[$i].name" || uci -q get "network.@device[$i]"); do
+		if [ "$name" = "$dev" ] &&
+		   [ "$(uci -q get "network.@device[$i].type")" = bridge ]; then
+			echo "network.@device[$i]"
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	return 1
+}
+
+reload_network() {
+	local svc
+
+	for svc in dnsmasq odhcpd network; do
+		[ ! -x "/etc/init.d/$svc" ] || "/etc/init.d/$svc" reload >/dev/null 2>&1
+	done
+}
+
+# Interfaces that use the PON port or a VLAN on it as their own device
+pon_interfaces() {
+	local pon="$1" line sec
+
+	uci -q show network | while IFS= read -r line; do
+		case "$line" in
+		network.*.device=\'"$pon"\'|network.*.device=\'"$pon".*\')
+			sec=${line#network.}
+			sec=${sec%%.device=*}
+			[ "$(uci -q get "network.$sec")" != interface ] || echo "$sec"
+			;;
+		esac
+	done
+}
+
+join() {
+	local pon br opt sec line
+
+	pon=$(pon_dev)
+	if ! br=$(lan_bridge); then
+		log "Not joining: the LAN interface is not on a bridge"
+		return 1
+	fi
+	if [ "$(uci -q get "$br.vlan_filtering")" = 1 ] ||
+	   uci -q show network | grep -q '=bridge-vlan$'; then
+		log "Not joining: the LAN bridge filters VLANs, add $pon to it by hand"
+		return 1
+	fi
+	if [ -n "$(uci -q changes network)$(uci -q changes dhcp)" ]; then
+		log "Not joining yet: network settings are being edited"
+		return 1
+	fi
+
+	mkdir -p "$STATE" && chmod 700 "$STATE" &&
+		cp -p "$CONF/network" "$STATE/network" &&
+		cp -p "$CONF/dhcp" "$STATE/dhcp" && sync || {
+		log "Not joining: cannot save the current settings to $STATE"
+		return 1
+	}
+
+	uci -q show dhcp | while IFS= read -r line; do
+		case "$line" in
+		dhcp.*.interface=\'lan\')
+			sec=${line%%.interface=*}
+			uci -q batch <<-EOF
+				set $sec.ignore='1'
+				set $sec.dhcpv4='disabled'
+				set $sec.dhcpv6='disabled'
+				set $sec.ra='disabled'
+				set $sec.ndp='disabled'
+			EOF
+			;;
+		esac
+	done
+	uci -q commit dhcp
+
+	for sec in $(pon_interfaces "$pon"); do
+		uci -q set "network.$sec.disabled=1"
+		uci -q set "network.$sec.auto=0"
+	done
+	uci -q del_list "$br.ports=$pon"
+	uci -q add_list "$br.ports=$pon"
+	# The master forwards BPDUs, so a cable between the two units is noticed
+	uci -q set "$br.stp=1"
+	uci -q set "$br.forward_delay=4"
+	uci -q set "$br.max_age=6"
+	for opt in ipaddr netmask gateway broadcast dns dns_search ip6assign ip6addr ip6gw; do
+		uci -q delete "network.lan.$opt"
+	done
+	uci -q set network.lan.proto=dhcp
+	uci -q set network.lan.fttr_slave=1
+	uci -q commit network
+	log "Joined the network of the FTTR master over $pon"
+	reload_network
+}
+
+leave() {
+	local br
+
+	uci -q revert network
+	uci -q revert dhcp
+	if [ -s "$STATE/network" ] && [ -s "$STATE/dhcp" ]; then
+		cp -p "$STATE/network" "$CONF/.network.fttr" &&
+			mv "$CONF/.network.fttr" "$CONF/network" &&
+			cp -p "$STATE/dhcp" "$CONF/.dhcp.fttr" &&
+			mv "$CONF/.dhcp.fttr" "$CONF/dhcp" || return 1
+		log "Left the FTTR network ($1), previous network settings restored"
+	else
+		br=$(lan_bridge) && uci -q del_list "$br.ports=$(pon_dev)"
+		uci -q delete network.lan.fttr_slave
+		uci -q commit network
+		log "Left the FTTR network ($1); no saved settings, the LAN stays a DHCP client"
+	fi
+	sync
+	reload_network
+	rm -rf "$STATE"
+}
+
+# Without the master there is no DHCP server and no address to log in to. This
+# one is reachable from a PC that gave up on DHCP and picked its own 169.254.x.x
+fallback_addr() {
+	local dev mac a b
+
+	dev=$(uci -q get network.lan.device)
+	mac=$(cat "/sys/class/net/$dev/address" 2>/dev/null) || return 0
+	b=$((0x${mac##*:}))
+	mac=${mac%:*}
+	a=$((0x${mac##*:}))
+	echo "169.254.$((1 + a % 254)).$((1 + b % 254))"
+}
+
+keep_fallback_addr() {
+	local dev addr
+
+	dev=$(uci -q get network.lan.device)
+	addr=$(fallback_addr)
+	[ -n "$addr" ] || return 0
+	ip -4 addr show dev "$dev" 2>/dev/null | grep -q "inet $addr/" ||
+		ip addr add "$addr/16" dev "$dev" scope link 2>/dev/null
+}
+
+# With a cable between the two units as well, STP blocks one of the two ports
+# here: the one with the higher port id. All ports start with the same priority
+# and the PON port is the last one, so without this the fibre would be the one.
+prefer_fibre() {
+	local prio
+
+	prio="/sys/class/net/$(pon_dev)/brport/priority"
+	[ -w "$prio" ] || return 0
+	[ "$(cat "$prio")" = "$FIBRE_PRIO" ] || echo "$FIBRE_PRIO" > "$prio"
+}
+
+run() {
+	local link last='' count=0
+
+	# The init script stops this and undoes the join once the mode is off
+	while enabled; do
+		link=$(link_state)
+		if [ "$link" = "$last" ]; then
+			count=$((count + 1))
+		else
+			last=$link
+			count=1
+		fi
+
+		if joined; then
+			if [ "$link" = other ] && [ "$count" -ge "$LEAVE_POLLS" ]; then
+				leave "connected to a different OLT"
+			else
+				keep_fallback_addr
+				prefer_fibre
+			fi
+		elif [ "$link" = master ] && [ "$count" -ge "$JOIN_POLLS" ]; then
+			join || count=$((-RETRY_POLLS))
+		fi
+		sleep "$POLL"
+	done
+}
+
+case "${1:-status}" in
+enable)
+	uci -q set pon.main.fttr_slave=1
+	uci -q set pon.main.enabled=1
+	uci -q set pon.main.mode=gpon
+	uci -q commit pon
+	/etc/init.d/zte-pond reload
+	/etc/init.d/zte-fttr-slave enable
+	/etc/init.d/zte-fttr-slave restart
+	;;
+disable)
+	uci -q set pon.main.fttr_slave=0
+	uci -q commit pon
+	/etc/init.d/zte-fttr-slave restart
+	;;
+run)
+	run
+	;;
+sync)
+	# Called by the init script while the mode is off
+	enabled || ! joined || leave "mode turned off"
+	;;
+enabled)
+	enabled
+	;;
+status)
+	enabled && echo "mode: on" || echo "mode: off"
+	echo "link: $(link_state)"
+	if joined; then
+		echo "joined: yes"
+		echo "fallback address: $(fallback_addr)"
+	else
+		echo "joined: no"
+	fi
+	;;
+*)
+	echo "Usage: $0 enable|disable|status" >&2
+	exit 2
+	;;
+esac

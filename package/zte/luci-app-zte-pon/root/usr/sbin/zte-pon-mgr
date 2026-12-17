@@ -3292,6 +3292,9 @@ case "$cmd" in
 	apply)
 		apply_pon apply 0
 		printf '{"ok":true}\n'
+		# May change the LAN address, so answer first
+		[ ! -x /etc/init.d/zte-fttr-slave ] ||
+			/etc/init.d/zte-fttr-slave restart </dev/null >/dev/null 2>&1 &
 		;;
 	reinit)
 		apply_pon reinit 1

@@ -17,6 +17,8 @@ var MGR_RPC_METHODS = {
 	'hw-regs': 'hw_regs',
 	'capture-omci': 'capture_omci',
 	'capture-omci-json': 'capture_omci_json',
+	'peers-json': 'peers_json',
+	'clear-peers': 'clear_peers',
 	'apply': 'apply',
 	'reinit': 'reinit',
 	'register': 'register',

@@ -1,0 +1,309 @@
+From: ZWRT Engineering <dev@zwrt.local>
+Subject: [PATCH] net: zte: pon: keep a deduplicated list of the ONUs on the PON port
+
+The OLT broadcasts each Assign_ONU-ID message, which carries the serial number
+and the ONU-ID, to every ONU on the port. The driver used to drop the ones meant
+for other units. Remember them instead, one entry per serial number, so that the
+number of ONUs sharing the port can be estimated.
+
+Purely passive: only messages the poll loop has already popped from the PLOAM
+FIFO are looked at, and no register is written. XG-PON / XGS-PON messages are
+checked against their MIC. GPON messages have none, so there the same SN/ONU-ID
+pair has to be heard twice before it counts.
+
+ZTE_PON_IOC_GET_PEERS returns the list, ZTE_PON_IOC_CLEAR_PEERS empties it. Both
+need CAP_NET_ADMIN.
+
+--- a/drivers/net/ethernet/zte/zx279133-pon.c
++++ b/drivers/net/ethernet/zte/zx279133-pon.c
+@@ -1373,6 +1373,114 @@ static void zx279133_pon_gpon_apply_preamble(struct zx279133_pon *pon, u8 state)
+ 	writel(1U, pon->pon_base + 0x980e4);
+ }
+ 
++/*
++ * Passive census of the ONUs on this PON port. The OLT broadcasts every
++ * Assign_ONU-ID (serial number + ONU-ID) to all ONUs, so those meant for other
++ * units arrive in the same PLOAM FIFO as our own. Only messages the poll loop
++ * has already popped are looked at: nothing here touches a register.
++ *
++ * One slot per serial number. @verified is set when the message carried a valid
++ * MIC; otherwise (GPON has none) an SN/ONU-ID pair counts only once the same
++ * pair was heard twice, so that a corrupted message adds no phantom ONU. OLTs
++ * send the GPON message three times (ITU-T G.984.3).
++ */
++static void zx279133_pon_note_peer(struct zx279133_pon *pon, const u8 sn[8],
++				   u16 onu_id, bool verified)
++{
++	struct zx279133_pon_peer_slot *slot = NULL, *victim = NULL;
++	u64 now = ktime_get_boottime_ns();
++	unsigned int i;
++
++	lockdep_assert_held(&pon->eth->datapath_lock);
++
++	if (!memchr_inv(sn, 0x00, 8) || !memchr_inv(sn, 0xff, 8)) {
++		pon->peer_assign_bad++;
++		return;
++	}
++
++	for (i = 0; i < ZTE_PON_MAX_PEERS; i++) {
++		struct zx279133_pon_peer_slot *s = &pon->peers[i];
++
++		if (!s->used) {
++			if (!victim || victim->used)
++				victim = s;
++			continue;
++		}
++		if (!memcmp(s->peer.sn, sn, 8)) {
++			slot = s;
++			break;
++		}
++		if (victim && !victim->used)
++			continue;
++		/* Table full: drop unconfirmed entries first, then the oldest */
++		if (!victim || !!s->peer.reg_cnt < !!victim->peer.reg_cnt ||
++		    (!!s->peer.reg_cnt == !!victim->peer.reg_cnt &&
++		     s->peer.last_ns < victim->peer.last_ns))
++			victim = s;
++	}
++
++	if (!slot) {
++		slot = victim;
++		if (slot->used)
++			pon->peer_evicted++;
++		memset(slot, 0, sizeof(*slot));
++		memcpy(slot->peer.sn, sn, 8);
++		slot->peer.first_ns = now;
++		slot->peer.last_ns = now;
++		slot->heard_id = 0xffffU;
++		slot->used = true;
++	}
++
++	if (!verified && slot->heard_id != onu_id) {
++		slot->heard_id = onu_id;
++		return;
++	}
++	slot->heard_id = onu_id;
++
++	/* Copies of one assignment follow each other closely */
++	if (!slot->peer.reg_cnt || slot->peer.onu_id != onu_id ||
++	    now - slot->peer.last_ns > NSEC_PER_SEC)
++		slot->peer.reg_cnt++;
++	slot->peer.onu_id = onu_id;
++	slot->peer.pon_mode = pon->pon_mode;
++	slot->peer.last_ns = now;
++}
++
++static void zx279133_pon_clear_peers(struct zx279133_pon *pon)
++{
++	lockdep_assert_held(&pon->eth->datapath_lock);
++
++	memset(pon->peers, 0, ZTE_PON_MAX_PEERS * sizeof(*pon->peers));
++	pon->peer_assign_rx = 0;
++	pon->peer_assign_bad = 0;
++	pon->peer_foreign_rx = 0;
++	pon->peer_evicted = 0;
++	pon->peer_epoch = get_random_u64();
++}
++
++static void zx279133_pon_fill_peers(struct zx279133_pon *pon,
++				    struct zte_pon_peers *out)
++{
++	unsigned int i;
++
++	lockdep_assert_held(&pon->eth->datapath_lock);
++
++	out->epoch = pon->peer_epoch;
++	out->now_ns = ktime_get_boottime_ns();
++	out->assign_rx = pon->peer_assign_rx;
++	out->assign_bad = pon->peer_assign_bad;
++	out->foreign_rx = pon->peer_foreign_rx;
++	out->evicted = pon->peer_evicted;
++	for (i = 0; i < ZTE_PON_MAX_PEERS; i++) {
++		if (!pon->peers[i].used)
++			continue;
++		if (pon->peers[i].peer.reg_cnt)
++			out->peers[out->count++] = pon->peers[i].peer;
++		else
++			out->unconfirmed++;
++	}
++}
++
+ static void zx279133_pon_set_state(struct zx279133_pon *pon, u8 state, u16 onu_id)
+ {
+ 	bool o5_ready = (state >= 4 && state <= 5 &&
+@@ -1806,6 +1914,26 @@ static void zx279133_pon_poll_xgmac(struct zx279133_pon *pon)
+ 		seq_no = msg[3];
+ 		pon->pon_ploam_rx_cnt++;
+ 		pon->pon_last_ploam_id = msg_id;
++		/* Without an ONU-ID these are repeats of our own deactivation */
++		if (msg_onu_id < 0x3fe && pon->pon_onu_id < 0x3fe &&
++		    msg_onu_id != pon->pon_onu_id)
++			pon->peer_foreign_rx++;
++
++		if (msg_id == 0x03 &&
++		    (msg_onu_id == 0x3ff || msg_onu_id == 0x3fe)) {
++			u16 peer_id = get_unaligned_be16(&msg[4]);
++			bool mic_ok;
++			u8 mic[8];
++
++			pon->peer_assign_rx++;
++			zx279133_pon_calc_ploam_mic(msg, 0x01, mic);
++			mic_ok = !memcmp(mic, &msg[40], sizeof(mic));
++			if (!mic_ok || peer_id >= 0x3fe)
++				pon->peer_assign_bad++;
++			if (peer_id < 0x3fe)
++				zx279133_pon_note_peer(pon, &msg[6], peer_id,
++						       mic_ok);
++		}
+ 
+ 		if (pon->emergency_stop && msg_id != 0x06)
+ 			continue;
+@@ -5777,14 +5905,26 @@ static void zx279133_pon_poll_gpon_epon(struct zx279133_pon *pon)
+ 			pon->pon_ploam_rx_cnt++;
+ 			pon->pon_last_ploam_id = msg_id;
+ 			if (dst_id != 0xffU &&
+-			    (pon->pon_onu_id >= 0xfeU || dst_id != pon->pon_onu_id))
++			    (pon->pon_onu_id >= 0xfeU || dst_id != pon->pon_onu_id)) {
++				if (pon->pon_onu_id < 0xfeU)
++					pon->peer_foreign_rx++;
+ 				continue;
++			}
+ 
+ 			content[0] = (u8)((w0 >> 8) & 0xffU);
+ 			content[1] = (u8)(w0 & 0xffU);
+ 			put_unaligned_be32(w1, &content[2]);
+ 			put_unaligned_be32(w2, &content[6]);
+ 
++			if (msg_id == 0x03U && dst_id == 0xffU) {
++				pon->peer_assign_rx++;
++				if (content[0] < 0xfeU)
++					zx279133_pon_note_peer(pon, &content[1],
++							       content[0], false);
++				else
++					pon->peer_assign_bad++;
++			}
++
+ 			switch (msg_id) {
+ 			case 0x01: { /* Upstream_Overhead (OEM: O2 only) */
+ 				u32 guard_bytes;
+@@ -8101,6 +8241,37 @@ static long zx279133_pon_chr_ioctl(struct file *file, unsigned int cmd,
+ 		break;
+ 	}
+ 
++	case ZTE_PON_IOC_GET_PEERS: {
++		struct zte_pon_peers *peers;
++
++		if (!capable(CAP_NET_ADMIN)) {
++			ret = -EPERM;
++			break;
++		}
++		peers = kzalloc(sizeof(*peers), GFP_KERNEL);
++		if (!peers) {
++			ret = -ENOMEM;
++			break;
++		}
++		mutex_lock(&pon->eth->datapath_lock);
++		zx279133_pon_fill_peers(pon, peers);
++		mutex_unlock(&pon->eth->datapath_lock);
++		if (copy_to_user(uarg, peers, sizeof(*peers)))
++			ret = -EFAULT;
++		kfree(peers);
++		break;
++	}
++
++	case ZTE_PON_IOC_CLEAR_PEERS:
++		if (!capable(CAP_NET_ADMIN)) {
++			ret = -EPERM;
++			break;
++		}
++		mutex_lock(&pon->eth->datapath_lock);
++		zx279133_pon_clear_peers(pon);
++		mutex_unlock(&pon->eth->datapath_lock);
++		break;
++
+ 	default:
+ 		ret = -ENOTTY;
+ 		break;
+@@ -8911,6 +9082,12 @@ static int zx279133_pon_probe(struct platform_device *pdev)
+ 	if (!pon->rx_ring)
+ 		return -ENOMEM;
+ 
++	pon->peers = devm_kcalloc(dev, ZTE_PON_MAX_PEERS, sizeof(*pon->peers),
++				  GFP_KERNEL);
++	if (!pon->peers)
++		return -ENOMEM;
++	pon->peer_epoch = get_random_u64();
++
+ 	pon->keep_txp_gpio_mux =
+ 		of_property_read_bool(dev->of_node, "zte,keep-txp-gpio-mux");
+ 	pon->defer_tx_until_configured =
+--- a/drivers/net/ethernet/zte/zx279133-pon.h
++++ b/drivers/net/ethernet/zte/zx279133-pon.h
+@@ -48,6 +48,12 @@ struct zx279133_pon_flow_entry {
+ 	bool aes_enable;
+ };
+ 
++struct zx279133_pon_peer_slot {
++	struct zte_pon_peer peer; /* reg_cnt == 0: not confirmed yet */
++	u16 heard_id;             /* ONU-ID of the last copy, confirmed or not */
++	bool used;
++};
++
+ struct zx279133_pon_file_priv {
+ 	u32 seen_state_seq;
+ 	bool is_master;
+@@ -160,6 +166,13 @@ struct zx279133_pon {
+ 	u32 pon_ploam_rx_cnt;
+ 	u32 pon_ploam_tx_cnt;
+ 	u8 pon_last_ploam_id;
++	/* Passive census of the ONUs on this PON port, under datapath_lock */
++	struct zx279133_pon_peer_slot *peers;
++	u64 peer_epoch;
++	u32 peer_assign_rx;
++	u32 peer_assign_bad;
++	u32 peer_foreign_rx;
++	u32 peer_evicted;
+ 	bool sn_burst_armed;
+ 	u32 sn_burst_tx_cnt;
+ 	u8 pon_tag[8];
+--- a/include/uapi/linux/zte_pon.h
++++ b/include/uapi/linux/zte_pon.h
+@@ -284,11 +284,38 @@ struct zte_pon_epon_info {
+ 	__u32 red_fec_en;        /* raw NPPT 0x20080 RED 10G US FEC overhead */
+ };
+ 
++#define ZTE_PON_MAX_PEERS		256U
++
++/* One ONU seen on this PON port, unique by serial number */
++struct zte_pon_peer {
++	__u8  sn[8];            /* 4-byte vendor ID + 4-byte vendor-specific SN */
++	__u16 onu_id;           /* last ONU-ID the OLT assigned to this SN */
++	__u8  pon_mode;         /* enum zte_pon_mode it was seen in */
++	__u8  reserved;
++	__u32 reg_cnt;          /* registrations, repeated copies not counted */
++	__u64 first_ns;         /* CLOCK_BOOTTIME */
++	__u64 last_ns;
++};
++
++struct zte_pon_peers {
++	__u64 epoch;            /* changes when the table starts over */
++	__u64 now_ns;           /* CLOCK_BOOTTIME of this snapshot */
++	__u32 assign_rx;        /* Assign_ONU-ID messages received */
++	__u32 assign_bad;       /* ... with a bad MIC, ONU-ID or SN */
++	__u32 foreign_rx;       /* PLOAM addressed to another ONU-ID */
++	__u32 unconfirmed;      /* SNs heard once without a valid MIC, not listed */
++	__u32 evicted;          /* entries dropped because the table was full */
++	__u32 count;
++	struct zte_pon_peer peers[ZTE_PON_MAX_PEERS];
++};
++
+ #define ZTE_PON_IOC_GET_OMCI_CAP	_IOR(ZTE_PON_IOC_MAGIC, 0x06, struct zte_pon_omci_cap)
+ #define ZTE_PON_IOC_GET_DIAG_SNAP	_IOR(ZTE_PON_IOC_MAGIC, 0x07, struct zte_pon_diag_snap)
+ #define ZTE_PON_IOC_GET_L2BR		_IOR(ZTE_PON_IOC_MAGIC, 0x08, struct zte_pon_l2br_status)
+ #define ZTE_PON_IOC_SET_EPON_CHURNING	_IOW(ZTE_PON_IOC_MAGIC, 0x09, struct zte_pon_epon_churning)
+ #define ZTE_PON_IOC_SET_EPON_CTRL	_IOW(ZTE_PON_IOC_MAGIC, 0x0a, struct zte_pon_epon_ctrl)
+ #define ZTE_PON_IOC_GET_EPON_INFO	_IOR(ZTE_PON_IOC_MAGIC, 0x0b, struct zte_pon_epon_info)
++#define ZTE_PON_IOC_GET_PEERS		_IOR(ZTE_PON_IOC_MAGIC, 0x0c, struct zte_pon_peers)
++#define ZTE_PON_IOC_CLEAR_PEERS		_IO(ZTE_PON_IOC_MAGIC, 0x0d)
+ 
+ #endif /* _UAPI_LINUX_ZTE_PON_H */

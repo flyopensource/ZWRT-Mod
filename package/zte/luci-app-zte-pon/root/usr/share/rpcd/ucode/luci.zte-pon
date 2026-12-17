@@ -1013,6 +1013,18 @@ const methods = {
 		}
 	},
 
+	peers_json: {
+		call: function() {
+			return run_read_cmd(`${PONCTL} peers --json`);
+		}
+	},
+
+	clear_peers: {
+		call: function() {
+			return run_read_cmd(`${PONCTL} peers clear`);
+		}
+	},
+
 	apply: {
 		call: function() { return run_mgr_subcmd('apply', null); }
 	},

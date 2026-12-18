@@ -385,8 +385,6 @@ static int zx201_urx_apply_rate(struct fttr_ctx *ctx, uint32_t id)
 		return 0;
 	}
 
-	if (zx201_reg_read(ctx, ZX201_REG_GREG_XGPON_SEL, &sel) < 0)
-		return -EIO;
 	/* Bit order: legacy reverses it in the URX (rxcfg rx_bit_order with
 	 * pon_width, hecrtl 3), stock in the greg: fpp_dev_init writes
 	 * xgpon_sel 0xf54 (bit_order_en, gpon_bcdr_ratesel) and rxcfg ends at
@@ -395,8 +393,10 @@ static int zx201_urx_apply_rate(struct fttr_ctx *ctx, uint32_t id)
 	 */
 	const bool stock = ctx->urx_prof == FTTR_URX_STOCK;
 
-	sel |= (1U << 11) | (1U << 10);
-	sel = stock ? 0x00000f54U : (sel & ~(1U << 8));
+	/* legacy: the value it ran with since 1.244G slaves were first received
+	 * (0x02000e54 read on G100P and G7615AV5), whatever ran before
+	 */
+	sel = stock ? 0x00000f54U : 0x02000e54U;
 	if (zx201_write_checked(ctx, ZX201_REG_GREG_XGPON_SEL, sel, id, "xgpon_sel") < 0 ||
 	    zx201_write_checked(ctx, ZX201_REG_URX_RXCFG,
 				stock ? 0x0000010cU : 0x000010eeU, id, "rxcfg") < 0 ||

@@ -959,15 +959,17 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		ret = zx279133_np_tun_sync_rss_locked(eth, false);
  		if (ret)
  			goto out_gate;
-@@ -8603,6 +8901,7 @@
+@@ -8603,6 +8901,9 @@
  	WRITE_ONCE(eth->zfp_tnl_4in6_active, false);
  	WRITE_ONCE(eth->zfp_tnl_rss_active, false);
  	WRITE_ONCE(eth->zfp_mesh_loaded, false);
 +	WRITE_ONCE(eth->zfp_fttr_active, false);
++	eth->fttr_gem_tail_hooked = false;
++	WRITE_ONCE(eth->fttr_up_gem_ok, false);
  	WRITE_ONCE(eth->ppu_tun_ext_active, false);
  	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
  	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
-@@ -8762,6 +9061,9 @@
+@@ -8762,6 +9063,9 @@
  			ret = zx279133_ppu_companion_prepare(eth, fw);
  			if (ret)
  				goto out_gate;
@@ -977,7 +979,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		}
  		if (eth->is_zx279132) {
  			ret = zx279132_ppu_prolog_prepare(eth, fw);
-@@ -8888,6 +9190,42 @@
+@@ -8888,6 +9192,42 @@
  {
  	if (READ_ONCE(eth->ppu_sqm_ext_active))
  		(void)zx279133_ppu_sqm_hooks_set(eth, false);
@@ -1020,7 +1022,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	eth->ppu_prolog_active = false;
  	eth->ppu_usb_d22_loaded = false;
  	eth->ppu_mcode_prepared = false;
-@@ -8913,6 +9251,7 @@
+@@ -8913,6 +9253,7 @@
  	WRITE_ONCE(eth->zfp_tnl_4in6_active, false);
  	WRITE_ONCE(eth->zfp_tnl_rss_active, false);
  	WRITE_ONCE(eth->zfp_mesh_loaded, false);
@@ -1028,7 +1030,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  }
  
  static const u32 zx279133_spa_tpid_values[] = {
-@@ -9352,6 +9691,10 @@
+@@ -9352,6 +9693,10 @@
  		(void)zx279133_ppu_sqm_hooks_set(eth, true);
  	(void)zx279133_np_l2br_runtime_sync(eth);
  	(void)zx279133_np_tun_runtime_sync(eth);
@@ -1146,7 +1148,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  					 source_port == ZX279133_ZX201_UNI_PORT ||
  					 source_port == ZX279133_ZX201_RJ45_RX_PORT);
  
-@@ -1799,11 +1834,70 @@
+@@ -1799,11 +1834,71 @@
  					rcu_read_unlock();
  					goto release_desc;
  				}
@@ -1191,7 +1193,8 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +						/* Stripped by the PPU: its CPU tail left the
 +						 * GEM port in the top half of metadata[0].
 +						 */
-+						in_gem = (u16)(le32_to_cpu(READ_ONCE(desc->metadata[0])) >> 16);
++						in_gem = (le32_to_cpu(READ_ONCE(desc->metadata[0])) >> 16) &
++							 0x0fffU;
 +						hw_stripped = true;
 +					}
 +					if (skb->len >= VLAN_ETH_HLEN &&
@@ -1220,7 +1223,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				     (eth->zx201_tagging &&
  				      source_port == eth->primary_hw_port &&
  				      skb->len >= VLAN_ETH_HLEN &&
-@@ -1900,10 +1994,11 @@
+@@ -1900,10 +1995,11 @@
  				skb->ip_summed = CHECKSUM_UNNECESSARY;
  				u64_stats_inc(&stats->rx_hw_csum_packets);
  			}
@@ -1234,7 +1237,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				u32 meta3 = le32_to_cpu(READ_ONCE(desc->metadata[3]));
  				bool l4_valid = zx279133_idm_rx_l4_valid(skb);
  				bool esp_valid = !l4_valid &&
-@@ -2724,6 +2819,16 @@
+@@ -2724,6 +2820,16 @@
  		    netif_running(miniolt) &&
  		    __netif_subqueue_stopped(miniolt, queue))
  			netif_wake_subqueue(miniolt, queue);
@@ -1251,7 +1254,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		rcu_read_unlock();
  		for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
  			struct net_device *pdev = READ_ONCE(eth->phys_ports[p].ndev);
-@@ -2972,6 +3077,8 @@
+@@ -2972,6 +3078,8 @@
  		{
  			struct net_device *c_lan =
  				rcu_access_pointer(eth->companion_lan_ndev);
@@ -1260,7 +1263,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  			struct net_device *miniolt =
  				rcu_access_pointer(eth->miniolt_ndev);
  			struct net_device *pon = READ_ONCE(eth->pon_ndev);
-@@ -2979,6 +3086,8 @@
+@@ -2979,6 +3087,8 @@
  
  			if (c_lan && i < c_lan->num_tx_queues)
  				netdev_tx_reset_queue(netdev_get_tx_queue(c_lan, i));
@@ -2227,8 +2230,8 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +	atomic64_inc(&eth->fttr_rx_no_gem);
 +	if (is_valid_ether_addr(sa))
 +		gem = zx279133_fttr_lookup_gem(eth, sa, vid);
-+	return gem < ZX279133_ZX201_FTTR_MC_GEM ? gem :
-+						  ZX279133_ZX201_FTTR_NO_GEM;
++	return (gem >= 0x0100U && gem < ZX279133_ZX201_FTTR_MC_GEM) ?
++	       gem : ZX279133_ZX201_FTTR_NO_GEM;
 +}
 +
 +static bool zx279133_fttr_fdb_has_mac_rcu(struct zx279133_eth *eth,

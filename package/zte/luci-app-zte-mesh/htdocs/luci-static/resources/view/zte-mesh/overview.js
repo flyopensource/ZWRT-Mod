@@ -695,7 +695,7 @@ return view.extend({
 				E('span', {}, '告警：检测到 FTTR 光路长发光流氓从光猫告警（槽位 #' + fttr.rogue_slot + ' 已自动硬件隔离），请检查光纤尾纤与从光猫状态。'),
 				E('a', { 'class': 'zmesh-btn', 'href': L.url('admin/network/zte-fttr') }, '前往 FTTR 光路排障')
 			]) : (weakOnu ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
-				E('span', {}, '光路提醒：从光猫 [' + (weakOnu.alias || weakOnu.fttr_sn) + '] 当前收光 ' + Number(weakOnu.onu_rx_dbm).toFixed(1) + ' dBm 光衰偏大，请检查隐形光纤是否有折弯挤压。'),
+				E('span', {}, '光路提醒：从光猫 [' + (weakOnu.alias || weakOnu.fttr_sn) + '] 当前收光 ' + Number(weakOnu.onu_rx_dbm).toFixed(1) + ' dBm，' + (Number(weakOnu.onu_rx_dbm) > -7 ? '光功率过强，请在光路上加衰减器或分光器。' : '光衰偏大，请检查隐形光纤是否有折弯挤压。')),
 				E('a', { 'class': 'zmesh-btn', 'href': L.url('admin/network/zte-fttr') }, '查看光功率 DDM')
 			]) : ''),
 

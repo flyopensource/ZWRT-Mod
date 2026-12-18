@@ -497,7 +497,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	ret = phy_init_hw(phydev);
  	if (ret)
  		goto out;
-@@ -521,42 +740,190 @@
+@@ -521,42 +740,201 @@
  	return ret;
  }
  
@@ -597,6 +597,17 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +			return ret;
 +		ret = regmap_clear_bits(map, ZX201_RJ45_PMA_CTRL,
 +					BMCR_SPEED100);
++		if (ret)
++			return ret;
++		/*
++		 * A 10M or 100M SGMII link leaves its speed in SR_MII_CTRL,
++		 * and the PCS does not receive 2500BASE-X with that. OEM
++		 * xpcs_hsgmii_mode_conf() sets 1000M/Full here as well.
++		 */
++		ret = regmap_update_bits(map, ZX201_RJ45_MII_CTRL,
++					 BMCR_SPEED100 | BMCR_SPEED1000 |
++					 BMCR_FULLDPLX,
++					 BMCR_SPEED1000 | BMCR_FULLDPLX);
 +		if (ret)
 +			return ret;
 +		ret = zx201_pcs_restart(map, ZX201_RJ45_PMA_CTRL);
@@ -709,7 +720,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  }
  
  static void zx201_disable_pon(void *context)
-@@ -741,6 +1108,118 @@
+@@ -741,6 +1119,118 @@
  }
  static DEVICE_ATTR_ADMIN_RO(miniolt_gpon_counters);
  
@@ -828,7 +839,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  static int zx201_rj45_phy_status(struct device *dev, unsigned int *speed,
  				bool *full_duplex)
  {
-@@ -749,7 +1228,7 @@
+@@ -749,7 +1239,7 @@
  	bool link;
  	int ret;
  
@@ -837,7 +848,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	if (!np)
  		return -ENODEV;
  	phydev = of_phy_find_device(np);
-@@ -757,44 +1236,104 @@
+@@ -757,44 +1247,104 @@
  	if (!phydev)
  		return -ENODEV;
  
@@ -973,7 +984,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	ssize_t len;
  	int ret;
  
-@@ -803,13 +1342,20 @@
+@@ -803,13 +1353,20 @@
  		ret = regmap_read(map, ZX201_UNI_RX_STATUS, &cpu_rx);
  	if (!ret)
  		ret = regmap_read(map, ZX201_RJ45_PLL_STATUS, &rj45_pll);
@@ -1000,7 +1011,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	if (ret)
  		return ret;
  	len += sysfs_emit_at(buf, len,
-@@ -870,6 +1416,16 @@
+@@ -870,6 +1427,16 @@
  
  struct zx201_bus {
  	struct spi_device *spi;
@@ -1017,7 +1028,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	u32 frame_gap_us;
  	bool split_write;
  };
-@@ -1070,8 +1626,152 @@
+@@ -1070,8 +1637,152 @@
  	return devm_gpiochip_add_data(dev, &zg->gc, zg);
  }
  
@@ -1170,7 +1181,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	struct zx201_bus *bus;
  	struct regmap *regmap;
  	unsigned int id;
-@@ -1082,6 +1782,8 @@
+@@ -1082,6 +1793,8 @@
  	if (!bus)
  		return -ENOMEM;
  	bus->spi = spi;
@@ -1179,7 +1190,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	bus->split_write = of_property_read_bool(spi->dev.of_node, "zte,split-write");
  	of_property_read_u32(spi->dev.of_node, "zte,frame-gap-us", &bus->frame_gap_us);
  	if (bus->frame_gap_us > 1000)
-@@ -1090,6 +1792,7 @@
+@@ -1090,6 +1803,7 @@
  	regmap = devm_regmap_init(&spi->dev, NULL, bus, &zx201_regmap_config);
  	if (IS_ERR(regmap))
  		return dev_err_probe(&spi->dev, PTR_ERR(regmap), "regmap setup failed\n");
@@ -1187,7 +1198,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	ret = regmap_read(regmap, ZX201_ID_REG, &id);
  	if (ret)
  		return dev_err_probe(&spi->dev, ret, "chip ID read failed\n");
-@@ -1104,9 +1807,10 @@
+@@ -1104,9 +1818,10 @@
  		dev_info(&spi->dev, "ZX279201 management interface, chip ID %08x\n", id);
  	}
  
@@ -1201,7 +1212,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	ret = devm_add_action_or_reset(&spi->dev, zx201_disable_ports, regmap);
  	if (ret)
  		return ret;
-@@ -1114,11 +1818,32 @@
+@@ -1114,11 +1829,32 @@
  	ret = zx201_configure_cpu_port(regmap);
  	if (ret)
  		return dev_err_probe(&spi->dev, ret, "XMAC0 innerport 10GBASE-R setup failed\n");

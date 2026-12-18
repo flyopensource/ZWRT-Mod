@@ -2658,7 +2658,9 @@ function apply_agent_network(bundle, ctrl_mac, rx_ifname) {
 		uci.delete('network', 'lan', 'ip6assign');
 		uci.delete('network', 'lan', 'ip6hint');
 		uci.set('network', 'lan', 'reqopts', '1 3 6 15 28 42');
-		uci.set('network', 'lan', 'hostname', 'ZWRT-' + uc(substr(state.node_id, 8, 4)));
+		const cur_hn = (length(state.hostname || '') > 0 && !(state.hostname in [ 'ZWRT', 'OpenWrt', 'ImmortalWrt' ])) ?
+			       state.hostname : ('ZWRT-' + uc(substr(state.node_id, 8, 4)));
+		uci.set('network', 'lan', 'hostname', cur_hn);
 		uci.commit('network');
 	}
 
@@ -7458,8 +7460,8 @@ function periodic_tick() {
 			});
 			sync_i1905_child_overrides(false);
 		} else if (state.role == 'agent') {
-			if (state.cfg.onboard_state != 'bound' && state.lan_proto == 'dhcp' &&
-			    !state.onboard_inflight && (now - (state.last_auto_onboard_ts || 0)) >= 8) {
+			if (state.cfg.onboard_state != 'bound' && !state.onboard_inflight &&
+			    (now - (state.last_auto_onboard_ts || 0)) >= 8) {
 				state.last_auto_onboard_ts = now;
 				bus_call('zte.mesh.net', 'i1905_action', { cmd: 'l2_onboard_req' });
 			}

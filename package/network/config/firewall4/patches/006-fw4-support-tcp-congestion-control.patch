@@ -1,0 +1,62 @@
+From: zx279133-unified
+Subject: [PATCH] fw4: support TCP congestion control (tcpcca) in defaults
+
+Allow selecting the kernel TCP congestion control algorithm (e.g. cubic or bbr)
+via UCI firewall.@defaults[0].tcpcca (defaulting to cubic) and applying it
+idempotently on fw4 start/reload without mutating /proc/sys during fw4 print.
+---
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -882,6 +882,8 @@
+ 
+ 
+ 		if (use_statefile) {
++			this.apply_tcpcca();
++
+ 			let fd = fs.open(STATEFILE, "w");
+ 
+ 			if (fd) {
+@@ -2050,6 +2052,7 @@
+ 			tcp_syncookies: [ "bool", "1" ],
+ 			tcp_ecn: [ "int" ],
+ 			tcp_window_scaling: [ "bool", "1" ],
++			tcpcca: [ "identifier", "cubic" ],
+ 
+ 			accept_redirects: [ "bool" ],
+ 			accept_source_route: [ "bool" ],
+@@ -2076,6 +2079,35 @@
+ 		this.state.defaults = defs;
+ 	},
+ 
++	apply_tcpcca: function() {
++		let tcpcca = this.state.defaults?.tcpcca;
++		if (!tcpcca)
++			return;
++
++		let avail_raw = fs.readfile("/proc/sys/net/ipv4/tcp_available_congestion_control");
++		let cur_raw = fs.readfile("/proc/sys/net/ipv4/tcp_congestion_control");
++		let avail = avail_raw ? split(trim(avail_raw), /\s+/) : [];
++		let cur = cur_raw ? trim(cur_raw) : null;
++
++		if (!(tcpcca in avail)) {
++			this.warn("TCP congestion control '%s' is not available in kernel", tcpcca);
++			return;
++		}
++
++		if (cur != tcpcca) {
++			let fd = fs.open("/proc/sys/net/ipv4/tcp_congestion_control", "w");
++			if (fd) {
++				let ok = fd.write(`${tcpcca}\n`);
++				let closed = fd.close();
++				if (ok === null || !closed)
++					this.warn("Unable to set TCP congestion control to '%s': %s", tcpcca, fs.error());
++			}
++			else {
++				this.warn("Unable to open TCP congestion control sysctl: %s", fs.error());
++			}
++		}
++	},
++
+ 	parse_zone: function(data) {
+ 		let zone = this.parse_options(data, {
+ 			enabled: [ "bool", "1" ],

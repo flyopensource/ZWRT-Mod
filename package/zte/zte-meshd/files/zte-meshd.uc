@@ -2018,6 +2018,15 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 		return;
 	}
 
+	/* Root guard: an unconfigured agent without synced credentials or bSTA
+	 * must never materialize an unencrypted default AP via any reload/loop path. */
+	if (state.role == 'agent' && profile.onboard_state != 'bound' && !length(profile.bsta_ssid || '')) {
+		state.last_wireless_sig = '';
+		if (state.pair_mode != 'agent_onboard')
+			teardown_managed_wireless();
+		return;
+	}
+
 	/* Exclude mesh0_blocked, enrolled & unrelated node overrides so room-alias/pair edits NEVER reload Wi-Fi (S2-PRE-21) */
 	const radios = state.hal.probe_radios();
 	const radio_keys = [];
@@ -2202,6 +2211,10 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 				}
 			}
 			const use_key = (vap_enc != 'none' && length(vap_key) >= 8);
+			if (vap_enc != 'none' && !use_key) {
+				warn(`zte-meshd: skip managed AP ${ap_sec}: encryption=${vap_enc} requires >=8-char passphrase\n`);
+				continue;
+			}
 			const eff_enc = use_key ? vap_enc : 'none';
 			const nas_hex = derive_vap_bssid_hex(state.br_mac, band_idx);
 
@@ -3441,6 +3454,11 @@ function probe_local_gpon_sn() {
 		return state.cached_gpon_sn;
 
 	let sn = '';
+	if (!access('/sys/class/net/pon')) {
+		state.cached_gpon_sn = '';
+		state.cached_gpon_sn_ts = now;
+		return '';
+	}
 	const ps = readfile('/sys/class/net/pon/device/pon_status') || '';
 	const m = match(ps, /xgmac_sn_reg=0x([0-9a-fA-F]{16})/);
 	if (m && m[1] != '0000000000000000') {
@@ -3459,10 +3477,14 @@ function probe_local_gpon_sn() {
 	if (!length(sn)) {
 		const uci = cursor();
 		if (uci.load('pon')) {
-			const raw = trim('' + (uci.get('pon', 'main', 'sn') || uci.get('pon', 'main', 'serial_number') || ''));
-			const clean = uc(replace(raw, /[^0-9A-Za-z]/g, ''));
-			if (length(clean) >= 8)
-				sn = substr(clean, 0, 16);
+			const pon_en = uci.get('pon', 'main', 'enabled');
+			const pon_mode = lc(trim('' + (uci.get('pon', 'main', 'mode') || '')));
+			if (pon_en != '0' && index(pon_mode, 'epon') < 0) {
+				const raw = trim('' + (uci.get('pon', 'main', 'sn') || uci.get('pon', 'main', 'serial_number') || ''));
+				const clean = uc(replace(raw, /[^0-9A-Za-z]/g, ''));
+				if (length(clean) >= 8)
+					sn = substr(clean, 0, 16);
+			}
 		}
 	}
 	state.cached_gpon_sn = sn;
@@ -3478,21 +3500,26 @@ function probe_local_fttr_onus_compact() {
 	for (let o in st.onus) {
 		if (!o || !length('' + (o.sn || '')))
 			continue;
-		push(out, {
+		if (length(out) >= 16)
+			break;
+		const item = {
 			onu_id: o.onu_id,
 			sn: o.sn,
 			online: !!o.online,
 			blocked: !!o.blocked,
 			state: o.state || 'OFFLINE',
-			alias: o.alias || '',
-			model: o.model || '',
 			onu_rx_dbm: o.onu_rx_dbm,
 			onu_tx_dbm: o.onu_tx_dbm,
 			olt_rx_dbm: o.olt_rx_dbm,
 			distance_m: o.distance_m,
 			data_gem: o.data_gem,
 			uptime_s: +(o.uptime_s || 0)
-		});
+		};
+		if (length(o.alias || ''))
+			item.alias = o.alias;
+		if (length(o.model || ''))
+			item.model = o.model;
+		push(out, item);
 	}
 	return out;
 }
@@ -7460,7 +7487,10 @@ function periodic_tick() {
 			});
 			sync_i1905_child_overrides(false);
 		} else if (state.role == 'agent') {
-			if (state.cfg.onboard_state != 'bound' && !state.onboard_inflight &&
+			const allow_l2_auto = (state.cfg.arch_mode != 'easymesh_std' &&
+					       state.cfg.arch_mode != 'zte_oem_1905' &&
+					       state.cfg.backhaul_mode != 'wireless');
+			if (allow_l2_auto && state.cfg.onboard_state != 'bound' && !state.onboard_inflight &&
 			    (now - (state.last_auto_onboard_ts || 0)) >= 8) {
 				state.last_auto_onboard_ts = now;
 				bus_call('zte.mesh.net', 'i1905_action', { cmd: 'l2_onboard_req' });

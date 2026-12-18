@@ -189,22 +189,8 @@ export default {
 						}
 					}
 				}
-				/* Single-ONU fallback on local OLT only for an unmatched Mesh agent with no gpon_sn */
-				if (!matched_mn && dom.is_local && is_on && length(online_in_dom) == 1) {
-					const cands = [];
-					for (let mn in (mesh_nodes || [])) {
-						if (!mn || mn.node_id == pid || mn.is_fttr_onu || mn.online === false)
-							continue;
-						if (merged_mesh_ids[mn.node_id] || length(sanitize_sn(mn.gpon_sn || '')))
-							continue;
-						const mh = sanitize_hex(mn.br_mac || mn.al_mac || mn.node_id || '');
-						if (sum.fdb_macs[mh] || mn.rx_ifname == 'fttr0' || mn.backhaul_port == 'fttr0')
-							push(cands, mn);
-					}
-					if (length(cands) == 1)
-						matched_mn = cands[0];
-				}
-
+				/* Require explicit SN or MAC/UNI-MAC correlation; avoid guessing via fttr0 FDB
+				 * which would falsely absorb a non-PON Mesh router seated behind an OEM ONU. */
 				if (matched_mn && matched_mn.node_id != owner_id && !merged_mesh_ids[matched_mn.node_id]) {
 					merged_mesh_ids[matched_mn.node_id] = true;
 					matched_mn.fttr_merged = true;
@@ -221,13 +207,19 @@ export default {
 					matched_mn.fttr_uptime_s = +(o.uptime_s || 0);
 					matched_mn.optical_health = health;
 					matched_mn.fttr_unis = raw_unis;
-					matched_mn.backhaul_type = 'fttr';
-					if (!length(matched_mn.backhaul_port || ''))
-						matched_mn.backhaul_port = 'pon';
-					matched_mn.parent_node_id = owner_id;
-					matched_mn.link_rssi_dbm = null;
-					matched_mn.link_tx_mbps = 2488;
-					matched_mn.link_rx_mbps = 1244;
+					const cur_bh = matched_mn.backhaul_type || '';
+					const fttr_active = (!length(cur_bh) || cur_bh == 'fttr' || cur_bh == 'unknown' ||
+							     matched_mn.backhaul_port == 'pon' || matched_mn.backhaul_port == 'fttr0' ||
+							     matched_mn.rx_ifname == 'fttr0');
+					if (fttr_active) {
+						matched_mn.backhaul_type = 'fttr';
+						if (!length(matched_mn.backhaul_port || ''))
+							matched_mn.backhaul_port = 'pon';
+						matched_mn.parent_node_id = owner_id;
+						matched_mn.link_rssi_dbm = null;
+						matched_mn.link_tx_mbps = 2488;
+						matched_mn.link_rx_mbps = 1244;
+					}
 					if (!length(matched_mn.custom_alias || '')) {
 						const fttr_ov = overrides?.[`fttr-${sn_lc}`]?.alias || '';
 						const onu_al = (o.alias && o.alias != sn_clean && !match(o.alias, /^FTTR-ONU-[0-9]+$/)) ? o.alias : '';

@@ -13,7 +13,7 @@ return view.extend({
 	render: function(res) {
 		var cfg = res[0] || {};
 		var dash = res[1] || {};
-		var isAgent = (dash.role === 'agent' && (cfg.role === 'agent' || cfg.role === 'auto'));
+		var isAgent = (cfg.role === 'agent') || (cfg.role === 'auto' && (dash.role === 'agent' || cfg.onboard_state === 'bound'));
 		var showTriband5gh = !!(dash.has_triband_5gh || (cfg.ssid_5gh && cfg.ssid_5gh.length > 0));
 
 		var enInput = E('input', { 'type': 'checkbox', 'checked': cfg.enabled ? 'checked' : null });
@@ -183,7 +183,7 @@ return view.extend({
 
 		var bssTableHost = E('div');
 		function isAgentMode() {
-			return (roleSel.value === 'agent') || (roleSel.value === 'auto' && dash.role === 'agent');
+			return (roleSel.value === 'agent') || (roleSel.value === 'auto' && (dash.role === 'agent' || cfg.onboard_state === 'bound'));
 		}
 		function isFormLocked() {
 			return (!enInput.checked) || isAgentMode();

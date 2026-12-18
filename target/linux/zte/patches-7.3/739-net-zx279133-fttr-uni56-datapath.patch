@@ -2210,7 +2210,13 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		netif_carrier_on(ndev);
  		netif_tx_wake_all_queues(ndev);
  		if (!was_up)
-@@ -2345,7 +2381,7 @@ static void zx279133_companion_lan_adjust_link(struct net_device *ndev)
+@@ -2341,11 +2377,13 @@ static void zx279133_companion_lan_adjust_link(struct net_device *ndev)
+ 				    phydev->duplex == DUPLEX_FULL ?
+ 				    "Full" : "Half");
+ 	} else {
++		respeed = READ_ONCE(eth->companion_lan_speed) != 0;
++		WRITE_ONCE(eth->companion_lan_speed, 0);
+ 		netif_carrier_off(ndev);
  		if (was_up)
  			netdev_info(ndev, "Link is Down\n");
  	}

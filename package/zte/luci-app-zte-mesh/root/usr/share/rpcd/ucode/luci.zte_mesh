@@ -491,7 +491,8 @@ const methods = {
 			const uci = cursor();
 			uci.load('zte_mesh');
 			const cur_onboard = uci.get('zte_mesh', 'global', 'onboard_state') || '';
-			const is_agent = (role == 'agent') || (role == 'auto' && cur_onboard == 'bound');
+			const live = bus_call('zte.mesh', 'status');
+			const is_agent = (role == 'agent') || (role == 'auto' && (cur_onboard == 'bound' || live?.role == 'agent'));
 			const need_wifi_cfg = want_en && !is_agent;
 
 			let ssid, enc, key, ssid_5g, enc_5g, key_5g, ssid_5gh, enc_5gh, key_5gh;

@@ -16,6 +16,14 @@ import fttr_hal from '/usr/share/zte-mesh/backends/fttr-omci.uc';
 import proto_reg from '/usr/share/zte-mesh/protocols/registry.uc';
 import l2_gen from '/usr/share/zte-mesh/protocols/l2_generic.uc';
 
+/* Association times come from the wireless driver; without the module there are none. */
+let nl80211 = null;
+try {
+	nl80211 = require('nl80211');
+} catch (e) {
+	nl80211 = null;
+}
+
 const WIRELESS_BAK_PATH = '/etc/zte-mesh-wireless.bak';
 const WIRELESS_PENDING_SENTINEL = '/etc/zte-mesh-pending';
 const NET_BAK_DIR = '/etc/zte-mesh-net.bak';
@@ -274,6 +282,7 @@ const state = {
 	local_1905_stas: [],
 	rrm_neighbors: [],
 	local_clients: {},
+	local_assoc_since: {},
 	local_client_vap: {},
 	recent_wifi_stas: {},
 	bh_ap_stas: {},
@@ -297,7 +306,9 @@ const state = {
 		flushed_fdb: 0,
 		flushed_flows: 0,
 		last_mac: '',
-		last_ts: 0
+		last_ts: 0,
+		ignored_claims: 0,
+		leftover_stas: 0
 	},
 	hal: generic_hal,
 	peers: {},
@@ -792,7 +803,63 @@ function npu_roam_flush(mac, ifname, all_bh) {
 	return rc || { ok: false };
 }
 
-function broadcast_roam_notify(mac, owner_id, ifname) {
+/*
+ * How long after a station associates here a claim that does not say when it
+ * associated elsewhere is taken to be about where the station was before.
+ */
+const ROAM_CLAIM_GRACE = 10;
+
+/*
+ * How long ago each station on ifname associated, in seconds and never less
+ * than 1. A station the driver gives no time for is left out.
+ */
+function local_sta_ages(ifname) {
+	const ages = {};
+	if (!nl80211)
+		return ages;
+	const list = nl80211.request(nl80211.const.NL80211_CMD_GET_STATION,
+				     nl80211.const.NLM_F_DUMP, { dev: ifname });
+	if (type(list) != 'array')
+		return ages;
+	for (let s in list) {
+		const m = lc('' + (s?.mac ?? ''));
+		const t = s?.sta_info?.connected_time;
+		if (is_valid_mac_colon(m) && t != null)
+			ages[m] = (+t > 1) ? +t : 1;
+	}
+	return ages;
+}
+
+/*
+ * Another node says a station is with it while the station is associated
+ * here. It is in one place only: where it associated last. peer_age is how
+ * long ago it associated there, 0 when the claim does not say; such a claim
+ * loses only to an association that is new here, which is when word of the
+ * previous place is still arriving.
+ */
+function peer_claim_outdated(mac, peer_age) {
+	const since = state.local_assoc_since[mac];
+	if (!state.local_clients[mac] || since == null)
+		return false;
+	const own_age = mono_time() - since;
+	if (peer_age > 0 ? (peer_age <= own_age + 2) : (own_age >= ROAM_CLAIM_GRACE))
+		return false;
+	state.roam_stats.ignored_claims++;
+	return true;
+}
+
+/*
+ * A station that associated with another node after it associated here is
+ * still in the local table only because nothing has removed it yet.
+ */
+function local_sta_is_leftover(mac, age) {
+	const own = state.client_owner[mac];
+	if (!(age > 0) || !own || own.node_id == state.node_id || own.since == null)
+		return false;
+	return (mono_time() - age) < (own.since - 2);
+}
+
+function broadcast_roam_notify(mac, owner_id, ifname, assoc_age) {
 	if (!state.cfg.enabled || !length(state.cfg.mesh_token || '') || !is_valid_mac_colon(mac))
 		return;
 	const now = mono_time();
@@ -807,6 +874,7 @@ function broadcast_roam_notify(mac, owner_id, ifname) {
 			owner_id: owner_id,
 			sta_mac: mac,
 			ifname: '' + (ifname || ''),
+			assoc_age: +(assoc_age || 0),
 			ts: now
 		})
 	});
@@ -2956,9 +3024,11 @@ function collect_local_wireless_telemetry() {
 	const clients = [];
 	const rrm_own = [];
 	const cur_local = {};
+	const cur_since = {};
 	const cur_vap = {};
 	const cur_bh_stas = {};
 	const now = mono_time();
+	let leftover = 0;
 
 	if (state.hal.custom_telemetry && type(state.hal.collect_clients) == 'function') {
 		const raw_list = state.hal.collect_clients() || [];
@@ -2966,7 +3036,14 @@ function collect_local_wireless_telemetry() {
 			const m = lc('' + (c.mac || ''));
 			if (!is_valid_mac_colon(m))
 				continue;
+			const age = +(c.online_sec || 0);
+			if (local_sta_is_leftover(m, age)) {
+				leftover++;
+				continue;
+			}
 			cur_local[m] = c.ifname;
+			if (age > 0)
+				cur_since[m] = now - age;
 			push(clients, c);
 			const prev_if = state.local_clients[m];
 			const prev_owner = state.client_owner[m];
@@ -2976,11 +3053,14 @@ function collect_local_wireless_telemetry() {
 				if (prev_owner && prev_owner.node_id != state.node_id)
 					npu_roam_flush(m, c.ifname, false);
 				if ((prev_owner && prev_owner.node_id != state.node_id) || state.role == 'agent')
-					broadcast_roam_notify(m, state.node_id, c.ifname);
+					broadcast_roam_notify(m, state.node_id, c.ifname, age);
 			}
-			state.client_owner[m] = { node_id: state.node_id, ifname: c.ifname, ts: now };
+			state.client_owner[m] = { node_id: state.node_id, ifname: c.ifname, ts: now,
+						  since: (age > 0) ? now - age : null };
 		}
 		state.local_clients = cur_local;
+		state.local_assoc_since = cur_since;
+		state.roam_stats.leftover_stas += leftover;
 		state.local_client_vap = cur_vap;
 		state.bh_ap_stas = cur_bh_stas;
 		return { clients: clients, rrm_own: rrm_own };
@@ -3031,12 +3111,21 @@ function collect_local_wireless_telemetry() {
 		const res = bus_call(name, 'get_clients');
 		if (type(res?.clients) != 'object')
 			continue;
+		const sta_ages = local_sta_ages(ifname);
 		for (let mac, info in res.clients) {
 			if (!info.authorized)
 				continue;
 			const m = lc('' + mac);
 			if (!is_valid_mac_colon(m))
 				continue;
+			const age = +(sta_ages[m] || 0);
+			if (local_sta_is_leftover(m, age)) {
+				cur_vap[m] = name;
+				leftover++;
+				continue;
+			}
+			if (age > 0 && cur_since[m] == null)
+				cur_since[m] = now - age;
 			const sig = info.signal ?? -65;
 			const rx_raw = +(info.rate?.rx || 0);
 			const tx_raw = +(info.rate?.tx || 0);
@@ -3091,7 +3180,7 @@ function collect_local_wireless_telemetry() {
 					bw_mhz: vinfo.bw_mhz,
 					kv_11k: kv_k,
 					kv_11v: kv_v,
-					online_sec: +(info.connected_time || 0),
+					online_sec: age,
 					signal: sig,
 					rx_mbps: cur_rx_m,
 					tx_mbps: cur_tx_m
@@ -3107,9 +3196,10 @@ function collect_local_wireless_telemetry() {
 					npu_roam_flush(m, ifname, false);
 				if ((prev_owner && prev_owner.node_id != state.node_id) ||
 				    state.role == 'agent')
-					broadcast_roam_notify(m, state.node_id, ifname);
+					broadcast_roam_notify(m, state.node_id, ifname, age);
 			}
-			state.client_owner[m] = { node_id: state.node_id, ifname: ifname, ts: now };
+			state.client_owner[m] = { node_id: state.node_id, ifname: ifname, ts: now,
+						  since: (age > 0) ? now - age : null };
 
 			const pin_loc = state.cfg.client_pins?.[m];
 			const pin_exempt = !!(pin_loc && ((length(pin_loc.node_id) && pin_loc.node_id == state.node_id) || length(pin_loc.band)));
@@ -3133,6 +3223,8 @@ function collect_local_wireless_telemetry() {
 		}
 	}
 	state.local_clients = cur_local;
+	state.local_assoc_since = cur_since;
+	state.roam_stats.leftover_stas += leftover;
 	state.local_client_vap = cur_vap;
 	state.bh_ap_stas = cur_bh_stas;
 
@@ -3625,13 +3717,27 @@ function read_lan_host_meta(ctrl_ip) {
  */
 function check_fdb_horizontal_roam(fdb_info, is_infra_fn) {
 	const now = mono_time();
+	const peer_ports = {};
+	for (let mac, port in (fdb_info?.mac_to_port || {})) {
+		if (is_infra_fn && is_infra_fn(mac))
+			peer_ports[port] = true;
+	}
 	for (let mac, port in (fdb_info?.mac_to_port || {})) {
 		if (is_infra_fn && is_infra_fn(mac))
 			continue;
 		const prev = state.fdb_last_port[mac];
 		if (prev && prev.port != port) {
 			npu_roam_flush(mac, port, false);
-			broadcast_roam_notify(mac, state.node_id, port);
+			/*
+			 * Behind a port that leads to another mesh node the station
+			 * is that node's to announce, not ours.
+			 */
+			if (!peer_ports[port]) {
+				const since = state.local_assoc_since[mac];
+				broadcast_roam_notify(mac, state.node_id, port,
+						      (since != null && state.local_clients[mac] == port) ?
+						      ((now - since > 1) ? now - since : 1) : 0);
+			}
 		}
 		state.fdb_last_port[mac] = { port: port, ts: now };
 	}
@@ -4515,12 +4621,16 @@ function assemble_topology_snapshot() {
 
 					/* Trigger NPU flush if STA migrated from another Mesh node onto this 1905 peer */
 					const prev_own = state.client_owner[cm];
-					if (is_online && ((prev_own && prev_own.node_id != nid) || state.local_clients[cm])) {
+					/* an age of 1 is also what a peer sends when it has none */
+					const sta_age = (+(sdet?.age_sec || 0) > 1) ? +sdet.age_sec : 0;
+					const sta_here = is_online && !peer_claim_outdated(cm, sta_age);
+					if (sta_here && ((prev_own && prev_own.node_id != nid) || state.local_clients[cm])) {
 						delete state.local_clients[cm];
 						npu_roam_flush(cm, ps.port || 'br-lan', false);
 					}
-					if (is_online)
-						state.client_owner[cm] = { node_id: nid, ifname: ps.port || '1905', ts: now };
+					if (sta_here)
+						state.client_owner[cm] = { node_id: nid, ifname: ps.port || '1905', ts: now,
+									   since: sta_age ? now - sta_age : null };
 
 					/* Gentle 1905 Multi-AP Steering (0x8014, S2-PRE-15): exempt pinned clients */
 					const pin_c = state.cfg.client_pins?.[cm];
@@ -6130,13 +6240,17 @@ const ubus_methods = {
 						if (!is_valid_mac_colon(m))
 							continue;
 						const prev = state.client_owner[m];
+						const age = +(c?.online_sec || 0);
+						if (peer_claim_outdated(m, age))
+							continue;
 						if ((prev && prev.node_id != pkt.node_id) || state.local_clients[m]) {
 							delete state.local_clients[m];
 							npu_roam_flush(m, 'br-lan', false);
 							if (prev && prev.node_id != state.node_id && prev.node_id != pkt.node_id)
-								broadcast_roam_notify(m, pkt.node_id, c?.ifname || '');
+								broadcast_roam_notify(m, pkt.node_id, c?.ifname || '', age);
 						}
-						state.client_owner[m] = { node_id: pkt.node_id, ifname: '' + (c?.ifname || ''), ts: now };
+						state.client_owner[m] = { node_id: pkt.node_id, ifname: '' + (c?.ifname || ''), ts: now,
+									  since: (age > 0) ? now - age : null };
 					}
 				}
 				state.peers[pid] = pkt;
@@ -6156,9 +6270,13 @@ const ubus_methods = {
 				const owner = '' + (pkt.owner_id || pkt.node_id || '');
 				if (is_valid_mac_colon(m) && length(owner) > 0 && owner != state.node_id) {
 					const prev = state.client_owner[m];
-					if (!prev || prev.node_id != owner || state.local_clients[m]) {
+					const age = +(pkt.assoc_age || 0);
+					if ((!prev || prev.node_id != owner || state.local_clients[m]) &&
+					    !peer_claim_outdated(m, age)) {
+						const now = mono_time();
 						delete state.local_clients[m];
-						state.client_owner[m] = { node_id: owner, ifname: '' + (pkt.ifname || ''), ts: mono_time() };
+						state.client_owner[m] = { node_id: owner, ifname: '' + (pkt.ifname || ''), ts: now,
+									  since: (age > 0) ? now - age : null };
 						npu_roam_flush(m, 'br-lan', false);
 					}
 				}

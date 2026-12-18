@@ -4,7 +4,7 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=zte-meshd
 PKG_VERSION:=3.0.0
-PKG_RELEASE:=14
+PKG_RELEASE:=15
 PKG_FILE_DEPENDS:=$(CURDIR)/src $(CURDIR)/files
 PKG_LICENSE:=GPL-2.0-only
 
@@ -16,7 +16,8 @@ define Package/zte-meshd
   SUBMENU:=Wireless
   TITLE:=ZWRT Wi-Fi Mesh & EasyMesh Controller Daemon
   DEPENDS:=+wifi-scripts +iwinfo +libubox +libubus +libblobmsg-json \
-           +ucode +ucode-mod-fs +ucode-mod-ubus +ucode-mod-uci +ucode-mod-uloop
+           +ucode +ucode-mod-fs +ucode-mod-nl80211 +ucode-mod-ubus +ucode-mod-uci \
+           +ucode-mod-uloop
 endef
 
 define Package/zte-meshd/conffiles

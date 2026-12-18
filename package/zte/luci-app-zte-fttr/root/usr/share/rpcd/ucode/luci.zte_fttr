@@ -164,13 +164,11 @@ function query_upstream_pon(uci) {
 		wan_ip: ''
 	};
 
-	let fttr_slave_cfg = false;
 	if (uci.load('pon')) {
 		const m = uci.get('pon', 'main', 'mode') ||
 			  uci.get('pon', 'global', 'pon_mode') ||
 			  uci.get('pon', 'pon', 'mode');
 		if (m) up.mode = lc(m);
-		fttr_slave_cfg = (uci.get('pon', 'main', 'fttr_slave') == '1');
 	}
 
 	const parsed = read_ponctl_status_json();
@@ -206,9 +204,10 @@ function query_upstream_pon(uci) {
 	}
 
 	const pon_bridged = !!access('/sys/class/net/br-lan/brif/pon');
-	up.fttr_slave_enabled = fttr_slave_cfg;
-	up.fttr_slave_joined = fttr_slave_cfg && up.online && pon_bridged;
-	up.upstream_is_master = fttr_slave_cfg || (match(up.olt_equipment_id || '', /FTTR|ZWRT|G7615|G100|ZX279/i) != null);
+	/* Joining a ZWRT master is automatic (zte-meshd bridges pon into br-lan) */
+	up.upstream_is_master = (match(up.olt_equipment_id || '', /FTTR|ZWRT|G7615|G100|ZX279/i) != null);
+	up.fttr_slave_enabled = up.upstream_is_master;
+	up.fttr_slave_joined = up.online && pon_bridged;
 
 	const wan_st = bus_call('network.interface.wan', 'status');
 	if (type(wan_st) == 'object') {

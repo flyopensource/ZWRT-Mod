@@ -3066,7 +3066,7 @@ return view.extend({
 				]),
 				E('div', { 'class': 'zpon-stat-tile' }, [
 					E('div', { 'class': 'zpon-stat-label' }, _('Hardware Forwarding')),
-					E('div', { 'class': 'zpon-stat-val' }, slave.hw_bridge ? _('NPU Active') : (slave.hw_bridge_cfg ? _('Pending / Software') : _('Disabled')))
+					E('div', { 'class': 'zpon-stat-val' }, slave.hw_bridge ? _('NPU Active') : _('Pending / Software'))
 				]),
 				E('div', { 'class': 'zpon-stat-tile' }, [
 					E('div', { 'class': 'zpon-stat-label' }, _('Emergency Link-Local IP')),

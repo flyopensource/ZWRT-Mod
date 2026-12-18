@@ -2292,8 +2292,6 @@ static void apply_common_pon_opt(struct zte_uci_cfg *cfg, const char *key,
 			cfg->ge_ports = (uint8_t)gp;
 	} else if (!strcmp(key, "olt_time") && *val && !only_if_empty) {
 		cfg->olt_time = strcmp(val, "0") != 0;
-	} else if (!strcmp(key, "fttr_slave") && !only_if_empty) {
-		cfg->fttr_slave = strcmp(val, "1") == 0;
 	} else if (!strcmp(key, "fttr_loid") && *val && !only_if_empty) {
 		snprintf(cfg->fttr_loid, sizeof(cfg->fttr_loid), "%.24s", val);
 	} else if ((!strcmp(key, "fttr_loid_password") || !strcmp(key, "fttr_loid_passwd")) &&

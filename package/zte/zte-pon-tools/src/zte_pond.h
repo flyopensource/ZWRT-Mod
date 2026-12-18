@@ -328,10 +328,9 @@ struct zte_uci_cfg {
 	uint8_t ge_ports;
 	uint8_t mcast_gem; /* enum zte_mcast_gem */
 	bool olt_time; /* set the clock from the OLT */
-	/* FTTR slave: the LOID reported to a ZWRT FTTR master instead of the
-	 * carrier one (pon.main.fttr_slave / fttr_loid / fttr_loid_password)
+	/* The LOID reported to a ZWRT FTTR master instead of the carrier one
+	 * (pon.main.fttr_loid / fttr_loid_password)
 	 */
-	bool fttr_slave;
 	char fttr_loid[28];
 	char fttr_loid_passwd[16];
 };

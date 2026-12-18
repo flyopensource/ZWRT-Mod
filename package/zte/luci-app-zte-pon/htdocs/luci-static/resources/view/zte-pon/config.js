@@ -416,24 +416,6 @@ return view.extend({
 		o.forcewrite = true;
 		o.rmempty = false;
 
-		o = s.taboption('general', form.Flag, 'fttr_slave', _('FTTR Slave Mode'),
-			_('For a unit whose PON port is connected to the FTTR port of another ZWRT unit. Once that master is recognised, this unit joins its LAN: the PON port is bridged with the LAN ports, the LAN address is obtained by DHCP (an emergency 169.254.x.x link-local address is also kept) and the DHCP server of this unit is turned off. Your browser may lose access at the old IP after joining. The previous network settings return when this is turned off or the fibre is moved to a different OLT.'));
-		o.depends('mode', 'gpon');
-		o.default = '0';
-		o.rmempty = true;
-
-		o = s.taboption('general', form.Flag, 'fttr_hw_bridge', _('FTTR Slave Hardware Forwarding'),
-			_('Enable NPU untagged GPON L2 bridge hardware forwarding while operating as an FTTR slave, offloading fibre traffic from CPU.'));
-		o.depends('fttr_slave', '1');
-		o.default = '1';
-		o.rmempty = false;
-
-		o = s.taboption('general', form.Flag, 'fttr_auto_mesh', _('FTTR Slave Auto-Join Mesh'),
-			_('Automatically enable Mesh agent mode and onboard to the upstream ZWRT FTTR master over fibre once joined to its LAN. Restores previous Mesh settings when leaving FTTR mode.'));
-		o.depends('fttr_slave', '1');
-		o.default = '1';
-		o.rmempty = false;
-
 		o = s.taboption('general', form.Value, 'device', _('PON Network Interface'),
 			_('Leave blank to auto-detect from Device Tree / sysfs (%s).').format(ponName));
 		o.placeholder = ponName;

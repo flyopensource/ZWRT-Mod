@@ -16,7 +16,7 @@ need CAP_NET_ADMIN.
 
 --- a/drivers/net/ethernet/zte/zx279133-pon.c
 +++ b/drivers/net/ethernet/zte/zx279133-pon.c
-@@ -1373,6 +1373,114 @@ static void zx279133_pon_gpon_apply_preamble(struct zx279133_pon *pon, u8 state)
+@@ -1404,6 +1404,114 @@ static void zx279133_pon_gpon_apply_preamble(struct zx279133_pon *pon, u8 state)
  	writel(1U, pon->pon_base + 0x980e4);
  }
  
@@ -131,7 +131,7 @@ need CAP_NET_ADMIN.
  static void zx279133_pon_set_state(struct zx279133_pon *pon, u8 state, u16 onu_id)
  {
  	bool o5_ready = (state >= 4 && state <= 5 &&
-@@ -1806,6 +1914,26 @@ static void zx279133_pon_poll_xgmac(struct zx279133_pon *pon)
+@@ -1837,6 +1945,26 @@ static void zx279133_pon_poll_xgmac(struct zx279133_pon *pon)
  		seq_no = msg[3];
  		pon->pon_ploam_rx_cnt++;
  		pon->pon_last_ploam_id = msg_id;
@@ -158,7 +158,7 @@ need CAP_NET_ADMIN.
  
  		if (pon->emergency_stop && msg_id != 0x06)
  			continue;
-@@ -5777,14 +5905,26 @@ static void zx279133_pon_poll_gpon_epon(struct zx279133_pon *pon)
+@@ -5870,14 +5998,26 @@ static void zx279133_pon_poll_gpon_epon(struct zx279133_pon *pon)
  			pon->pon_ploam_rx_cnt++;
  			pon->pon_last_ploam_id = msg_id;
  			if (dst_id != 0xffU &&
@@ -186,7 +186,7 @@ need CAP_NET_ADMIN.
  			switch (msg_id) {
  			case 0x01: { /* Upstream_Overhead (OEM: O2 only) */
  				u32 guard_bytes;
-@@ -8101,6 +8241,37 @@ static long zx279133_pon_chr_ioctl(struct file *file, unsigned int cmd,
+@@ -8194,6 +8334,37 @@ static long zx279133_pon_chr_ioctl(struct file *file, unsigned int cmd,
  		break;
  	}
  
@@ -224,7 +224,7 @@ need CAP_NET_ADMIN.
  	default:
  		ret = -ENOTTY;
  		break;
-@@ -8911,6 +9082,12 @@ static int zx279133_pon_probe(struct platform_device *pdev)
+@@ -9004,6 +9175,12 @@ static int zx279133_pon_probe(struct platform_device *pdev)
  	if (!pon->rx_ring)
  		return -ENOMEM;
  

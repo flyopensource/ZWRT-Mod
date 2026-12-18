@@ -132,6 +132,7 @@ static int zx201_write_checked(struct fttr_ctx *ctx, uint32_t reg, uint32_t val,
 
 static int zx201_set_tcont_entry(struct fttr_ctx *ctx, uint16_t alloc_id,
 				 uint8_t onu_id, bool enable);
+static int zx201_set_gem_dest(struct fttr_ctx *ctx, uint16_t gem_port, uint8_t dest);
 
 static int zx201_dba_init_maps(struct fttr_ctx *ctx, uint32_t id);
 
@@ -465,6 +466,16 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 	/* Enable broadcast discovery Alloc-ID 0x00fe in GURX T-CONT table */
 	(void)zx201_set_tcont_entry(ctx, 0x00feU, 0xfeU, true);
 
+	/* With LOID authentication nothing may be left open by an earlier run
+	 * of this daemon: close every data T-CONT and GEM until a slave passes.
+	 */
+	if (ctx->cfg.loid_mode != FTTR_LOID_LEGACY) {
+		for (uint16_t i = 0; i < FTTR_MAX_ONUS; i++) {
+			(void)zx201_set_tcont_entry(ctx, (uint16_t)(0x0100U + i), (uint8_t)i, false);
+			(void)zx201_set_gem_dest(ctx, (uint16_t)(0x0100U + i), 0U);
+		}
+	}
+
 	/* Enable PUB/URSM reassembly & OMCI CRC (rsmcon_0 @ 0x040009: BIT4=omci_crc_en0, BIT0=rsm_en0) */
 	if (zx201_write_checked(ctx, ZX201_REG_RSMCON_0, 0x00000011U, id, "rsmcon_0") < 0)
 		goto fail_wedge;
@@ -519,6 +530,106 @@ fail_wedge:
 	return -EIO;
 }
 
+static int zx201_lease_ioctl(struct fttr_ctx *ctx, uint32_t ms)
+{
+	struct zx201_kreq req;
+
+	if (ctx->periph_fd < 0)
+		return -EBADF;
+	memset(&req, 0, sizeof(req));
+	put_be32(req.data, ms);
+	return ioctl(ctx->periph_fd, ZX201_IOC_LASER_LEASE, &req) < 0 ? -errno : 0;
+}
+
+static bool zx201_lease_unsupported(struct fttr_ctx *ctx, int rc)
+{
+	if (rc != -ENOTTY)
+		return false;
+	ctx->lease_state = FTTR_LEASE_UNSUPPORTED;
+	fprintf(stderr, "zte-fttrd: kernel has no laser lease (zx279201 driver without the failsafe patch); "
+		"the laser is only switched off when this process exits\n");
+	return true;
+}
+
+static void zx201_lease_result(struct fttr_ctx *ctx, int rc)
+{
+	ctx->lease_fed_ms = fttr_mono_ms();
+	if (rc == 0) {
+		if (ctx->lease_state == FTTR_LEASE_ERROR)
+			fprintf(stderr, "zte-fttrd: laser lease armed again\n");
+		ctx->lease_state = FTTR_LEASE_ARMED;
+		ctx->lease_err = 0;
+		return;
+	}
+	if (zx201_lease_unsupported(ctx, rc))
+		return;
+	if (rc == -ETIMEDOUT) {
+		/* Lease ran out while we were stopped or stuck, or another
+		 * program switched the laser on and exited: it is dark now.
+		 */
+		if (!ctx->lease_lost) {
+			ctx->lease_lost = true;
+			ctx->lease_forced++;
+			fprintf(stderr, "zte-fttrd: the kernel switched the 1490nm laser off (lease not renewed in time)\n");
+		}
+		return;
+	}
+	if (ctx->lease_state != FTTR_LEASE_ERROR || ctx->lease_err != rc)
+		fprintf(stderr, "zte-fttrd: laser lease refused: %s\n", strerror(-rc));
+	ctx->lease_state = FTTR_LEASE_ERROR;
+	ctx->lease_err = rc;
+}
+
+static void zx201_lease_arm(struct fttr_ctx *ctx)
+{
+	if (ctx->lease_state == FTTR_LEASE_UNSUPPORTED || ctx->periph_fd < 0)
+		return;
+	zx201_lease_result(ctx, zx201_lease_ioctl(ctx, FTTR_LASER_LEASE_MS));
+}
+
+static void zx201_lease_disarm(struct fttr_ctx *ctx)
+{
+	int rc;
+
+	if (ctx->lease_state == FTTR_LEASE_UNSUPPORTED || ctx->periph_fd < 0)
+		return;
+	rc = zx201_lease_ioctl(ctx, 0U);
+	if (zx201_lease_unsupported(ctx, rc))
+		return;
+	/* The laser was just switched off: whatever the kernel says, there is
+	 * nothing left to guard or to restart.
+	 */
+	ctx->lease_state = FTTR_LEASE_IDLE;
+	ctx->lease_err = 0;
+	ctx->lease_lost = false;
+}
+
+/* Renew the lease; cheap enough to call from any loop that may run long. */
+void zx201_laser_lease_feed(struct fttr_ctx *ctx)
+{
+	int64_t now;
+
+	if (!ctx->laser_on || ctx->lease_lost || ctx->periph_fd < 0 ||
+	    ctx->lease_state == FTTR_LEASE_UNSUPPORTED)
+		return;
+	now = fttr_mono_ms();
+	if (ctx->lease_fed_ms && now - ctx->lease_fed_ms < FTTR_LASER_LEASE_GAP_MS)
+		return;
+	zx201_lease_result(ctx, zx201_lease_ioctl(ctx, FTTR_LASER_LEASE_MS));
+}
+
+const char *zx201_laser_lease_name(const struct fttr_ctx *ctx)
+{
+	if (ctx->lease_lost)
+		return "forced_off";
+	switch (ctx->lease_state) {
+	case FTTR_LEASE_ARMED: return "armed";
+	case FTTR_LEASE_ERROR: return "error";
+	case FTTR_LEASE_UNSUPPORTED: return "unsupported";
+	default: return "idle";
+	}
+}
+
 int zx201_olt_set_laser(struct fttr_ctx *ctx, bool on)
 {
 	uint32_t cur = 0, next, dtx = 0, dtx_next;
@@ -531,13 +642,23 @@ int zx201_olt_set_laser(struct fttr_ctx *ctx, bool on)
 
 	/* Read-modify-write BIT(0) only, preserving bits 31..1 of 0x004400 */
 	rc = zx201_reg_read(ctx, ZX201_REG_TX_DIS, &cur);
-	if (rc < 0)
-		return rc;
+	if (rc < 0) {
+		if (on)
+			return rc;
+		/* Switching off must not depend on a read: the kernel's TX_DIS
+		 * write only updates BIT(0), so a plain 1 is safe.
+		 */
+		cur = 0;
+	}
 	next = on ? (cur & ~1U) : (cur | 1U);
 	if (next != cur) {
-		rc = zx201_reg_write(ctx, ZX201_REG_TX_DIS, next);
-		if (rc < 0)
-			return rc;
+		int wrc = zx201_reg_write(ctx, ZX201_REG_TX_DIS, next);
+
+		if (wrc < 0) {
+			if (on)
+				return wrc;
+			rc = wrc;
+		}
 	}
 
 	/* OEM Fpp_Fpga_Register_Add / Drv_G_LinkCfgSet (0x030400):
@@ -551,6 +672,20 @@ int zx201_olt_set_laser(struct fttr_ctx *ctx, bool on)
 	}
 
 	ctx->laser_on = on;
+	if (on) {
+		zx201_lease_arm(ctx);
+	} else if (rc < 0) {
+		/* The off request may not have reached the chip. Stop feeding
+		 * but leave the kernel lease armed, so it expires and forces
+		 * both disable bits off on its own.
+		 */
+		fprintf(stderr, "zte-fttrd: laser off: register access failed (%d); "
+			"leaving the kernel lease to expire\n", rc);
+		zx201_led_update(ctx);
+		return rc;
+	} else {
+		zx201_lease_disarm(ctx);
+	}
 	zx201_led_update(ctx);
 	return 0;
 }
@@ -843,6 +978,13 @@ static void zx201_dba_rebuild_steady_map(struct fttr_ctx *ctx)
 
 		if (k == n_on - 1)
 			f2 |= ZX201_BWM_END_OF_FRM | ZX201_BWM_END_OF_MAP;
+		/* Not authenticated (yet): the OMCC grant alone, one burst */
+		if (!fttr_onu_service_open(ctx, o)) {
+			map[idx++] = zx201_make_bwm(o->onu_id, s1, (uint16_t)(s2 - 1U),
+						    ZX201_BWM_FIRST_OF_BURST |
+						    ZX201_BWM_PLOAM_EN | f2);
+			continue;
+		}
 		map[idx++] = zx201_make_bwm(o->onu_id, s1, (uint16_t)(s2 - 1U),
 					    ZX201_BWM_FIRST_OF_BURST |
 					    ZX201_BWM_PLOAM_EN);
@@ -895,6 +1037,30 @@ static void zx201_send_ploamd_repeat(struct fttr_ctx *ctx, uint8_t onu_id,
 	usleep(500);
 }
 
+/* Assign_Alloc-ID (msg_id=0x0a): Data T-CONT = 0x100 + onu_id */
+static void zx201_send_assign_alloc(struct fttr_ctx *ctx, const struct fttr_onu *o)
+{
+	uint8_t aa_pl[10] = { 0 };
+
+	aa_pl[0] = (uint8_t)((o->alloc_id >> 4) & 0xffU);
+	aa_pl[1] = (uint8_t)((o->alloc_id & 0x0fU) << 4);
+	aa_pl[2] = 0x01; /* GPON GEM payload */
+	zx201_send_ploamd_repeat(ctx, o->onu_id, 0x0aU, aa_pl, 3);
+}
+
+/* URSM destinations of the data GEMs. Closed means dropped: the tables outlive
+ * a restart of this daemon, so they are written either way.
+ */
+static void zx201_set_service_gems(struct fttr_ctx *ctx, const struct fttr_onu *o,
+				   bool svc)
+{
+	(void)zx201_set_gem_dest(ctx, o->data_gem, svc ? 1U : 0U); /* 1 = ETH DATA 0x0702 */
+	if (!svc)
+		return;
+	(void)zx201_set_gem_dest(ctx, 0x0ffdU, 1U);     /* Multicast GEM */
+	(void)zx201_set_gem_dest(ctx, 0x0ffeU, 1U);     /* Broadcast GEM */
+}
+
 static int zx201_online_count(const struct fttr_ctx *ctx)
 {
 	int n = 0;
@@ -933,6 +1099,7 @@ static uint32_t zx201_upstream_errors(struct fttr_ctx *ctx, uint32_t ms)
 	/* The frame counter is read inside the span of the others, so a delay
 	 * between two reads cannot look like a lost burst.
 	 */
+	zx201_laser_lease_feed(ctx);	/* zx201_tune_onu() runs ~4.5 s per ONU */
 	(void)zx201_reg_read(ctx, ZX201_REG_URX_BIP_ERR, &bip[0]);
 	(void)zx201_reg_read(ctx, ZX201_REG_UGTC_BURST_CNT, &sop[0]);
 	(void)zx201_reg_read(ctx, ZX201_REG_DTX_SUPERCNT, &frm[0]);
@@ -1098,6 +1265,7 @@ static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now)
 		return;
 
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		zx201_laser_lease_feed(ctx);
 		if (ctx->onus[i].online)
 			ok = zx201_tune_onu(ctx, &ctx->onus[i]) && ok;
 	}
@@ -1256,6 +1424,15 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			zx201_send_burst_length(ctx, o->onu_id, o->t3_ranged);
 			zx201_send_ranging_time(ctx, o);
 
+			/* LOID authentication: a fresh start for every ranging.
+			 * In legacy mode the ONU is open and steps 3 and 4 run
+			 * here as they always did; otherwise it gets the OMCC
+			 * only, and zx201_olt_open_service() adds the rest once
+			 * it has passed.
+			 */
+			fttr_onu_auth_reset(ctx, o);
+			bool svc = fttr_onu_service_open(ctx, o);
+
 			/* 2. Configure_Port-ID (msg_id=0x0e): activate OMCC GEM = onu_id */
 			uint8_t cp_pl[10] = { 0 };
 			cp_pl[0] = 0x01; /* activate */
@@ -1264,22 +1441,17 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			zx201_send_ploamd_repeat(ctx, o->onu_id, 0x0eU, cp_pl, 3);
 
 			/* 3. Assign_Alloc-ID (msg_id=0x0a): Data T-CONT = 0x100 + onu_id */
-			uint8_t aa_pl[10] = { 0 };
-			aa_pl[0] = (uint8_t)((o->alloc_id >> 4) & 0xffU);
-			aa_pl[1] = (uint8_t)((o->alloc_id & 0x0fU) << 4);
-			aa_pl[2] = 0x01; /* GPON GEM payload */
-			zx201_send_ploamd_repeat(ctx, o->onu_id, 0x0aU, aa_pl, 3);
+			if (svc)
+				zx201_send_assign_alloc(ctx, o);
 
 			/* 4. Configure ZX279201 GURX Alloc-ID & URSM GEM destinations */
 			(void)zx201_set_tcont_entry(ctx, o->onu_id, o->onu_id, true);
-			(void)zx201_set_tcont_entry(ctx, o->alloc_id, o->onu_id, true);
+			(void)zx201_set_tcont_entry(ctx, o->alloc_id, o->onu_id, svc);
 			(void)zx201_set_gem_dest(ctx, o->omci_gem, 2U); /* 2 = CPU OMCI 0x0701 */
-			(void)zx201_set_gem_dest(ctx, o->data_gem, 1U); /* 1 = ETH DATA 0x0702 */
-			(void)zx201_set_gem_dest(ctx, 0x0ffdU, 1U);     /* Multicast GEM */
-			(void)zx201_set_gem_dest(ctx, 0x0ffeU, 1U);     /* Broadcast GEM */
+			zx201_set_service_gems(ctx, o, svc);
 
 			/* 5. Commit steady-state DBA BWmap, tune the receiver and
-			 *    trigger OMCI provisioning
+			 *    trigger OMCI provisioning (or the LOID check)
 			 */
 			zx201_dba_rebuild_steady_map(ctx);
 			usleep(20000);
@@ -1292,7 +1464,10 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			ctx->bip_watch_valid = false;
 			ctx->bip_clean_since_mono = mono_now;
 			o->prov_tries = 0;
-			(void)omci_olt_provision_onu(ctx, o);
+			if (svc)
+				(void)omci_olt_provision_onu(ctx, o);
+			else
+				omci_olt_auth_start(ctx, o);
 			*mask_changed = true;
 			fprintf(stderr, "zte-fttrd: O4->O5 ONLINE onu=%u SN=%s EqD=%u bits (~%.1fm) omci_gem=%u data_gem=0x%x\n",
 				o->onu_id, o->sn, eqd, o->distance_m,
@@ -1303,6 +1478,28 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 		}
 	}
 	return got_any;
+}
+
+/*
+ * The kernel switched the laser off behind our back: the lease ran out while
+ * this process was stopped or stuck, or another program switched the laser on
+ * and exited. The ONUs have lost the downstream, so drop them and switch the
+ * laser on again the way zx201_relock() does.
+ */
+void zx201_olt_laser_lease_lost(struct fttr_ctx *ctx)
+{
+	bool relight = ctx->laser_on;
+
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		if (ctx->onus[i].online)
+			zx201_onu_offline(ctx, &ctx->onus[i]);
+	}
+	(void)zx201_olt_set_laser(ctx, false);
+	if (!relight || !ctx->hw_ready || !ctx->cfg.enabled || !ctx->bosa.calibrated)
+		return;
+	fprintf(stderr, "zte-fttrd: switching the 1490nm laser on again\n");
+	usleep(FTTR_RELOCK_MS * 1000U);
+	(void)zx201_olt_set_laser(ctx, true);
 }
 
 static void zx201_onu_offline(struct fttr_ctx *ctx, struct fttr_onu *o)
@@ -1318,6 +1515,7 @@ static void zx201_onu_offline(struct fttr_ctx *ctx, struct fttr_onu *o)
 	o->online = false;
 	o->state = ONU_STATE_OFFLINE;
 	o->online_since_mono = 0;
+	fttr_onu_auth_reset(ctx, o);
 	(void)zx201_set_tcont_entry(ctx, o->alloc_id, o->onu_id, false);
 	(void)zx201_set_gem_dest(ctx, o->omci_gem, 0U);
 	(void)zx201_set_gem_dest(ctx, o->data_gem, 0U);
@@ -1458,14 +1656,24 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 				      0xc100002bU | ((uint32_t)o->onu_id << 8));
 		usleep(1000);
 		o->olt_rx_dbm = ux3326_sample_burst_rssi_dbm(ctx);
-		/* Each attempt starts with a MIB Reset, so back off and give up */
+		/* Each attempt starts with a MIB Reset, so back off and give up.
+		 * Never for a slave that has not passed LOID authentication:
+		 * that one is asked again on its own timer.
+		 */
 		if (o->state == ONU_STATE_O5_OPERATION && !o->prov_phase &&
+		    fttr_onu_service_open(ctx, o) &&
 		    o->prov_tries < FTTR_OMCI_MAX_TRIES &&
 		    mono_now - o->provision_mono >=
 		    (FTTR_OMCI_RETRY_SEC << (o->prov_tries ? o->prov_tries - 1U : 0U))) {
 			(void)omci_olt_provision_onu(ctx, o);
 			fprintf(stderr, "zte-fttrd: onu=%u SN=%s OMCI provisioning retry, attempt %u\n",
 				o->onu_id, o->sn, o->prov_tries);
+		} else if (ctx->cfg.loid_mode != FTTR_LOID_LEGACY &&
+			   o->state == ONU_STATE_O5_OPERATION && !o->prov_phase &&
+			   (o->auth_state == FTTR_AUTH_PENDING ||
+			    o->auth_state == FTTR_AUTH_REJECTED) &&
+			   mono_now >= o->auth_retry_mono) {
+			omci_olt_auth_start(ctx, o);
 		}
 		(void)omci_olt_poll_onu_telemetry(ctx, o);
 	}
@@ -1476,6 +1684,78 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 		fttr_sync_datapath_sysfs(ctx, false);
 	zx201_led_update(ctx);
 	return active;
+}
+
+/*
+ * The slave passed LOID authentication: the rest of what legacy mode opens at
+ * O5 (data Alloc-ID, T-CONT, GEMs, data grant, fttr0 mask).
+ */
+void zx201_olt_open_service(struct fttr_ctx *ctx, struct fttr_onu *o)
+{
+	if (!fttr_onu_service_open(ctx, o))
+		return;
+	zx201_send_assign_alloc(ctx, o);
+	(void)zx201_set_tcont_entry(ctx, o->alloc_id, o->onu_id, true);
+	zx201_set_service_gems(ctx, o, true);
+	zx201_dba_rebuild_steady_map(ctx);
+	fttr_sync_datapath_sysfs(ctx, false);
+}
+
+/*
+ * The admission rules changed: every slave in O5 was let in under the old
+ * ones. Deactivate them all; each ranges again and is checked anew (or, back
+ * in legacy mode, simply opened).
+ */
+void zx201_olt_auth_policy_changed(struct fttr_ctx *ctx)
+{
+	bool any = false;
+
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		struct fttr_onu *o = &ctx->onus[i];
+
+		if (!o->present || !o->online)
+			continue;
+		fprintf(stderr, "zte-fttrd: onu=%u SN=%s LOID settings changed, registering it again\n",
+			o->onu_id, o->sn);
+		zx201_onu_offline(ctx, o);
+		any = true;
+	}
+	if (any)
+		fttr_sync_datapath_sysfs(ctx, false);
+}
+
+/*
+ * ubus action reauth: ask a refused or waiting slave again now. One that is
+ * admitted already is deactivated and checked from scratch. onu_id < 0: all.
+ */
+int zx201_olt_reauth(struct fttr_ctx *ctx, int onu_id)
+{
+	bool found = false, changed = false;
+
+	if (ctx->cfg.loid_mode == FTTR_LOID_LEGACY)
+		return -EINVAL;
+	if (onu_id >= FTTR_MAX_ONUS)
+		return -ENOENT;
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		struct fttr_onu *o = &ctx->onus[i];
+
+		if ((onu_id >= 0 && i != onu_id) || !o->present || !o->online || o->blocked)
+			continue;
+		found = true;
+		if (o->auth_state == FTTR_AUTH_OK) {
+			zx201_onu_offline(ctx, o);
+			changed = true;
+			continue;
+		}
+		if (o->state != ONU_STATE_O5_OPERATION || o->prov_phase)
+			continue;	/* being checked right now */
+		o->auth_backoff = ctx->cfg.loid_retry_sec;
+		o->auth_retry_mono = 0;
+		omci_olt_auth_start(ctx, o);
+	}
+	if (changed)
+		fttr_sync_datapath_sysfs(ctx, false);
+	return found ? 0 : -ENOENT;
 }
 
 int zx201_olt_isolate_onu(struct fttr_ctx *ctx, uint8_t onu_id, bool isolate)

@@ -18,7 +18,7 @@ return view.extend({
 		if (!data || !data.supported) {
 			return E('div', { 'class': 'zfttr-card' }, [
 				E('h3', { 'class': 'zfttr-title' }, '当前机型未检测到 FTTR 下行伴随光模块'),
-				E('p', { 'class': 'zfttr-sub' }, '本功能需要搭载 ZX279201 伴随 mini-OLT 与下行 BOSA 的 FTTR 主网关硬件（如 ZTE ZXHN G7615AV5）。')
+				E('p', { 'class': 'zfttr-sub' }, '本功能需要搭载 ZX279201 伴随 mini-OLT 与下行 BOSA 的 FTTR 主网关硬件（如 ZTE G7615AV5、G100P-17N3 等）。')
 			]);
 		}
 		var cfg = data.config || {};
@@ -81,8 +81,13 @@ return view.extend({
 			]);
 		});
 
+		var bobChip = olt.bob_chip || 'UX3326';
+		var calFile = olt.cal_file || 'bob_ux3326.bin';
 		var calPill = !fttrEnabled ? api.pill('muted', 'FTTR 下行服务未启用') :
-			(olt.calibrated ? api.pill('ok', 'bob_ux3326.bin 校准已加载 (' + olt.cal_crc32 + ')') : api.pill('warn', '未加载 UX3326 校准表'));
+			(olt.calibrated ? api.pill('ok', calFile + ' 校准已加载 (' + olt.cal_crc32 + ')') :
+			(olt.hw_ready && olt.bob_id_ok === false) ? api.pill('warn', '未识别到 ' + bobChip + ' 芯片，下行激光保持关闭') :
+			(olt.cal_loaded === false) ? api.pill('warn', '未找到可用的 ' + calFile + '，下行激光保持关闭') :
+			api.pill('warn', '未加载 ' + bobChip + ' 校准表'));
 		var hwUpTxt = olt.hw_upstream === 'on' ? '已启用 (NPU)' : (olt.hw_upstream === 'held' ? '已暂停 (重启保护)' : (fttrEnabled ? '已关闭 (软转)' : '--'));
 
 		return E('div', { 'class': 'zfttr-root' }, [

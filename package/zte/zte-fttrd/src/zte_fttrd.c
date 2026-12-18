@@ -20,6 +20,15 @@ static struct ubus_context *g_ubus;
 static struct uloop_fd g_omci_ufd;
 static struct uloop_timeout g_poll_timer;
 
+/* Repeats OMCI requests that went unanswered while a slave is provisioned */
+static void prov_timer_cb(struct uloop_timeout *t)
+{
+	if (omci_olt_provision_tick(&g_ctx))
+		uloop_timeout_set(t, 250);
+}
+
+static struct uloop_timeout g_prov_timer = { .cb = prov_timer_cb };
+
 static bool write_sysfs_str(const char *path, const char *val)
 {
 	int fd = open(path, O_WRONLY | O_CLOEXEC);
@@ -128,7 +137,7 @@ void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force)
 	bool hw;
 
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
-		if (ctx->onus[i].present && ctx->onus[i].online && !ctx->onus[i].blocked)
+		if (fttr_onu_service_open(ctx, &ctx->onus[i]))
 			mask |= (1U << (ctx->onus[i].onu_id & 0x1fU));
 	}
 
@@ -216,6 +225,8 @@ static void load_uci_config(struct fttr_ctx *ctx)
 {
 	struct uci_context *u = uci_alloc_context();
 	struct uci_package *pkg = NULL;
+	struct fttr_loid_opts lo = { 0 };
+	const char *lerr;
 
 	ctx->cfg.enabled = false;
 	ctx->cfg.auto_auth = true;
@@ -250,6 +261,18 @@ static void load_uci_config(struct fttr_ctx *ctx)
 					ctx->cfg.max_mbps = (uint32_t)atoi(v);
 				if ((v = uci_lookup_option_string(u, s, "iptv_vlan")))
 					ctx->cfg.iptv_vlan = (uint16_t)atoi(v);
+				/* Only the global section counts; the strings live
+				 * until the context is freed below.
+				 */
+				if (strcmp(s->e.name, "global") == 0) {
+					lo.auth = uci_lookup_option_string(u, s, "loid_auth");
+					lo.me = uci_lookup_option_string(u, s, "loid_me");
+					lo.profile = uci_lookup_option_string(u, s, "loid_profile");
+					lo.loid = uci_lookup_option_string(u, s, "loid");
+					lo.password = uci_lookup_option_string(u, s, "loid_password");
+					lo.dup_check = uci_lookup_option_string(u, s, "loid_dup_check");
+					lo.retry_sec = uci_lookup_option_string(u, s, "loid_retry_sec");
+				}
 			} else if (strcmp(s->type, "onu") == 0) {
 				const char *sn = uci_lookup_option_string(u, s, "sn");
 				if (!sn || strlen(sn) < 8)
@@ -279,6 +302,11 @@ static void load_uci_config(struct fttr_ctx *ctx)
 			}
 		}
 	}
+	/* The password is never logged */
+	lerr = fttr_loid_parse_cfg(&ctx->cfg, &lo);
+	if (lerr)
+		fprintf(stderr, "zte-fttrd: LOID settings invalid (%s): new slaves keep the OMCC only\n",
+			lerr);
 	uci_free_context(u);
 }
 
@@ -304,14 +332,32 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_u32(&b, "bip_last_delta", g_ctx.bip_watch_last_delta);
 	blobmsg_add_u32(&b, "relocks", g_ctx.relocks);
 	blobmsg_add_u8(&b, "laser_on", g_ctx.laser_on);
+	blobmsg_add_string(&b, "laser_guard", zx201_laser_lease_name(&g_ctx));
+	blobmsg_add_u32(&b, "laser_lease_ms",
+			g_ctx.lease_state == FTTR_LEASE_ARMED ? FTTR_LASER_LEASE_MS : 0U);
+	blobmsg_add_u32(&b, "laser_forced_off", g_ctx.lease_forced);
+	if (g_ctx.lease_state == FTTR_LEASE_ERROR)
+		blobmsg_add_string(&b, "laser_guard_error", strerror(-g_ctx.lease_err));
 	blobmsg_add_u8(&b, "calibrated", g_ctx.bosa.calibrated);
 	blobmsg_add_u32(&b, "cal_crc32", g_ctx.bosa.cal_crc32);
+	blobmsg_add_string(&b, "bob_chip", ux3326_chip_name(g_ctx.bosa.chip));
+	blobmsg_add_u8(&b, "bob_id_ok", g_ctx.bosa.chip == FTTR_BOB_UX3326S ?
+		       g_ctx.bosa.id_ok : g_ctx.bosa.i2c_fd >= 0);
+	blobmsg_add_u8(&b, "cal_loaded", g_ctx.bosa.cal_loaded && !g_ctx.bosa.cal_rejected);
+	blobmsg_add_string(&b, "cal_file", ux3326_cal_file_name(&g_ctx.bosa));
+	if (g_ctx.bosa.chip == FTTR_BOB_UX3326S) {
+		blobmsg_add_u32(&b, "cal_verify_errors", g_ctx.bosa.verify_errors);
+		blobmsg_add_double(&b, "olt_bosa_rx_dbm", g_ctx.bosa.rx_power_dbm);
+	}
 	blobmsg_add_double(&b, "olt_tx_dbm", g_ctx.bosa.tx_power_dbm);
 	blobmsg_add_double(&b, "olt_bias_ma", g_ctx.bosa.bias_ma);
 	blobmsg_add_double(&b, "olt_temp_c", g_ctx.bosa.temp_c);
 	blobmsg_add_double(&b, "olt_vcc_v", g_ctx.bosa.vcc_v);
 	blobmsg_add_u8(&b, "rogue_alarm", g_ctx.rogue_alarm);
 	blobmsg_add_u32(&b, "rogue_slot", (uint32_t)g_ctx.rogue_slot);
+	/* LOID settings in effect; never the LOID or the password themselves */
+	blobmsg_add_string(&b, "loid_auth", fttr_loid_mode_name(g_ctx.cfg.loid_mode));
+	blobmsg_add_u8(&b, "loid_invalid", g_ctx.cfg.loid_invalid);
 
 	void *arr = blobmsg_open_array(&b, "onus");
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
@@ -340,6 +386,17 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 		blobmsg_add_double(&b, "onu_tx_dbm", o->onu_tx_dbm);
 		blobmsg_add_u32(&b, "data_gem", o->data_gem);
 		blobmsg_add_u32(&b, "uptime_s", up_s);
+		blobmsg_add_string(&b, "auth_state", fttr_auth_state_name(o->auth_state));
+		blobmsg_add_u32(&b, "auth_status", o->auth_status);
+		blobmsg_add_string(&b, "auth_me", fttr_loid_me_name(o->auth_me));
+		blobmsg_add_string(&b, "loid", o->loid);	/* printable part only */
+		blobmsg_add_u32(&b, "auth_attempts", o->auth_attempts);
+		blobmsg_add_u32(&b, "auth_rejects", o->auth_rejects);
+		blobmsg_add_u32(&b, "auth_retry_s",
+				(o->online && o->auth_state == FTTR_AUTH_REJECTED &&
+				 o->auth_retry_mono > mono_now) ?
+				(uint32_t)(o->auth_retry_mono - mono_now) : 0U);
+		blobmsg_add_u8(&b, "service_open", fttr_onu_service_open(&g_ctx, o));
 		void *uarr = blobmsg_open_array(&b, "unis");
 		for (int p = 0; p < o->uni_count && p < FTTR_MAX_UNIS; p++) {
 			void *ut = blobmsg_open_table(&b, NULL);
@@ -399,6 +456,11 @@ static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
 	} else if (strcmp(cmd, "unisolate_onu") == 0 && onu_id >= 0) {
 		g_ctx.rogue_alarm = false;
 		rc = zx201_olt_isolate_onu(&g_ctx, (uint8_t)onu_id, false);
+	} else if (strcmp(cmd, "reauth") == 0) {
+		/* No onu_id (or -1): every slave */
+		rc = g_ctx.hw_ready ? zx201_olt_reauth(&g_ctx, onu_id) : -ENODEV;
+		if (!g_prov_timer.pending)
+			uloop_timeout_set(&g_prov_timer, 250);
 	} else {
 		rc = -EINVAL;
 	}
@@ -414,11 +476,16 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 			    struct blob_attr *msg)
 {
 	static struct blob_buf b;
+	struct fttr_cfg old = g_ctx.cfg;
 
 	(void)obj;
 	(void)method;
 	(void)msg;
 	load_uci_config(&g_ctx);
+	/* Slaves admitted under other LOID rules register again */
+	if (!fttr_loid_policy_equal(&old, &g_ctx.cfg) && g_ctx.hw_ready && g_ctx.cfg.enabled)
+		zx201_olt_auth_policy_changed(&g_ctx);
+	fttr_secure_zero(&old, sizeof(old));
 	fttr_up_hw_guard_reset(&g_ctx);
 	g_ctx.idle_ticks = 0;
 	if (!g_ctx.cfg.enabled) {
@@ -458,14 +525,21 @@ static void omci_fd_cb(struct uloop_fd *u, unsigned int events)
 		omci_olt_handle_rx(&g_ctx);
 }
 
-/* Repeats OMCI requests that went unanswered while a slave is provisioned */
-static void prov_timer_cb(struct uloop_timeout *t)
+
+/* Renews the kernel laser lease; restarts the laser if the kernel forced it off */
+static void lease_timer_cb(struct uloop_timeout *t)
 {
-	if (omci_olt_provision_tick(&g_ctx))
-		uloop_timeout_set(t, 250);
+	zx201_laser_lease_feed(&g_ctx);
+	if (g_ctx.lease_lost) {
+		zx201_olt_laser_lease_lost(&g_ctx);
+		g_ctx.idle_ticks = 0;
+		fttr_sync_datapath_sysfs(&g_ctx, false);
+		uloop_timeout_set(&g_poll_timer, 500);
+	}
+	uloop_timeout_set(t, FTTR_LASER_LEASE_FEED_MS);
 }
 
-static struct uloop_timeout g_prov_timer = { .cb = prov_timer_cb };
+static struct uloop_timeout g_lease_timer = { .cb = lease_timer_cb };
 
 static void poll_timer_cb(struct uloop_timeout *t)
 {
@@ -504,10 +578,90 @@ static void poll_timer_cb(struct uloop_timeout *t)
 	uloop_timeout_set(t, next_ms);
 }
 
+/*
+ * First check of a downstream BOSA with the laser held off (TX_DIS): reset,
+ * identify, load the calibration and read DDM the way the daemon would, then
+ * put the BOSA back into reset. Refuses while the daemon runs.
+ */
+static int fttr_bob_check(void)
+{
+	struct ubus_context *u = ubus_connect(NULL);
+	struct ux3326_ctx *b = &g_ctx.bosa;
+	uint32_t txdis = 0, oid = 0;
+	bool ok;
+	int rc;
+
+	if (u) {
+		bool running = ubus_lookup_id(u, "zte.fttr", &oid) == 0;
+
+		ubus_free(u);
+		if (running) {
+			fprintf(stderr, "zte-fttrd is running; stop it first (/etc/init.d/zte-fttrd stop)\n");
+			return 1;
+		}
+	}
+	memset(&g_ctx, 0, sizeof(g_ctx));
+	g_ctx.omci_sock = -1;
+	g_ctx.bosa.i2c_fd = -1;
+	g_ctx.bosa.last_lut_idx = -1;
+	g_ctx.rogue_slot = -1;
+	g_ctx.periph_fd = open("/dev/peripheral", O_RDWR | O_CLOEXEC);
+	if (g_ctx.periph_fd < 0) {
+		fprintf(stderr, "zte-fttrd: open /dev/peripheral failed: %s\n", strerror(errno));
+		return 1;
+	}
+	if (zx201_reg_read(&g_ctx, ZX201_REG_TX_DIS, &txdis) != 0 || !(txdis & 1U)) {
+		fprintf(stderr, "zte-fttrd: laser not off (0x004400=0x%08x); stop zte-fttrd first\n",
+			txdis);
+		close(g_ctx.periph_fd);
+		return 1;
+	}
+	(void)zx201_olt_set_laser(&g_ctx, false);
+
+	rc = ux3326_init(&g_ctx);
+	ux3326_poll_ddm_and_lut(&g_ctx);
+	ok = rc == 0 && b->calibrated &&
+	     (b->chip != FTTR_BOB_UX3326S ||
+	      (b->id_ok && !b->cal_rejected && b->verify_errors == 0));
+
+	printf("=== Downstream BOSA check (laser held off) ===\n");
+	printf("  chip        = %s (DT zte,fttr-bob)\n", ux3326_chip_name(b->chip));
+	printf("  i2c_bus     = %d\n", b->i2c_bus);
+	if (b->chip == FTTR_BOB_UX3326S)
+		printf("  chip_id     = %s\n", b->id_ok ? "UX3326S" : "no answer or mismatch");
+	printf("  cal_file    = %s (%s)\n", ux3326_cal_file_name(b),
+	       b->cal_loaded ? b->cal_src : "not found");
+	if (b->cal_loaded)
+		printf("  cal_crc32   = 0x%08x\n", b->cal_crc32);
+	if (b->chip == FTTR_BOB_UX3326S && b->cal_loaded && b->cal_rejected)
+		printf("  cal_problem = %s\n", ux3326s_cal_problem(b));
+	printf("  calibrated  = %s (rc=%d)\n", b->calibrated ? "yes" : "no", rc);
+	if (b->chip == FTTR_BOB_UX3326S)
+		printf("  verify      = %u bytes read back different (page 0x80 / lower page)\n",
+		       b->verify_errors);
+	printf("  ddm         = temp=%.2f C vcc=%.3f V bias=%.2f mA tx=%.2f dBm\n",
+	       b->temp_c, b->vcc_v, b->bias_ma, b->tx_power_dbm);
+	txdis = 0;
+	(void)zx201_reg_read(&g_ctx, ZX201_REG_TX_DIS, &txdis);
+	printf("  tx_dis      = %u (1 = laser off)\n", txdis & 1U);
+	printf("  result      = %s\n", ok ? "ready, the laser may be enabled" :
+	       (rc == 0 && b->calibrated) ?
+	       "loaded, but some bytes read back different: check the log before enabling" :
+	       "NOT ready, keep the laser off");
+
+	ux3326_close(&g_ctx);
+	(void)zx201_olt_set_laser(&g_ctx, false);
+	(void)zx201_reg_write(&g_ctx, ZX201_REG_GPIO_OUT, 0U);
+	close(g_ctx.periph_fd);
+	return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && strcmp(argv[1], "--stop-hw") == 0)
 		return fttr_stop_hw_only();
+	if (argc > 1 && strcmp(argv[1], "--bob-check") == 0)
+		return fttr_bob_check();
 	if (argc > 1 && strcmp(argv[1], "--diag") == 0) {
 		int r1 = zx201_olt_diag();
 		int r2 = ux3326_diag();
@@ -575,6 +729,7 @@ int main(int argc, char **argv)
 
 	g_poll_timer.cb = poll_timer_cb;
 	uloop_timeout_set(&g_poll_timer, 1000);
+	uloop_timeout_set(&g_lease_timer, FTTR_LASER_LEASE_FEED_MS);
 	uloop_run();
 
 	/* A clean stop is not a bad start: first of all, before anything can

@@ -21,6 +21,7 @@
 			"ubus": {
 				"luci.zte_fttr": [
 					"set_global",
+					"set_loid",
 					"save_onu",
 					"delete_onu",
 					"olt_action"

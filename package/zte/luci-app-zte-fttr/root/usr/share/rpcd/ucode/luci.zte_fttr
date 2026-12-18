@@ -121,6 +121,23 @@ function valid_dbm(v) {
 	return n;
 }
 
+/* LOID / password: printable ASCII only, at most max_len bytes */
+function valid_loid_str(s, max_len) {
+	const v = '' + (s ?? '');
+	if (length(v) > max_len)
+		return false;
+	for (let i = 0; i < length(v); i++) {
+		const b = ord(v, i);
+		if (b < 0x20 || b > 0x7e)
+			return false;
+	}
+	return true;
+}
+
+const LOID_AUTH_MODES = [ 'legacy', 'loid', 'loid_pw', 'accept_any' ];
+const LOID_MES = [ 'auto', 'ctc_65530', 'itu_256' ];
+const LOID_PROFILES = [ 'ct_fttr', 'custom' ];
+
 function valid_vlan(v) {
 	const n = +v;
 	if (n == 0)
@@ -191,7 +208,7 @@ function query_upstream_pon(uci) {
 	const pon_bridged = !!access('/sys/class/net/br-lan/brif/pon');
 	up.fttr_slave_enabled = fttr_slave_cfg;
 	up.fttr_slave_joined = fttr_slave_cfg && up.online && pon_bridged;
-	up.upstream_is_master = fttr_slave_cfg || (match(up.olt_equipment_id || '', /FTTR|ZWRT|G7615|ZX279/i) != null);
+	up.upstream_is_master = fttr_slave_cfg || (match(up.olt_equipment_id || '', /FTTR|ZWRT|G7615|G100|ZX279/i) != null);
 
 	const wan_st = bus_call('network.interface.wan', 'status');
 	if (type(wan_st) == 'object') {
@@ -239,7 +256,15 @@ const methods = {
 				rogue_detect: g.rogue_detect != '0',
 				guaranteed_mbps: +(g.guaranteed_mbps || 100),
 				max_mbps: +(g.max_mbps || 2400),
-				iptv_vlan: +(g.iptv_vlan || 0)
+				iptv_vlan: +(g.iptv_vlan || 0),
+				/* LOID authentication; the password itself never leaves here */
+				loid_auth: (g.loid_auth in LOID_AUTH_MODES) ? g.loid_auth : (g.loid_auth ? 'invalid' : 'legacy'),
+				loid_me: g.loid_me || 'auto',
+				loid_profile: g.loid_profile || 'ct_fttr',
+				loid: valid_loid_str(g.loid, 24) ? (g.loid || '') : '',
+				loid_password_set: !!(g.loid_password && length(g.loid_password)),
+				loid_dup_check: g.loid_dup_check == '1',
+				loid_retry_sec: +(g.loid_retry_sec || 30)
 			};
 
 			const saved_onus = {};
@@ -278,7 +303,15 @@ const methods = {
 						onu_tx_dbm: valid_dbm(o.onu_tx_dbm),
 						data_gem: o.data_gem,
 						uptime_s: o.uptime_s || 0,
-						unis: o.unis || []
+						unis: o.unis || [],
+						auth_state: clean_ascii(o.auth_state || 'open', 16),
+						auth_status: +(o.auth_status || 0),
+						auth_me: clean_ascii(o.auth_me || 'none', 16),
+						loid: clean_ascii(o.loid || '', 24),
+						auth_attempts: +(o.auth_attempts || 0),
+						auth_rejects: +(o.auth_rejects || 0),
+						auth_retry_s: +(o.auth_retry_s || 0),
+						service_open: (o.service_open != null) ? !!o.service_open : !!o.online
 					});
 				}
 			}
@@ -300,7 +333,15 @@ const methods = {
 						onu_tx_dbm: null,
 						data_gem: 0,
 						uptime_s: 0,
-						unis: []
+						unis: [],
+						auth_state: 'open',
+						auth_status: 0,
+						auth_me: 'none',
+						loid: '',
+						auth_attempts: 0,
+						auth_rejects: 0,
+						auth_retry_s: 0,
+						service_open: false
 					});
 				}
 			}
@@ -325,6 +366,10 @@ const methods = {
 					laser_on: !!daemon?.laser_on,
 					calibrated: !!daemon?.calibrated,
 					cal_crc32: daemon?.cal_crc32 ? sprintf('0x%08x', daemon.cal_crc32 & 0xffffffff) : '--',
+					cal_loaded: (daemon?.cal_loaded != null) ? !!daemon.cal_loaded : null,
+					cal_file: daemon?.cal_file || null,
+					bob_chip: daemon?.bob_chip || null,
+					bob_id_ok: (daemon?.bob_id_ok != null) ? !!daemon.bob_id_ok : null,
 					tx_dbm: olt_tx,
 					bias_ma: (daemon?.hw_ready && daemon?.olt_bias_ma != null) ? daemon.olt_bias_ma : null,
 					temp_c: (daemon?.hw_ready && daemon?.olt_temp_c != null) ? daemon.olt_temp_c : null,
@@ -335,7 +380,9 @@ const methods = {
 					relocks: +(daemon?.relocks || 0),
 					rogue_alarm: rogue_alarm,
 					rogue_slot: rogue_alarm ? (daemon?.rogue_slot ?? -1) : -1,
-					online_count: daemon?.online_count || 0
+					online_count: daemon?.online_count || 0,
+					loid_auth: daemon?.loid_auth || null,
+					loid_invalid: !!daemon?.loid_invalid
 				},
 				onus: onus
 			};
@@ -448,12 +495,64 @@ const methods = {
 		}
 	},
 
+	set_loid: {
+		args: { payload: {} },
+		call: function(req) {
+			const p = req.args?.payload || {};
+			const mode = '' + (p.loid_auth ?? 'legacy');
+			const me = '' + (p.loid_me ?? 'auto');
+			const profile = '' + (p.loid_profile ?? 'ct_fttr');
+			const loid = '' + (p.loid ?? '');
+			const pw = '' + (p.loid_password ?? '');
+			const retry = +(p.loid_retry_sec ?? 30);
+
+			if (!(mode in LOID_AUTH_MODES))
+				return { ok: false, error: 'LOID 认证模式无效' };
+			if (!(me in LOID_MES))
+				return { ok: false, error: 'LOID 读取实体无效' };
+			if (!(profile in LOID_PROFILES))
+				return { ok: false, error: 'LOID 预设无效' };
+			if (!valid_loid_str(loid, 24))
+				return { ok: false, error: 'LOID 最长 24 个字符，只能使用可打印 ASCII 字符' };
+			if (!valid_loid_str(pw, 12))
+				return { ok: false, error: 'LOID 密码最长 12 个字符，只能使用可打印 ASCII 字符' };
+			if (profile == 'custom' && (mode == 'loid' || mode == 'loid_pw') && !length(loid))
+				return { ok: false, error: '自定义预设需要填写 LOID' };
+			if (type(retry) != 'int' || retry < 5 || retry > 600)
+				return { ok: false, error: '重试间隔需为 5..600 秒的整数' };
+
+			const uci = cursor();
+			uci.load('zte_fttr');
+			if (!uci.get('zte_fttr', 'global'))
+				uci.set('zte_fttr', 'global', 'fttr');
+			uci.set('zte_fttr', 'global', 'loid_auth', mode);
+			uci.set('zte_fttr', 'global', 'loid_me', me);
+			uci.set('zte_fttr', 'global', 'loid_profile', profile);
+			if (length(loid))
+				uci.set('zte_fttr', 'global', 'loid', loid);
+			else
+				uci.delete('zte_fttr', 'global', 'loid');
+			/* An empty field keeps the stored password */
+			if (p.clear_loid_password)
+				uci.delete('zte_fttr', 'global', 'loid_password');
+			else if (length(pw))
+				uci.set('zte_fttr', 'global', 'loid_password', pw);
+			uci.set('zte_fttr', 'global', 'loid_dup_check', p.loid_dup_check ? '1' : '0');
+			uci.set('zte_fttr', 'global', 'loid_retry_sec', '' + retry);
+			uci.commit('zte_fttr');
+
+			/* Slaves admitted under other rules register again */
+			bus_call('zte.fttr', 'reload');
+			return { ok: true };
+		}
+	},
+
 	olt_action: {
 		args: { payload: {} },
 		call: function(req) {
 			const p = req.args?.payload || {};
 			const cmd = '' + (p.cmd ?? '');
-			const allowed = [ 'laser_on', 'laser_off', 'rescan', 'reboot_onu', 'isolate_onu', 'unisolate_onu' ];
+			const allowed = [ 'laser_on', 'laser_off', 'rescan', 'reboot_onu', 'isolate_onu', 'unisolate_onu', 'reauth' ];
 			if (!(cmd in allowed))
 				return { ok: false, error: '不支持的控制命令' };
 

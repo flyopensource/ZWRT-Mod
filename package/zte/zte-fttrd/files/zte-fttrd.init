@@ -107,6 +107,9 @@ start_service() {
 
 stop_service() {
 	fttr_hw_present || return 0
+	# procd only sends SIGTERM after this. Have the daemon switch the laser
+	# off itself first, so a relock cannot switch it on again in between.
+	ubus -t 2 call zte.fttr action '{"cmd":"laser_off"}' >/dev/null 2>&1 || true
 	fttr_lock
 	fttr_quiesce_hw
 	fttr_unlock

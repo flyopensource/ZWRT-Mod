@@ -22,7 +22,7 @@ return view.extend({
 		if (!data || !data.supported) {
 			return E('div', { 'class': 'zfttr-card' }, [
 				E('h3', { 'class': 'zfttr-title' }, '当前机型未检测到 FTTR 下行伴随光模块'),
-				E('p', { 'class': 'zfttr-sub' }, '本功能需要搭载 ZX279201 伴随 mini-OLT 与下行 BOSA 的 FTTR 主网关硬件（如 ZTE ZXHN G7615AV5）。')
+				E('p', { 'class': 'zfttr-sub' }, '本功能需要搭载 ZX279201 伴随 mini-OLT 与下行 BOSA 的 FTTR 主网关硬件（如 ZTE G7615AV5、G100P-17N3 等）。')
 			]);
 		}
 		var cfg = data.config || {};
@@ -42,6 +42,51 @@ return view.extend({
 		var mMbps = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '50', 'max': '2488', 'value': String(cfg.max_mbps || 1244) });
 		var iptvVid = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '0', 'max': '4094', 'value': String(cfg.iptv_vlan || 0) });
 
+		/* LOID 认证 */
+		var loidMode = cfg.loid_auth || 'legacy';
+		var mkOpts = function(list, cur) {
+			return list.map(function(o) {
+				return E('option', { 'value': o[0], 'selected': cur === o[0] ? 'selected' : null }, o[1]);
+			});
+		};
+		var laSel = E('select', { 'class': 'zfttr-select' }, mkOpts([
+			['legacy', '关闭（只按 SN 准入，默认）'],
+			['loid', '校验 LOID'],
+			['loid_pw', '校验 LOID 和密码'],
+			['accept_any', '读取 LOID，全部放行']
+		], loidMode));
+		var lpSel = E('select', { 'class': 'zfttr-select' }, mkOpts([
+			['ct_fttr', '电信 FTTR 预设（LOID subGateway，密码 0000000000）'],
+			['custom', '自定义 LOID 与密码']
+		], cfg.loid_profile || 'ct_fttr'));
+		var lmSel = E('select', { 'class': 'zfttr-select' }, mkOpts([
+			['auto', '自动（先 CTC ME 65530，再 ITU ONU-G）'],
+			['ctc_65530', '只用 CTC ME 65530'],
+			['itu_256', '只用 ITU ONU-G (ME 256)']
+		], cfg.loid_me || 'auto'));
+		var loidIn = E('input', { 'class': 'zfttr-input', 'maxlength': '24', 'value': cfg.loid || '', 'placeholder': '最长 24 个字符' });
+		var lpwIn = E('input', { 'class': 'zfttr-input', 'type': 'password', 'maxlength': '12', 'autocomplete': 'new-password',
+			'placeholder': cfg.loid_password_set ? '已设置，留空则保持不变' : '未设置，最长 12 个字符' });
+		var lpwClr = E('input', { 'type': 'checkbox' });
+		var ldInput = E('input', { 'type': 'checkbox', 'checked': cfg.loid_dup_check ? 'checked' : null });
+		var lrIn = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '5', 'max': '600', 'value': String(cfg.loid_retry_sec || 30) });
+
+		var authText = function(o) {
+			var why = { 1: '认证成功', 2: 'LOID 不符', 3: '密码错误', 4: 'LOID 重复' };
+			var st = o.auth_state || 'open';
+			var tail = o.loid ? (' · ' + o.loid) : '';
+			if (!o.online)
+				return api.pill('muted', '离线');
+			if (st === 'open')
+				return api.pill('muted', '未启用');
+			if (st === 'ok')
+				return api.pill('ok', '已通过' + tail);
+			if (st === 'pending')
+				return api.pill('warn', (olt.loid_invalid ? '设置无效，暂停放行' : '认证中') + tail);
+			return api.pill('err', '已拒绝：' + (why[o.auth_status] || '无结果（未应答或不支持）') + tail +
+				(o.auth_retry_s ? ('，' + o.auth_retry_s + ' 秒后重试') : ''));
+		};
+
 		var newSn = E('input', { 'class': 'zfttr-input', 'placeholder': '例如 ZTEG1A2B3C4D' });
 		var newAlias = E('input', { 'class': 'zfttr-input', 'placeholder': '例如 主卧从光猫' });
 
@@ -50,7 +95,24 @@ return view.extend({
 				E('td', { 'style': 'font-family:var(--zfttr-mono);' }, o.sn),
 				E('td', {}, o.alias || '-'),
 				E('td', {}, o.whitelisted ? api.pill('ok', '已授权') : api.pill('warn', '未授权')),
-				E('td', {}, E('button', {
+				E('td', {}, authText(o)),
+				E('td', {}, [ (o.online && o.onu_id >= 0 && loidMode !== 'legacy') ? E('button', {
+					'type': 'button',
+					'class': 'zfttr-btn',
+					'style': 'margin-right:6px;',
+					'click': function(ev) {
+						var btn = ev.currentTarget;
+						if (btn) btn.disabled = true;
+						api.oltAction({ cmd: 'reauth', onu_id: o.onu_id }).then(function(res) {
+							if (btn) btn.disabled = false;
+							if (res && res.ok === false)
+								ui.addTimeLimitedNotification(null, E('p', {}, res.error || '重新认证失败'), 4500, 'danger');
+							else
+								ui.addTimeLimitedNotification(null, E('p', {}, '已重新发起 LOID 认证'), 3000, 'notice');
+							self.reloadView(container);
+						});
+					}
+				}, '重新认证') : '', E('button', {
 					'type': 'button',
 					'class': 'zfttr-btn zfttr-btn-danger',
 					'click': function() {
@@ -64,7 +126,7 @@ return view.extend({
 							});
 						});
 					}
-				}, '移除记录'))
+				}, '移除记录') ])
 			]);
 		});
 
@@ -136,6 +198,65 @@ return view.extend({
 				])
 			]),
 			E('div', { 'class': 'zfttr-card' }, [
+				E('div', { 'class': 'zfttr-head' }, [
+					E('div', {}, [
+						E('h3', { 'class': 'zfttr-title' }, 'LOID 认证'),
+						E('div', { 'class': 'zfttr-sub' }, '通过 SN 准入后，再按从光猫上报的 LOID（逻辑标识）和密码决定是否放行业务。认证通过前，从光猫只保留 OMCI 管理通道，不转发任何数据。')
+					])
+				]),
+				(olt.loid_invalid || cfg.loid_auth === 'invalid') ? E('div', {
+					'style': 'border-left:4px solid #dc2626;background:rgba(220,38,38,0.08);padding:10px 14px;margin-bottom:12px;'
+				}, 'LOID 认证设置无效：新接入的从光猫只保留管理通道，不会放行业务。请检查后重新保存下面的设置。') : '',
+				E('div', { 'class': 'zfttr-form' }, [
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '认证模式'), laSel ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'LOID 预设'), lpSel ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'LOID（自定义预设时使用）'), loidIn ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'LOID 密码（自定义预设时使用）'), lpwIn ]),
+					E('div', { 'class': 'zfttr-row' }, [
+						E('label', {}, '清除已保存的密码'),
+						E('label', { 'style': 'display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--zfttr-muted);' }, [ lpwClr, ' 保存时删除已保存的 LOID 密码' ])
+					]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '读取 LOID 的实体'), lmSel ]),
+					E('div', { 'class': 'zfttr-row' }, [
+						E('label', {}, '拒绝重复的 LOID'),
+						E('label', { 'style': 'display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--zfttr-muted);' }, [ ldInput, ' 同一个 LOID 只放行一台从光猫（电信 FTTR 预设下所有从光猫的 LOID 相同，此项不生效）' ])
+					]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '被拒绝后的重试间隔（秒，每次加倍，最长 600）'), lrIn ]),
+					E('div', { 'class': 'zfttr-sub', 'style': 'margin:6px 0 10px;' }, 'ZWRT 从光猫默认上报 LOID subGateway、密码 0000000000，可在从光猫上用 pon.main.fttr_loid / fttr_loid_password 修改。只有确认上级是 ZWRT 主光猫时才上报这组值，运营商 OLT 下仍上报运营商 LOID。开启 LOID 认证后，主光猫在读取前先表明身份，看不到从光猫的运营商 LOID。保存后，已在线的从光猫会重新注册，并按新规则认证。'),
+					E('div', { 'class': 'zfttr-actions' }, [
+						E('button', {
+							'type': 'button',
+							'class': 'zfttr-btn zfttr-btn-primary',
+							'click': function(ev) {
+								var btn = ev.currentTarget;
+								if (btn) btn.disabled = true;
+								api.setLoid({
+									loid_auth: laSel.value,
+									loid_profile: lpSel.value,
+									loid: loidIn.value,
+									loid_password: lpwIn.value,
+									clear_loid_password: lpwClr.checked,
+									loid_me: lmSel.value,
+									loid_dup_check: ldInput.checked,
+									loid_retry_sec: Number(lrIn.value)
+								}).then(function(res) {
+									if (btn) btn.disabled = false;
+									if (res && res.ok === false)
+										ui.addTimeLimitedNotification(null, E('p', {}, res.error || 'LOID 认证设置保存失败'), 4500, 'danger');
+									else {
+										ui.addTimeLimitedNotification(null, E('p', {}, 'LOID 认证设置已生效'), 3000, 'notice');
+										self.reloadView(container);
+									}
+								}).catch(function(err) {
+									if (btn) btn.disabled = false;
+									ui.addTimeLimitedNotification(null, E('p', {}, (err && err.message) ? err.message : String(err)), 4500, 'danger');
+								});
+							}
+						}, '保存 LOID 设置')
+					])
+				])
+			]),
+			E('div', { 'class': 'zfttr-card' }, [
 				E('div', { 'class': 'zfttr-head' }, [ E('h3', { 'class': 'zfttr-title' }, '预设从光猫白名单与房间别名') ]),
 				E('div', { 'class': 'zfttr-actions', 'style': 'margin-bottom:12px;' }, [
 					E('div', { 'style': 'flex:1;min-width:180px;' }, newSn),
@@ -165,9 +286,9 @@ return view.extend({
 				]),
 				E('div', { 'class': 'zfttr-table-wrap' }, [
 					E('table', { 'class': 'zfttr-table' }, [
-						E('thead', {}, E('tr', {}, [ E('th', {}, '序列号 (SN)'), E('th', {}, '房间别名'), E('th', {}, '白名单状态'), E('th', {}, '操作') ])),
+						E('thead', {}, E('tr', {}, [ E('th', {}, '序列号 (SN)'), E('th', {}, '房间别名'), E('th', {}, '白名单状态'), E('th', {}, 'LOID 认证'), E('th', {}, '操作') ])),
 						E('tbody', {}, wlRows.length ? wlRows : [
-							E('tr', {}, E('td', { 'colspan': 4, 'style': 'text-align:center;color:var(--zfttr-muted);padding:16px;' }, '暂无白名单登记记录'))
+							E('tr', {}, E('td', { 'colspan': 5, 'style': 'text-align:center;color:var(--zfttr-muted);padding:16px;' }, '暂无白名单登记记录'))
 						])
 					])
 				])

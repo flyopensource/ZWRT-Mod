@@ -1,0 +1,158 @@
+From: ZWRT-Mod <bocchi@ukr.net>
+Subject: [PATCH] net: zx279133: extend lazy APD boost polarity probe to dual-BoB GPON mode
+
+On combo dual-BoB boards with opposite APD boost enable polarity across
+hardware batches (e.g. G7615AV5 gpio2.4 / p2-7: active-low on AC1T vs
+active-high on AC2T / V2.0 revisions), zx279133_pon_check_xgpon_apd() was
+previously only invoked from zx279133_pon_poll_xgmac() and only read the
+primary XG-PON BoB (pri_i2c).
+
+Extend the same safe lazy probe to GPON mode (mode=6):
+- Add zx279133_pon_aux_bob_rx_dark() using single-byte I2C reads on
+  0x51 regs 0x68, 0x69, 0x6e (GN25L95 on i2c-gpio requires bytewise reads)
+  without touching 0x7f page select.
+- Invoke zx279133_pon_check_xgpon_apd() when !gpon_sync in
+  zx279133_pon_poll_gpon_epon(), and clear the LOS timer/log suppression on
+  downstream GPON sync or PON mode switches.
+- Active-low AC1T boards remain completely undisturbed when optical signal
+  is present, and release gpio2.4 + restore p2-7 pinmux after 2 s when dark.
+
+--- a/drivers/net/ethernet/zte/zx279133-pon.c
++++ b/drivers/net/ethernet/zte/zx279133-pon.c
+@@ -757,26 +757,62 @@
+ 	return buf[0] == 0 && buf[1] == 0 && !!(buf[6] & BIT(1));
+ }
+ 
++static bool zx279133_pon_aux_bob_read_reg(struct i2c_adapter *adap, u8 reg,
++					  u8 *val_out)
++{
++	struct i2c_msg msgs[2] = {
++		{ .addr = 0x51, .flags = 0, .len = 1, .buf = &reg },
++		{ .addr = 0x51, .flags = I2C_M_RD, .len = 1, .buf = val_out },
++	};
++
++	return i2c_transfer(adap, msgs, 2) == 2;
++}
++
+ /*
+- * Lazy XG-PON APD boost enable for G7615AV5 2026 AC2T batches (gpio2.4 / p2-7
++ * Bytewise A2h Lower check (0x51 regs 0x68, 0x69, 0x6e) on the auxiliary
++ * GPON BoB (GN25L95 on i2c-gpio) without touching 0x7f page select.
++ */
++static bool zx279133_pon_aux_bob_rx_dark(struct zx279133_pon *pon,
++					 u8 *reg6e_out)
++{
++	struct i2c_adapter *adap = zx279133_pon_get_aux_i2c(pon);
++	u8 rx_hi = 0, rx_lo = 0, reg6e = 0;
++
++	if (!adap ||
++	    !zx279133_pon_aux_bob_read_reg(adap, 0x68, &rx_hi) ||
++	    !zx279133_pon_aux_bob_read_reg(adap, 0x69, &rx_lo) ||
++	    !zx279133_pon_aux_bob_read_reg(adap, 0x6e, &reg6e))
++		return false;
++	if (reg6e_out)
++		*reg6e_out = reg6e;
++	return rx_hi == 0 && rx_lo == 0 && !!(reg6e & BIT(1));
++}
++
++/*
++ * Lazy APD boost enable for G7615AV5 AC2T / V2.0 batches (gpio2.4 / p2-7
+  * active-high) WITHOUT touching p2-7 at probe on 2024 AC1T batches (where
+  * claiming p2-7 as push-pull GPIO breaks optical RX). If SerDes RX stays in
+- * LOS with no CDR lock for >= 3 s and primary BoB A2h reports dark RX
++ * LOS with no CDR lock for >= 3 s and the active BoB A2h reports dark RX
+  * (0x68/0x69 == 0x0000, 0x6e BIT(1) == 1), lazily claim xgpon-apd HIGH. If
+  * RX is still dark 2 s later (e.g. fiber unplugged on 2024), release the GPIO
+  * and restore p2-7 pinmux so 2024 stays undisturbed.
+  */
+ static void zx279133_pon_check_xgpon_apd(struct zx279133_pon *pon, u32 rx_stat)
+ {
++	bool use_aux_gpon = pon->pon_mode == ZTE_PON_MODE_GPON &&
++			    pon->has_aux_gpon_bob;
++	const char *mode_tag = use_aux_gpon ? "GPON" : "XG-PON";
+ 	unsigned long now, wait_ms;
+ 	u8 reg6e = 0;
+ 
+-	if (!pon->has_xgpon_apd_prop || !pon->pri_i2c_np)
++	if (!pon->has_xgpon_apd_prop ||
++	    !(use_aux_gpon ? pon->gpon_i2c_np : pon->pri_i2c_np))
+ 		return;
+ 	if (!(rx_stat & BIT(0)) || (rx_stat & BIT(1))) {
+ 		if (pon->xgpon_apd_high && pon->xgpon_apd_dark_logged)
+ 			dev_info(pon->dev,
+-				 "ZTE PON: XG-PON APD boost -> active-high (optical signal detected)\n");
++				 "ZTE PON: %s APD boost -> active-high (optical signal detected)\n",
++				 mode_tag);
+ 		pon->xgpon_apd_los_since = 0;
+ 		pon->xgpon_apd_dark_logged = false;
+ 		return;
+@@ -792,7 +828,9 @@
+ 	if (time_before(now, pon->xgpon_apd_los_since + msecs_to_jiffies(wait_ms)))
+ 		return;
+ 	pon->xgpon_apd_los_since = now;
+-	if (!zx279133_pon_pri_bob_rx_dark(pon, &reg6e))
++	if (!(use_aux_gpon ?
++	      zx279133_pon_aux_bob_rx_dark(pon, &reg6e) :
++	      zx279133_pon_pri_bob_rx_dark(pon, &reg6e)))
+ 		return;
+ 	if (!pon->xgpon_apd) {
+ 		struct gpio_desc *gpiod;
+@@ -807,12 +845,12 @@
+ 		pon->xgpon_apd_high = true;
+ 		if (!pon->xgpon_apd_dark_logged)
+ 			dev_info(pon->dev,
+-				 "ZTE PON: XG-PON APD boost -> high (lazy probe, rx=0x0000, 0x6e=0x%02x)\n",
+-				 reg6e);
++				 "ZTE PON: %s APD boost -> high (lazy probe, rx=0x0000, 0x6e=0x%02x)\n",
++				 mode_tag, reg6e);
+ 		else
+ 			dev_dbg(pon->dev,
+-				"ZTE PON: XG-PON APD boost -> high (lazy probe, rx=0x0000, 0x6e=0x%02x)\n",
+-				reg6e);
++				"ZTE PON: %s APD boost -> high (lazy probe, rx=0x0000, 0x6e=0x%02x)\n",
++				mode_tag, reg6e);
+ 	} else {
+ 		gpiod_direction_input(pon->xgpon_apd);
+ 		devm_gpiod_put(pon->dev, pon->xgpon_apd);
+@@ -827,13 +865,13 @@
+ 		pon->xgpon_apd_los_since = now + msecs_to_jiffies(7000);
+ 		if (!pon->xgpon_apd_dark_logged) {
+ 			dev_info(pon->dev,
+-				 "ZTE PON: XG-PON APD boost -> released (still dark, rx=0x0000, 0x6e=0x%02x; suppressing repeat logs while dark)\n",
+-				 reg6e);
++				 "ZTE PON: %s APD boost -> released (still dark, rx=0x0000, 0x6e=0x%02x; suppressing repeat logs while dark)\n",
++				 mode_tag, reg6e);
+ 			pon->xgpon_apd_dark_logged = true;
+ 		} else {
+ 			dev_dbg(pon->dev,
+-				"ZTE PON: XG-PON APD boost -> released (still dark, rx=0x0000, 0x6e=0x%02x)\n",
+-				reg6e);
++				"ZTE PON: %s APD boost -> released (still dark, rx=0x0000, 0x6e=0x%02x)\n",
++				mode_tag, reg6e);
+ 		}
+ 	}
+ }
+@@ -3176,6 +3214,8 @@
+ 		pon->sn_burst_tx_cnt = 0;
+ 		pon->key_ctrl_rx_cnt = 0;
+ 		pon->key_report_tx_cnt = 0;
++		pon->xgpon_apd_los_since = 0;
++		pon->xgpon_apd_dark_logged = false;
+ 		if (mode != ZTE_PON_MODE_XGPON &&
+ 		    mode != ZTE_PON_MODE_XGSPON)
+ 			pon->keys_derived = false;
+@@ -5977,8 +6017,14 @@
+ 		if (!gpon_sync) {
+ 			if (pon->pon_onu_state > 1 && !pon->emergency_stop)
+ 				zx279133_pon_reset_activation(pon);
++			zx279133_pon_check_xgpon_apd(pon, rx_stat);
+ 			return;
+ 		}
++		if (pon->xgpon_apd_high && pon->xgpon_apd_dark_logged)
++			dev_info(pon->dev,
++				 "ZTE PON: GPON APD boost -> active-high (downstream sync)\n");
++		pon->xgpon_apd_los_since = 0;
++		pon->xgpon_apd_dark_logged = false;
+ 		if (pon->pon_onu_state == 1 && !pon->emergency_stop)
+ 			zx279133_pon_set_state(pon, 2, 0x3ff);
+ 	}

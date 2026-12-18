@@ -90,7 +90,7 @@ function unwrapMgrResp(cmd, res) {
 	var stderr = (typeof res.stderr === 'string') ? res.stderr.trim() : '';
 
 	if (code !== 0) {
-		var msg = stderr || stdout.trim() || ('zte-pon-mgr ' + cmd + ' exited with code ' + code);
+		var msg = stderr || stdout.trim() || _('zte-pon-mgr %s exited with code %d').format(cmd, code);
 		throw new Error(msg);
 	}
 	return stdout;
@@ -99,7 +99,7 @@ function unwrapMgrResp(cmd, res) {
 function execMgr(cmd) {
 	var method = MGR_RPC_METHODS[cmd];
 	if (!method)
-		return Promise.reject(new Error('Unsupported zte-pon-mgr command: ' + cmd));
+		return Promise.reject(new Error(_('Unsupported zte-pon-mgr command: %s').format(cmd)));
 	return getMgrRpc(method)().then(function(res) {
 		return unwrapMgrResp(cmd, res);
 	});
@@ -328,11 +328,11 @@ function ddmSpec(kind) {
 			unit: 'dBm',
 			digits: 2,
 			min: -4,
-			max: 8,
+			max: 9,
 			safeMin: 0.5,
-			safeMax: 5.5,
+			safeMax: 7.0,
 			warnMin: -1,
-			warnMax: 6.5
+			warnMax: 8.0
 		},
 		bias: {
 			title: _('TX Bias Current'),
@@ -390,8 +390,8 @@ function renderDdmGauge(kind, rawVal) {
 			tone = 'warn';
 			badge = _('Marginal');
 		} else {
-			tone = 'err';
-			badge = (kind === 'rx' && num <= -35) ? _('No Signal') : _('Alert');
+			tone = (kind === 'tx' && num <= -35) ? 'muted' : 'err';
+			badge = (kind === 'rx' && num <= -35) ? _('No Signal') : ((kind === 'tx' && num <= -35) ? _('OFF') : _('Alert'));
 		}
 	}
 

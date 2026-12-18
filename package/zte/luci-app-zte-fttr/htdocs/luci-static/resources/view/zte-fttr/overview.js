@@ -30,7 +30,6 @@ return view.extend({
 		var uniRows = (onu.unis || []).map(function(u) {
 			return E('tr', {}, [
 				E('td', {}, 'UNI ' + u.port),
-				E('td', {}, u.link ? api.pill('ok', u.speed_mbps + ' Mbps') : api.pill('muted', '未连接')),
 				E('td', {}, u.vlan_id > 0 ? ('VLAN ' + u.vlan_id) : '透明桥接 (Untagged)')
 			]);
 		});
@@ -43,13 +42,14 @@ return view.extend({
 				E('div', { 'class': 'zfttr-form' }, [
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '设备 SN'), E('strong', {}, onu.sn) ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '终端型号 / GEM'), E('span', {}, (onu.model || '-') + ' (GEM: ' + (onu.data_gem || '-') + ')') ]),
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '双端光功率'), E('span', {}, '从光猫收光: ' + api.fmtDbm(onu.onu_rx_dbm) + ' / 主光猫突发收光: ' + api.fmtDbm(onu.olt_rx_dbm)) ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '从光猫光功率'), E('span', {}, '收光 (RX): ' + api.fmtDbm(onu.onu_rx_dbm) + ' / 发光 (TX): ' + api.fmtDbm(onu.onu_tx_dbm)) ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '在线时长'), E('span', {}, onu.online ? api.fmtUptime(onu.uptime_s) : '离线') ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '房间/位置别名'), aliasInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '加入准入白名单'), wlCheck ])
 				]),
 				uniRows.length ? E('div', { 'class': 'zfttr-table-wrap', 'style': 'margin-top:12px;' }, [
 					E('table', { 'class': 'zfttr-table' }, [
-						E('thead', {}, E('tr', {}, [ E('th', {}, '端口'), E('th', {}, '链路状态'), E('th', {}, 'VLAN 模式') ])),
+						E('thead', {}, E('tr', {}, [ E('th', {}, 'OMCI 已配置端口'), E('th', {}, 'VLAN 模式') ])),
 						E('tbody', {}, uniRows)
 					])
 				]) : '',
@@ -124,20 +124,28 @@ return view.extend({
 		var fttrEnabled = cfg.enabled === true;
 		var olt = data.olt || {};
 		var up = data.upstream_pon || {};
+		var slave = data.fttr_slave || {};
 		var dp = data.datapath || {};
 		var onus = data.onus || [];
+		var modeLabel = api.fmtPonMode(up.mode);
+		var isEpon = String(up.mode || '').toLowerCase().indexOf('epon') >= 0;
 
 		var rows = onus.map(function(o) {
-			var tone = o.blocked ? 'err' : (o.online ? 'ok' : 'muted');
+			var stInfo = api.fmtOnuState(o.state, o.blocked);
+			var rxSt = o.online ? api.rxPowerStatus(o.onu_rx_dbm) : null;
 			return E('tr', {}, [
 				E('td', {}, o.onu_id >= 0 ? ('#' + o.onu_id) : '-'),
 				E('td', {}, E('strong', {}, o.alias || o.sn)),
 				E('td', { 'style': 'font-family:var(--zfttr-mono);' }, o.sn),
 				E('td', {}, o.model || '-'),
-				E('td', {}, api.pill(tone, o.state)),
-				E('td', {}, o.online ? (o.distance_m.toFixed(1) + ' m') : '-'),
-				E('td', {}, api.fmtDbm(o.onu_rx_dbm)),
-				E('td', {}, api.fmtDbm(o.olt_rx_dbm)),
+				E('td', {}, api.pill(stInfo.tone, stInfo.text)),
+				E('td', {}, o.online ? (Number(o.distance_m || 0).toFixed(1) + ' m') : '-'),
+				E('td', {}, [
+					E('span', {}, api.fmtDbm(o.onu_rx_dbm)),
+					(rxSt && rxSt.tone !== 'ok' && rxSt.tone !== 'muted') ? E('span', { 'style': 'margin-left:5px;' }, api.pill(rxSt.tone, rxSt.text)) : ''
+				]),
+				E('td', {}, api.fmtDbm(o.onu_tx_dbm)),
+				E('td', {}, o.online ? api.fmtUptime(o.uptime_s) : '-'),
 				E('td', {}, E('button', {
 					'type': 'button',
 					'class': 'zfttr-btn',
@@ -149,16 +157,41 @@ return view.extend({
 			]);
 		});
 
+		var hwUpState = olt.hw_upstream === 'on' ? '已启用 (NPU 直转)' :
+			(olt.hw_upstream === 'held' ? '已暂停 (重启保护)' :
+				(fttrEnabled ? '已关闭 (软转)' : '未启用'));
+		var bridgePill = !dp.in_br_lan ? api.pill('warn', 'fttr0 未加入 br-lan') :
+			(olt.hw_upstream === 'on' ? api.pill('ok', 'fttr0 已桥接 br-lan · NPU 硬件转发已开启') :
+				(olt.hw_upstream === 'held' ? api.pill('warn', 'fttr0 已桥接 br-lan · 硬件转发由重启保护暂停') :
+					api.pill('muted', 'fttr0 已桥接 br-lan · 软转模式')));
+
 		return E('div', { 'class': 'zfttr-root' }, [
+			slave.enabled ? E('div', { 'class': 'zfttr-card', 'style': 'border-left:4px solid var(--zfttr-accent);' }, [
+				E('div', { 'class': 'zfttr-head', 'style': 'margin-bottom:4px;' }, [
+					E('h3', { 'class': 'zfttr-title' }, fttrEnabled ? '当前工作在 FTTR 级联中继模式（上联从光猫 + 下行子 OLT）' : '当前工作在 FTTR 从光猫模式'),
+					api.pill(slave.joined ? 'ok' : 'warn', slave.joined ? '上联已接入主光猫' : '等待上联光路接入')
+				]),
+				E('div', { 'class': 'zfttr-sub' }, fttrEnabled ?
+					'本机已通过上联光口接入上级 FTTR 主光猫，同时开启了下行伴随 OLT 为下级从光猫分光供电，构成多级全光级联。' :
+					'本机正作为 FTTR 从光猫通过上联光口接入上级主光猫。如需在本机后继续级联下一级从光猫，可在「从光猫准入与业务」开启下行光口。')
+			]) : '',
 			!fttrEnabled ? E('div', { 'class': 'zfttr-card', 'style': 'border-left:4px solid #64748b;' }, [
-				E('h3', { 'class': 'zfttr-title' }, 'FTTR 下行光口默认已关闭（低功耗待机）'),
-				E('div', { 'class': 'zfttr-sub' }, 'ZX279201 下行 GPON OLT SerDes 与 UX3326 激光器已关断，fttr0 处于无载波隔离态，完全不影响 2.5G 网口 (lan1) 正常工作。如需启用，请前往「配置与准入」勾选“启用 FTTR 下行服务”并保存。')
+				E('h3', { 'class': 'zfttr-title' }, 'FTTR 下行光口当前已关闭（低功耗待机）'),
+				E('div', { 'class': 'zfttr-sub' }, [
+					'下行伴随 OLT 激光器已关断，fttr0 处于无载波待机态，不影响 2.5G 网口正常工作。如需作为主光猫/级联中继向下分光，请前往「从光猫准入与业务」勾选“启用 FTTR 下行光口”并保存；若本机仅作为从光猫接入上级主光猫，请在 ',
+					E('a', { 'href': L.url('admin/network/zte-pon/config') }, 'PON 光口接入'),
+					' 中开启“FTTR 从光猫模式”。'
+				])
+			]) : '',
+			(fttrEnabled && olt.hw_upstream === 'held') ? E('div', { 'class': 'zfttr-card', 'style': 'border-left:4px solid #d97706;background:rgba(217,119,6,0.08);' }, [
+				E('strong', {}, '光口硬件转发已由重启保护暂停（held）：'),
+				E('span', {}, '上次开启后 3 分钟内发生异常重启，已自动保持关闭以防循环重启。确认链路稳定后请前往「从光猫准入与业务」点击“保存并应用”重新启用。')
 			]) : '',
 			E('div', { 'class': 'zfttr-card' }, [
 				E('div', { 'class': 'zfttr-head' }, [
 					E('div', {}, [
-						E('h3', { 'class': 'zfttr-title' }, '上联 ' + (up.mode || 'GPON').toUpperCase() + ' + 下行 FTTR 全光组网总览'),
-						E('div', { 'class': 'zfttr-sub' }, '点击下方拓扑图中的任意从光猫节点可查看 UNI 网口状态并编辑房间名称')
+						E('h3', { 'class': 'zfttr-title' }, '上联 ' + modeLabel + ' + 下行 FTTR 全光组网总览'),
+						E('div', { 'class': 'zfttr-sub' }, '点击下方拓扑图中的任意从光猫节点可查看详情、编辑房间别名或执行重测距')
 					]),
 					E('div', { 'class': 'zfttr-actions' }, [
 						E('button', {
@@ -202,7 +235,7 @@ return view.extend({
 				E('div', { 'class': 'zfttr-stats' }, [
 					E('div', { 'class': 'zfttr-stat' }, [
 						E('div', { 'class': 'zfttr-stat-k' }, '上联 PON 状态' + (up.chip ? (' (' + up.chip + ')') : '')),
-						E('div', { 'class': 'zfttr-stat-v' }, (up.mode || 'GPON').toUpperCase() + ' · ' + (up.online ? '在线 (O5)' : '未就绪'))
+						E('div', { 'class': 'zfttr-stat-v' }, modeLabel + ' · ' + (up.online ? (isEpon ? '在线' : '在线 (O5)') : '未就绪'))
 					]),
 					E('div', { 'class': 'zfttr-stat' }, [
 						E('div', { 'class': 'zfttr-stat-k' }, '下行 1490nm 激光器'),
@@ -213,15 +246,23 @@ return view.extend({
 						E('div', { 'class': 'zfttr-stat-v' }, String(olt.online_count || 0) + ' / ' + String(onus.length) + ' 台')
 					]),
 					E('div', { 'class': 'zfttr-stat' }, [
-						E('div', { 'class': 'zfttr-stat-k' }, 'fttr0 (UNI 56) 累计流量'),
+						E('div', { 'class': 'zfttr-stat-k' }, '光口硬件转发'),
+						E('div', { 'class': 'zfttr-stat-v' }, hwUpState)
+					]),
+					E('div', { 'class': 'zfttr-stat' }, [
+						E('div', { 'class': 'zfttr-stat-k' }, '上行误码 / 相位重锁'),
+						E('div', { 'class': 'zfttr-stat-v' }, fttrEnabled ? ('BIP ' + (olt.bip_errors || 0) + ' / 重锁 ' + (olt.relocks || 0) + ' 次') : '--')
+					]),
+					E('div', { 'class': 'zfttr-stat' }, [
+						E('div', { 'class': 'zfttr-stat-k' }, 'fttr0 累计流量（含软转）'),
 						E('div', { 'class': 'zfttr-stat-v' }, '↓' + api.fmtBytes(dp.tx_bytes) + ' ↑' + api.fmtBytes(dp.rx_bytes))
 					])
 				])
 			]),
 			E('div', { 'class': 'zfttr-card' }, [
 				E('div', { 'class': 'zfttr-head' }, [
-					E('h3', { 'class': 'zfttr-title' }, '端到端光纤分光节点拓扑图（' + (up.mode || 'GPON').toUpperCase() + ' 上行 + FTTR 下行）'),
-					dp.in_br_lan ? api.pill('ok', 'fttr0 已桥接 br-lan · 0-CPU ZFP + SDT 0x0c 硬件加速') : api.pill('warn', 'fttr0 未加入 br-lan')
+					E('h3', { 'class': 'zfttr-title' }, '端到端光纤分光节点拓扑图（' + modeLabel + ' 上行 + FTTR 下行）'),
+					bridgePill
 				]),
 				E('div', { 'class': 'zfttr-topo-wrap' }, [
 					api.renderTopologySvg(data, self.selectedSn, function(onu) {
@@ -236,11 +277,11 @@ return view.extend({
 					E('table', { 'class': 'zfttr-table' }, [
 						E('thead', {}, E('tr', {}, [
 							E('th', {}, 'ID'), E('th', {}, '房间别名'), E('th', {}, '序列号 (SN)'),
-							E('th', {}, '设备型号'), E('th', {}, 'PLOAM/OMCI 状态'), E('th', {}, '光纤测距'),
-							E('th', {}, '从光猫收光'), E('th', {}, 'OLT 突发收光'), E('th', {}, '操作')
+							E('th', {}, '设备型号'), E('th', {}, '注册状态'), E('th', {}, '光纤测距'),
+							E('th', {}, '从光猫收光 (RX)'), E('th', {}, '从光猫发光 (TX)'), E('th', {}, '在线时长'), E('th', {}, '操作')
 						])),
 						E('tbody', {}, rows.length ? rows : [
-							E('tr', {}, E('td', { 'colspan': 9, 'style': 'text-align:center;color:var(--zfttr-muted);padding:18px;' }, '暂未发现下挂 FTTR 从光猫'))
+							E('tr', {}, E('td', { 'colspan': 10, 'style': 'text-align:center;color:var(--zfttr-muted);padding:18px;' }, '暂未发现下挂 FTTR 从光猫'))
 						])
 					])
 				])

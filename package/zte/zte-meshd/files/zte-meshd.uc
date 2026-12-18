@@ -2036,7 +2036,7 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 			state.last_ctrl_wired_ts = mono_time();
 			state.wired_bh_active = true;
 			state.wired_bh_port = wired_now;
-			state.wired_bh_type = (wired_now == 'fttr0') ? 'fttr' : 'wired';
+			state.wired_bh_type = (wired_now == 'fttr0' || wired_now == 'pon' || index(wired_now, 'pon.') == 0) ? 'fttr' : 'wired';
 		}
 	}
 	const suppress_agent_wlbh = (state.role == 'agent' &&
@@ -2743,10 +2743,12 @@ function check_backhaul_loop_guard() {
 	if (wired_if) {
 		state.last_ctrl_wired_ts = now;
 		state.wired_bh_port = wired_if;
-		state.wired_bh_type = (wired_if == 'fttr0') ? 'fttr' : 'wired';
+		state.wired_bh_type = (wired_if == 'fttr0' || wired_if == 'pon' || index(wired_if, 'pon.') == 0) ? 'fttr' : 'wired';
 		const raw_spd = trim(readfile(`/sys/class/net/${wired_if}/speed`) || '');
 		if (length(raw_spd) && +raw_spd > 0)
 			state.wired_bh_speed = +raw_spd;
+		else if (state.wired_bh_type == 'fttr')
+			state.wired_bh_speed = 2500;
 	}
 
 	const prev_wired = state.wired_bh_active;
@@ -3387,6 +3389,68 @@ function apply_rrm_neighbors(all_nr) {
 	}
 }
 
+function probe_local_gpon_sn() {
+	const now = mono_time();
+	if (length(state.cached_gpon_sn || '') > 0 && (now - (state.cached_gpon_sn_ts || 0)) < 30)
+		return state.cached_gpon_sn;
+
+	let sn = '';
+	const ps = readfile('/sys/class/net/pon/device/pon_status') || '';
+	const m = match(ps, /xgmac_sn_reg=0x([0-9a-fA-F]{16})/);
+	if (m && m[1] != '0000000000000000') {
+		const h = m[1];
+		let pfx = '';
+		let ascii_ok = true;
+		for (let i = 0; i < 8; i += 2) {
+			const b = hex(substr(h, i, 2));
+			if (b >= 0x20 && b <= 0x7e)
+				pfx += chr(b);
+			else
+				ascii_ok = false;
+		}
+		sn = ascii_ok ? (pfx + uc(substr(h, 8, 8))) : uc(h);
+	}
+	if (!length(sn)) {
+		const uci = cursor();
+		if (uci.load('pon')) {
+			const raw = trim('' + (uci.get('pon', 'main', 'sn') || uci.get('pon', 'main', 'serial_number') || ''));
+			const clean = uc(replace(raw, /[^0-9A-Za-z]/g, ''));
+			if (length(clean) >= 8)
+				sn = substr(clean, 0, 16);
+		}
+	}
+	state.cached_gpon_sn = sn;
+	state.cached_gpon_sn_ts = now;
+	return sn;
+}
+
+function probe_local_fttr_onus_compact() {
+	const st = bus_call('zte.fttr', 'status');
+	if (type(st) != 'object' || !st.hw_ready || type(st.onus) != 'array' || !length(st.onus))
+		return [];
+	const out = [];
+	for (let o in st.onus) {
+		if (!o || !length('' + (o.sn || '')))
+			continue;
+		push(out, {
+			onu_id: o.onu_id,
+			sn: o.sn,
+			online: !!o.online,
+			blocked: !!o.blocked,
+			state: o.state || 'OFFLINE',
+			alias: o.alias || '',
+			model: o.model || '',
+			onu_rx_dbm: o.onu_rx_dbm,
+			onu_tx_dbm: o.onu_tx_dbm,
+			olt_rx_dbm: o.olt_rx_dbm,
+			distance_m: o.distance_m,
+			data_gem: o.data_gem,
+			uptime_s: +(o.uptime_s || 0)
+		});
+	}
+	return out;
+}
+
 function build_self_report() {
 	const ov = state.cfg.overrides[state.node_id] || {};
 	const tele = collect_local_wireless_telemetry();
@@ -3397,9 +3461,13 @@ function build_self_report() {
 	const wired_up = state.wired_bh_active || state.mesh0_blocked;
 	let bh = is_ctrl ? 'root' :
 		 (wired_up ? (state.wired_bh_type || 'wired') : w_bh);
-	const wired_spd = (state.wired_bh_speed > 0) ? state.wired_bh_speed : 1000;
+	const wired_spd = (state.wired_bh_speed > 0) ? state.wired_bh_speed : ((bh == 'fttr') ? 2500 : 1000);
 	const lstate = state.has_local_leds ? (state.panel_led_enabled ? 1 : 0) : -1;
 	const led_str = state.has_local_leds ? (state.panel_led_enabled ? 'on' : 'off') : 'unknown';
+	const local_gpon_sn = probe_local_gpon_sn();
+	const local_fttr_onus = (state.role == 'agent') ? probe_local_fttr_onus_compact() : [];
+	const tx_mbps = (bh == 'root') ? 0 : ((bh == 'fttr') ? 2488 : ((bh == 'wired') ? wired_spd : 1201));
+	const rx_mbps = (bh == 'root') ? 0 : ((bh == 'fttr') ? 1244 : ((bh == 'wired') ? wired_spd : 1201));
 	return {
 		type: 'report',
 		proto: 'zwrt',
@@ -3415,13 +3483,15 @@ function build_self_report() {
 		ip: state.ip,
 		br_mac: state.br_mac,
 		al_mac: state.br_mac,
+		gpon_sn: local_gpon_sn,
+		fttr_onus: local_fttr_onus,
 		driver: (state.role == 'master') ? 'ac-wired' : state.hal.name,
 		backhaul_type: bh,
 		backhaul_port: wired_up ? (state.wired_bh_port || '') : '',
 		parent_node_id: is_ctrl ? '' : (state.controller_id || 'master'),
 		link_rssi_dbm: (bh != 'root' && bh != 'wired' && bh != 'fttr') ? -58 : null,
-		link_tx_mbps: (bh == 'wired' || bh == 'fttr') ? wired_spd : 1201,
-		link_rx_mbps: (bh == 'wired' || bh == 'fttr') ? wired_spd : 1201,
+		link_tx_mbps: tx_mbps,
+		link_rx_mbps: rx_mbps,
 		light_state: lstate,
 		led_state: led_str,
 		ports: local_ports,
@@ -4552,13 +4622,23 @@ function assemble_topology_snapshot() {
 			const ps = resolve_wired_port_speed(pmac, n.rx_ifname || '');
 			if (length(ps.port) && !is_wireless_bridge_port(ps.port)) {
 				const peer_self_spd = +(n.link_tx_mbps || 0);
-				n.backhaul_type = (ps.port == 'fttr0') ? 'fttr' : 'wired';
-				n.backhaul_port = ps.port;
-				n.host_port_mbps = ps.speed;
-				n.link_rssi_dbm = null;
-				n.link_tx_mbps = (peer_self_spd > 0 && peer_self_spd < ps.speed) ? peer_self_spd : ps.speed;
-				n.link_rx_mbps = n.link_tx_mbps;
-				n.peer_reported_wired_mbps = (peer_self_spd > 0) ? peer_self_spd : 0;
+				if (ps.port == 'fttr0') {
+					n.backhaul_type = 'fttr';
+					n.backhaul_port = ps.port;
+					n.host_port_mbps = 2500;
+					n.link_rssi_dbm = null;
+					n.link_tx_mbps = 2488;
+					n.link_rx_mbps = 1244;
+					n.peer_reported_wired_mbps = (peer_self_spd > 0) ? peer_self_spd : 2488;
+				} else {
+					n.backhaul_type = 'wired';
+					n.backhaul_port = ps.port;
+					n.host_port_mbps = ps.speed;
+					n.link_rssi_dbm = null;
+					n.link_tx_mbps = (peer_self_spd > 0 && peer_self_spd < ps.speed) ? peer_self_spd : ps.speed;
+					n.link_rx_mbps = n.link_tx_mbps;
+					n.peer_reported_wired_mbps = (peer_self_spd > 0) ? peer_self_spd : 0;
+				}
 				port_node_count[ps.port] = (port_node_count[ps.port] || 0) + 1;
 			}
 		}
@@ -6359,6 +6439,10 @@ const ubus_methods = {
 					set_panel_leds(false, do_persist);
 				} else if (pkt.cmd == 'locate') {
 					locate_panel_leds(5);
+				} else if (pkt.cmd in [ 'reboot_onu', 'isolate_onu', 'unisolate_onu' ]) {
+					const oid = +(pkt.onu_id ?? -1);
+					if (oid >= 0)
+						bus_call('zte.fttr', 'action', { onu_id: oid, cmd: pkt.cmd });
 				} else if (pkt.cmd == 'sysupgrade') {
 					const u = trim('' + (pkt.url || ''));
 					const s256 = lc(trim('' + (pkt.sha256 || '')));
@@ -6458,7 +6542,7 @@ const ubus_methods = {
 	},
 
 	node_action: {
-		args: { target: '', cmd: '', onu_id: -1 },
+		args: { target: '', cmd: '', onu_id: -1, olt_node_id: '' },
 		call: function(req) {
 			invalidate_status_cache(false);
 			const t = lc('' + (req.args?.target ?? ''));
@@ -6553,9 +6637,21 @@ const ubus_methods = {
 			if (index(t, 'fttr-') == 0 || cmd in [ 'reboot_onu', 'isolate_onu', 'unisolate_onu' ]) {
 				const oid = +(req.args?.onu_id ?? -1);
 				const fcmd = (cmd == 'reboot') ? 'reboot_onu' : cmd;
-				if (oid >= 0)
-					return bus_call('zte.fttr', 'action', { onu_id: oid, cmd: fcmd }) || { ok: false };
-				return { ok: false, error: '无效的 FTTR ONU ID' };
+				const olt_id = lc('' + (req.args?.olt_node_id ?? ''));
+				if (oid < 0)
+					return { ok: false, error: '无效的 FTTR ONU ID' };
+				if (length(olt_id) && olt_id != state.node_id) {
+					const olt_peer = state.peers[olt_id];
+					if (olt_peer) {
+						return bus_call('zte.mesh.net', 'send', {
+							dst_ip: (olt_peer.ip && olt_peer.ip != '0.0.0.0') ? olt_peer.ip : '239.255.76.15',
+							also_l2: true,
+							payload: sprintf('%J', { type: 'node_cmd', target: olt_id, cmd: fcmd, onu_id: oid, persist: true })
+						}) || { ok: false };
+					}
+					return { ok: false, error: '目标上级 FTTR 中继节点离线' };
+				}
+				return bus_call('zte.fttr', 'action', { onu_id: oid, cmd: fcmd }) || { ok: false };
 			}
 
 			if (cmd == 'all_leds_on' || cmd == 'all_leds_off') {

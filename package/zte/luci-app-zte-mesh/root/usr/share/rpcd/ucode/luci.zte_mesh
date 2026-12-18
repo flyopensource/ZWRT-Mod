@@ -245,6 +245,19 @@ const methods = {
 			const acl_count = (type(raw_acl) == 'array') ? length(raw_acl) :
 					  ((type(raw_acl) == 'string' && length(raw_acl) > 0) ? 1 : 0);
 
+			let live_woe = null;
+			for (let n in nodes) {
+				if (n.node_id == (live?.local_node_id || '')) {
+					for (let r in (n.radios || [])) {
+						if (r?.woe?.supported) {
+							live_woe = !!r.woe.active;
+							break;
+						}
+					}
+					break;
+				}
+			}
+
 			const cfg_en = (g.enabled == '1');
 			return {
 				service_running: type(live) == 'object',
@@ -289,7 +302,7 @@ const methods = {
 				acl_count: acl_count,
 				timer_count: timer_count,
 				extra_bss_count: extra_bss_count,
-				woe_offload: uci_bool(g.woe_offload, true),
+				woe_offload: (live_woe != null) ? live_woe : uci_bool(g.woe_offload, true),
 				online_nodes: online_nodes,
 				total_clients: total_clients,
 				client_summary: {
@@ -452,7 +465,7 @@ const methods = {
 				mesh_id: g.mesh_id || 'ZWRT-11S-BACKHAUL',
 				mesh_key: g.mesh_key || '',
 				mesh_rssi_threshold: +(g.mesh_rssi_threshold || -78),
-				woe_offload: uci_bool(g.woe_offload, true),
+				woe_offload: (live_woe != null) ? live_woe : uci_bool(g.woe_offload, true),
 				market_sign: g.market_sign || '8000',
 				mesh_v2: uci_bool(g.mesh_v2, false),
 				acl_mode: (g.acl_mode in [ 'deny', 'allow' ]) ? g.acl_mode : 'disabled',
@@ -774,8 +787,9 @@ const methods = {
 			}
 			uci.commit('zte_mesh');
 
-			if (!power_only && index(nid, 'fttr-') == 0) {
-				const target_sn = substr(nid, 5);
+			const raw_fttr_sn = lc(replace('' + (p.fttr_sn ?? ''), /[^0-9A-Za-z]/g, ''));
+			const target_sn = (index(nid, 'fttr-') == 0) ? substr(nid, 5) : raw_fttr_sn;
+			if (!power_only && length(target_sn) > 0) {
 				if (uci.load('zte_fttr')) {
 					let fttr_dirty = false;
 					uci.foreach('zte_fttr', 'onu', (s) => {
@@ -969,7 +983,7 @@ const methods = {
 			const p = req.args?.payload || {};
 			const cmd = '' + (p.cmd ?? '');
 			if (!mesh_cfg_enabled())
-				return { ok: false, error: 'Mesh 总开关未启用，请先在「快速设置」勾选“启用 Mesh”' };
+				return { ok: false, error: 'Mesh 总开关未启用，请先在「无线与组网」勾选“启用 Mesh”' };
 			if (cmd == 'wps_press' || cmd == 'open_pair') {
 				const pref = (p.prefer_role in [ 'controller', 'master', 'agent', 'auto' ]) ? p.prefer_role : 'auto';
 				return mesh_call_ready('wps_press', {
@@ -998,7 +1012,8 @@ const methods = {
 				return mesh_call_ready('node_action', {
 					target: '' + (p.node_id || p.target || ''),
 					cmd: cmd,
-					onu_id: +(p.onu_id ?? -1)
+					onu_id: +(p.onu_id ?? -1),
+					olt_node_id: '' + (p.olt_node_id || '')
 				}) || { ok: false, error: '节点动作执行失败' };
 			}
 			return { ok: false, error: '未知操作' };
@@ -1009,7 +1024,7 @@ const methods = {
 		args: { payload: {} },
 		call: function(req) {
 			if (!mesh_cfg_enabled())
-				return { ok: false, error: 'Mesh 总开关未启用，请先在「快速设置」勾选“启用 Mesh”' };
+				return { ok: false, error: 'Mesh 总开关未启用，请先在「无线与组网」勾选“启用 Mesh”' };
 			const p = req.args?.payload || {};
 			const mac = normalize_unicast_mac(p.mac);
 			if (!mac)
@@ -1043,7 +1058,7 @@ const methods = {
 		args: { payload: {} },
 		call: function(req) {
 			if (!mesh_cfg_enabled())
-				return { ok: false, error: 'Mesh 总开关未启用，请先在「快速设置」勾选“启用 Mesh”' };
+				return { ok: false, error: 'Mesh 总开关未启用，请先在「无线与组网」勾选“启用 Mesh”' };
 			const p = req.args?.payload || {};
 			const nid = lc(replace('' + (p.node_id || p.target || ''), /[^0-9a-zA-Z_-]/g, ''));
 			if (!length(nid) || length(nid) > 48)

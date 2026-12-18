@@ -1,5 +1,6 @@
 'use strict';
 'require view';
+'require ui';
 'require zte-pon.api as api';
 
 function parseEvents(raw) {
@@ -238,9 +239,12 @@ return view.extend({
 
 	peersBadgeText: function() {
 		var d = this.peersData;
-		return (d && d.supported)
-			? _('ONUs found: %d').format(d.count || 0)
-			: _('N/A');
+		if (!d || !d.supported)
+			return _('N/A');
+		var rep = Number(d.replaced || 0);
+		return rep > 0
+			? _('ONUs found: %d (+%d replaced)').format(d.count || 0, rep)
+			: _('ONUs found: %d').format(d.count || 0);
 	},
 
 	renderPeers: function() {
@@ -250,7 +254,7 @@ return view.extend({
 			return E('div', { 'class': 'zpon-empty' }, _('The ONU list could not be read.'));
 		if (!d.supported)
 			return E('div', { 'class': 'zpon-empty' },
-				_('The ONU list is not available: %s').format(d.error || '-'));
+				_('The ONU list is not available: %s').format(d.error ? _(d.error) : '-'));
 
 		var peers = Array.isArray(d.peers) ? d.peers : [];
 		var body = peers.length
@@ -282,19 +286,25 @@ return view.extend({
 			])
 			: E('div', { 'class': 'zpon-empty' }, _('No ONU has been recorded yet.'));
 
+		var hasSince = Number(d.since) > 0;
+		var footText = hasSince
+			? _('Recording since %s · replaced: %d · registrations heard since the driver was loaded: %d')
+				.format(fmtPeerTime(d.since), d.replaced || 0, d.assign_rx || 0)
+			: _('Registrations heard since the driver was loaded: %d').format(d.assign_rx || 0);
+
 		return E('div', {}, [
 			body,
-			E('div', { 'class': 'zpon-card-sub', 'style': 'margin-top:8px;' },
-				_('Recording since %s · replaced: %d · registrations heard since the driver was loaded: %d')
-					.format(fmtPeerTime(d.since), d.replaced || 0, d.assign_rx || 0))
+			E('div', { 'class': 'zpon-card-sub', 'style': 'margin-top:8px;' }, footText)
 		]);
 	},
 
-	refreshPeers: function(badgeEl) {
+	refreshPeers: function(badgeEl, clearBtnEl) {
 		var self = this;
 		return api.execMgrJson('peers-json').then(function(d) {
 			self.peersData = d;
 			badgeEl.textContent = self.peersBadgeText();
+			if (clearBtnEl)
+				clearBtnEl.disabled = !(d && d.supported && ((d.count || 0) > 0 || (d.replaced || 0) > 0));
 			self.peersWrap.innerHTML = '';
 			self.peersWrap.appendChild(self.renderPeers());
 		}).catch(function(err) {
@@ -328,8 +338,41 @@ return view.extend({
 		this.peersData = (res && res[3]) || null;
 
 		/* 0. ONUs sharing this PON port */
+		var isEponMode = String((status.driver && status.driver.mode) || '').toLowerCase().indexOf('epon') !== -1;
 		var peersBadge = api.pill('info', this.peersBadgeText());
 		this.peersWrap = E('div', {}, [this.renderPeers()]);
+		var peersClearDisabled = !(this.peersData && this.peersData.supported &&
+			((this.peersData.count || 0) > 0 || (this.peersData.replaced || 0) > 0));
+		var clearPeersBtn = E('button', {
+			'type': 'button',
+			'class': 'zpon-btn zpon-btn-danger',
+			'disabled': peersClearDisabled ? 'disabled' : null,
+			'click': function(ev) {
+				var b = ev.currentTarget;
+				var cancelBtn = E('button', { 'type': 'button', 'class': 'btn zpon-btn', 'click': ui.hideModal }, _('Cancel'));
+				var okBtn = E('button', {
+					'type': 'button',
+					'class': 'btn zpon-btn zpon-btn-danger',
+					'click': function() {
+						cancelBtn.disabled = true;
+						okBtn.disabled = true;
+						b.disabled = true;
+						api.execMgr('clear-peers').then(function() {
+							ui.hideModal();
+							return self.refreshPeers(peersBadge, clearPeersBtn);
+						}).catch(function(err) {
+							ui.hideModal();
+							b.disabled = false;
+							api.notify('error', _('Error: %s').format(err && err.message ? err.message : String(err)));
+						});
+					}
+				}, _('Clear'));
+				ui.showModal(_('Confirm Action'), [
+					E('p', {}, _('Forget all recorded ONUs? This cannot be undone.')),
+					E('div', { 'class': 'button-row' }, [ cancelBtn, okBtn ])
+				], 'cbi-modal', 'zpon-modal');
+			}
+		}, _('Clear'));
 		var peersCard = E('section', { 'class': 'zpon-card' }, [
 			E('div', { 'class': 'zpon-card-header' }, [
 				E('div', {}, [
@@ -344,24 +387,10 @@ return view.extend({
 						'click': function(ev) {
 							var b = ev.currentTarget;
 							b.disabled = true;
-							self.refreshPeers(peersBadge).then(function() { b.disabled = false; });
+							self.refreshPeers(peersBadge, clearPeersBtn).then(function() { b.disabled = false; });
 						}
 					}, _('Refresh')),
-					E('button', {
-						'type': 'button',
-						'class': 'zpon-btn zpon-btn-danger',
-						'click': function(ev) {
-							var b = ev.currentTarget;
-							if (!confirm(_('Forget all recorded ONUs? This cannot be undone.')))
-								return;
-							b.disabled = true;
-							api.execMgr('clear-peers').then(function() {
-								return self.refreshPeers(peersBadge);
-							}).catch(function(err) {
-								api.notify('error', _('Error: %s').format(err && err.message ? err.message : String(err)));
-							}).then(function() { b.disabled = false; });
-						}
-					}, _('Clear'))
+					clearPeersBtn
 				])
 			]),
 			this.peersWrap
@@ -401,8 +430,10 @@ return view.extend({
 				_('Error: %s').format(this.loadError)) : '',
 			E('div', { 'class': 'zpon-card-header' }, [
 				E('div', {}, [
-					E('h3', { 'class': 'zpon-card-title' }, _('Live OMCI Frame Capture Ring')),
-					E('div', { 'class': 'zpon-card-sub' }, _('Last 32 decoded OMCI messages from /dev/zte-pon hardware ring buffer'))
+					E('h3', { 'class': 'zpon-card-title' }, isEponMode ? _('Live EPON OAM Frame Capture Ring') : _('Live OMCI Frame Capture Ring')),
+					E('div', { 'class': 'zpon-card-sub' }, isEponMode
+						? _('Last 32 decoded EPON OAM messages from /dev/zte-pon hardware ring buffer')
+						: _('Last 32 decoded OMCI messages from /dev/zte-pon hardware ring buffer'))
 				]),
 				E('div', { 'class': 'zpon-toolbar' }, [
 					omciBadge,
@@ -486,7 +517,7 @@ return view.extend({
 				E('div', { 'class': 'zpon-backup-tile' }, [
 					E('div', {}, [
 						E('div', { 'class': 'zpon-backup-title' }, _('BOSA Calibration MTD')),
-						E('div', { 'class': 'zpon-backup-desc' }, _('Dump raw optical calibration partition (SG350H GN25L95_datas or F7005MV3 usercfg/parameter tags).'))
+						E('div', { 'class': 'zpon-backup-desc' }, _('Dump raw optical calibration partition containing factory BOSA lookup tables.'))
 					]),
 					E('button', {
 						'type': 'button',

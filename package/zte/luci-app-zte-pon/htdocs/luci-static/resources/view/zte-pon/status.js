@@ -428,6 +428,7 @@ return view.extend({
 		var drv = st.driver || {};
 		var fac = st.factory || {};
 		var pond = st.pond || null;
+		var slave = st.fttr_slave || {};
 
 		var ponEnabled = uci.get('pon', 'main', 'enabled') === '1';
 		var txOn = api.flagOn(drv.tx_enabled);
@@ -490,6 +491,7 @@ return view.extend({
 								? ''
 								: api.pill(rxLos ? 'err' : 'ok', rxLos ? _('Optical LOS') : _('Signal Present')),
 							api.pill(txOn ? 'ok' : 'muted', txOn ? _('TX Laser ON') : _('TX Laser OFF')),
+							slave.enabled ? api.pill(slave.joined ? 'ok' : 'warn', slave.joined ? _('FTTR Slave: Joined') : _('FTTR Slave: Waiting')) : '',
 							modelBadge ? api.pill('muted', modelBadge) : '',
 							(drv.sn || fac.sn) ? E('span', { 'class': 'zpon-mono' }, 'SN: ' + (drv.sn || fac.sn)) : ''
 						])
@@ -584,7 +586,16 @@ return view.extend({
 			: (opt.calib_status === 'applied' || opt.calib_status === 'already_calibrated');
 		var ddmValid = !ponOff && calibOk && !opt.calib_busy &&
 			(opt.ddm_valid !== false) && (opt.a2_status === 'raw');
-		var calibStatus = opt.calib_busy ? 'busy' : (opt.calib_status || _('unknown'));
+		var calibStatusMap = {
+			applied: _('Applied'),
+			already_calibrated: _('Calibrated'),
+			partition_present: _('Partition Present'),
+			busy: _('Calibrating...'),
+			missing: _('Missing'),
+			failed: _('Failed')
+		};
+		var calibRaw = opt.calib_busy ? 'busy' : (opt.calib_status || '');
+		var calibStatus = calibStatusMap[calibRaw] || (calibRaw || _('unknown'));
 		var calibTone = calibOk
 			? 'ok'
 			: (opt.calib_busy
@@ -782,7 +793,7 @@ return view.extend({
 				renderKvRow(_('MPCP Reg / Req / Ack / Rpt'),
 					[api.fmtNum(epon.mpcp_rx_register), api.fmtNum(epon.mpcp_tx_reg_req),
 					 api.fmtNum(epon.mpcp_tx_reg_ack), api.fmtNum(epon.mpcp_tx_report)].join(' / ')),
-				renderKvRow(_('OAM Discovery'), ctcStr),
+				renderKvRow(_('OAM Discovery Status'), ctcStr),
 				renderKvRow(_('OAM RX / TX'), api.fmtNum(epon.rx_oam_cnt !== undefined ? epon.rx_oam_cnt : drv.omci_rx_cnt) + ' / ' +
 					api.fmtNum(epon.tx_oam_cnt !== undefined ? epon.tx_oam_cnt : drv.omci_tx_cnt)),
 				renderKvRow(_('Triple Churning'), churnStr),
@@ -958,11 +969,8 @@ return view.extend({
 			if (b.pon_dev)
 				pushRole(b.pon_dev, b.bridge);
 			if (b.mcast_dev)
-				pushRole(b.mcast_dev, b.bridge + ' (mcast)');
+				pushRole(b.mcast_dev, b.bridge + ' (' + _('Multicast') + ')');
 		});
-
-		var flows = (st.datapath && Array.isArray(st.datapath.candidates)) ? st.datapath.candidates : [];
-		var diagBanners = this.buildFirewallDiagBanners(st, flows);
 
 		var tableNode = rows.length ? E('div', { 'class': 'zpon-table-wrap' }, [
 			E('table', { 'class': 'zpon-table' }, [
@@ -987,10 +995,12 @@ return view.extend({
 							E('span', {}, roleLabel)
 						].concat(devWarns.map(function(w) { return api.pill('warn', w); })))
 						: roleLabel;
+					var operMap = { up: _('UP'), down: _('DOWN'), dormant: _('DORMANT'), lowerlayerdown: _('LOWER DOWN'), unknown: _('UNKNOWN') };
+					var operKey = String(nd.operstate || 'down').toLowerCase();
 					return E('tr', {}, [
 						E('td', { 'class': 'zpon-mono' }, E('strong', {}, nd.name)),
 						E('td', {}, roleCell),
-						E('td', {}, api.pill(up ? 'ok' : 'muted', String(nd.operstate || 'down').toUpperCase())),
+						E('td', {}, api.pill(up ? 'ok' : 'muted', operMap[operKey] || operKey.toUpperCase())),
 						E('td', {}, api.pill(nd.carrier === 1 ? 'ok' : 'warn', nd.carrier === 1 ? _('UP') : _('NO CARRIER'))),
 						E('td', { 'class': 'zpon-mono' }, api.fmtNum(nd.rx_packets) + ' / ' + api.fmtBytes(nd.rx_bytes)),
 						E('td', { 'class': 'zpon-mono' }, api.fmtNum(nd.tx_packets) + ' / ' + api.fmtBytes(nd.tx_bytes))
@@ -1005,12 +1015,11 @@ return view.extend({
 					E('h3', { 'class': 'zpon-card-title' }, _('PON Network Interfaces & VLAN Offload')),
 					E('div', { 'class': 'zpon-card-sub' }, _('Hardware NPU WAN offload automatically attaches to any %s.<VID> interface').format(baseName))
 				])
-			])
-		].concat(diagBanners, [
+			]),
 			tableNode,
 			E('div', { 'class': 'zpon-hint' },
 				_('Tip: In Network → Interfaces, you can bind WAN (PPPoE/DHCP) to %s.<VLAN_ID> with any VLAN ID (1–4094), or swap WAN/LAN freely across Ethernet and PON ports with hardware flow offloading enabled.').format(baseName))
-		]));
+		]);
 	},
 
 	getPonBaseDev: function(st) {
@@ -1152,16 +1161,18 @@ return view.extend({
 						? E('div', { 'class': 'zpon-occ-badges' }, occ.map(function(o) { return api.pill(o.tone, o.text); }))
 						: E('span', { 'style': 'color:var(--zpon-text-muted);font-size:11.5px;' }, _('Unbound'));
 
+					var slaveJoined = !!(st.fttr_slave && st.fttr_slave.joined);
+					var slaveLockHint = _('Managed automatically while joined in FTTR Slave Mode.');
 					var btns = [];
 					if (!isMc) {
 						var wanBound = !!(ctx.wan && ctx.wan.exists && ctx.wan.auto && ctx.wan.device === spec.dev);
 						btns.push(E('button', {
 							'type': 'button',
 							'class': 'zpon-btn zpon-btn-xs ' + (wanBound ? 'zpon-btn-soft-ok' : 'zpon-btn-primary'),
-							'disabled': dsaBlocked ? 'disabled' : null,
-							'title': dsaBlocked
+							'disabled': (dsaBlocked || slaveJoined) ? 'disabled' : null,
+							'title': slaveJoined ? slaveLockHint : (dsaBlocked
 								? _('VLAN %d conflicts with reserved internal switch S-VLANs (%s).').format(spec.vid, (ctx.dsa_reserved_vids || []).join(', '))
-								: spec.hint,
+								: spec.hint),
 							'click': function() { self.openWanBindModal(f, spec, flows); }
 						}, wanBound ? _('Modify WAN') : _('Bind WAN')));
 
@@ -1172,14 +1183,14 @@ return view.extend({
 								'disabled': 'disabled',
 								'title': _('Package luci-app-zte-iptv is not installed.')
 							}, _('Bind IPTV')));
-						} else if (spec.barePon || dsaBlocked) {
+						} else if (spec.barePon || dsaBlocked || slaveJoined) {
 							btns.push(E('button', {
 								'type': 'button',
 								'class': 'zpon-btn zpon-btn-xs',
 								'disabled': 'disabled',
-								'title': spec.barePon
+								'title': slaveJoined ? slaveLockHint : (spec.barePon
 									? _('IPTV binding requires a tagged 802.1Q VLAN ID (1–4094); untagged bare PON cannot be used as an IPTV VLAN.')
-									: _('VLAN %d conflicts with reserved internal switch S-VLANs (%s).').format(spec.vid, (ctx.dsa_reserved_vids || []).join(', '))
+									: _('VLAN %d conflicts with reserved internal switch S-VLANs (%s).').format(spec.vid, (ctx.dsa_reserved_vids || []).join(', ')))
 							}, _('Bind IPTV')));
 						} else {
 							var isIptvUc = matchPonIptvVid(spec.vid, 'unicast', false, baseDev, ctx);
@@ -1190,14 +1201,14 @@ return view.extend({
 							}, isIptvUc ? _('IPTV Service ✓') : _('Bind IPTV')));
 						}
 
-						if (spec.barePon || dsaBlocked) {
+						if (spec.barePon || dsaBlocked || slaveJoined) {
 							btns.push(E('button', {
 								'type': 'button',
 								'class': 'zpon-btn zpon-btn-xs',
 								'disabled': 'disabled',
-								'title': spec.barePon
-									? _('D-13 optical L2 bridge requires a numerical VLAN ID (1–4094) to build %s.<VID>.').format(baseDev)
-									: _('VLAN %d conflicts with reserved internal switch S-VLANs (%s).').format(spec.vid, (ctx.dsa_reserved_vids || []).join(', '))
+								'title': slaveJoined ? slaveLockHint : (spec.barePon
+									? _('Optical L2 bridge requires a numerical VLAN ID (1–4094) to build %s.<VID>.').format(baseDev)
+									: _('VLAN %d conflicts with reserved internal switch S-VLANs (%s).').format(spec.vid, (ctx.dsa_reserved_vids || []).join(', ')))
 							}, _('Bridge to LAN')));
 						} else {
 							var inBr = findManagedBridgesForVid(spec.vid, false, ctx).length > 0;
@@ -1258,20 +1269,26 @@ return view.extend({
 			])
 		]) : E('div', { 'class': 'zpon-empty' }, _('Waiting for OLT OMCI/OAM provisioning to push GEM/VLAN flows...'));
 
+		var drvMode = String((st.driver && st.driver.mode) || '').toLowerCase();
+		var isEponMode = drvMode.indexOf('epon') !== -1;
+		var isGponMode = drvMode === 'gpon';
+		var flowsTitle = isEponMode
+			? _('Provisioned LLID / VLAN Flows')
+			: (isGponMode ? _('Provisioned GEM / T-CONT / VLAN Flows') : _('Provisioned XGEM / T-CONT / VLAN Flows'));
 		var diagBanners = this.buildFirewallDiagBanners(st, flows);
 
 		return E('section', { 'class': 'zpon-card' }, [
 			E('div', { 'class': 'zpon-card-header' }, [
 				E('div', {}, [
-					E('h3', { 'class': 'zpon-card-title' }, _('Provisioned XGEM / T-CONT / VLAN Flows')),
-					E('div', { 'class': 'zpon-card-sub' }, _('Active OLT-pushed datapath mappings (%d entries) · One-click WAN, IPTV & D-13 bridge binding').format(flows.length))
+					E('h3', { 'class': 'zpon-card-title' }, flowsTitle),
+					E('div', { 'class': 'zpon-card-sub' }, _('Active OLT-pushed datapath mappings (%d entries) · One-click WAN, IPTV & optical bridge binding').format(flows.length))
 				]),
 				oltVlans ? api.pill('info', _('OLT VLANs: %s').format(oltVlans)) : ''
 			])
 		].concat(diagBanners, [
 			bodyNode,
 			flows.length ? E('div', { 'class': 'zpon-hint' },
-				_('VID Derivation Rule (420 Driver): PASS uses %s.<VID>; PUSH_ANI (e.g. multicast UNI=Untagged, ANI=1) uses %s.<ANI_VID>; TRANSLATE defaults to %s.<ANI_VID> for zero-rewrite hardware offload; dual-side Untagged binds bare %s for WAN.').format(baseDev, baseDev, baseDev, baseDev)
+				_('VID Derivation Rule: PASS uses %s.<VID>; PUSH_ANI (e.g. multicast UNI=Untagged, ANI=1) uses %s.<ANI_VID>; TRANSLATE defaults to %s.<ANI_VID> for zero-rewrite hardware offload; dual-side Untagged binds bare %s for WAN.').format(baseDev, baseDev, baseDev, baseDev)
 			) : ''
 		]));
 	},
@@ -3028,10 +3045,42 @@ return view.extend({
 		], 'cbi-modal', 'zpon-modal');
 	},
 
+	buildFttrSlaveCard: function(st) {
+		var slave = st && st.fttr_slave;
+		if (!slave || (!slave.enabled && !slave.joined))
+			return '';
+		return E('section', { 'class': 'zpon-card' }, [
+			E('div', { 'class': 'zpon-card-header' }, [
+				E('div', {}, [
+					E('h3', { 'class': 'zpon-card-title' }, _('FTTR Slave Mode Status')),
+					E('div', { 'class': 'zpon-card-sub' }, slave.joined
+						? _('PON port is bridged to br-lan under the upstream ZWRT FTTR master; manual WAN/IPTV/Bridge bindings are disabled while joined.')
+						: _('FTTR Slave Mode is enabled; waiting to recognise an upstream ZWRT FTTR master over GPON.'))
+				]),
+				api.pill(slave.joined ? 'ok' : 'warn', slave.joined ? _('Joined Master LAN') : _('Waiting for Master'))
+			]),
+			E('div', { 'class': 'zpon-hero-stats' }, [
+				E('div', { 'class': 'zpon-stat-tile' }, [
+					E('div', { 'class': 'zpon-stat-label' }, _('Join Status')),
+					E('div', { 'class': 'zpon-stat-val' }, slave.joined ? _('Joined (br-lan)') : _('Standby'))
+				]),
+				E('div', { 'class': 'zpon-stat-tile' }, [
+					E('div', { 'class': 'zpon-stat-label' }, _('Hardware Forwarding')),
+					E('div', { 'class': 'zpon-stat-val' }, slave.hw_bridge ? _('NPU Active') : (slave.hw_bridge_cfg ? _('Pending / Software') : _('Disabled')))
+				]),
+				E('div', { 'class': 'zpon-stat-tile' }, [
+					E('div', { 'class': 'zpon-stat-label' }, _('Emergency Link-Local IP')),
+					E('div', { 'class': 'zpon-stat-val zpon-mono' }, slave.fallback_ip || '-')
+				])
+			])
+		]);
+	},
+
 	buildDashboard: function() {
 		var st = this.statusData || {};
 		return [
 			this.buildHeroCard(st),
+			this.buildFttrSlaveCard(st),
 			this.buildOpticalCard(st),
 			this.buildTelemetryGrid(st),
 			this.buildFlowsCard(st),

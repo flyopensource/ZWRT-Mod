@@ -15,19 +15,38 @@ return view.extend({
 
 	renderContent: function(data, container) {
 		var self = this;
-		var olt = (data && data.olt) || {};
-		var onus = (data && data.onus) || [];
+		if (!data || !data.supported) {
+			return E('div', { 'class': 'zfttr-card' }, [
+				E('h3', { 'class': 'zfttr-title' }, '当前机型未检测到 FTTR 下行伴随光模块'),
+				E('p', { 'class': 'zfttr-sub' }, '本功能需要搭载 ZX279201 伴随 mini-OLT 与下行 BOSA 的 FTTR 主网关硬件（如 ZTE ZXHN G7615AV5）。')
+			]);
+		}
+		var cfg = data.config || {};
+		var fttrEnabled = cfg.enabled === true;
+		var olt = data.olt || {};
+		var onus = data.onus || [];
+
+		var fmtNum = function(v, digits, unit) {
+			if (v === null || v === undefined || v === '')
+				return '--';
+			var n = Number(v);
+			return isFinite(n) ? (n.toFixed(digits) + unit) : '--';
+		};
 
 		var budgetRows = onus.map(function(o) {
-			var loss = (isFinite(Number(olt.tx_dbm)) && isFinite(Number(o.onu_rx_dbm))) ?
+			var loss = (api.validDbm(olt.tx_dbm) && api.validDbm(o.onu_rx_dbm)) ?
 				((Number(olt.tx_dbm) - Number(o.onu_rx_dbm)).toFixed(2) + ' dB') : '--';
+			var rxSt = o.online ? api.rxPowerStatus(o.onu_rx_dbm) : null;
 			return E('tr', {}, [
 				E('td', {}, o.alias || o.sn),
-				E('td', {}, o.online ? (o.distance_m.toFixed(1) + ' m') : '-'),
+				E('td', {}, o.online ? (Number(o.distance_m || 0).toFixed(1) + ' m') : '-'),
 				E('td', {}, api.fmtDbm(olt.tx_dbm)),
-				E('td', {}, api.fmtDbm(o.onu_rx_dbm)),
+				E('td', {}, [
+					E('span', {}, api.fmtDbm(o.onu_rx_dbm)),
+					(rxSt && rxSt.tone !== 'ok' && rxSt.tone !== 'muted') ? E('span', { 'style': 'margin-left:5px;' }, api.pill(rxSt.tone, rxSt.text)) : ''
+				]),
 				E('td', {}, loss),
-				E('td', {}, api.fmtDbm(o.olt_rx_dbm)),
+				E('td', {}, api.fmtDbm(o.onu_tx_dbm)),
 				E('td', {}, o.onu_id >= 0 ? E('button', {
 					'type': 'button',
 					'class': 'zfttr-btn ' + (o.blocked ? '' : 'zfttr-btn-danger'),
@@ -62,18 +81,27 @@ return view.extend({
 			]);
 		});
 
+		var calPill = !fttrEnabled ? api.pill('muted', 'FTTR 下行服务未启用') :
+			(olt.calibrated ? api.pill('ok', 'bob_ux3326.bin 校准已加载 (' + olt.cal_crc32 + ')') : api.pill('warn', '未加载 UX3326 校准表'));
+		var hwUpTxt = olt.hw_upstream === 'on' ? '已启用 (NPU)' : (olt.hw_upstream === 'held' ? '已暂停 (重启保护)' : (fttrEnabled ? '已关闭 (软转)' : '--'));
+
 		return E('div', { 'class': 'zfttr-root' }, [
+			!fttrEnabled ? E('div', { 'class': 'zfttr-card', 'style': 'border-left:4px solid #64748b;' }, [
+				E('div', { 'class': 'zfttr-sub' }, 'FTTR 下行光口当前已关闭，光模块处于待机状态。如需查看下行 DDM 遥测，请前往「从光猫准入与业务」开启“启用 FTTR 下行光口”。')
+			]) : '',
 			E('div', { 'class': 'zfttr-card' }, [
 				E('div', { 'class': 'zfttr-head' }, [
-					E('h3', { 'class': 'zfttr-title' }, '主网关 UX3326 OLT 光模块 DDM 实时遥测'),
-					olt.calibrated ? api.pill('ok', 'bob_ux3326.bin 校准已加载 (' + olt.cal_crc32 + ')') : api.pill('warn', '未加载 UX3326 校准表')
+					E('h3', { 'class': 'zfttr-title' }, '下行 OLT 光模块 DDM 与链路诊断'),
+					calPill
 				]),
 				E('div', { 'class': 'zfttr-stats' }, [
 					E('div', { 'class': 'zfttr-stat' }, [ E('div', { 'class': 'zfttr-stat-k' }, '1490nm 连续发光功率'), E('div', { 'class': 'zfttr-stat-v' }, api.fmtDbm(olt.tx_dbm)) ]),
-					E('div', { 'class': 'zfttr-stat' }, [ E('div', { 'class': 'zfttr-stat-k' }, '激光器偏置电流'), E('div', { 'class': 'zfttr-stat-v' }, isFinite(Number(olt.bias_ma)) ? (Number(olt.bias_ma).toFixed(2) + ' mA') : '--') ]),
-					E('div', { 'class': 'zfttr-stat' }, [ E('div', { 'class': 'zfttr-stat-k' }, 'BOSA 模块温度'), E('div', { 'class': 'zfttr-stat-v' }, isFinite(Number(olt.temp_c)) ? (Number(olt.temp_c).toFixed(1) + ' °C') : '--') ]),
-					E('div', { 'class': 'zfttr-stat' }, [ E('div', { 'class': 'zfttr-stat-k' }, '供电电压 Vcc'), E('div', { 'class': 'zfttr-stat-v' }, isFinite(Number(olt.vcc_v)) ? (Number(olt.vcc_v).toFixed(3) + ' V') : '--') ]),
-					E('div', { 'class': 'zfttr-stat' }, [ E('div', { 'class': 'zfttr-stat-k' }, '流氓常发光光猫检测'), E('div', { 'class': 'zfttr-stat-v' }, olt.rogue_alarm ? ('告警 (ONU #' + olt.rogue_slot + ')') : '正常') ])
+					E('div', { 'class': 'zfttr-stat' }, [ E('div', { 'class': 'zfttr-stat-k' }, '激光器偏置电流'), E('div', { 'class': 'zfttr-stat-v' }, fmtNum(olt.bias_ma, 2, ' mA')) ]),
+					E('div', { 'class': 'zfttr-stat' }, [ E('div', { 'class': 'zfttr-stat-k' }, 'BOSA 模块温度'), E('div', { 'class': 'zfttr-stat-v' }, fmtNum(olt.temp_c, 1, ' °C')) ]),
+					E('div', { 'class': 'zfttr-stat' }, [ E('div', { 'class': 'zfttr-stat-k' }, '供电电压 Vcc'), E('div', { 'class': 'zfttr-stat-v' }, fmtNum(olt.vcc_v, 3, ' V')) ]),
+					E('div', { 'class': 'zfttr-stat' }, [ E('div', { 'class': 'zfttr-stat-k' }, '光口硬件转发'), E('div', { 'class': 'zfttr-stat-v' }, hwUpTxt) ]),
+					E('div', { 'class': 'zfttr-stat' }, [ E('div', { 'class': 'zfttr-stat-k' }, '上行 BIP 误码 / 相位重锁'), E('div', { 'class': 'zfttr-stat-v' }, fttrEnabled ? ((olt.bip_errors || 0) + ' / ' + (olt.relocks || 0) + ' 次') : '--') ]),
+					E('div', { 'class': 'zfttr-stat' }, [ E('div', { 'class': 'zfttr-stat-k' }, '流氓常发光检测'), E('div', { 'class': 'zfttr-stat-v' }, !fttrEnabled ? '--' : (olt.rogue_alarm ? ('告警 (ONU #' + olt.rogue_slot + ')') : '正常')) ])
 				])
 			]),
 			E('div', { 'class': 'zfttr-card' }, [
@@ -82,7 +110,7 @@ return view.extend({
 					E('table', { 'class': 'zfttr-table' }, [
 						E('thead', {}, E('tr', {}, [
 							E('th', {}, '从光猫节点'), E('th', {}, 'EqD 测距'), E('th', {}, '主光猫发光'),
-							E('th', {}, '从光猫收光 (ME 263)'), E('th', {}, '下行全程光衰'), E('th', {}, 'OLT 突发收光 (0x03022d)'),
+							E('th', {}, '从光猫收光 (RX)'), E('th', {}, '下行全程光衰'), E('th', {}, '从光猫发光 (TX)'),
 							E('th', {}, '故障隔离')
 						])),
 						E('tbody', {}, budgetRows.length ? budgetRows : [

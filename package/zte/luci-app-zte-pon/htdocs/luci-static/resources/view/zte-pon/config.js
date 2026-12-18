@@ -366,7 +366,7 @@ return view.extend({
 
 		this.supportedModes = supportedModes;
 		if (dualBob) {
-			modeDesc = _('Select the optical line protocol matching your ISP OLT. Dual-module Combo optics detected (10G + 2.5G GPON).');
+			modeDesc = _('Select the optical line protocol matching your ISP OLT. Dual-module Combo optics detected (10G + 2.5G GPON). Select GPON when joining a ZWRT FTTR master as an FTTR slave.');
 		} else if (supportedModes.length === 2 &&
 		           supportedModes.indexOf('xgpon') !== -1 &&
 		           supportedModes.indexOf('10gepon_asym') !== -1) {
@@ -417,10 +417,16 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.taboption('general', form.Flag, 'fttr_slave', _('FTTR Slave Mode'),
-			_('For a unit whose PON port is connected to the FTTR port of another ZWRT unit. Once that master is recognised, this unit joins its LAN: the PON port is bridged with the LAN ports, the LAN address is obtained by DHCP and the DHCP server of this unit is turned off. The previous network settings return when this is turned off or the fibre is moved to a different OLT.'));
+			_('For a unit whose PON port is connected to the FTTR port of another ZWRT unit. Once that master is recognised, this unit joins its LAN: the PON port is bridged with the LAN ports, the LAN address is obtained by DHCP (an emergency 169.254.x.x link-local address is also kept) and the DHCP server of this unit is turned off. Your browser may lose access at the old IP after joining. The previous network settings return when this is turned off or the fibre is moved to a different OLT.'));
 		o.depends('mode', 'gpon');
 		o.default = '0';
 		o.rmempty = true;
+
+		o = s.taboption('general', form.Flag, 'fttr_hw_bridge', _('FTTR Slave Hardware Forwarding'),
+			_('Enable NPU untagged GPON L2 bridge hardware forwarding while operating as an FTTR slave, offloading fibre traffic from CPU.'));
+		o.depends('fttr_slave', '1');
+		o.default = '1';
+		o.rmempty = false;
 
 		o = s.taboption('general', form.Value, 'device', _('PON Network Interface'),
 			_('Leave blank to auto-detect from Device Tree / sysfs (%s).').format(ponName));
@@ -429,7 +435,7 @@ return view.extend({
 		o.rmempty = true;
 
 		o = s.taboption('general', form.Flag, 'auto_calibrate', _('Auto-Apply BOSA Calibration'),
-			_('Automatically program factory GN28L96/GN28L97 optical lookup tables over I2C on startup.'));
+			_('Automatically program factory BOSA optical lookup tables over I2C on startup.'));
 		o.default = '1';
 		o.rmempty = false;
 
@@ -693,6 +699,14 @@ return view.extend({
 		o.value('2', _('2 — Delayed Compatibility'));
 		o.default = '1';
 		o.rmempty = true;
+
+		o = s.taboption('advanced', form.Flag, 'olt_time', _('Sync System Time from OLT'),
+			_('Allow zte-pond to set system clock from OMCI OLT time announcements when NTP has not yet synchronized.'));
+		o.depends('mode', 'gpon');
+		o.depends('mode', 'xgpon');
+		o.depends('mode', 'xgspon');
+		o.default = '1';
+		o.rmempty = false;
 
 		o = s.taboption('advanced', form.ListValue, 'mcast_gem', _('Multicast GEM Ports'),
 			_('How to admit the multicast GEM ports the OLT provisions. Auto admits a port when a dedicated VLAN sub-interface, the bare PON port, or an active IPTV IGMP group uses it; switch to On when IPTV shares a unicast VLAN without an OLT-provisioned MVLAN.'));

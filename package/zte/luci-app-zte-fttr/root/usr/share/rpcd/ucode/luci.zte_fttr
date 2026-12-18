@@ -112,6 +112,15 @@ function valid_sn(sn) {
 	return match(sn || '', /^[A-Z]{4}[0-9A-Fa-f]{8}$|^[0-9A-Fa-f]{16}$/) != null;
 }
 
+function valid_dbm(v) {
+	if (v == null)
+		return null;
+	const n = +v;
+	if (n <= -39.5)
+		return null;
+	return n;
+}
+
 function valid_vlan(v) {
 	const n = +v;
 	if (n == 0)
@@ -132,16 +141,19 @@ function query_upstream_pon(uci) {
 		dual_bob: has_pon_dual_bob(),
 		rx_dbm: null,
 		tx_dbm: null,
+		olt_equipment_id: '',
 		wan_up: false,
 		wan_proto: '',
 		wan_ip: ''
 	};
 
+	let fttr_slave_cfg = false;
 	if (uci.load('pon')) {
 		const m = uci.get('pon', 'main', 'mode') ||
 			  uci.get('pon', 'global', 'pon_mode') ||
 			  uci.get('pon', 'pon', 'mode');
 		if (m) up.mode = lc(m);
+		fttr_slave_cfg = (uci.get('pon', 'main', 'fttr_slave') == '1');
 	}
 
 	const parsed = read_ponctl_status_json();
@@ -159,19 +171,27 @@ function query_upstream_pon(uci) {
 		}
 		const opt = parsed?.optical || parsed?.ddm;
 		if (type(opt) == 'object') {
-			up.rx_dbm = opt.rx_power_dbm;
-			up.tx_dbm = opt.tx_power_dbm;
+			up.rx_dbm = valid_dbm(opt.rx_power_dbm);
+			up.tx_dbm = valid_dbm(opt.tx_power_dbm);
 			const raw_chip = (opt.chip && opt.chip != 'unknown') ? opt.chip :
 					 ((opt.calib_chip && opt.calib_chip != 'unknown') ? opt.calib_chip : '');
 			up.chip = clean_ascii(raw_chip, 24);
 		}
+		if (type(parsed?.omci) == 'object' && parsed.omci.olt_equipment_id)
+			up.olt_equipment_id = clean_ascii(parsed.omci.olt_equipment_id, 32);
 		if (type(parsed?.capabilities) == 'object' && parsed.capabilities.dual_bob != null)
 			up.dual_bob = !!parsed.capabilities.dual_bob;
 	} else if (up.present) {
 		const carrier = read_int('/sys/class/net/pon/carrier');
 		up.online = (carrier == 1);
-		up.state = up.online ? 'O5 (Operation)' : 'O1/LOS';
+		const is_epon = (index(up.mode, 'epon') >= 0);
+		up.state = is_epon ? (up.online ? 'ONLINE' : 'OFFLINE') : (up.online ? 'O5 (Operation)' : 'O1/LOS');
 	}
+
+	const pon_bridged = !!access('/sys/class/net/br-lan/brif/pon');
+	up.fttr_slave_enabled = fttr_slave_cfg;
+	up.fttr_slave_joined = fttr_slave_cfg && up.online && pon_bridged;
+	up.upstream_is_master = fttr_slave_cfg || (match(up.olt_equipment_id || '', /FTTR|ZWRT|G7615|ZX279/i) != null);
 
 	const wan_st = bus_call('network.interface.wan', 'status');
 	if (type(wan_st) == 'object') {
@@ -253,9 +273,9 @@ const methods = {
 						whitelisted: sv ? sv.whitelisted : !!o.whitelisted,
 						state: clean_ascii(o.state || 'OFFLINE', 24),
 						distance_m: o.distance_m ?? 0,
-						olt_rx_dbm: o.olt_rx_dbm,
-						onu_rx_dbm: o.onu_rx_dbm,
-						onu_tx_dbm: o.onu_tx_dbm,
+						olt_rx_dbm: valid_dbm(o.olt_rx_dbm),
+						onu_rx_dbm: valid_dbm(o.onu_rx_dbm),
+						onu_tx_dbm: valid_dbm(o.onu_tx_dbm),
 						data_gem: o.data_gem,
 						uptime_s: o.uptime_s || 0,
 						unis: o.unis || []
@@ -285,24 +305,36 @@ const methods = {
 				}
 			}
 
+			const up_pon = query_upstream_pon(uci);
+			const rogue_alarm = !!daemon?.rogue_alarm;
+			const olt_tx = daemon?.laser_on ? valid_dbm(daemon?.olt_tx_dbm) : null;
 			return {
 				supported: hw_supported,
 				service_running: type(daemon) == 'object',
-				board_model: trim(readfile('/tmp/sysinfo/model') || 'ZTE ZXHN G7615AV5'),
+				board_model: trim(readfile('/tmp/sysinfo/model') || 'ZTE FTTR Gateway'),
 				config: cfg,
-				upstream_pon: query_upstream_pon(uci),
+				upstream_pon: up_pon,
+				fttr_slave: {
+					enabled: !!up_pon.fttr_slave_enabled,
+					joined: !!up_pon.fttr_slave_joined,
+					upstream_is_master: !!up_pon.upstream_is_master
+				},
 				datapath: query_fttr_bridge(uci),
 				olt: {
 					hw_ready: !!daemon?.hw_ready,
 					laser_on: !!daemon?.laser_on,
 					calibrated: !!daemon?.calibrated,
-					cal_crc32: daemon?.cal_crc32 ? sprintf('0x%08x', daemon.cal_crc32) : '--',
-					tx_dbm: daemon?.olt_tx_dbm,
-					bias_ma: daemon?.olt_bias_ma,
-					temp_c: daemon?.olt_temp_c,
-					vcc_v: daemon?.olt_vcc_v,
-					rogue_alarm: !!daemon?.rogue_alarm,
-					rogue_slot: daemon?.rogue_slot ?? -1,
+					cal_crc32: daemon?.cal_crc32 ? sprintf('0x%08x', daemon.cal_crc32 & 0xffffffff) : '--',
+					tx_dbm: olt_tx,
+					bias_ma: (daemon?.hw_ready && daemon?.olt_bias_ma != null) ? daemon.olt_bias_ma : null,
+					temp_c: (daemon?.hw_ready && daemon?.olt_temp_c != null) ? daemon.olt_temp_c : null,
+					vcc_v: (daemon?.hw_ready && daemon?.olt_vcc_v != null) ? daemon.olt_vcc_v : null,
+					hw_upstream: daemon?.hw_upstream || (cfg.enabled ? 'off' : 'disabled'),
+					bip_errors: +(daemon?.bip_errors || 0),
+					bip_last_delta: +(daemon?.bip_last_delta || 0),
+					relocks: +(daemon?.relocks || 0),
+					rogue_alarm: rogue_alarm,
+					rogue_slot: rogue_alarm ? (daemon?.rogue_slot ?? -1) : -1,
 					online_count: daemon?.online_count || 0
 				},
 				onus: onus

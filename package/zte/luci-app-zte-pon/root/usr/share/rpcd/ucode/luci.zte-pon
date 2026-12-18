@@ -267,9 +267,9 @@ function is_physical_lan_candidate(p) {
 		return false;
 	if (!match(p, /^[a-zA-Z0-9_-]+$/))
 		return false;
-	if (p == 'lo' || p == 'pon' || p == 'wan')
+	if (p == 'lo' || p == 'pon' || p == 'wan' || p == 'mini-olt')
 		return false;
-	if (match(p, /^(pon[0-9]|br-|wan[0-9]|pppoe-|phy|wlan|ra[0-9]|rai[0-9]|rax[0-9]|apcli|wl[0-9]|tun|tap|wg|veth|docker|ifb|gre|sit|teql)/))
+	if (match(p, /^(pon[0-9]|fttr[0-9]|br-|wan[0-9]|pppoe-|phy|wlan|ra[0-9]|rai[0-9]|rax[0-9]|apcli|wl[0-9]|tun|tap|wg|veth|docker|ifb|gre|sit|teql)/))
 		return false;
 	const wst = stat(`/sys/class/net/${p}/wireless`);
 	if (wst && wst.type == 'directory')
@@ -816,12 +816,36 @@ function build_bind_context() {
 	};
 }
 
+function read_fttr_slave_status() {
+	const c = cursor();
+	c.load('pon');
+	c.load('network');
+	const en = (c.get('pon', 'main', 'fttr_slave') == '1');
+	const joined = (c.get('network', 'lan', 'fttr_slave') == '1');
+	const hw_cfg = (c.get('pon', 'main', 'fttr_hw_bridge') != '0');
+	const hw_val = read_trim('/sys/module/npu_pon/parameters/l2br_gpon_untagged');
+	const hw_active = (hw_val == '1' || hw_val == 'Y' || hw_val == 'y');
+	let fallback_ip = '';
+	if (en || joined) {
+		const r = run_read_cmd("ip -4 -o addr show dev br-lan scope link 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep '^169\\.254\\.' | head -n1");
+		fallback_ip = trim(r.stdout || '');
+	}
+	return {
+		enabled: en,
+		joined: joined,
+		hw_bridge_cfg: hw_cfg,
+		hw_bridge: hw_active,
+		fallback_ip: fallback_ip
+	};
+}
+
 function build_status_json() {
 	const caps = get_capabilities();
+	const slave = read_fttr_slave_status();
 	if (!access(PONCTL, 'x')) {
 		return {
 			code: 0,
-			stdout: sprintf('%J\n', { schema_version: 2, capabilities: caps }),
+			stdout: sprintf('%J\n', { schema_version: 2, capabilities: caps, fttr_slave: slave }),
 			stderr: ''
 		};
 	}
@@ -834,18 +858,20 @@ function build_status_json() {
 	if (!length(trimmed))
 		return r;
 
-	if (index(trimmed, '"capabilities":') >= 0) {
+	const slave_json = sprintf('%J', slave);
+	const extra_caps = (index(trimmed, '"capabilities":') >= 0) ? '' : `,"capabilities":${sprintf('%J', caps)}`;
+	const extra_slave = (index(trimmed, '"fttr_slave":') >= 0) ? '' : `,"fttr_slave":${slave_json}`;
+
+	if (!length(extra_caps) && !length(extra_slave)) {
 		r.stdout = `${trimmed}\n`;
 		return r;
 	}
-
-	const caps_json = sprintf('%J', caps);
 	if (trimmed == '{}') {
-		r.stdout = `{"capabilities":${caps_json}}\n`;
+		r.stdout = `{"capabilities":${sprintf('%J', caps)},"fttr_slave":${slave_json}}\n`;
 		return r;
 	}
 	if (substr(trimmed, 0, 1) == '{' && substr(trimmed, -1) == '}') {
-		r.stdout = `${substr(trimmed, 0, length(trimmed) - 1)},"capabilities":${caps_json}}\n`;
+		r.stdout = `${substr(trimmed, 0, length(trimmed) - 1)}${extra_caps}${extra_slave}}\n`;
 		return r;
 	}
 	return r;
@@ -876,6 +902,10 @@ function build_hw_regs() {
 	const omci_tx = c.get('pon', 'main', 'omci_tx_mode') || '5';
 	const omci_ik = c.get('pon', 'main', 'omci_ik_mode') || '1';
 	const mcast_gem = c.get('pon', 'main', 'mcast_gem') || 'auto';
+	const olt_time = c.get('pon', 'main', 'olt_time') || '1';
+	const fttr_slave_cfg = c.get('pon', 'main', 'fttr_slave') || '0';
+	const fttr_hw_br = c.get('pon', 'main', 'fttr_hw_bridge') || '1';
+	const l2br_untagged = read_trim('/sys/module/npu_pon/parameters/l2br_gpon_untagged') || 'n/a';
 	const sdt_wan = read_trim(NPU_SDT_PARAM) || 'n/a';
 	const enh_dis = c.get('pon', 'main', 'disable_enhanced_security') || c.get('pon', 'omci', 'disable_enhanced_security') || '0';
 	const enh_mode = c.get('pon', 'main', 'enh_sec_mode') || c.get('pon', 'omci', 'enh_sec_mode') || 'auto';
@@ -885,6 +915,8 @@ function build_hw_regs() {
 	push(lines, `omci_tx_mode : ${omci_tx}`);
 	push(lines, `omci_ik_mode : ${omci_ik}`);
 	push(lines, `mcast_gem    : ${mcast_gem}`);
+	push(lines, `olt_time     : ${olt_time}`);
+	push(lines, `fttr_slave   : ${fttr_slave_cfg} (hw_bridge_cfg=${fttr_hw_br}, l2br_gpon_untagged=${l2br_untagged})`);
 	push(lines, `pon_sdt_wan  : ${sdt_wan}`);
 	push(lines, `enh_sec_dis  : ${enh_dis}`);
 	push(lines, `enh_sec_mode : ${enh_mode}`);

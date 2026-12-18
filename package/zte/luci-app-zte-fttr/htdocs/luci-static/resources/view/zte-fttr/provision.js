@@ -19,8 +19,15 @@ return view.extend({
 
 	renderBody: function(data, container) {
 		var self = this;
-		var cfg = (data && data.config) || {};
-		var onus = (data && data.onus) || [];
+		if (!data || !data.supported) {
+			return E('div', { 'class': 'zfttr-card' }, [
+				E('h3', { 'class': 'zfttr-title' }, '当前机型未检测到 FTTR 下行伴随光模块'),
+				E('p', { 'class': 'zfttr-sub' }, '本功能需要搭载 ZX279201 伴随 mini-OLT 与下行 BOSA 的 FTTR 主网关硬件（如 ZTE ZXHN G7615AV5）。')
+			]);
+		}
+		var cfg = data.config || {};
+		var olt = data.olt || {};
+		var onus = data.onus || [];
 
 		var enInput = E('input', { 'type': 'checkbox', 'checked': cfg.enabled === true ? 'checked' : null });
 		var brInput = E('input', { 'type': 'checkbox', 'checked': cfg.auto_bridge !== false ? 'checked' : null });
@@ -31,8 +38,8 @@ return view.extend({
 			E('option', { 'value': 'auto', 'selected': cfg.auth_mode !== 'whitelist' ? 'selected' : null }, '自动准入（即插即用自动测距上线）'),
 			E('option', { 'value': 'whitelist', 'selected': cfg.auth_mode === 'whitelist' ? 'selected' : null }, '严格 SN 白名单准入')
 		]);
-		var gMbps = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '10', 'max': '2488', 'value': String(cfg.guaranteed_mbps || 100) });
-		var mMbps = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '50', 'max': '2488', 'value': String(cfg.max_mbps || 2400) });
+		var gMbps = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '10', 'max': '1244', 'value': String(cfg.guaranteed_mbps || 100) });
+		var mMbps = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '50', 'max': '2488', 'value': String(cfg.max_mbps || 1244) });
 		var iptvVid = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '0', 'max': '4094', 'value': String(cfg.iptv_vlan || 0) });
 
 		var newSn = E('input', { 'class': 'zfttr-input', 'placeholder': '例如 ZTEG1A2B3C4D' });
@@ -61,7 +68,7 @@ return view.extend({
 			]);
 		});
 
-		var heldBanner = (data && data.hw_upstream === 'held') ? E('div', {
+		var heldBanner = (olt.hw_upstream === 'held') ? E('div', {
 			'class': 'zfttr-card',
 			'style': 'border-left:4px solid #d97706;background:rgba(217,119,6,0.08);padding:12px 16px;margin-bottom:14px;'
 		}, [
@@ -74,20 +81,26 @@ return view.extend({
 			E('div', { 'class': 'zfttr-card' }, [
 				E('div', { 'class': 'zfttr-head' }, [
 					E('div', {}, [
-						E('h3', { 'class': 'zfttr-title' }, 'FTTR 下行全局业务与上联 GPON 协同配置'),
-						E('div', { 'class': 'zfttr-sub' }, '配置下行 OLT 准入策略、TDBA 动态带宽分配、从光猫间二层互访与单线复用 IPTV VLAN 下发')
+						E('h3', { 'class': 'zfttr-title' }, 'FTTR 下行全局业务与准入配置'),
+						E('div', { 'class': 'zfttr-sub' }, '配置下行伴随 OLT 开关、硬件转发、从光猫准入认证及业务透传参数')
 					])
 				]),
 				E('div', { 'class': 'zfttr-form' }, [
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '启用 FTTR 下行光口'), enInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '自动桥接 fttr0 至 br-lan'), brInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '允许不同从光猫间二层互访'), hpInput ]),
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '光口硬件转发（上行单播与下行组播由 NPU 直转，不经 CPU）'), upInput ]),
+					E('div', { 'class': 'zfttr-row' }, [
+						E('label', {}, '光口硬件转发'),
+						E('label', { 'style': 'display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--zfttr-muted);' }, [
+							upInput,
+							' 由 NPU 直接硬件转发上行单播与下行组播（组播硬件复制需开启 IGMP Snooping）；启用后 3 分钟内若异常硬复位将自动暂停保护'
+						])
+					]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '流氓常发光光猫自动隔离'), rgInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '从光猫准入认证模式'), authSel ]),
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '单节点保证上行带宽 (Mbps)'), gMbps ]),
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '共享峰值带宽上限 (Mbps)'), mMbps ]),
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '透传 IPTV 组播 VLAN (0=关闭)'), iptvVid ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '单节点保证上行带宽 (Mbps，预留)'), gMbps ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '上行共享峰值带宽上限 (Mbps，GPON 上限 1244)'), mMbps ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'IPTV 组播 VLAN (0=全透明透传，预留)'), iptvVid ]),
 					E('div', { 'class': 'zfttr-actions' }, [
 						E('button', {
 							'type': 'button',

@@ -69,7 +69,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  #define ZX279133_MAX_L2BR_DIAGS		8
  
  enum zx279133_l2br_reject_reason {
-@@ -1234,8 +1239,38 @@
+@@ -1234,8 +1239,39 @@
  	bool woe_ext_desc_32b;
  	bool zx201_tagging;
  	bool companion_miniolt;
@@ -92,6 +92,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +	u64 zfp_x2g5_orig_920[4];
  	struct net_device __rcu *miniolt_ndev;
  	struct net_device __rcu *companion_lan_ndev;
++	int companion_lan_speed;
 +	struct net_device __rcu *companion_fttr_ndev;
 +	spinlock_t fttr_fdb_lock;
 +	struct mutex fttr_isolate_lock;
@@ -108,7 +109,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	u8 primary_xmac_index;
  	u8 primary_hw_port;
  	struct zx279133_phys_port phys_ports[ZX279133_MAX_PHYS_PORTS];
-@@ -1420,6 +1455,14 @@
+@@ -1420,6 +1456,14 @@
  		u64 key;
  		unsigned long stamp;
  	} tun_sta_cache[2][16];
@@ -123,7 +124,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	u32 rx_hash_loads;
  	u8 rx_rss_map[2]; /* WAN, LAN: each bit selects one Linux RX queue. */
  	u8 saved_rx_rss_map[2];
-@@ -1578,8 +1621,11 @@
+@@ -1578,8 +1622,11 @@
  	words[1] = 0x0000ffffU;
  	words[2] = 0xffffffffU;
  	words[3] = 0x00003fffU;
@@ -136,7 +137,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  }
  
  static inline bool zx279133_is_pon_hw_port(const struct zx279133_eth *eth,
-@@ -1607,19 +1653,25 @@
+@@ -1607,19 +1654,25 @@
  	}
  
  	primary_first = eth->ndev && !strcmp(eth->ndev->name, "lan1");
@@ -165,7 +166,21 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  			hwp = (step < ARRAY_SIZE(eth->phys_ports)) ?
  			      eth->phys_ports[step].hw_port :
  			      eth->primary_hw_port;
-@@ -1888,6 +1940,31 @@
+@@ -1876,7 +1929,13 @@
+ void zx279133_xmac_stats_work(struct work_struct *work);
+ 
+ bool zx279133_wan_mac_admitted(struct zx279133_eth *eth, const u8 *mac);
++/* All FTTR downstream, offloaded or from the CPU, uses this port queue. */
++#define ZX279133_FTTR_SSCH_QID		4U
++#define ZX279133_FTTR_TX_CTRL		(0x08000000U | (ZX279133_FTTR_SSCH_QID << 16))
++/* Burst of the companion uplink shapers, in bytes. */
++#define ZX279133_COMPANION_PACE_CAP	2560U
+ u32 zx279133_ssch_companion_fill(struct zx279133_eth *eth);
++u32 zx279133_ssch_companion_queue_fill(struct zx279133_eth *eth, u8 queue);
+ int zx279133_hardware_prepare(struct zx279133_eth *eth);
+ int zx279133_vlan_config_sync(struct zx279133_eth *eth,
+ 			      const unsigned long *vids);
+@@ -1888,6 +1947,31 @@
  void zx279133_miniolt_update_carrier(struct zx279133_eth *eth);
  int zx279133_miniolt_register(struct zx279133_eth *eth);
  int zx279133_companion_lan_register(struct zx279133_eth *eth);
@@ -199,7 +214,15 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  extern const struct zx279133_lan_service_ops zx279133_lan_service_ops;
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -874,16 +874,19 @@
+@@ -351,6 +351,7 @@
+ 	struct zx279133_eth *eth = container_of(work, struct zx279133_eth,
+ 						wan_port_work);
+ 
++	zx279133_qos_companion_pace(eth);
+ 	if (eth->flow_offload) {
+ 		zx279133_nppt_wan_port_sync(eth);
+ 		return;
+@@ -874,16 +875,19 @@
  
  				rcu_read_lock();
  				for (p = 0;
@@ -225,7 +248,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  					if (!pndev || pndev == dying_dev ||
  					    hwp >= 32 ||
-@@ -1038,6 +1041,7 @@
+@@ -1038,6 +1042,7 @@
  		return true;
  	if (base == eth->ndev || base == eth->lan_ndev ||
  	    base == rcu_access_pointer(eth->companion_lan_ndev) ||
@@ -233,7 +256,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	    base == READ_ONCE(eth->pon_ndev) ||
  	    zx279133_usb_dev_owned(eth, base))
  		return true;
-@@ -1664,6 +1668,8 @@
+@@ -1664,6 +1669,8 @@
  		of_property_read_bool(dev->of_node, "zte,companion-port");
  	eth->companion_miniolt = eth->zx201_tagging &&
  		of_property_read_bool(dev->of_node, "zte,companion-miniolt");
@@ -242,7 +265,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++)
  		zx279133_netdev_stats_init(&eth->phys_ports[i].stats);
  	zx279133_netdev_stats_init(&eth->pon_stats);
-@@ -2232,15 +2238,25 @@
+@@ -2232,15 +2239,25 @@
  		return dev_err_probe(dev, ret,
  				     "failed to register companion LAN netdev\n");
  
@@ -272,26 +295,126 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  			dev_warn(dev, "failed to bring up the LAN conduit\n");
 --- a/drivers/net/ethernet/zte/zx279133-tm.c
 +++ b/drivers/net/ethernet/zte/zx279133-tm.c
-@@ -866,9 +866,16 @@
+@@ -853,7 +853,7 @@
+ static_assert(ARRAY_SIZE(zx279133_ssch_offsets) ==
+ 	      ARRAY_SIZE(((struct zx279133_eth *)0)->ssch_saved));
+ 
+-u32 zx279133_ssch_companion_fill(struct zx279133_eth *eth)
++static u32 zx279133_ssch_rate_fill(struct zx279133_eth *eth, u64 kbps)
+ {
+ 	u64 clock = 0;
+ 	unsigned int i;
+@@ -866,11 +866,64 @@
  	clock = div64_u64(clock * 768ULL, 1000ULL);
  	if (!clock)
  		return 0x1fffffffU;
 -	/* Pace 10GBASE-R XMAC0 companion uplink to 2.2 Gb/s for 2.5G RJ45 PHY */
 -	return (u32)min_t(u64, DIV_ROUND_UP_ULL(2200000ULL * 32000ULL * 1025ULL, clock),
--			  0x1fffffffULL);
-+	/* Pace 10GBASE-R XMAC0 companion uplink to 5.5 Gb/s when concurrent
-+	 * 2.5G RJ45 (UNI57) + 2.488G FTTR GPON (UNI56) are active, else 2.2 Gb/s.
-+	 */
-+	{
-+		u64 kbps = eth->companion_fttr ? 5500000ULL : 2200000ULL;
-+
-+		return (u32)min_t(u64,
-+				  DIV_ROUND_UP_ULL(kbps * 32000ULL * 1025ULL, clock),
-+				  0x1fffffffULL);
-+	}
++	return (u32)min_t(u64, DIV_ROUND_UP_ULL(kbps * 32000ULL * 1025ULL, clock),
+ 			  0x1fffffffULL);
  }
  
++/*
++ * The ZX279201 forwards what arrives on the 10GBASE-R uplink into per-port
++ * queues of about 64 KB, without flow control.  Anything sent faster than the
++ * egress port drains is lost there once ~64 KB are queued: a WOE block-ack
++ * window released at 5.5 Gb/s towards a 2.5G port already overflows it.  Pace
++ * in the SoC traffic manager instead, which has megabytes of buffer, slightly
++ * below the rate of the port the frames leave through.
++ */
++static u64 zx279133_companion_lan_kbps(struct zx279133_eth *eth)
++{
++	switch (READ_ONCE(eth->companion_lan_speed)) {
++	case SPEED_10:
++		return 9200ULL;
++	case SPEED_100:
++		return 92000ULL;
++	case SPEED_1000:
++		return 920000ULL;
++	default:
++		return 2200000ULL;
++	}
++}
++
++static bool zx279133_companion_fttr_paced(struct zx279133_eth *eth)
++{
++	return eth->companion_fttr && READ_ONCE(eth->fttr_enabled);
++}
++
++/* Whole uplink: 2.5G RJ45 (UNI57) alone, or together with the FTTR GPON (UNI56). */
++u32 zx279133_ssch_companion_fill(struct zx279133_eth *eth)
++{
++	return zx279133_ssch_rate_fill(eth, zx279133_companion_fttr_paced(eth) ?
++				       5500000ULL :
++				       zx279133_companion_lan_kbps(eth));
++}
++
++/*
++ * With FTTR active the two ports share the uplink shaper.  CPU frames for FTTR
++ * have ZX279133_FTTR_SSCH_QID to themselves, which is bound by the 2.488G FTTR
++ * downstream.  The other queues carry hardware-forwarded frames for either
++ * port: bridged ones use fixed queues, routed flows are spread over all of
++ * them.  Bound those by the RJ45 link, but never below 1G: that would slow the
++ * FTTR downstream down to the speed of whatever is plugged into the RJ45 port.
++ * A 10M or 100M link is left to the switch then, as it was before.
++ */
++u32 zx279133_ssch_companion_queue_fill(struct zx279133_eth *eth, u8 queue)
++{
++	u64 kbps = zx279133_companion_lan_kbps(eth);
++
++	if (zx279133_companion_fttr_paced(eth))
++		kbps = queue == ZX279133_FTTR_SSCH_QID ?
++		       2200000ULL : max(kbps, 920000ULL);
++	return zx279133_ssch_rate_fill(eth, kbps);
++}
++
  static int zx279133_ssch_prepare(struct zx279133_eth *eth)
+ {
+ 	u32 comp_fill = eth->zx201_tagging ?
+@@ -905,14 +958,21 @@
+ 
+ 	for (i = 0; i < ZX279133_SSCH_QUEUE_COUNT; i++) {
+ 		u32 ssch_q_weight = (i < 64U) ? 0x1000U : 0x100U;
++		bool pace_q = eth->zx201_tagging && i / 8U == 4U;
+ 
+ 		ret = zx279133_ssch_ind_write_locked(eth, 0, i, ssch_q_weight);
+ 		if (ret)
+ 			goto out_gate;
+-		ret = zx279133_ssch_ind_write_locked(eth, 3, i, 0x1fffffffU);
++		ret = zx279133_ssch_ind_write_locked(eth, 3, i,
++						     pace_q ?
++						     zx279133_ssch_companion_queue_fill(eth, i % 8U) :
++						     0x1fffffffU);
+ 		if (ret)
+ 			goto out_gate;
+-		ret = zx279133_ssch_ind_write_locked(eth, 4, i, 0x1fffffU);
++		ret = zx279133_ssch_ind_write_locked(eth, 4, i,
++						     pace_q ?
++						     ZX279133_COMPANION_PACE_CAP :
++						     0x1fffffU);
+ 		if (ret)
+ 			goto out_gate;
+ 	}
+@@ -925,7 +985,9 @@
+ 		if (ret)
+ 			goto out_gate;
+ 		ret = zx279133_ssch_ind_write_locked(eth, 2, i,
+-						     pace_comp ? 2560U : 0x1fffffU);
++						     pace_comp ?
++						     ZX279133_COMPANION_PACE_CAP :
++						     0x1fffffU);
+ 		if (ret)
+ 			goto out_gate;
+ 	}
+@@ -942,6 +1004,8 @@
+ 	writel((eth->ssch_saved[2] & ~ZX279133_SSCH_FILL_TIME_MASK) | 0x400U,
+ 	       eth->base + ZX279133_SSCH_FILL_TIME);
+ 	writel(250000000, eth->base + ZX279133_SSCH_AGING_TIME);
++	if (eth->zx201_tagging)
++		writel(GENMASK(7, 0), eth->base + ZX279133_SSCH_QUEUE_ENABLE1);
+ 	writel((eth->ssch_saved[0] & ~ZX279133_SSCH_FLAT_CFG_MASK) |
+ 	       (eth->zx201_tagging ? 0x3043U :
+ 		(zx279133_qos_enabled() ? 0x3003U : 0x3002U)),
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
 @@ -3115,6 +3115,36 @@
@@ -1045,7 +1168,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  			tx_port = eth->primary_hw_port;
  		} else if (is_pon_tx) {
  			tx_port = 6;
-@@ -673,13 +688,20 @@
+@@ -673,13 +688,22 @@
  			}
  		}
  		if (eth->zx201_tagging &&
@@ -1053,7 +1176,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 -		     ndev == rcu_access_pointer(eth->miniolt_ndev) ||
 -		     ndev == rcu_access_pointer(eth->companion_lan_ndev)))
 +		    ndev == rcu_access_pointer(eth->miniolt_ndev))
-+			desc->metadata[4] = cpu_to_le32(0x08010000U);
++			desc->metadata[4] = cpu_to_le32(ZX279133_FTTR_TX_CTRL);
 +		else if (eth->zx201_tagging &&
 +			 (ndev == eth->ndev ||
 +			  ndev == rcu_access_pointer(eth->companion_lan_ndev) ||
@@ -1062,7 +1185,10 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +			  (READ_ONCE(skb->priority) &
 +			   ZX279133_SQM_SKB_PRIO_MASK) !=
 +			  ZX279133_SQM_SKB_PRIO_MAGIC))
- 			desc->metadata[4] = cpu_to_le32(0x08010000U);
++			desc->metadata[4] =
++				cpu_to_le32(ndev == rcu_access_pointer(eth->companion_fttr_ndev) ?
++					    ZX279133_FTTR_TX_CTRL : 0x08010000U);
+-			desc->metadata[4] = cpu_to_le32(0x08010000U);
  		else
  			desc->metadata[4] = cpu_to_le32(0x08000000U |
 -							((u32)qid << 16));
@@ -1070,7 +1196,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	}
  	slot->skb = skb;
  	slot->ndev = ndev;
-@@ -2190,7 +2212,16 @@
+@@ -2190,7 +2214,16 @@
  	rcu_read_lock();
  	miniolt = rcu_dereference(eth->miniolt_ndev);
  	if (miniolt) {
@@ -1088,6 +1214,14 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  			netif_carrier_on(miniolt);
  		else
  			netif_carrier_off(miniolt);
+@@ -2325,6 +2358,7 @@
+ 
+ 	was_up = netif_carrier_ok(ndev);
+ 	if (phydev->link) {
++		WRITE_ONCE(eth->companion_lan_speed, phydev->speed);
+ 		netif_carrier_on(ndev);
+ 		netif_tx_wake_all_queues(ndev);
+ 		if (!was_up)
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
 @@ -387,6 +387,8 @@
@@ -1348,7 +1482,6 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +#define ZX279133_FTTR_FDB_AGE		(300 * HZ)
 +#define ZX279133_FTTR_CB_MAGIC_MASK	0xfffff000U
 +#define ZX279133_FTTR_CB_MAGIC		0x702f5000U
-+#define ZX279133_FTTR_SSCH_QID		4U
 +
 +/* Tail 4 bytes of skb->cb[48] survive both br_input_skb_cb and qdisc_skb_cb */
 +static_assert(sizeof(struct qdisc_skb_cb) <= 44);
@@ -2468,6 +2601,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +	}
 +	zx279133_miniolt_update_carrier(eth);
 +	if (en != prev) {
++		zx279133_qos_companion_pace(eth);
 +		zx279133_nppt_wan_port_sync(eth);
 +		if (en && !READ_ONCE(eth->fttr_stopping))
 +			schedule_work(&eth->fttr_zcam_work);
@@ -2832,7 +2966,61 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +}
 --- a/drivers/net/ethernet/zte/zx279133-native.c
 +++ b/drivers/net/ethernet/zte/zx279133-native.c
-@@ -673,7 +673,10 @@
+@@ -615,28 +615,37 @@
+ 				     &copy, queue != ZTE_NPPT_SHAPER_PORT, true, true);
+ }
+ 
++/* Default pacing of the companion uplink port or of one of its queues. */
++bool zx279133_native_companion_shaper(struct zx279133_eth *eth, u8 queue,
++				      struct zte_nppt_ssch_shaper *shaper)
++{
++	u32 fill = queue == ZTE_NPPT_SHAPER_PORT ?
++		   zx279133_ssch_companion_fill(eth) :
++		   zx279133_ssch_companion_queue_fill(eth, queue);
++
++	*shaper = (struct zte_nppt_ssch_shaper) {
++		.fill = fill,
++		.cap = ZX279133_COMPANION_PACE_CAP,
++		.enabled = true,
++	};
++	return fill < 0x1fffffffU;
++}
++
+ void zx279133_native_ssch_disable(struct zx279133_eth *eth, u8 port, u8 queue)
+ {
+ 	u32 index = port * 8 + queue;
+ 	u32 reg, bit;
+ 
+-	if (queue == ZTE_NPPT_SHAPER_PORT) {
+-		if (eth->zx201_tagging &&
+-		    port == 4U + eth->primary_xmac_index) {
+-			u32 comp_fill = zx279133_ssch_companion_fill(eth);
+-
+-			if (comp_fill < 0x1fffffffU) {
+-				struct zte_nppt_ssch_shaper comp = {
+-					.fill = comp_fill,
+-					.cap = 2560U,
+-					.enabled = true,
+-				};
+-
+-				(void)zx279133_native_ssch_exact_set(
+-					eth, port, ZTE_NPPT_SHAPER_PORT, &comp);
+-				return;
+-			}
++	if (eth->zx201_tagging && port == 4U + eth->primary_xmac_index) {
++		struct zte_nppt_ssch_shaper comp;
++
++		if (zx279133_native_companion_shaper(eth, queue, &comp)) {
++			(void)zx279133_native_ssch_exact_set(eth, port, queue,
++							     &comp);
++			return;
+ 		}
++	}
++	if (queue == ZTE_NPPT_SHAPER_PORT) {
+ 		reg = ZX279133_SSCH_CFG;
+ 		bit = BIT(port + 2);
+ 	} else {
+@@ -673,7 +682,10 @@
  {
  	return port <= 7 || (port >= 16 && port <= 39) ||
  		(port >= 58 && port <= 63) ||
@@ -2844,3 +3032,75 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  }
  
  int zx279133_native_vlan_mode_get(struct zx279133_eth *eth, u16 vid, u8 port,
+--- a/drivers/net/ethernet/zte/zx279133-native.h
++++ b/drivers/net/ethernet/zte/zx279133-native.h
+@@ -71,6 +71,8 @@
+ int zx279133_native_ssch_exact_set(struct zx279133_eth *eth, u8 port, u8 queue,
+ 				   const struct zte_nppt_ssch_shaper *shaper);
+ void zx279133_native_ssch_disable(struct zx279133_eth *eth, u8 port, u8 queue);
++bool zx279133_native_companion_shaper(struct zx279133_eth *eth, u8 queue,
++				      struct zte_nppt_ssch_shaper *shaper);
+ 
+ int zx279133_native_usch_global_get(struct zx279133_eth *eth,
+ 				    struct zte_nppt_ssch_global *config);
+--- a/drivers/net/ethernet/zte/zx279133-qos.c
++++ b/drivers/net/ethernet/zte/zx279133-qos.c
+@@ -925,6 +925,48 @@
+ 	}
+ }
+ 
++/*
++ * Follow the RJ45 speed and the FTTR switch with the companion uplink pacing.
++ * A shaper that SQM or an operator owns stays as is; it only gets a new value
++ * to fall back to when it is released.
++ */
++void zx279133_qos_companion_pace(struct zx279133_eth *eth)
++{
++	u8 port = 4U + eth->primary_xmac_index;
++	unsigned int p, q;
++
++	if (!eth->zx201_tagging)
++		return;
++	mutex_lock(&eth->datapath_lock);
++	if (!eth->hardware_prepared || !eth->ssch_prepared)
++		goto out;
++	for (p = 0; p < ARRAY_SIZE(eth->qos.policy); p++)
++		if (zx279133_qos_ports[p] == port)
++			break;
++	for (q = 0; q <= ZTE_NPPT_SHAPER_PORT; q++) {
++		struct zx279133_shaper_policy *policy =
++			p < ARRAY_SIZE(eth->qos.policy) ?
++			&eth->qos.policy[p][q] : NULL;
++		struct zte_nppt_ssch_shaper want, now;
++
++		if (!zx279133_native_companion_shaper(eth, q, &want))
++			continue;
++		if (policy && (policy->status.applied || policy->status.uncertain)) {
++			policy->original = want;
++			continue;
++		}
++		if (!zx279133_qos_read(eth, port, q, &now) &&
++		    zx279133_qos_equal(&now, &want))
++			continue;
++		if (zx279133_qos_write(eth, port, q, &want))
++			dev_warn_ratelimited(eth->dev,
++					     "companion uplink pacing %u/%u failed\n",
++					     port, q);
++	}
++out:
++	mutex_unlock(&eth->datapath_lock);
++}
++
+ int zx279133_qos_clear(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
+ 		       u64 owner)
+ {
+--- a/drivers/net/ethernet/zte/zx279133-qos.h
++++ b/drivers/net/ethernet/zte/zx279133-qos.h
+@@ -79,6 +79,7 @@
+ 				  struct zte_npu_qos_telemetry *out);
+ int zx279133_qos_set(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
+ 		     u64 owner, const struct zte_nppt_shaper_request *request);
++void zx279133_qos_companion_pace(struct zx279133_eth *eth);
+ int zx279133_qos_clear(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
+ 		       u64 owner);
+ int zx279133_qos_scheduler_set(struct zx279133_eth *eth,

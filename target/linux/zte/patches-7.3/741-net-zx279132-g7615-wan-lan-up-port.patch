@@ -53,7 +53,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  #define ZX279133_MCODE_TAG_DUP		0xcccccccc
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -363,6 +363,8 @@
+@@ -364,6 +364,8 @@
  			if (!zx279133_flow_offload_reset(eth) &&
  			    !zx279133_multi_sync_port_modes(eth, target))
  				zx279133_np_set_global_wan_port(eth, target);
@@ -62,7 +62,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		}
  		zx279133_program_spa_uc_macs(eth);
  		zx279133_tun_schedule_refresh(eth);
-@@ -1107,10 +1109,11 @@
+@@ -1108,10 +1110,11 @@
  	     event == NETDEV_GOING_DOWN || event == NETDEV_UNREGISTER))
  		zx279133_program_spa_uc_macs(eth);
  

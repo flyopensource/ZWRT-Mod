@@ -1367,7 +1367,7 @@ generalized ZCAM key allocation (<= 48B) and zcam_lock serialization.
  	 zx279133-wifi.o zx279133-woe.o zx279133-qca-woe.o \
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -1411,6 +1411,8 @@
+@@ -1412,6 +1412,8 @@
  	struct mutex np_ind_lock;
  	/* Atomic leaf lock + per-bit nesting refcounts for NPPT+0xb8 & PPS+0x1c */
  	spinlock_t gate_lock;
@@ -1378,7 +1378,7 @@ generalized ZCAM key allocation (<= 48B) and zcam_lock serialization.
  	/* Serializes read-modify-write of shared WANID table entries. */
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -1718,6 +1718,7 @@
+@@ -1719,6 +1719,7 @@
  	mutex_init(&eth->datapath_lock);
  	mutex_init(&eth->np_ind_lock);
  	spin_lock_init(&eth->gate_lock);

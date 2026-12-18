@@ -30,6 +30,85 @@ static void write_sysfs_str(const char *path, const char *val)
 	close(fd);
 }
 
+/*
+ * Hardware upstream changes how the NPU takes every frame from the slave
+ * ONUs. Should the unit ever go down right after it is switched on, a marker
+ * that outlives the reboot keeps it off from then on, so that the unit cannot
+ * end up in a reboot loop. The marker goes away once the unit has run with it
+ * for a while, on a clean stop, and when the configuration is loaded again.
+ */
+#define FTTR_UP_HW_MARKER	"/etc/zte_fttr.hw_upstream.arming"
+#define FTTR_UP_HW_SETTLE_MS	(180 * 1000)
+
+static struct uloop_timeout g_up_hw_timer;
+
+static bool read_boot_id(char *buf, size_t len)
+{
+	int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+	ssize_t n;
+
+	if (fd < 0)
+		return false;
+	n = read(fd, buf, len - 1);
+	close(fd);
+	if (n <= 0)
+		return false;
+	buf[n] = '\0';
+	return true;
+}
+
+static void up_hw_settled_cb(struct uloop_timeout *t)
+{
+	(void)t;
+	unlink(FTTR_UP_HW_MARKER);
+}
+
+static void fttr_up_hw_guard_reset(struct fttr_ctx *ctx)
+{
+	uloop_timeout_cancel(&g_up_hw_timer);
+	unlink(FTTR_UP_HW_MARKER);
+	ctx->up_hw_armed = false;
+	ctx->up_hw_tripped = false;
+}
+
+static bool fttr_up_hw_allowed(struct fttr_ctx *ctx)
+{
+	char now[64] = "", was[64] = "";
+	int fd;
+
+	if (!ctx->cfg.hw_upstream || ctx->up_hw_tripped)
+		return false;
+	if (ctx->up_hw_armed)
+		return true;
+
+	(void)read_boot_id(now, sizeof(now));
+	fd = open(FTTR_UP_HW_MARKER, O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		ssize_t n = read(fd, was, sizeof(was) - 1);
+
+		close(fd);
+		if (n > 0)
+			was[n] = '\0';
+		/* Same boot: only this daemon was started again. */
+		if (!now[0] || strcmp(now, was) != 0) {
+			ctx->up_hw_tripped = true;
+			fprintf(stderr,
+				"zte-fttrd: the unit went down right after hardware upstream was switched on; it stays off until the FTTR configuration is saved again\n");
+			return false;
+		}
+	}
+	fd = open(FTTR_UP_HW_MARKER, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd >= 0) {
+		(void)write(fd, now, strlen(now));
+		(void)fsync(fd);
+		close(fd);
+	}
+	g_up_hw_timer.cb = up_hw_settled_cb;
+	uloop_timeout_set(&g_up_hw_timer, FTTR_UP_HW_SETTLE_MS);
+	ctx->up_hw_armed = true;
+	return true;
+}
+
 void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force)
 {
 	uint32_t mask = 0;
@@ -52,7 +131,7 @@ void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force)
 			ctx->cfg.hairpin ? "1\n" : "0\n");
 	/* Known unicast from the slave ONUs is forwarded by the NPU, not the CPU */
 	write_sysfs_str("/sys/class/net/fttr0/device/fttr_up_hw",
-			ctx->cfg.hw_upstream ? "1\n" : "0\n");
+			fttr_up_hw_allowed(ctx) ? "1\n" : "0\n");
 
 	snprintf(buf, sizeof(buf), "0x%08x\n", mask);
 	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", buf);
@@ -313,6 +392,7 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 	(void)method;
 	(void)msg;
 	load_uci_config(&g_ctx);
+	fttr_up_hw_guard_reset(&g_ctx);
 	g_ctx.idle_ticks = 0;
 	if (!g_ctx.cfg.enabled) {
 		for (int i = 0; i < FTTR_MAX_ONUS; i++)
@@ -474,6 +554,9 @@ int main(int argc, char **argv)
 	(void)zx201_olt_set_laser(&g_ctx, false);
 	(void)zx201_reg_write(&g_ctx, ZX201_REG_GPIO_OUT, 0U);
 	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", "0x00000000\n");
+	write_sysfs_str("/sys/class/net/fttr0/device/fttr_up_hw", "0\n");
+	if (g_ctx.up_hw_armed)
+		unlink(FTTR_UP_HW_MARKER);
 	if (g_ubus)
 		ubus_free(g_ubus);
 	omci_olt_close(&g_ctx);

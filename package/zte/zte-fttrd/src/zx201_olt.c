@@ -369,9 +369,12 @@ static int zx201_urx_apply_rate(struct fttr_ctx *ctx, uint32_t id)
 	ctx->sym_uci = ctx->cfg.sym_cfg >= 0;
 	if (!ctx->urx_2x)
 		ctx->sym_mode = FTTR_SYM_OFF;
-	/* auto stays legacy until the stock profile has passed with 1.244G slaves */
-	ctx->urx_prof = ctx->cfg.urx_profile != FTTR_URX_AUTO ?
-			ctx->cfg.urx_profile : FTTR_URX_LEGACY;
+	/* auto: the stock profile where 2.488G slaves are served (stock writes
+	 * it on every 0x201d board; it passed with G7615AV5 slaves), legacy
+	 * elsewhere, as it ran so far.
+	 */
+	ctx->urx_prof = ctx->cfg.urx_profile != FTTR_URX_AUTO ? ctx->cfg.urx_profile :
+			ctx->sym_mode != FTTR_SYM_OFF ? FTTR_URX_STOCK : FTTR_URX_LEGACY;
 
 	if (!ctx->urx_2x) {
 		fprintf(stderr, "zte-fttrd: upstream RX 1.244G native (serdes=0x%08x)\n",

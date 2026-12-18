@@ -98,11 +98,19 @@ static bool fttr_up_hw_allowed(struct fttr_ctx *ctx)
 		}
 	}
 	fd = open(FTTR_UP_HW_MARKER, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-	if (fd >= 0) {
-		(void)write(fd, now, strlen(now));
-		(void)fsync(fd);
-		close(fd);
+	if (fd < 0 || write(fd, now, strlen(now)) != (ssize_t)strlen(now)) {
+		/* Nothing would keep it off after a bad start: leave it off */
+		if (fd >= 0)
+			close(fd);
+		unlink(FTTR_UP_HW_MARKER);
+		ctx->up_hw_tripped = true;
+		fprintf(stderr,
+			"zte-fttrd: cannot write %s; hardware upstream stays off until the FTTR configuration is saved again\n",
+			FTTR_UP_HW_MARKER);
+		return false;
 	}
+	(void)fsync(fd);
+	close(fd);
 	g_up_hw_timer.cb = up_hw_settled_cb;
 	uloop_timeout_set(&g_up_hw_timer, FTTR_UP_HW_SETTLE_MS);
 	ctx->up_hw_armed = true;
@@ -282,6 +290,9 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blob_buf_init(&b, 0);
 
 	blobmsg_add_u8(&b, "hw_ready", g_ctx.hw_ready);
+	blobmsg_add_string(&b, "hw_upstream",
+			   !g_ctx.cfg.hw_upstream ? "off" :
+			   g_ctx.up_hw_tripped ? "held" : "on");
 	blobmsg_add_u8(&b, "laser_on", g_ctx.laser_on);
 	blobmsg_add_u8(&b, "calibrated", g_ctx.bosa.calibrated);
 	blobmsg_add_u32(&b, "cal_crc32", g_ctx.bosa.cal_crc32);
@@ -556,14 +567,18 @@ int main(int argc, char **argv)
 	uloop_timeout_set(&g_poll_timer, 1000);
 	uloop_run();
 
-	/* Guaranteed laser safety shutdown (paired with kernel .release fallback) */
-	(void)zx201_olt_set_laser(&g_ctx, false);
-	(void)zx201_reg_write(&g_ctx, ZX201_REG_GPIO_OUT, 0U);
-	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", "0x00000000\n");
+	/* A clean stop is not a bad start: first of all, before anything can
+	 * hold this up until the process is killed.
+	 */
 	write_sysfs_str("/sys/class/net/fttr0/device/fttr_up_hw", "0\n");
 	write_sysfs_str("/sys/module/npu/parameters/mcast_fttr", "0\n");
 	if (g_ctx.up_hw_armed)
 		unlink(FTTR_UP_HW_MARKER);
+
+	/* Guaranteed laser safety shutdown (paired with kernel .release fallback) */
+	(void)zx201_olt_set_laser(&g_ctx, false);
+	(void)zx201_reg_write(&g_ctx, ZX201_REG_GPIO_OUT, 0U);
+	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", "0x00000000\n");
 	if (g_ubus)
 		ubus_free(g_ubus);
 	omci_olt_close(&g_ctx);

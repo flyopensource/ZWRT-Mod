@@ -10,9 +10,10 @@
 > - **FTTR 主从组网（G7615AV5）**：主光猫的 FTTR 口可以带刷了 ZWRT 的从光猫，大家在同一个局域网里。
 >   - 主光猫：修了 mini-OLT 的上行接收、测距和 OMCI 下发，从光猫能稳定注册并通数据（已提给上游：[fxfall/ZWRT#304](https://github.com/fxfall/ZWRT/pull/304)）。
 >   - 从光猫：识别到主光猫后，自动把 PON 口并入 LAN、把 LAN 改成 DHCP 客户端、关掉自己的 DHCP 服务器；光纤改接运营商 OLT 时恢复原来的设置。Lite 固件默认开启，其他固件用 `zte-fttr-slave enable` 或 LuCI「PON 光口接入」里的「FTTR 从光猫模式」开关。主从之间另有网线时，STP 保留光纤、阻断网线。
+>   - 从光猫的硬件转发：加入主光猫后，光纤和从光猫的网口、Wi-Fi 之间由芯片直接转发，不再经过 CPU（两台 G7615AV5 实测：Wi-Fi 下行由约 400 Mbit/s 提高到 700～1350 Mbit/s，从光猫 CPU 空闲由约 45% 升到约 90%）。接运营商 OLT 时不启用。退回软件转发：`uci set pon.main.fttr_hw_bridge=0; uci commit pon`，`zte-fttr-slave status` 可以看当前状态。
 >   - 接线、光衰要求、实测数据和已知限制见 [ZWRT-G7615AV5](https://github.com/vhu231/ZWRT-G7615AV5) 的 README。只用两台 G7615AV5 实测过；一主多从、菊花链和其他机型作从光猫都没有测。
 > - **2.5G 网口（带 ZX279201 伴随芯片的机型）**：到 2.5G 口的上联按网口实际速率限速，Wi-Fi 往 2.5G 口的大流量不再在交换芯片里丢包；2.5G 之后协商到 1G 不再出现大量 CRC 错误的坏链路；接过 10M / 100M 设备后，2.5G 口不再“有链路但收不到包”。
-> - **Mesh**：修复 `zte-meshd` 启动即崩溃；主光猫上显示的从光猫收发光功率改为真实值（原来固定显示 4.6 dBm），光太强时提示加衰减而不是“光衰偏大”。
+> - **Mesh**：修复 `zte-meshd` 启动即崩溃；主光猫上显示的从光猫收发光功率改为真实值（原来固定显示 4.6 dBm），光太强时提示加衰减而不是“光衰偏大”。新装时「双频合一」和无线回程默认关闭（`smart_connect=0`、`backhaul_mode=wired`），需要时在 Mesh 页面打开；保留配置升级的不受影响。
 > - **从 OLT 自动校时**：光猫没有 RTC，桥接时也可能连不上 NTP。每次向 OLT 注册时，用 OLT 下发的时间校准时钟；NTP 已同步时以 NTP 为准。关闭方法：`uci set pon.main.olt_time=0; uci commit pon; /etc/init.d/zte-pond restart`。
 >
 > **预编译固件**：见 [Releases](https://github.com/vhu231/ZWRT-Mod/releases)，有 F7005MV3 和 G7615AV5。G7615AV5 分两版：Full（主光猫，功能齐全）和 Lite（从光猫，接上主光猫的 FTTR 口后自动加入它的网络；没接时是普通路由）。

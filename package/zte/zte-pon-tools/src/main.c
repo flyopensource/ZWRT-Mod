@@ -770,6 +770,7 @@ static void reset_on_pon_mode_change(struct zte_pond_ctx *ctx, uint32_t new_mode
 	ctx->last_onu_id = 0xffffU;
 	ctx->auth_status = -1;
 	ctx->auth_status_dirty = false;
+	ctx->olt_is_zwrt_fttr = false;
 	if (had_dp && ctx->pon_fd >= 0) {
 		struct zte_pon_datapath dp;
 
@@ -944,6 +945,8 @@ static void sync_kernel_state(struct zte_pond_ctx *ctx)
 			ctx->last_onu_id = info.onu_id;
 			ctx->auth_status = -1;
 			ctx->auth_status_dirty = false;
+			/* A new session: carrier LOID until OLT-G says otherwise */
+			ctx->olt_is_zwrt_fttr = false;
 			zte_omci_mib_reset(ctx);
 			snprintf(ctx->backend_state, sizeof(ctx->backend_state), "provisioning");
 			zte_pond_log_event_prio(ctx, LOG_NOTICE, "state",
@@ -960,6 +963,7 @@ static void sync_kernel_state(struct zte_pond_ctx *ctx)
 			ctx->active_gem_id = 0;
 			ctx->auth_status = -1;
 			ctx->auth_status_dirty = false;
+			ctx->olt_is_zwrt_fttr = false;
 			zte_omci_mib_reset(ctx);
 			snprintf(ctx->backend_state, sizeof(ctx->backend_state), "waiting_o5");
 			push_datapath_to_kernel(ctx);

@@ -571,6 +571,52 @@ static void set_ascii(struct zte_omci_me *e, uint8_t idx, const char *s)
 	memcpy(e->attrs[idx].val, s, n);
 }
 
+/*
+ * LOID and password to report. A slave of a ZWRT FTTR master (it said so in
+ * OLT-G this session) reports its FTTR LOID; towards a carrier OLT the
+ * carrier LOID is never replaced. A master with LOID auth on sends OLT-G
+ * before the MIB reset, so it never sees the carrier LOID. A master in the
+ * default legacy mode sends OLT-G only after the first MIB upload of a
+ * session, so that one upload still carries the configured carrier LOID
+ * (the master ignores it).
+ */
+static bool use_fttr_loid(const struct zte_pond_ctx *ctx)
+{
+	return ctx->cfg.fttr_slave && ctx->olt_is_zwrt_fttr;
+}
+
+static const char *report_loid(const struct zte_pond_ctx *ctx)
+{
+	return use_fttr_loid(ctx) ? ctx->cfg.fttr_loid : ctx->cfg.loid;
+}
+
+static const char *report_loid_passwd(const struct zte_pond_ctx *ctx)
+{
+	return use_fttr_loid(ctx) ? ctx->cfg.fttr_loid_passwd : ctx->cfg.loid_passwd;
+}
+
+/* ONU-G 10/11, ME 65529 2/3 and ME 65530 2/3 */
+static void refresh_loid_attrs(struct zte_pond_ctx *ctx)
+{
+	struct zte_omci_me *e;
+
+	e = mib_find(ctx, 256, 0);
+	if (e) {
+		set_ascii(e, 10, report_loid(ctx));
+		set_ascii(e, 11, report_loid_passwd(ctx));
+	}
+	e = mib_find(ctx, 65529, 0U);
+	if (e) {
+		set_ascii(e, 2, report_loid(ctx));
+		set_ascii(e, 3, report_loid_passwd(ctx));
+	}
+	e = mib_find(ctx, 65530, 0U);
+	if (e) {
+		set_ascii(e, 2, report_loid(ctx));
+		set_ascii(e, 3, report_loid_passwd(ctx));
+	}
+}
+
 static void encode_operator_id(uint8_t dst[4], const char *src)
 {
 	size_t len;
@@ -1380,8 +1426,8 @@ void zte_omci_mib_reset(struct zte_pond_ctx *ctx)
 		set_ascii(e, 2, ctx->cfg.hw_ver);
 		memcpy(e->attrs[3].val, ctx->cfg.sn_bytes, 8);
 		set_u8(e, 4, 2); /* Priority + rate controlled */
-		set_ascii(e, 10, ctx->cfg.loid);
-		set_ascii(e, 11, ctx->cfg.loid_passwd);
+		set_ascii(e, 10, report_loid(ctx));
+		set_ascii(e, 11, report_loid_passwd(ctx));
 		set_u8(e, 12, ctx->auth_status >= 0 ? (uint8_t)ctx->auth_status : 0U);
 		set_u16(e, 13, 0x0003U);
 	}
@@ -1541,15 +1587,15 @@ void zte_omci_mib_reset(struct zte_pond_ctx *ctx)
 	e = mib_instantiate(ctx, find_me_spec(65529), 0U, false);
 	if (e) {
 		memcpy(e->attrs[1].val, op_id, 4);
-		set_ascii(e, 2, ctx->cfg.loid);
-		set_ascii(e, 3, ctx->cfg.loid_passwd);
+		set_ascii(e, 2, report_loid(ctx));
+		set_ascii(e, 3, report_loid_passwd(ctx));
 	}
 
 	e = mib_instantiate(ctx, find_me_spec(65530), 0U, false);
 	if (e) {
 		memcpy(e->attrs[1].val, op_id, 4);
-		set_ascii(e, 2, ctx->cfg.loid);
-		set_ascii(e, 3, ctx->cfg.loid_passwd);
+		set_ascii(e, 2, report_loid(ctx));
+		set_ascii(e, 3, report_loid_passwd(ctx));
 		set_u8(e, 4, ctx->auth_status >= 0 ? (uint8_t)ctx->auth_status : 0U);
 	}
 }
@@ -1567,9 +1613,8 @@ void zte_omci_refresh_identity(struct zte_pond_ctx *ctx)
 		set_ascii(e, 1, ctx->cfg.vendor_id);
 		set_ascii(e, 2, ctx->cfg.hw_ver);
 		memcpy(e->attrs[3].val, ctx->cfg.sn_bytes, 8);
-		set_ascii(e, 10, ctx->cfg.loid);
-		set_ascii(e, 11, ctx->cfg.loid_passwd);
 	}
+	refresh_loid_attrs(ctx);
 
 	e = mib_find(ctx, 257, 0);
 	if (e) {
@@ -1598,18 +1643,11 @@ void zte_omci_refresh_identity(struct zte_pond_ctx *ctx)
 	}
 
 	e = mib_find(ctx, 65529, 0U);
-	if (e) {
+	if (e)
 		memcpy(e->attrs[1].val, op_id, 4);
-		set_ascii(e, 2, ctx->cfg.loid);
-		set_ascii(e, 3, ctx->cfg.loid_passwd);
-	}
-
 	e = mib_find(ctx, 65530, 0U);
-	if (e) {
+	if (e)
 		memcpy(e->attrs[1].val, op_id, 4);
-		set_ascii(e, 2, ctx->cfg.loid);
-		set_ascii(e, 3, ctx->cfg.loid_passwd);
-	}
 
 	e = mib_find(ctx, 134, 1U);
 	if (e)
@@ -2315,9 +2353,22 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 					if (idx == 1U)
 						copy_trimmed_ascii(v, 4U, ctx->olt_vendor_id,
 								   sizeof(ctx->olt_vendor_id));
-					else if (idx == 2U)
+					else if (idx == 2U) {
+						bool was = use_fttr_loid(ctx);
+
 						copy_trimmed_ascii(v, 20U, ctx->olt_equipment_id,
 								   sizeof(ctx->olt_equipment_id));
+						/* Before the master reads the LOID */
+						ctx->olt_is_zwrt_fttr =
+							strcmp(ctx->olt_equipment_id, "ZWRT-FTTR") == 0;
+						if (use_fttr_loid(ctx) != was) {
+							refresh_loid_attrs(ctx);
+							zte_pond_log_event(ctx, "auth",
+									   "OLT is %sa ZWRT FTTR master: reporting the %s LOID",
+									   use_fttr_loid(ctx) ? "" : "not ",
+									   use_fttr_loid(ctx) ? "FTTR" : "carrier");
+						}
+					}
 					else if (idx == 3U)
 						copy_trimmed_ascii(v, 14U, ctx->olt_version,
 								   sizeof(ctx->olt_version));

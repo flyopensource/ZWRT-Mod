@@ -73,7 +73,7 @@ return view.extend({
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '启用 FTTR 下行光口'), enInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '自动桥接 fttr0 至 br-lan'), brInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '允许不同从光猫间二层互访'), hpInput ]),
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '从光猫上行硬件转发（NPU 直转，不经 CPU）'), upInput ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '光口硬件转发（上行单播与下行组播由 NPU 直转，不经 CPU）'), upInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '流氓常发光光猫自动隔离'), rgInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '从光猫准入认证模式'), authSel ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '单节点保证上行带宽 (Mbps)'), gMbps ]),

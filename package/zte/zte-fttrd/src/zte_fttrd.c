@@ -113,6 +113,7 @@ void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force)
 {
 	uint32_t mask = 0;
 	char buf[24];
+	bool hw;
 
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
 		if (ctx->onus[i].present && ctx->onus[i].online && !ctx->onus[i].blocked)
@@ -129,9 +130,14 @@ void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force)
 			ctx->cfg.hairpin ? "1\n" : "0\n");
 	write_sysfs_str("/sys/class/net/fttr0/brport/hairpin_mode",
 			ctx->cfg.hairpin ? "1\n" : "0\n");
-	/* Known unicast from the slave ONUs is forwarded by the NPU, not the CPU */
+	/* Known unicast from the slave ONUs is forwarded by the NPU, not the
+	 * CPU, and so is a multicast group that has members behind them.
+	 */
+	hw = fttr_up_hw_allowed(ctx);
 	write_sysfs_str("/sys/class/net/fttr0/device/fttr_up_hw",
-			fttr_up_hw_allowed(ctx) ? "1\n" : "0\n");
+			hw ? "1\n" : "0\n");
+	write_sysfs_str("/sys/module/npu/parameters/mcast_fttr",
+			hw ? "1\n" : "0\n");
 
 	snprintf(buf, sizeof(buf), "0x%08x\n", mask);
 	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", buf);
@@ -555,6 +561,7 @@ int main(int argc, char **argv)
 	(void)zx201_reg_write(&g_ctx, ZX201_REG_GPIO_OUT, 0U);
 	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", "0x00000000\n");
 	write_sysfs_str("/sys/class/net/fttr0/device/fttr_up_hw", "0\n");
+	write_sysfs_str("/sys/module/npu/parameters/mcast_fttr", "0\n");
 	if (g_ctx.up_hw_armed)
 		unlink(FTTR_UP_HW_MARKER);
 	if (g_ubus)

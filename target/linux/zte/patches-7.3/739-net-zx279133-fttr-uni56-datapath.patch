@@ -1392,14 +1392,33 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  			netif_carrier_on(miniolt);
  		else
  			netif_carrier_off(miniolt);
-@@ -2325,6 +2358,7 @@
+@@ -2318,13 +2351,16 @@
+ {
+ 	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
+ 	struct phy_device *phydev = ndev->phydev;
+-	bool was_up;
++	bool was_up, respeed = false;
+ 
+ 	if (!phydev)
+ 		return;
  
  	was_up = netif_carrier_ok(ndev);
  	if (phydev->link) {
++		/* The speed can change with the carrier staying up */
++		respeed = READ_ONCE(eth->companion_lan_speed) != phydev->speed;
 +		WRITE_ONCE(eth->companion_lan_speed, phydev->speed);
  		netif_carrier_on(ndev);
  		netif_tx_wake_all_queues(ndev);
  		if (!was_up)
+@@ -2337,7 +2373,7 @@
+ 		if (was_up)
+ 			netdev_info(ndev, "Link is Down\n");
+ 	}
+-	if (was_up != !!phydev->link)
++	if (was_up != !!phydev->link || respeed)
+ 		zx279133_wan_port_schedule_sync(eth);
+ }
+ 
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
 @@ -387,6 +387,8 @@

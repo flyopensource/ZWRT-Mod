@@ -392,8 +392,10 @@
 		 */
 		zte,fttr-bob = "ux3326s";
 		/*
-		 * Stock BSP board pins (chip201_gpio_tbl): GPIO3 and GPIO4 are
-		 * outputs driven high. Without GPIO3 the UX3326S receive path gives
+		 * Board pins: GPIO3 and GPIO4 are outputs driven high. The stock
+		 * table (chip201_gpio_tbl) sits in the encrypted stock kernel; a
+		 * G100S running stock firmware reads 0x38 = 0xffa70058, GPIO3/4/6
+		 * outputs, all high. Without GPIO3 the UX3326S receive path gives
 		 * near-random bits and no slave gets past O3; GPIO4 enables a real
 		 * RSSI reading. <mask value> on 0x38: levels [7:0], directions
 		 * [23:16], 1 = input. Verified live on a G100P-17N3.

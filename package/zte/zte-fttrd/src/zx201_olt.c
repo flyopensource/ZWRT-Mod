@@ -326,6 +326,8 @@ static void zx201_urx_set_lead(struct fttr_ctx *ctx, uint32_t lead)
  * These are the values the factory driver programs in that SerDes mode
  * (fpp_dev_init + Drv_G_LinkCfgSet + Drv_Tdmdba_SetDefaultCfg). bit_order_en
  * (0x03004a BIT8) is left alone: this daemon reverses bits in rxcfg instead.
+ * plo_byte_g2 is ours: stock writes 0x51014200, this preamble/delimiter set
+ * was chosen on the bench and has run clean with the G7615AV5 slaves.
  *
  * Boards whose SerDes runs the 1.244G profile keep the previous window/reset
  * settings, so the choice follows the SerDes and not the board name.

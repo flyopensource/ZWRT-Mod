@@ -4,9 +4,10 @@ Subject: [PATCH] mfd: zx279201: apply the board GPIO setup from "zte,gpio-init"
 Register 0x38 holds the ZX279201 GPIO output levels in bits 7:0 and the
 directions in bits 23:16 (1 = input), as the stock BSP uses it
 (bspdriver.ko zte_gpio_set_value_201 clears bit 16+n and then sets or
-clears bit n). The stock BSP sets its board pins from chip201_gpio_tbl
-before the BoB driver loads. This driver never cleared a direction bit, so
-every pin stayed an input.
+clears bit n). The stock BSP sets its board pins from chip201_gpio_tbl,
+which sits in the encrypted stock kernel; a G100S running stock firmware
+reads 0x38 = 0xffa70058, so GPIO3, 4 and 6 are outputs driven high there.
+This driver never cleared a direction bit, so every pin stayed an input.
 
 On G100P/G100S-17N3 GPIO3 has to be an output driven high for the FTTR
 UX3326S receive path: left as an input the mini-OLT saw burst energy but
@@ -27,10 +28,10 @@ index 3dd6f7a..0586af9 100644
  }
  
 +/*
-+ * Board GPIO setup, as the stock BSP does from its chip201_gpio_tbl before the
-+ * BoB driver loads: in 0x38 bits 7:0 are the output levels and bits 23:16 the
-+ * directions (1 = input). "zte,gpio-init" = <mask value> is applied once with
-+ * a read-modify-write; only those two fields can be changed.
++ * Board GPIO setup, as the stock BSP does from its chip201_gpio_tbl (a stock
++ * G100S reads 0x38 = 0xffa70058): bits 7:0 are the output levels, bits 23:16
++ * the directions (1 = input). "zte,gpio-init" = <mask value> is applied once
++ * with a read-modify-write; only those two fields can be changed.
 + */
 +#define ZX201_GPIO_INIT_MASK	0x00ff00ffU
 +

@@ -120,7 +120,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	u32 reg;
  	int ret;
  
-@@ -4794,6 +4798,10 @@ static_assert(ZFP_RSS0_PC == ZFP_ZONE_E1_START &&
+@@ -4796,6 +4800,10 @@ static_assert(ZFP_RSS0_PC == ZFP_ZONE_E1_START &&
  	      ZFP_RSS2_PC + ZFP_RSS2_WORDS == ZFP_ONU_V4_PREP_PC);
  static_assert(ZFP_ONU_EXT_END_PC == ZX279132_PPU_SE_TRAMP_PC &&
  	      ZX279132_PPU_SE_TRAMP_PC + 4U * ZX279132_PPU_SE_TRAMP_MAX ==
@@ -131,7 +131,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	      ZX279132_PPU_PROLOG_SUB_PC &&
  	      ZX279132_PPU_PROLOG_SUB_PC + ZX279132_PPU_PROLOG_SUB_WORDS ==
  	      ZX279132_PPU_PROLOG_STUB_PC &&
-@@ -8889,7 +8897,7 @@ int zx279133_np_tun_runtime_sync(struct zx279133_eth *eth)
+@@ -8906,7 +8914,7 @@ out_gate:
  static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
  					u64 *img, u32 first)
  {
@@ -140,7 +140,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	int ret;
  
  	for (pc = 0; pc < first; pc++) {
-@@ -8900,37 +8908,94 @@ static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
+@@ -8917,37 +8925,94 @@ static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
  			u64 mid = (w >> 16) & 0xffffULL;
  			u64 sdt = (mid >> 5) & 0x7fULL;
  			u64 b29 = (mid >> 4) & 1ULL;
@@ -262,7 +262,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			}
  		} else if ((w >> 48) == 0x0018 && (w & 0xfffULL) == 0x002ULL &&
  			   (w & BIT_ULL(25))) {
-@@ -8960,8 +9025,8 @@ static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
+@@ -8977,8 +9042,8 @@ static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
  	}
  
  	dev_info(eth->dev,
@@ -273,7 +273,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	return 0;
  }
  
-@@ -8969,8 +9034,8 @@ static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
+@@ -8986,8 +9051,8 @@ static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
   * ZX279132 PPU hardware does not auto-zero microthread SPRs on cold boot or
   * between packets. Because SPA PORT_FLOW/PKT_TYPE (14-bit), PPU DUP[21:6]
   * (16-bit), CALL (16-bit) and BR (16-bit) all address >= 8192 natively, place

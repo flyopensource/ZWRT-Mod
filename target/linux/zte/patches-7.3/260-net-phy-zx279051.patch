@@ -162,7 +162,7 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +#endif /* __ZX279051_FULLMASK_H */
 --- /dev/null
 +++ b/drivers/net/phy/zx279051.c
-@@ -0,0 +1,1291 @@
+@@ -0,0 +1,1296 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -425,6 +425,7 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +
 +	priv->host_interface = PHY_INTERFACE_MODE_NA;
 +	priv->host_speed_code = ~0U;
++	priv->repower = false;
 +	priv->nbaset_retry_done = false;
 +	priv->nbaset_soft_an_active = false;
 +	priv->nbaset_settling = false;
@@ -1331,8 +1332,10 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +
 +	if (!phydev->link) {
 +		if (priv->repower) {
-+			priv->repower = false;
-+			return zx279051_line_power_up(phydev);
++			ret = zx279051_line_power_up(phydev);
++			if (!ret)
++				priv->repower = false;
++			return ret;
 +		}
 +		if (priv->nbaset_soft_an_active && priv->nbaset_settling) {
 +			if (time_before(jiffies, priv->nbaset_settle_until))
@@ -1342,6 +1345,8 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +		}
 +		return zx279051_link_lost(phydev);
 +	}
++
++	priv->repower = false;
 +
 +	speed_code = FIELD_GET(ZX279051_GE_SPEED, status);
 +	if (speed_code > 6)

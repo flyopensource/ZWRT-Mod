@@ -230,6 +230,8 @@ const state = {
 	ip: '',
 	lan_static_ip: '',
 	lan_proto: 'static',
+	fallback_ll_ip: '',
+	last_ll_check_mono: 0,
 	role: 'controller',
 	pair_mode: 'idle',
 	pair_until: 0,
@@ -2684,6 +2686,52 @@ function resolve_wireless_bh_ifname() {
 		if (access(`/sys/class/net/${fn}`))
 			return fn;
 	return '';
+}
+
+function compute_agent_fallback_ll_ip(mac_str) {
+	const parts = split(lc('' + (mac_str || '')), ':');
+	if (length(parts) != 6)
+		return '';
+	const a = hex(parts[4]);
+	const b = hex(parts[5]);
+	if (a == null || b == null)
+		return '';
+	return sprintf('169.254.%d.%d', 1 + (a % 254), 1 + (b % 254));
+}
+
+function maintain_agent_rescue_and_fibre_prio() {
+	const want_ll = (state.role == 'agent' && state.lan_proto == 'dhcp' &&
+			 !access(NET_PENDING_SENTINEL));
+	if (!want_ll) {
+		if (length(state.fallback_ll_ip) > 0) {
+			system(`ip addr del ${state.fallback_ll_ip}/16 dev br-lan >/dev/null 2>&1`);
+			state.fallback_ll_ip = '';
+			state.last_ll_check_mono = 0;
+		}
+		return;
+	}
+
+	/* Keep bridged PON fibre preferred over Ethernet if STP is active */
+	if (access('/sys/class/net/pon/brport/priority')) {
+		const cur_prio = trim(readfile('/sys/class/net/pon/brport/priority') || '');
+		if (cur_prio != '16')
+			writefile('/sys/class/net/pon/brport/priority', '16\n');
+	}
+
+	const now = mono_time();
+	const addr = compute_agent_fallback_ll_ip(state.br_mac);
+	if (!length(addr))
+		return;
+	if (length(state.fallback_ll_ip) > 0 && state.fallback_ll_ip != addr) {
+		system(`ip addr del ${state.fallback_ll_ip}/16 dev br-lan >/dev/null 2>&1`);
+		state.fallback_ll_ip = '';
+		state.last_ll_check_mono = 0;
+	}
+	if (state.fallback_ll_ip == addr && (now - state.last_ll_check_mono) < 15)
+		return;
+	state.last_ll_check_mono = now;
+	system(`ip -4 addr show dev br-lan 2>/dev/null | grep -q "inet ${addr}/" || ip addr add ${addr}/16 dev br-lan scope link 2>/dev/null`);
+	state.fallback_ll_ip = addr;
 }
 
 function check_backhaul_loop_guard() {
@@ -7240,6 +7288,7 @@ function periodic_tick() {
 
 	prune_roam_caches();
 	check_backhaul_loop_guard();
+	maintain_agent_rescue_and_fibre_prio();
 
 	if (access(NET_PENDING_SENTINEL) && state.ip != '0.0.0.0') {
 		bus_call('zte.mesh.net', 'send', {

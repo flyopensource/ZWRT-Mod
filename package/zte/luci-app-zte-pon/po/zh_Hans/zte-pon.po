@@ -1664,3 +1664,24 @@ msgstr "FTTR 从光猫模式"
 
 msgid "For a unit whose PON port is connected to the FTTR port of another ZWRT unit. Once that master is recognised, this unit joins its LAN: the PON port is bridged with the LAN ports, the LAN address is obtained by DHCP and the DHCP server of this unit is turned off. The previous network settings return when this is turned off or the fibre is moved to a different OLT."
 msgstr "用于 PON 口接在另一台 ZWRT 主光猫 FTTR 口上的设备。识别到主光猫后，本机自动加入其局域网：PON 口与 LAN 口桥接，LAN 地址改为 DHCP 获取，并关闭本机的 DHCP 服务器。关闭此开关，或光纤改接到其他 OLT 时，恢复原来的网络设置。"
+
+msgid "Ready"
+msgstr "就绪"
+
+msgid "Starting"
+msgstr "启动中"
+
+msgid "Waiting for link"
+msgstr "等待链路"
+
+msgid "Waiting for O5"
+msgstr "等待 O5"
+
+msgid "Auth Failed"
+msgstr "认证失败"
+
+msgid "OAM Auth"
+msgstr "OAM 认证中"
+
+msgid "OAM Discovery"
+msgstr "OAM 发现中"

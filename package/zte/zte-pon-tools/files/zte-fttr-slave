@@ -22,6 +22,7 @@ JOIN_POLLS=2
 LEAVE_POLLS=3
 RETRY_POLLS=60
 FIBRE_PRIO=16
+HW_BRIDGE='/sys/module/npu_pon/parameters/l2br_gpon_untagged'
 
 log() {
 	logger -t zte-fttr-slave -p daemon.notice "$*"
@@ -163,6 +164,7 @@ join() {
 leave() {
 	local br
 
+	hw_bridge N
 	uci -q revert network
 	uci -q revert dhcp
 	if [ -s "$STATE/network" ] && [ -s "$STATE/dhcp" ]; then
@@ -216,6 +218,19 @@ prefer_fibre() {
 	[ "$(cat "$prio")" = "$FIBRE_PRIO" ] || echo "$FIBRE_PRIO" > "$prio"
 }
 
+# The driver keeps a PON port that has no VLAN rules on the CPU path: behind an
+# operator's OLT nothing should be bridged to such a port. Behind a ZWRT master
+# it is the uplink of the LAN bridge, and only this script knows that. Kernels
+# without the switch keep forwarding in software.
+hw_bridge() {
+	[ -w "$HW_BRIDGE" ] || return 0
+	[ "$(cat "$HW_BRIDGE")" = "$1" ] || echo "$1" > "$HW_BRIDGE"
+}
+
+hw_bridge_wanted() {
+	[ "$(uci -q get pon.main.fttr_hw_bridge)" != 0 ]
+}
+
 run() {
 	local link last='' count=0
 
@@ -235,6 +250,14 @@ run() {
 			else
 				keep_fallback_addr
 				prefer_fibre
+				case "$link" in
+				master)
+					hw_bridge_wanted && hw_bridge Y || hw_bridge N
+					;;
+				other)
+					hw_bridge N
+					;;
+				esac
 			fi
 		elif [ "$link" = master ] && [ "$count" -ge "$JOIN_POLLS" ]; then
 			join || count=$((-RETRY_POLLS))
@@ -274,6 +297,13 @@ status)
 	if joined; then
 		echo "joined: yes"
 		echo "fallback address: $(fallback_addr)"
+		if [ ! -r "$HW_BRIDGE" ]; then
+			echo "hardware forwarding: not available"
+		elif [ "$(cat "$HW_BRIDGE")" = Y ]; then
+			echo "hardware forwarding: on"
+		else
+			echo "hardware forwarding: off"
+		fi
 	else
 		echo "joined: no"
 	fi

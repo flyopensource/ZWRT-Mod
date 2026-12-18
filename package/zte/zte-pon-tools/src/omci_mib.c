@@ -2405,7 +2405,7 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 		}
 
 		mib_inc_sync(ctx);
-		if (is_datapath_me(class_id))
+		if (is_datapath_me(class_id) || class_id == 131U)
 			mark_datapath_dirty(ctx);
 		*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
 					       class_id, entity_id,

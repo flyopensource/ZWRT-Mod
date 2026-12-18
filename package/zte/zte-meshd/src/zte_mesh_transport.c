@@ -458,6 +458,7 @@ static void refresh_lan_multicast(bool force_rebind)
 	g_i1905.wan_ifindex = g_wan_eth_ifindex;
 	g_pon_ifindex = g_pon_ifname[0] ?
 			(int)if_nametoindex(g_pon_ifname) : 0;
+	g_i1905.pon_ifindex = g_pon_ifindex;
 
 	join_l2_multicast(ifidx, &g_l2_mcast_ifindex);
 	join_l2_multicast(g_wan_eth_ifindex, &g_l2_mcast_wan_ifindex);
@@ -498,6 +499,8 @@ static int l2_eth_tx_cb(void *priv, int ifindex, const uint8_t dst_mac[6],
 			const uint8_t *payload, size_t payload_len)
 {
 	uint8_t frame[1528];
+	uint8_t src_hw[6];
+	const uint8_t *tx_src = g_i1905.al_mac;
 	struct sockaddr_ll sll;
 	int out_if = (ifindex > 0) ? ifindex : g_lan_ifindex;
 
@@ -505,8 +508,15 @@ static int l2_eth_tx_cb(void *priv, int ifindex, const uint8_t dst_mac[6],
 	if (g_l2_sock < 0 || out_if <= 0 || payload_len > 1500U)
 		return -ENETDOWN;
 
+	if (out_if != g_lan_ifindex) {
+		char out_ifn[IFNAMSIZ];
+		if (if_indextoname((unsigned int)out_if, out_ifn) &&
+		    read_if_hwaddr(out_ifn, src_hw))
+			tx_src = src_hw;
+	}
+
 	memcpy(frame, dst_mac, 6);
-	memcpy(frame + 6, g_i1905.al_mac, 6);
+	memcpy(frame + 6, tx_src, 6);
 	frame[12] = (uint8_t)(ETH_P_1905_1 >> 8);
 	frame[13] = (uint8_t)(ETH_P_1905_1 & 0xffU);
 	memcpy(frame + 14, payload, payload_len);

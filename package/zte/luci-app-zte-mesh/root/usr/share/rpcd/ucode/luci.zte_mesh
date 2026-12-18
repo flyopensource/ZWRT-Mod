@@ -594,6 +594,10 @@ const methods = {
 				uci.set('zte_mesh', 'global', 'mesh');
 
 			uci.set('zte_mesh', 'global', 'enabled', want_en ? '1' : '0');
+			if (want_en)
+				uci.delete('zte_mesh', 'global', 'user_disabled');
+			else
+				uci.set('zte_mesh', 'global', 'user_disabled', '1');
 			if (want_en) {
 				uci.set('zte_mesh', 'global', 'role', role);
 				if (p.blind_plug_wan != null)

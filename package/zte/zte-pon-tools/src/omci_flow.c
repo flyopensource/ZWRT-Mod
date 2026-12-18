@@ -296,12 +296,13 @@ bool zte_pon_mc_flow_in_use(const struct zte_pond_ctx *ctx,
 	/*
 	 * Before pon joins br-lan, zte-meshd listens on bare pon for IEEE 1905.1
 	 * CTRL_ANNOUNCE frames carried over the FTTR mini-OLT untagged multicast /
-	 * broadcast GEMs (0x0ffd / 0x0ffe). Admit untagged multicast flows when
-	 * zte-meshd armed the listen flag or the OLT identifies as ZWRT-FTTR.
+	 * broadcast GEMs (0x0ffd / 0x0ffe). zte-fttrd sets ME 131 equipment ID to
+	 * "ZWRT-FTTR" at step 0 and provisions 0x0ffd / 0x0ffe with ZTE_PON_VLAN_UNSPEC.
+	 * Gate strictly on ZWRT-FTTR so carrier ISP OLTs keep full IPTV storm filtering.
 	 */
-	if (f->uni_vid == ZTE_PON_VLAN_UNTAGGED &&
-	    (access(ZTE_MESH_PON_LISTEN_FLAG, F_OK) == 0 ||
-	     strncmp(ctx->olt_equipment_id, "ZWRT-FTTR", 9) == 0))
+	if ((f->uni_vid == ZTE_PON_VLAN_UNTAGGED ||
+	     f->uni_vid == ZTE_PON_VLAN_UNSPEC) &&
+	    strncmp(ctx->olt_equipment_id, "ZWRT-FTTR", 9) == 0)
 		return true;
 
 	/*

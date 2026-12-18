@@ -451,6 +451,7 @@ struct i1905_ctx {
 	enum i1905_proto_mode proto_mode;
 	int default_ifindex;
 	int wan_ifindex;
+	int pon_ifindex;
 	int64_t pair_until_mono;
 	int64_t diag_until_mono;
 	int64_t last_disc_mono;

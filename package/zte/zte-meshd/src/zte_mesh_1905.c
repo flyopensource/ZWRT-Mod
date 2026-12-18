@@ -8794,6 +8794,10 @@ void i1905_periodic_tick(struct i1905_ctx *ctx, int64_t now_mono)
 			(void)i1905_send_zwrt_onboard_req(ctx, NULL, ctx->default_ifindex, now_mono);
 			if (ctx->wan_ifindex > 0 && ctx->wan_ifindex != ctx->default_ifindex)
 				(void)i1905_send_zwrt_onboard_req(ctx, NULL, ctx->wan_ifindex, now_mono);
+			if (ctx->pon_ifindex > 0 &&
+			    ctx->pon_ifindex != ctx->default_ifindex &&
+			    ctx->pon_ifindex != ctx->wan_ifindex)
+				(void)i1905_send_zwrt_onboard_req(ctx, NULL, ctx->pon_ifindex, now_mono);
 		}
 	} else if (ctx->proto_mode == PROTO_MODE_ZWRT_HYBRID &&
 		   ctx->enabled && ctx->is_controller &&

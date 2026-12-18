@@ -945,47 +945,20 @@ function select_hal() {
 
 /* ---------------- Crash-Safe Rollback & Unbind Engine (D-019..D-021, R2-030) ---------------- */
 
-function restore_network_backup(force_default_fallback) {
+function restore_network_backup(force_default_fallback, is_explicit_unbind) {
 	let restored = false;
-	for (let f in [ 'network', 'dhcp', 'firewall', 'wireless', 'zte_mesh' ]) {
-		const bp = `${NET_BAK_DIR}/${f}`;
-		if (access(bp)) {
-			const content = readfile(bp);
-			if (content) {
-				writefile(`/etc/config/${f}`, content);
-				restored = true;
-			}
-		}
-	}
+	const uci_chk = cursor();
+	const is_active_fttr_slave = !!(is_explicit_unbind && !access(NET_PENDING_SENTINEL) &&
+		(access('/sys/class/net/br-lan/brif/pon') ||
+		 (uci_chk.load('network') && uci_chk.get('network', 'lan', 'fttr_slave') == '1')));
 
-	if (!restored && force_default_fallback) {
+	if (is_active_fttr_slave) {
+		for (let f in [ 'network', 'dhcp', 'firewall', 'wireless', 'zte_mesh' ])
+			unlink(`${NET_BAK_DIR}/${f}`);
 		const uci = cursor();
-		uci.load('network');
-		const keep_fttr_lan = (uci.get('network', 'lan', 'fttr_slave') == '1' ||
-				       access('/sys/class/net/br-lan/brif/pon'));
-		if (!keep_fttr_lan) {
-			uci.set('network', 'lan', 'proto', 'static');
-			uci.set('network', 'lan', 'ipaddr', '192.168.1.1');
-			uci.set('network', 'lan', 'netmask', '255.255.255.0');
-			uci.delete('network', 'lan', 'hostname');
-			if (uci.get('network', 'wan'))
-				uci.delete('network', 'wan', 'auto');
-			if (uci.get('network', 'wan6'))
-				uci.delete('network', 'wan6', 'auto');
-			uci.commit('network');
-
-			uci.load('dhcp');
-			if (uci.get('dhcp', 'lan')) {
-				uci.delete('dhcp', 'lan', 'ignore');
-				uci.set('dhcp', 'lan', 'dhcpv4', 'server');
-				uci.set('dhcp', 'lan', 'ra', 'server');
-				uci.set('dhcp', 'lan', 'dhcpv6', 'server');
-				uci.commit('dhcp');
-			}
-		}
-
 		uci.load('zte_mesh');
 		uci.set('zte_mesh', 'global', 'enabled', '0');
+		uci.set('zte_mesh', 'global', 'user_disabled', '1');
 		uci.set('zte_mesh', 'global', 'role', 'auto');
 		uci.set('zte_mesh', 'global', 'onboard_state', 'unconfigured');
 		uci.delete('zte_mesh', 'global', 'controller_id');
@@ -994,7 +967,74 @@ function restore_network_backup(force_default_fallback) {
 			uci.delete('zte_mesh', nsec_u);
 		uci.commit('zte_mesh');
 		teardown_managed_wireless();
-		restored = !keep_fttr_lan;
+		system('/sbin/wifi reload >/dev/null 2>&1 &');
+	} else {
+		for (let f in [ 'network', 'dhcp', 'firewall', 'wireless', 'zte_mesh' ]) {
+			const bp = `${NET_BAK_DIR}/${f}`;
+			if (access(bp)) {
+				const content = readfile(bp);
+				if (content) {
+					writefile(`/etc/config/${f}`, content);
+					restored = true;
+				}
+				if (is_explicit_unbind)
+					unlink(bp);
+			}
+		}
+
+		if (is_explicit_unbind && restored) {
+			const uci = cursor();
+			uci.load('zte_mesh');
+			uci.set('zte_mesh', 'global', 'enabled', '0');
+			uci.set('zte_mesh', 'global', 'user_disabled', '1');
+			uci.set('zte_mesh', 'global', 'role', 'auto');
+			uci.set('zte_mesh', 'global', 'onboard_state', 'unconfigured');
+			uci.delete('zte_mesh', 'global', 'controller_id');
+			const nsec_u = `node_${sanitize_uci_sec(state.node_id)}`;
+			if (uci.get('zte_mesh', nsec_u))
+				uci.delete('zte_mesh', nsec_u);
+			uci.commit('zte_mesh');
+			teardown_managed_wireless();
+		} else if (!restored && force_default_fallback) {
+			const uci = cursor();
+			uci.load('network');
+			const keep_fttr_lan = (uci.get('network', 'lan', 'fttr_slave') == '1' ||
+					       access('/sys/class/net/br-lan/brif/pon'));
+			if (!keep_fttr_lan) {
+				uci.set('network', 'lan', 'proto', 'static');
+				uci.set('network', 'lan', 'ipaddr', '192.168.1.1');
+				uci.set('network', 'lan', 'netmask', '255.255.255.0');
+				uci.delete('network', 'lan', 'hostname');
+				if (uci.get('network', 'wan'))
+					uci.delete('network', 'wan', 'auto');
+				if (uci.get('network', 'wan6'))
+					uci.delete('network', 'wan6', 'auto');
+				uci.commit('network');
+
+				uci.load('dhcp');
+				if (uci.get('dhcp', 'lan')) {
+					uci.delete('dhcp', 'lan', 'ignore');
+					uci.set('dhcp', 'lan', 'dhcpv4', 'server');
+					uci.set('dhcp', 'lan', 'ra', 'server');
+					uci.set('dhcp', 'lan', 'dhcpv6', 'server');
+					uci.commit('dhcp');
+				}
+			}
+
+			uci.load('zte_mesh');
+			uci.set('zte_mesh', 'global', 'enabled', '0');
+			if (is_explicit_unbind)
+				uci.set('zte_mesh', 'global', 'user_disabled', '1');
+			uci.set('zte_mesh', 'global', 'role', 'auto');
+			uci.set('zte_mesh', 'global', 'onboard_state', 'unconfigured');
+			uci.delete('zte_mesh', 'global', 'controller_id');
+			const nsec_u = `node_${sanitize_uci_sec(state.node_id)}`;
+			if (uci.get('zte_mesh', nsec_u))
+				uci.delete('zte_mesh', nsec_u);
+			uci.commit('zte_mesh');
+			teardown_managed_wireless();
+			restored = !keep_fttr_lan;
+		}
 	}
 
 	unlink(NET_PENDING_SENTINEL);
@@ -2641,6 +2681,7 @@ function apply_agent_network(bundle, ctrl_mac, rx_ifname) {
 		if (!uci.get('zte_mesh', 'global'))
 			uci.set('zte_mesh', 'global', 'mesh');
 		uci.set('zte_mesh', 'global', 'enabled', '1');
+		uci.delete('zte_mesh', 'global', 'user_disabled');
 		uci.set('zte_mesh', 'global', 'role', 'agent');
 		uci.set('zte_mesh', 'global', 'onboard_state', 'bound');
 		uci.set('zte_mesh', 'global', 'controller_id', ctrl_id);
@@ -2770,6 +2811,7 @@ function apply_agent_network(bundle, ctrl_mac, rx_ifname) {
 	if (!uci.get('zte_mesh', 'global'))
 		uci.set('zte_mesh', 'global', 'mesh');
 	uci.set('zte_mesh', 'global', 'enabled', '1');
+	uci.delete('zte_mesh', 'global', 'user_disabled');
 	uci.set('zte_mesh', 'global', 'role', 'agent');
 	uci.set('zte_mesh', 'global', 'onboard_state', 'bound');
 	uci.set('zte_mesh', 'global', 'controller_id', ctrl_id);
@@ -6098,7 +6140,7 @@ const ubus_methods = {
 	unbind: {
 		call: function() {
 			invalidate_status_cache(true);
-			restore_network_backup(true);
+			restore_network_backup(true, true);
 			load_config();
 			set_wps_led('off');
 			return { ok: true };
@@ -6182,21 +6224,38 @@ const ubus_methods = {
 				const rem = state.pair_until - mono_time();
 				const uci = cursor();
 				uci.load('zte_mesh');
-				uci.set('zte_mesh', 'global', 'enabled', '0');
-				uci.set('zte_mesh', 'global', 'role', 'auto');
-				uci.set('zte_mesh', 'global', 'onboard_state', 'unconfigured');
-				uci.commit('zte_mesh');
-				state.auto_bootstrapped = false;
-				state.last_wireless_sig = '';
-				close_controller_pair_channels();
-				teardown_managed_wireless();
-				state.role = 'unconfigured';
-				state.cfg.enabled = false;
-				state.cfg.onboard_state = 'unconfigured';
-				state.pair_mode = pkt?.auto_wired ? 'idle' : 'agent_onboard';
-				if (!pkt?.auto_wired)
+				if (pkt?.auto_wired) {
+					uci.set('zte_mesh', 'global', 'enabled', '1');
+					uci.delete('zte_mesh', 'global', 'user_disabled');
+					uci.set('zte_mesh', 'global', 'role', 'agent');
+					uci.set('zte_mesh', 'global', 'onboard_state', 'unconfigured');
+					uci.commit('zte_mesh');
+					state.auto_bootstrapped = false;
+					state.last_wireless_sig = '';
+					close_controller_pair_channels();
+					teardown_managed_wireless();
+					state.role = 'agent';
+					state.cfg.enabled = true;
+					state.cfg.role_cfg = 'agent';
+					state.cfg.onboard_state = 'unconfigured';
+					state.pair_mode = 'idle';
+					sync_transport_config({ pair_sec: 0 });
+				} else {
+					uci.set('zte_mesh', 'global', 'enabled', '0');
+					uci.set('zte_mesh', 'global', 'role', 'auto');
+					uci.set('zte_mesh', 'global', 'onboard_state', 'unconfigured');
+					uci.commit('zte_mesh');
+					state.auto_bootstrapped = false;
+					state.last_wireless_sig = '';
+					close_controller_pair_channels();
+					teardown_managed_wireless();
+					state.role = 'unconfigured';
+					state.cfg.enabled = false;
+					state.cfg.onboard_state = 'unconfigured';
+					state.pair_mode = 'agent_onboard';
 					set_temp_dhcp_hold(true);
-				sync_transport_config({ pair_sec: pkt?.auto_wired ? 0 : (rem > 15 ? rem : 90) });
+					sync_transport_config({ pair_sec: rem > 15 ? rem : 90 });
+				}
 				bus_call('zte.mesh.net', 'i1905_action', { cmd: 'l2_onboard_req' });
 			} else if (ev == 'wired_ctrl_announce' && state.role == 'agent' && !state.onboard_inflight) {
 				const new_ctrl = sanitize_hex_mac(smac);
@@ -7538,6 +7597,7 @@ if (_ubus_conn) {
 		if (!uci.get('zte_mesh', 'global'))
 			uci.set('zte_mesh', 'global', 'mesh');
 		uci.set('zte_mesh', 'global', 'enabled', '1');
+		uci.delete('zte_mesh', 'global', 'user_disabled');
 		uci.set('zte_mesh', 'global', 'role', 'agent');
 		if (state.cfg.onboard_state != 'bound')
 			uci.set('zte_mesh', 'global', 'onboard_state', 'pairing');

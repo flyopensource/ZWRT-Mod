@@ -143,10 +143,10 @@ discover_direct_ports() {
 		ports="$(add_unique_port "$ports" "$nppt_name")"
 	fi
 
-	# Normalize natural lan1..lan4 order if present (e.g. F7005MV3: lan1 lan2 lan3 lan4).
+	# Normalize natural lan1..lan5 order if present (e.g. F7005MV3: lan1 lan2 lan3 lan4).
 	if [ -n "$ports" ]; then
 		local ordered="" tok
-		for tok in lan1 lan2 lan3 lan4; do
+		for tok in lan1 lan2 lan3 lan4 lan5; do
 			case " $ports " in
 			*" $tok "*) ordered="$(add_unique_port "$ordered" "$tok")" ;;
 			esac
@@ -178,6 +178,13 @@ else
 		ucidef_set_interface_lan "$lan_devs"
 	fi
 fi
+
+# Device-side compat version, must equal DEVICE_COMPAT_VERSION of the image.
+case "$(board_name)" in
+zte,g100s-17n3)
+	ucidef_set_compat_version "2.0"
+	;;
+esac
 
 board_config_flush
 

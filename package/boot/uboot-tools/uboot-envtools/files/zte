@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# ZTE target: U-Boot environment location per board.
+
+[ -e /etc/config/ubootenv ] && exit 0
+
+touch /etc/config/ubootenv
+
+. /lib/uboot-envtools.sh
+. /lib/functions.sh
+
+board=$(board_name)
+
+case "$board" in
+zte,g100s-17n3)
+	# Single 128 KiB env at the start of "u-boot-env" (flash 0x300000);
+	# the partition spans two 256 KiB PEBs so one bad block can be skipped.
+	ubootenv_add_mtd "u-boot-env" "0x0" "0x20000" "0x40000" "2"
+	;;
+esac
+
+config_load ubootenv
+config_foreach ubootenv_add_app_config ubootenv
+
+exit 0

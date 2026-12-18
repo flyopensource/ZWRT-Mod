@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Write an fw_env.config for the U-Boot env of the ZTE G100S/G100P-17N3
+# (512M) after checking the partition geometry: "u-boot-env" must be
+# 0x80000 bytes on 0x40000 PEBs (single 128 KiB env, may skip one bad PEB).
+# From the Heroicus ZWRT-G100S-17N3 fork (v1.2.3, GPL-2.0-only); the 256 MiB
+# NAND branch is dropped because that variant is not supported here.
+set -e
+CFG="${1:-/tmp/fw_env.config}"
+line="$(awk '$4 == "\"u-boot-env\"" { print $1, $2, $3 }' /proc/mtd | head -n1)"
+[ -n "$line" ] || { echo "u-boot-env partition not found" >&2; exit 1; }
+set -- $line
+dev="${1%:}"
+size="$2"
+erasesz="$3"
+case "$size:$erasesz" in
+	00080000:00040000) sect='0x40000 2' ;;
+	*)
+		echo "unexpected u-boot-env geometry: dev=$dev size=$size erasesize=$erasesz" >&2
+		exit 1
+		;;
+esac
+[ -c "/dev/$dev" ] || { echo "/dev/$dev missing" >&2; exit 1; }
+printf '/dev/%s 0x0 0x20000 %s\n' "$dev" "$sect" > "$CFG"

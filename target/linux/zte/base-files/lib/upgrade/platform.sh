@@ -9,6 +9,10 @@
 #   - Standard OpenWrt NAND/UBI boards (e.g. ZTE ZXHN F7005MV3 / G7615AV5 with raw
 #     `kernel` MTD + shared `ubi` dynamic `rootfs` & `rootfs_data` volumes):
 #     upstream sysupgrade-tar via /lib/upgrade/nand.sh (`nand_do_upgrade`).
+#   - ZTE G100S/G100P-17N3 512M (zte,g100s-17n3): same raw `kernel` + shared
+#     `ubi`, but only sysupgrade-tar images are accepted, the layout is
+#     checked, UBI is written first and the kernel last with a read-back
+#     check, and a half-written flash is never rebooted.
 #   - Dual-UBI Syzygy boards (e.g. ZX279132 ZTE ZXHN G7615 `prod-single-104`
 #     with `kernel` MTD + single-volume `rootfs` UBI + dedicated `rootfs_data`
 #     UBI): atomic pre-verified `kernel` FIT + `rootfs` UBI (`UBI#` or `hsqs`)
@@ -22,7 +26,7 @@
 #         (`rootfs_size>0`, e.g. `initramfs-factory.bin` or Slot A rollback)
 #         flashed to `kernel1` with automatic `ubi0:rootfs` cleanup.
 
-RAMFS_COPY_BIN='zte-fwslot nandwrite flash_erase ubiattach ubidetach ubiformat ubimkvol ubirmvol ubirsvol ubiupdatevol ubiblock'
+RAMFS_COPY_BIN='zte-fwslot nandwrite nanddump flash_erase sha256sum head /usr/sbin/fw_setenv /usr/sbin/zwrt-env-init-cfg ubiattach ubidetach ubiformat ubimkvol ubirmvol ubirsvol ubiupdatevol ubiblock'
 
 zte_board_name() {
 	local name
@@ -1071,9 +1075,354 @@ zte_mtd_is_writeable() {
 	[ -n "$flags" ] && [ $(( flags & 0x400 )) -ne 0 ]
 }
 
+# ZTE G100S/G100P-17N3 (512M): raw FIT "kernel" (16 MiB @ 0x1c00000, U-Boot
+# reads 0xf00000 bytes) + shared "ubi" (464 MiB @ 0x2c00000). Same layout,
+# board name and compat 2.0 as the Heroicus 464 MiB builds. The flash write
+# order follows the Heroicus fork (GPL-2.0-only): UBI first, kernel last.
+ZTE_G100_BOARD_DIR="sysupgrade-zte_g100s-17n3"
+ZTE_G100_KERNEL_MAX=$((0xf00000))
+ZTE_G100_KTMP="/tmp/zte-g100-kernel.itb"
+
+# Find a partition by name and check its size, offset and write flag.
+# Sets ZTE_G100_IDX.
+zte_g100_check_part() {
+	local name="$1" want_size="$2" want_ofs="$3"
+	local idx size ofs
+
+	ZTE_G100_IDX=""
+	idx="$(find_mtd_index "$name")"
+	case "$idx" in
+	""|*[!0-9]*)
+		v "G100: \"$name\" MTD partition not found (or not unique)"
+		return 1
+		;;
+	esac
+
+	size="$(sed -n "s/^mtd${idx}: \([0-9a-fA-F]*\) .*/\1/p" /proc/mtd)"
+	if [ -z "$size" ] || [ $((0x$size)) -ne $((want_size)) ]; then
+		v "G100: mtd${idx} \"$name\" size 0x${size:-?} is not $want_size"
+		return 1
+	fi
+
+	ofs="$(cat "/sys/class/mtd/mtd${idx}/offset" 2>/dev/null)"
+	case "$ofs" in
+	""|*[!0-9]*)
+		v "G100: cannot read the offset of mtd${idx} \"$name\""
+		return 1
+		;;
+	esac
+	if [ "$ofs" -ne $((want_ofs)) ]; then
+		v "G100: mtd${idx} \"$name\" offset $ofs is not $((want_ofs)) ($want_ofs)"
+		return 1
+	fi
+
+	if ! zte_mtd_is_writeable "$idx" || [ ! -c "/dev/mtd${idx}" ]; then
+		v "G100: mtd${idx} \"$name\" is read-only or has no /dev node"
+		return 1
+	fi
+
+	ZTE_G100_IDX="$idx"
+}
+
+# Sets ZTE_G100_KMTD and ZTE_G100_UMTD.
+zte_g100_check_layout() {
+	ZTE_G100_KMTD=""
+	ZTE_G100_UMTD=""
+
+	zte_g100_check_part kernel 0x1000000 0x1c00000 || return 1
+	ZTE_G100_KMTD="$ZTE_G100_IDX"
+	zte_g100_check_part ubi 0x1d000000 0x2c00000 || return 1
+	ZTE_G100_UMTD="$ZTE_G100_IDX"
+}
+
+# Static checks of the image; nothing is written. Bare FIT/UBI/UBIFS images
+# are refused: nand.sh would put them into UBI and delete the rootfs while
+# U-Boot keeps booting the raw "kernel" partition.
+zte_g100_check_image() {
+	local img="$1"
+	local cmd ftype ksz ktype rsz rtype
+
+	zte_g100_check_layout || {
+		v "G100: flash layout is not the 464 MiB kernel+ubi layout; refusing"
+		return 1
+	}
+
+	cmd="$(identify_if_gzip "$img")cat"
+	ftype="$(identify "$img" "$cmd" "")"
+	case "$ftype" in
+	fit|ubi|ubifs|squashfs)
+		v "G100: refusing a bare $ftype image; use the *-squashfs-sysupgrade.bin"
+		return 1
+		;;
+	esac
+
+	if ! ($cmd < "$img" | tar tf - 2>/dev/null) | grep -qx "$ZTE_G100_BOARD_DIR/"; then
+		v "G100: not a sysupgrade tar for this board (no $ZTE_G100_BOARD_DIR/)"
+		return 1
+	fi
+
+	nand_do_platform_check "zte,g100s-17n3" "$img" || return 1
+
+	ktype="$(identify_tar "$img" "$cmd" "$ZTE_G100_BOARD_DIR/kernel")"
+	if [ "$ktype" != "fit" ]; then
+		v "G100: kernel in the image is not a FIT (${ktype:-missing})"
+		return 1
+	fi
+
+	ksz="$( ($cmd < "$img" | tar xOf - "$ZTE_G100_BOARD_DIR/kernel" | wc -c) 2>/dev/null )"
+	case "$ksz" in
+	""|*[!0-9]*) ksz=0 ;;
+	esac
+	if [ "$ksz" -le 0 ] || [ "$ksz" -gt "$ZTE_G100_KERNEL_MAX" ]; then
+		v "G100: kernel size $ksz is not within 1..$ZTE_G100_KERNEL_MAX (U-Boot reads 0xf00000)"
+		return 1
+	fi
+
+	rsz="$( ($cmd < "$img" | tar xOf - "$ZTE_G100_BOARD_DIR/root" | wc -c) 2>/dev/null )"
+	rtype="$(identify_tar "$img" "$cmd" "$ZTE_G100_BOARD_DIR/root")"
+	case "$rsz" in
+	""|*[!0-9]*) rsz=0 ;;
+	esac
+	if [ "$rsz" -le 0 ] || [ "$rtype" != "squashfs" ]; then
+		v "G100: root in the image is not squashfs (${rtype:-missing})"
+		return 1
+	fi
+
+	return 0
+}
+
+# Called once the flash may already be half written. Rebooting now could
+# leave an old kernel with a new rootfs, or no kernel at all, so stay up,
+# say so on the console and in the log, and leave a shell on the serial
+# console with the tools and the kernel image still in RAM.
+zte_g100_hold() {
+	local stage="$1"
+	shift
+	local msg="$*"
+
+	v "G100: $msg"
+	v "G100: the flash may be half written; NOT rebooting. Do not power off."
+	case "$stage" in
+	ubi)
+		# The kernel partition still holds the old, intact kernel; only the
+		# UBI rootfs is bad. Rewriting the kernel would not help.
+		v "G100: the old kernel is untouched; the UBI rootfs must be rewritten."
+		v "G100: image kept at $ZTE_G100_IMG (rootfs $ZTE_G100_RSZ bytes). From the serial console:"
+		v "G100:   ubirmvol /dev/$ZTE_G100_UBIDEV -N rootfs_data; ubirmvol /dev/$ZTE_G100_UBIDEV -N rootfs"
+		v "G100:   ubimkvol /dev/$ZTE_G100_UBIDEV -N rootfs -s $ZTE_G100_RSZ && ubimkvol /dev/$ZTE_G100_UBIDEV -N rootfs_data -m"
+		v "G100:   ${ZTE_G100_CMD:-cat} < $ZTE_G100_IMG | tar xOf - $ZTE_G100_BOARD_DIR/root | ubiupdatevol /dev/<rootfs volume> -s $ZTE_G100_RSZ -"
+		v "G100:   then write the kernel: flash_erase /dev/mtd$ZTE_G100_KMTD 0 0 && nandwrite -p /dev/mtd$ZTE_G100_KMTD $ZTE_G100_KTMP"
+		;;
+	*)
+		v "G100: kernel image kept at $ZTE_G100_KTMP. From the serial console retry with:"
+		v "G100:   flash_erase /dev/mtd$ZTE_G100_KMTD 0 0 && nandwrite -p /dev/mtd$ZTE_G100_KMTD $ZTE_G100_KTMP"
+		;;
+	esac
+	echo "G100 sysupgrade: $msg; flash may be half written, not rebooting" > /dev/kmsg 2>/dev/null
+	sync
+
+	[ -w /sys/class/leds/red:alarm/brightness ] &&
+		echo 1 > /sys/class/leds/red:alarm/brightness 2>/dev/null
+	[ -w /sys/class/leds/green:status/brightness ] &&
+		echo 0 > /sys/class/leds/green:status/brightness 2>/dev/null
+
+	while :; do
+		if [ -c /dev/console ]; then
+			/bin/busybox ash < /dev/console > /dev/console 2>&1
+		fi
+		sleep 10
+	done
+}
+
+# Erase the raw kernel partition, write the FIT (bad-block aware) and
+# compare the read-back SHA-256 with the image.
+zte_g100_write_kernel() {
+	local kdev="/dev/mtd$ZTE_G100_KMTD" ksz="$1" ksha="$2" rsha
+
+	v "G100: erasing $kdev..."
+	flash_erase "$kdev" 0 0 || {
+		v "G100: flash_erase $kdev failed"
+		return 1
+	}
+
+	v "G100: writing FIT kernel ($ksz bytes) to $kdev..."
+	nandwrite -p "$kdev" "$ZTE_G100_KTMP" || {
+		v "G100: nandwrite $kdev failed"
+		return 1
+	}
+	sync
+
+	rsha="$(nanddump -q --bb=skipbad "$kdev" 2>/dev/null | head -c "$ksz" | sha256sum | cut -d' ' -f1)"
+	if [ "$rsha" != "$ksha" ]; then
+		v "G100: kernel read-back SHA-256 mismatch (got ${rsha:-none}, want $ksha)"
+		return 1
+	fi
+
+	return 0
+}
+
+zte_g100_do_upgrade() {
+	local img="$1"
+	local cmd ftype ksz ksha rsz rsha vsha ubidev rootvol
+	local ebsz bad try
+
+	# 1. Checks only; any failure here leaves the flash untouched and the
+	#    normal reboot brings back the running system.
+	zte_g100_check_layout || {
+		v "G100: unexpected flash layout; flash untouched"
+		return 1
+	}
+
+	cmd="$(identify_if_gzip "$img")cat"
+	ftype="$(identify "$img" "$cmd" "")"
+	case "$ftype" in
+	fit|ubi|ubifs|squashfs)
+		v "G100: refusing a bare $ftype image; flash untouched"
+		return 1
+		;;
+	esac
+
+	nand_verify_tar_file "$img" "$cmd" || {
+		v "G100: sysupgrade tar is damaged; flash untouched"
+		return 1
+	}
+
+	if ! ($cmd < "$img" | tar tf - 2>/dev/null) | grep -qx "$ZTE_G100_BOARD_DIR/"; then
+		v "G100: no $ZTE_G100_BOARD_DIR/ in the image; flash untouched"
+		return 1
+	fi
+
+	rsz="$( ($cmd < "$img" | tar xOf - "$ZTE_G100_BOARD_DIR/root" | wc -c) 2>/dev/null )"
+	case "$rsz" in
+	""|*[!0-9]*) rsz=0 ;;
+	esac
+	if [ "$rsz" -le 0 ] || \
+	   [ "$(identify_tar "$img" "$cmd" "$ZTE_G100_BOARD_DIR/root")" != "squashfs" ]; then
+		v "G100: root in the image is not squashfs; flash untouched"
+		return 1
+	fi
+	rsha="$($cmd < "$img" | tar xOf - "$ZTE_G100_BOARD_DIR/root" | sha256sum | cut -d' ' -f1)"
+
+	rm -f "$ZTE_G100_KTMP"
+	if ! $cmd < "$img" | tar xOf - "$ZTE_G100_BOARD_DIR/kernel" > "$ZTE_G100_KTMP" || \
+	   [ ! -s "$ZTE_G100_KTMP" ]; then
+		rm -f "$ZTE_G100_KTMP"
+		v "G100: cannot extract the kernel; flash untouched"
+		return 1
+	fi
+	if [ "$(identify "$ZTE_G100_KTMP" cat "")" != "fit" ]; then
+		rm -f "$ZTE_G100_KTMP"
+		v "G100: kernel in the image is not a FIT; flash untouched"
+		return 1
+	fi
+	ksz="$(wc -c < "$ZTE_G100_KTMP")"
+	if [ "$ksz" -le 0 ] || [ "$ksz" -gt "$ZTE_G100_KERNEL_MAX" ]; then
+		rm -f "$ZTE_G100_KTMP"
+		v "G100: kernel size $ksz exceeds the U-Boot read window; flash untouched"
+		return 1
+	fi
+	ksha="$(sha256sum "$ZTE_G100_KTMP" | cut -d' ' -f1)"
+
+	ebsz="$(cat "/sys/class/mtd/mtd$ZTE_G100_KMTD/erasesize" 2>/dev/null)"
+	bad="$(cat "/sys/class/mtd/mtd$ZTE_G100_KMTD/bad_blocks" 2>/dev/null)"
+	case "$ebsz" in ""|*[!0-9]*) ebsz=$((0x40000)) ;; esac
+	case "$bad" in ""|*[!0-9]*) bad=0 ;; esac
+	if [ "$ksz" -gt $((0x1000000 - bad * ebsz)) ]; then
+		rm -f "$ZTE_G100_KTMP"
+		v "G100: kernel ($ksz bytes) does not fit the good blocks of mtd$ZTE_G100_KMTD ($bad bad); flash untouched"
+		return 1
+	fi
+
+	# 2. UBI first (rootfs + fresh rootfs_data); the raw kernel partition is
+	#    not touched by nand.sh because CI_KERNPART=none.
+	CI_KERNPART="none"
+	CI_UBIPART="ubi"
+	CI_ROOTPART="rootfs"
+	ZTE_G100_IMG="$img"
+	ZTE_G100_CMD="$cmd"
+	ZTE_G100_RSZ="$rsz"
+
+	# Drop rootfs_data before rootfs is touched: nand_upgrade_prepare_ubi
+	# removes rootfs first and ignores a failure to remove rootfs_data,
+	# which would leave the old kernel with no rootfs. If it cannot go,
+	# give up while the running system is still intact (the next boot
+	# recreates an empty rootfs_data).
+	ubidev="$(nand_find_ubi "$CI_UBIPART")"
+	ZTE_G100_UBIDEV="${ubidev:-ubi0}"
+	if [ -n "$ubidev" ] && [ -n "$(nand_find_volume "$ubidev" rootfs_data)" ]; then
+		try=1
+		until ubirmvol "/dev/$ubidev" -N rootfs_data >/dev/null 2>&1; do
+			if [ "$try" -ge 3 ]; then
+				rm -f "$ZTE_G100_KTMP"
+				v "G100: cannot remove rootfs_data (busy); rootfs and kernel untouched"
+				return 1
+			fi
+			try=$((try + 1))
+			sleep 1
+		done
+	fi
+
+	try=1
+	while :; do
+		v "G100: writing rootfs to UBI, try $try/3 (kernel partition untouched)..."
+		vsha=""
+		rootvol=""
+		if nand_do_flash_file "$img" "$cmd"; then
+			ubidev="$(nand_find_ubi "$CI_UBIPART")"
+			ZTE_G100_UBIDEV="${ubidev:-ubi0}"
+			rootvol="$(nand_find_volume "$ubidev" "$CI_ROOTPART")"
+			[ -n "$rootvol" ] && [ -c "/dev/$rootvol" ] &&
+				vsha="$(head -c "$rsz" "/dev/$rootvol" | sha256sum | cut -d' ' -f1)"
+		fi
+		[ -n "$vsha" ] && [ "$vsha" = "$rsha" ] && break
+		v "G100: UBI rootfs write or read-back failed (${rootvol:-no volume})"
+		[ "$try" -ge 3 ] &&
+			zte_g100_hold ubi "writing the UBI rootfs failed $try times"
+		try=$((try + 1))
+	done
+
+	# Keep the configuration in the new rootfs_data, as nand_do_upgrade does.
+	if [ -f /tmp/sysupgrade.tgz ]; then
+		nand_do_restore_config ||
+			v "G100: warning: could not save the configuration; booting with defaults"
+	fi
+	sync
+
+	# 3. Kernel last, with read-back; retry before giving up.
+	try=1
+	until zte_g100_write_kernel "$ksz" "$ksha"; do
+		[ "$try" -ge 3 ] && zte_g100_hold kernel "writing the kernel failed $try times"
+		try=$((try + 1))
+		v "G100: retrying the kernel write ($try/3)..."
+	done
+
+	rm -f "$ZTE_G100_KTMP"
+
+	# Heroicus two-try rescue env (zwrt_perm=1): boot the new kernel from
+	# the primary entry, not from a pending "run zwrt_arm2"/"run zwrt_rescue".
+	# Other envs (stock, plain 464 MiB) are left untouched.
+	if [ -x /usr/sbin/zwrt-env-init-cfg ] && command -v fw_setenv >/dev/null 2>&1 &&
+	   /usr/sbin/zwrt-env-init-cfg /tmp/fw_env.config >/dev/null 2>&1 &&
+	   [ "$(fw_printenv -c /tmp/fw_env.config -n zwrt_perm 2>/dev/null)" = "1" ]; then
+		fw_setenv -c /tmp/fw_env.config bootcmd "run zwrt_arm1" >/dev/null 2>&1 ||
+			v "G100: warning: could not reset bootcmd to run zwrt_arm1"
+	fi
+
+	v "G100: sysupgrade done, kernel sha256 $ksha verified"
+	sync
+	umount -a
+	reboot -f
+	sleep 5
+	echo b 2>/dev/null > /proc/sysrq-trigger
+}
+
 platform_check_image() {
 	local k1 k ubi rfs rdata
 	case "$(zte_board_name)" in
+		zte,g100s-17n3)
+			# 74: broken, not even -F may flash it (would brick).
+			zte_g100_check_image "$1" || return 74
+			;;
 		zte,zx279133-sr1010)
 			zte-fwslot check "$1"
 			;;
@@ -1133,6 +1482,11 @@ platform_check_image() {
 platform_do_upgrade() {
 	local k1 k ubi rfs rdata
 	case "$(zte_board_name)" in
+		zte,g100s-17n3)
+			# Returns only if the flash was not touched; reboots itself
+			# on success and never reboots a half-written flash.
+			zte_g100_do_upgrade "$1"
+			;;
 		zte,zx279133-sr1010)
 			zte-fwslot flash "$1" || {
 				v "firmware flash failed; the running slot is unchanged"

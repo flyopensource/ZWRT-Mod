@@ -5465,7 +5465,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				 unsigned int len);
  void zx279133_wifi_notify_woe_mode(bool woe_hw_active);
 +u32 zx279133_wifi_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
-+				 bool all_backhaul);
++				 int new_ifindex, bool all_backhaul);
  void zx279133_wifi_sync_rls_irq(void);
  void __iomem *zx279133_wifi_get_nppt_base(void);
  bool zte_woe_get_reorder_ddr(phys_addr_t *pa, size_t *sz);
@@ -5768,13 +5768,13 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  			   sl->bssid,
  			   (long long)atomic64_read(&sl->up_ppu_packets),
  			   (long long)atomic64_read(&sl->up_ppu_bytes),
-@@ -3247,6 +3310,46 @@
+@@ -3247,6 +3310,59 @@
  #endif
  }
  
 +
 +u32 zx279133_wifi_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
-+				 bool all_backhaul)
++				 int new_ifindex, bool all_backhaul)
 +{
 +	unsigned long flags;
 +	unsigned int i;
@@ -5790,6 +5790,19 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +		if (!sta->valid && !sta->hw_programmed)
 +			continue;
 +		if (!all_backhaul && (!mac || !ether_addr_equal(sta->mac, mac)))
++			continue;
++		/*
++		 * A roam is reported together with the interface the station is
++		 * on now. Its entry there is the live one and nothing would put
++		 * it back before the next association; only what is left of the
++		 * place the station came from is stale.
++		 */
++		if (!all_backhaul && new_ifindex > 0 && sta->valid &&
++		    sta->vport >= ZX279133_WIFI_VPORT_BASE &&
++		    sta->vport <= ZX279133_WIFI_VPORT_MAX &&
++		    READ_ONCE(eth->wifi_slots[sta->vport -
++					      ZX279133_WIFI_VPORT_BASE].ifindex) ==
++		    new_ifindex)
 +			continue;
 +		sta->valid = false;
 +		__clear_bit(i, eth->wifi_wcid_valid);
@@ -5815,7 +5828,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  int zx279133_wifi_init(struct zx279133_eth *eth)
  {
  	unsigned int i;
-@@ -3260,6 +3363,7 @@
+@@ -3260,6 +3376,7 @@
  		spin_lock_init(&eth->wifi_rx_rls_lock[i]);
  	atomic_set(&eth->wifi_rx_rls_active, 0);
  	bitmap_zero(eth->wifi_sta_slot_used, ZX279133_WIFI_MAX_STA_SLOTS);
@@ -6104,7 +6117,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
   * gated solely on SDT 1 BIT(26) (mac_global), independent of global SQM.
   */
  int zte_nppt_meter_mac_get(struct zte_nppt *np,
-@@ -4654,3 +4705,38 @@
+@@ -4654,3 +4705,39 @@
  	return np && np->eth ? atomic64_read(&np->eth->rx_sqm_port_hints) : 0ULL;
  }
  EXPORT_SYMBOL_GPL(zte_nppt_sqm_port_hits);
@@ -6137,7 +6150,8 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +	if (np->hosts)
 +		fdb_cnt += zx279133_hosts_flush_roam_mac(
 +			np->hosts, req->sta_mac, req->vid, all_bh);
-+	fdb_cnt += zx279133_wifi_roam_flush_mac(eth, req->sta_mac, all_bh);
++	fdb_cnt += zx279133_wifi_roam_flush_mac(eth, req->sta_mac,
++						(int)req->new_ifindex, all_bh);
 +	mutex_unlock(&np->access);
 +	req->flushed_fdb = fdb_cnt;
 +	return 0;

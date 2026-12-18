@@ -1408,10 +1408,10 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		dev_is_lan = true;
  	} else if (READ_ONCE(eth->wifi_woe_hw_active) && !is_vlan_dev(dev) &&
  		   !zx279133_wifi_dev_vport(eth, dev, &dev_wifi_vp,
-@@ -4735,6 +4758,8 @@
- 		fdb_cnt += zx279133_hosts_flush_roam_mac(
+@@ -4736,6 +4759,8 @@
  			np->hosts, req->sta_mac, req->vid, all_bh);
- 	fdb_cnt += zx279133_wifi_roam_flush_mac(eth, req->sta_mac, all_bh);
+ 	fdb_cnt += zx279133_wifi_roam_flush_mac(eth, req->sta_mac,
+ 						(int)req->new_ifindex, all_bh);
 +	fdb_cnt += zx279133_fttr_roam_flush_mac(eth, req->sta_mac, req->vid,
 +						all_bh);
  	mutex_unlock(&np->access);

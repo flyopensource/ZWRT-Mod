@@ -3,13 +3,19 @@
 # ZWRT — ImmortalWrt for ZTE ZX279133 / ZX279132
 
 > [!NOTE]
-> **这里是 ZWRT-Mod**：[fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支（`ba90ad2c4f`）的修改版。本节以下是上游的原文。
+> **这里是 ZWRT-Mod**：[fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支（`7ed52d7361`）的修改版。本节以下是上游的原文。
 >
 > **比上游多的功能**
 > - **同一 PON 口下的 ONU 列表**：OLT 分配 ONU-ID 时会向整个 PON 口广播，本机把听到的 ONU 按序列号去重后记录下来，重启和升级都保留。在 LuCI「PON 光口接入 → 诊断与备份」页面或用 `zte-ponctl peers` 查看。只被动监听，不发送任何内容；一直在线、没有重新注册的 ONU 看不到，所以台数是下限。EPON 模式不支持。
+> - **FTTR 主从组网（G7615AV5）**：主光猫的 FTTR 口可以带刷了 ZWRT 的从光猫，大家在同一个局域网里。
+>   - 主光猫：修了 mini-OLT 的上行接收、测距和 OMCI 下发，从光猫能稳定注册并通数据（已提给上游：[fxfall/ZWRT#304](https://github.com/fxfall/ZWRT/pull/304)）。
+>   - 从光猫：识别到主光猫后，自动把 PON 口并入 LAN、把 LAN 改成 DHCP 客户端、关掉自己的 DHCP 服务器；光纤改接运营商 OLT 时恢复原来的设置。Lite 固件默认开启，其他固件用 `zte-fttr-slave enable` 或 LuCI「PON 光口接入」里的「FTTR 从光猫模式」开关。主从之间另有网线时，STP 保留光纤、阻断网线。
+>   - 接线、光衰要求、实测数据和已知限制见 [ZWRT-G7615AV5](https://github.com/vhu231/ZWRT-G7615AV5) 的 README。只用两台 G7615AV5 实测过；一主多从、菊花链和其他机型作从光猫都没有测。
+> - **2.5G 网口（带 ZX279201 伴随芯片的机型）**：到 2.5G 口的上联按网口实际速率限速，Wi-Fi 往 2.5G 口的大流量不再在交换芯片里丢包；2.5G 之后协商到 1G 不再出现大量 CRC 错误的坏链路；接过 10M / 100M 设备后，2.5G 口不再“有链路但收不到包”。
+> - **Mesh**：修复 `zte-meshd` 启动即崩溃；主光猫上显示的从光猫收发光功率改为真实值（原来固定显示 4.6 dBm），光太强时提示加衰减而不是“光衰偏大”。
 > - **从 OLT 自动校时**：光猫没有 RTC，桥接时也可能连不上 NTP。每次向 OLT 注册时，用 OLT 下发的时间校准时钟；NTP 已同步时以 NTP 为准。关闭方法：`uci set pon.main.olt_time=0; uci commit pon; /etc/init.d/zte-pond restart`。
 >
-> **预编译固件**：见 [Releases](https://github.com/vhu231/ZWRT-Mod/releases)，目前有 F7005MV3。G7615AV5（含 FTTR mini-OLT 的 Full / Lite 版）还在测试，完成后也在这里发布。
+> **预编译固件**：见 [Releases](https://github.com/vhu231/ZWRT-Mod/releases)，有 F7005MV3 和 G7615AV5。G7615AV5 分两版：Full（主光猫，功能齐全）和 Lite（从光猫，接上主光猫的 FTTR 口后自动加入它的网络；没接时是普通路由）。
 >
 > **刷机工具和教程**：[ZWRT-F7005MV3](https://github.com/vhu231/ZWRT-F7005MV3)、[ZWRT-G7615AV5](https://github.com/vhu231/ZWRT-G7615AV5)。
 

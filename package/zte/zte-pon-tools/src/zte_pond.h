@@ -169,6 +169,7 @@ struct zte_pon_epon_info {
 #define ZTE_POND_VERSION		"2.0.0"
 #define ZTE_PON_SOCK_PATH		"/var/run/zte-pond.sock"
 #define ZTE_PON_FACTORY_CACHE		"/tmp/zte-pon-factory"
+#define ZTE_MESH_PON_LISTEN_FLAG	"/var/run/zte-mesh-pon-listen"
 #define ZTE_PON_CALIB_LOCK		"/var/lock/zte-pon-calib.lock"
 #define ZTE_PON_CALIB_STATE		"/var/run/zte-pon-calib.state"
 #define ZTE_PON_PEERS_FILE		"/etc/zte-pon-peers"
@@ -513,6 +514,8 @@ struct zte_pond_ctx {
 	 * Unlike olt_equipment_id it survives the OLT's own MIB reset.
 	 */
 	bool olt_is_zwrt_fttr;
+	bool fttr_event_ready;
+	char last_event_olt_id[24];
 	int auth_status; /* -1=unreported, 0=init, 1=ok, 2=loid_err, 3=pwd_err, 4=conflict */
 	bool auth_status_dirty;
 

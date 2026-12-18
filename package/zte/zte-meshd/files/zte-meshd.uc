@@ -28,6 +28,7 @@ const WIRELESS_BAK_PATH = '/etc/zte-mesh-wireless.bak';
 const WIRELESS_PENDING_SENTINEL = '/etc/zte-mesh-pending';
 const NET_BAK_DIR = '/etc/zte-mesh-net.bak';
 const NET_PENDING_SENTINEL = '/etc/zte-mesh-net-pending';
+const PON_LISTEN_FLAG = '/var/run/zte-mesh-pon-listen';
 const DNSMASQ_HOLD_CONF = '/tmp/dnsmasq.d/zmesh-hold.conf';
 const LED_TRIG_CACHE = '/tmp/zte-mesh-led-triggers.json';
 const LED_SNAP_CACHE = '/tmp/zte-mesh-led-snapshot.json';
@@ -255,6 +256,9 @@ const state = {
 	controller_id: '',
 	controller_ip: '',
 	last_ctrl_wired_ts: 0,
+	boot_mono: mono_time(),
+	last_ctrl_seen_ts: 0,
+	ctrl_ever_seen: false,
 	wired_bh_active: false,
 	wired_bh_type: '',
 	wired_bh_port: '',
@@ -957,23 +961,27 @@ function restore_network_backup(force_default_fallback) {
 	if (!restored && force_default_fallback) {
 		const uci = cursor();
 		uci.load('network');
-		uci.set('network', 'lan', 'proto', 'static');
-		uci.set('network', 'lan', 'ipaddr', '192.168.1.1');
-		uci.set('network', 'lan', 'netmask', '255.255.255.0');
-		uci.delete('network', 'lan', 'hostname');
-		if (uci.get('network', 'wan'))
-			uci.delete('network', 'wan', 'auto');
-		if (uci.get('network', 'wan6'))
-			uci.delete('network', 'wan6', 'auto');
-		uci.commit('network');
+		const keep_fttr_lan = (uci.get('network', 'lan', 'fttr_slave') == '1' ||
+				       access('/sys/class/net/br-lan/brif/pon'));
+		if (!keep_fttr_lan) {
+			uci.set('network', 'lan', 'proto', 'static');
+			uci.set('network', 'lan', 'ipaddr', '192.168.1.1');
+			uci.set('network', 'lan', 'netmask', '255.255.255.0');
+			uci.delete('network', 'lan', 'hostname');
+			if (uci.get('network', 'wan'))
+				uci.delete('network', 'wan', 'auto');
+			if (uci.get('network', 'wan6'))
+				uci.delete('network', 'wan6', 'auto');
+			uci.commit('network');
 
-		uci.load('dhcp');
-		if (uci.get('dhcp', 'lan')) {
-			uci.delete('dhcp', 'lan', 'ignore');
-			uci.set('dhcp', 'lan', 'dhcpv4', 'server');
-			uci.set('dhcp', 'lan', 'ra', 'server');
-			uci.set('dhcp', 'lan', 'dhcpv6', 'server');
-			uci.commit('dhcp');
+			uci.load('dhcp');
+			if (uci.get('dhcp', 'lan')) {
+				uci.delete('dhcp', 'lan', 'ignore');
+				uci.set('dhcp', 'lan', 'dhcpv4', 'server');
+				uci.set('dhcp', 'lan', 'ra', 'server');
+				uci.set('dhcp', 'lan', 'dhcpv6', 'server');
+				uci.commit('dhcp');
+			}
 		}
 
 		uci.load('zte_mesh');
@@ -981,9 +989,12 @@ function restore_network_backup(force_default_fallback) {
 		uci.set('zte_mesh', 'global', 'role', 'auto');
 		uci.set('zte_mesh', 'global', 'onboard_state', 'unconfigured');
 		uci.delete('zte_mesh', 'global', 'controller_id');
+		const nsec_u = `node_${sanitize_uci_sec(state.node_id)}`;
+		if (uci.get('zte_mesh', nsec_u))
+			uci.delete('zte_mesh', nsec_u);
 		uci.commit('zte_mesh');
 		teardown_managed_wireless();
-		restored = true;
+		restored = !keep_fttr_lan;
 	}
 
 	unlink(NET_PENDING_SENTINEL);
@@ -1478,6 +1489,16 @@ function has_active_bound_peers() {
 	return false;
 }
 
+function is_bound_controller_alive(timeout_sec) {
+	const now = mono_time();
+	const lim = timeout_sec || 15;
+	if (state.last_ctrl_seen_ts > 0 && (now - state.last_ctrl_seen_ts) < lim)
+		return true;
+	if (!state.ctrl_ever_seen && (now - (state.boot_mono || 0)) < 12)
+		return true;
+	return false;
+}
+
 function compute_role_tier() {
 	const rc = state.cfg.role_cfg;
 	const is_ctrl = (state.role == 'controller' || state.role == 'master');
@@ -1501,6 +1522,25 @@ function compute_role_tier() {
 	return ZWRT_TIER_FACTORY_UNCFG;
 }
 
+function is_local_fttr_olt_enabled() {
+	if (!access('/etc/config/zte_fttr'))
+		return false;
+	const u = cursor();
+	return !!(u.load('zte_fttr') && u.get('zte_fttr', 'global', 'enabled') == '1');
+}
+
+function can_pon_blind_onboard() {
+	if (!access('/sys/class/net/pon') || access('/sys/class/net/br-lan/brif/pon'))
+		return false;
+	/* Enforce 1:N star topology by default; allow cascade only when fttr_cascade=1 */
+	if (!state.cfg.fttr_cascade && is_local_fttr_olt_enabled())
+		return false;
+	/* Do not listen on bare pon when an ISP WAN session is already up on it */
+	if (!state.fttr_pon_olt_ready && has_upstream_wan())
+		return false;
+	return true;
+}
+
 function sync_transport_config(extra) {
 	const is_ctrl = (state.role == 'controller' || state.role == 'master');
 	const role_tier = compute_role_tier();
@@ -1508,13 +1548,21 @@ function sync_transport_config(extra) {
 	const is_est = is_ctrl && state.cfg.enabled && !state.auto_bootstrapped &&
 		       (role_tier >= ZWRT_TIER_AUTO_WAN_CTRL);
 	const is_uncfg = (role_tier == ZWRT_TIER_FACTORY_UNCFG || role_tier == ZWRT_TIER_UNBOUND_AGENT);
-	const listen_wan = (is_uncfg || role_tier <= ZWRT_TIER_AUTO_STANDALONE ||
-			    state.pair_mode == 'agent_onboard' || state.auto_bootstrapped) ?
-			   (state.wan_eth_ifname || '') : '';
+	const allow_blind = (is_uncfg || role_tier <= ZWRT_TIER_AUTO_STANDALONE ||
+			     state.pair_mode == 'agent_onboard' || state.auto_bootstrapped);
+	const listen_wan = allow_blind ? (state.wan_eth_ifname || '') : '';
+	const listen_pon = (state.cfg.enabled && allow_blind && can_pon_blind_onboard()) ? 'pon' : '';
+	if (listen_pon == 'pon') {
+		if (!access(PON_LISTEN_FLAG))
+			writefile(PON_LISTEN_FLAG, '1\n');
+	} else if (access(PON_LISTEN_FLAG)) {
+		unlink(PON_LISTEN_FLAG);
+	}
 	const args = {
 		token: state.cfg.mesh_token || '',
 		ifname: 'br-lan',
 		wan_eth_ifname: listen_wan,
+		pon_ifname: listen_pon,
 		al_mac: state.br_mac,
 		hostname: state.hostname,
 		model: state.model,
@@ -1726,6 +1774,7 @@ function load_config() {
 		onboard_state: g.onboard_state || (uci_bool(g.enabled, false) ? 'standalone' : 'unconfigured'),
 		controller_id: sanitize_hex_mac(g.controller_id || ''),
 		blind_plug_wan: uci_bool(g.blind_plug_wan, true),
+		fttr_cascade: uci_bool(g.fttr_cascade, false),
 		oem_direct_pair: uci_bool(g.oem_direct_pair, true),
 		wps_gate_1905: uci_bool(g.wps_gate_1905, true),
 		ssid: g.ssid || 'ZWRT',
@@ -2463,7 +2512,7 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 }
 
 /* Persist synced Controller wireless profile, extra BSS slots, timers, ACL & own overrides onto Agent UCI (D-101, R2-087) */
-function persist_agent_profile_uci(uci, prof) {
+function persist_agent_profile_uci(uci, prof, clear_missing_ov) {
 	for (let k in [ 'arch_mode', 'ssid', 'key', 'encryption', 'ssid_5g', 'key_5g', 'encryption_5g',
 			'ssid_5gh', 'key_5gh', 'encryption_5gh',
 			'hidden', 'smart_connect', 'essid_suffix', 'mlo_enable', 'wifi5_compat',
@@ -2484,6 +2533,8 @@ function persist_agent_profile_uci(uci, prof) {
 			else
 				v = '' + prof[k];
 			uci.set('zte_mesh', 'global', k, v);
+		} else if (k in [ 'ssid_5g', 'key_5g', 'ssid_5gh', 'key_5gh', 'bh_ssid', 'bh_key', 'bsta_ssid', 'bsta_key' ]) {
+			uci.delete('zte_mesh', 'global', k);
 		}
 	}
 	if (type(prof.acl_macs) == 'array' && length(prof.acl_macs) > 0)
@@ -2534,10 +2585,12 @@ function persist_agent_profile_uci(uci, prof) {
 		}
 	}
 
-	/* Persist this Agent's per-node override so channel/power/alias survive Agent reboot (R2-087) */
+	/* Persist this Agent's per-node override so channel/power/alias survive Agent reboot (R2-087).
+	 * When controller omits this node (or on re-onboarding), delete stale node_<self> overrides. */
+	const nsec_self = `node_${sanitize_uci_sec(state.node_id)}`;
 	const my_ov = prof.overrides?.[state.node_id];
 	if (type(my_ov) == 'object') {
-		const nsec = `node_${sanitize_uci_sec(state.node_id)}`;
+		const nsec = nsec_self;
 		uci.set('zte_mesh', nsec, 'node');
 		uci.set('zte_mesh', nsec, 'node_id', state.node_id);
 		for (let ok in [ 'alias', 'ssid_override',
@@ -2550,6 +2603,8 @@ function persist_agent_profile_uci(uci, prof) {
 			else
 				uci.delete('zte_mesh', nsec, ok);
 		}
+	} else if ((clear_missing_ov || type(prof.overrides) == 'object') && uci.get('zte_mesh', nsec_self)) {
+		uci.delete('zte_mesh', nsec_self);
 	}
 }
 
@@ -2567,15 +2622,16 @@ function apply_agent_network(bundle, ctrl_mac, rx_ifname) {
 
 	const uci = cursor();
 	const fttr_joined = !!(uci.load('network') && uci.get('network', 'lan', 'fttr_slave') == '1');
+	const already_dhcp_rebind = (state.lan_proto == 'dhcp' &&
+		(!rx_ifname || rx_ifname == 'br-lan' || access(`/sys/class/net/br-lan/brif/${rx_ifname}`)));
 	const ctrl_id = sanitize_hex_mac(bundle.controller_id || ctrl_mac);
 
 	/*
-	 * FTTR slave already joined the master's LAN via zte-fttr-slave (pon bridged to
-	 * br-lan, DHCP client active, local DHCP server disabled, hostname ZWRT-Slave-XXXX).
-	 * Bind Mesh credentials and Wi-Fi profile directly without clobbering network/dhcp
-	 * or triggering a disruptive network reload / rollback timer.
+	 * Non-disruptive in-place bind/rebind when already on FTTR/DHCP LAN
+	 * (e.g. moving from Master A -> Master B): update credentials, clear stale
+	 * per-node overrides, renew DHCP if controller subnet changed, and apply Wi-Fi.
 	 */
-	if (fttr_joined) {
+	if (fttr_joined || already_dhcp_rebind) {
 		state.auto_bootstrapped = false;
 		state.pair_until = 0;
 		state.pair_mode = 'idle';
@@ -2589,15 +2645,27 @@ function apply_agent_network(bundle, ctrl_mac, rx_ifname) {
 		uci.set('zte_mesh', 'global', 'onboard_state', 'bound');
 		uci.set('zte_mesh', 'global', 'controller_id', ctrl_id);
 		uci.set('zte_mesh', 'global', 'mesh_token', tok);
-		persist_agent_profile_uci(uci, prof);
+		persist_agent_profile_uci(uci, prof, true);
 		uci.commit('zte_mesh');
 
+		if (state.rollback_timer) {
+			state.rollback_timer.cancel();
+			state.rollback_timer = null;
+		}
+		unlink(WIRELESS_PENDING_SENTINEL);
 		state.controller_id = ctrl_id;
 		state.controller_ip = bundle.controller_ip || '';
+		state.last_ctrl_seen_ts = mono_time();
+		state.ctrl_ever_seen = true;
 		state.pending_cfg_ver = +(bundle.ver || 1);
 		state.acked_cfg_ver = state.pending_cfg_ver;
 		state.tx_status = 'synced';
 		state.onboard_inflight = false;
+		state.last_wireless_sig = '';
+
+		const new_cip = state.controller_ip;
+		if (length(new_cip) > 0 && (state.ip == new_cip || ipv4_subnet24(state.ip) != ipv4_subnet24(new_cip)))
+			system('(ubus call network.interface.lan renew || killall -SIGUSR1 udhcpc) >/dev/null 2>&1 &');
 
 		load_config();
 		apply_local_wireless(state.cfg, state.cfg.overrides[state.node_id] || {}, false, false);
@@ -2646,11 +2714,20 @@ function apply_agent_network(bundle, ctrl_mac, rx_ifname) {
 		const merge_port = (rx_ifname && rx_ifname != 'br-lan' && !access(`/sys/class/net/br-lan/brif/${rx_ifname}`)) ?
 				   rx_ifname : (state.cfg.blind_plug_wan ? state.wan_eth_ifname : '');
 
-		if (length(merge_port) > 0 && index(merge_port, 'pon') != 0) {
-			if (uci.get('network', 'wan'))
-				uci.set('network', 'wan', 'auto', '0');
-			if (uci.get('network', 'wan6'))
-				uci.set('network', 'wan6', 'auto', '0');
+		/* Allow bare 'pon' for native FTTR slave onboarding while still rejecting 'pon.<vid>' */
+		if (length(merge_port) > 0 && (merge_port == 'pon' || index(merge_port, 'pon') != 0)) {
+			if (merge_port == 'pon') {
+				uci.foreach('network', 'interface', (s) => {
+					const dev = '' + (s.device || s.ifname || '');
+					if (dev == 'pon' || index(dev, 'pon.') == 0)
+						uci.set('network', s['.name'], 'auto', '0');
+				});
+			} else {
+				if (uci.get('network', 'wan'))
+					uci.set('network', 'wan', 'auto', '0');
+				if (uci.get('network', 'wan6'))
+					uci.set('network', 'wan6', 'auto', '0');
+			}
 
 			uci.foreach('network', 'device', (d) => {
 				if (d.name == 'br-lan') {
@@ -2662,6 +2739,18 @@ function apply_agent_network(bundle, ctrl_mac, rx_ifname) {
 					}
 				}
 			});
+			if (merge_port == 'pon') {
+				if (access('/sys/module/npu_pon/parameters/l2br_gpon_untagged'))
+					writefile('/sys/module/npu_pon/parameters/l2br_gpon_untagged', 'Y\n');
+				if (!state.cfg.fttr_cascade && is_local_fttr_olt_enabled()) {
+					const fu = cursor();
+					if (fu.load('zte_fttr')) {
+						fu.set('zte_fttr', 'global', 'enabled', '0');
+						fu.commit('zte_fttr');
+					}
+					system('/etc/init.d/zte-fttrd stop >/dev/null 2>&1 &');
+				}
+			}
 		}
 
 		uci.set('network', 'lan', 'proto', 'dhcp');
@@ -2685,10 +2774,12 @@ function apply_agent_network(bundle, ctrl_mac, rx_ifname) {
 	uci.set('zte_mesh', 'global', 'onboard_state', 'bound');
 	uci.set('zte_mesh', 'global', 'controller_id', ctrl_id);
 	uci.set('zte_mesh', 'global', 'mesh_token', tok);
-	persist_agent_profile_uci(uci, prof);
+	persist_agent_profile_uci(uci, prof, true);
 	uci.commit('zte_mesh');
 
 	state.controller_id = ctrl_id;
+	state.last_ctrl_seen_ts = mono_time();
+	state.ctrl_ever_seen = true;
 	state.controller_ip = bundle.controller_ip || '';
 	state.pending_cfg_ver = +(bundle.ver || 1);
 	state.acked_cfg_ver = 0;
@@ -5717,7 +5808,7 @@ function start_wps_pairing(sec, source, prefer_role) {
 			};
 		}
 		state.auto_bootstrapped = false;
-		const need_onboard = (!state.cfg.enabled || state.cfg.onboard_state != 'bound' || state.lan_proto == 'static');
+		const need_onboard = (!state.cfg.enabled || state.cfg.onboard_state != 'bound' || state.lan_proto == 'static' || !is_bound_controller_alive(30));
 		state.pair_mode = need_onboard ? 'agent_onboard' : 'agent_resync';
 		if (state.pair_mode == 'agent_onboard')
 			set_temp_dhcp_hold(true);
@@ -5728,7 +5819,7 @@ function start_wps_pairing(sec, source, prefer_role) {
 			state.pair_mode = 'controller_pair';
 		} else if (state.cfg.onboard_state == 'bound' || state.cfg.role_cfg == 'agent' || state.cfg.role_cfg == 'slave') {
 			state.auto_bootstrapped = false;
-			const need_onboard = (!state.cfg.enabled || state.cfg.onboard_state != 'bound' || state.lan_proto == 'static');
+			const need_onboard = (!state.cfg.enabled || state.cfg.onboard_state != 'bound' || state.lan_proto == 'static' || !is_bound_controller_alive(30));
 			state.pair_mode = need_onboard ? 'agent_onboard' : 'agent_resync';
 			if (state.pair_mode == 'agent_onboard')
 				set_temp_dhcp_hold(true);
@@ -5897,7 +5988,7 @@ const ubus_methods = {
 				sched_mute_led: state.sched_mute_led,
 				led_enabled: state.panel_led_enabled,
 				guest_remaining_sec: guest_rem,
-				controller_ip: state.controller_ip || state.ip,
+				controller_ip: (state.role == 'agent') ? (state.controller_ip || '') : (state.ip || ''),
 				local_node_id: state.node_id,
 				has_triband_5gh: _triband_cache,
 				roam_stats: state.roam_stats,
@@ -6107,6 +6198,35 @@ const ubus_methods = {
 					set_temp_dhcp_hold(true);
 				sync_transport_config({ pair_sec: pkt?.auto_wired ? 0 : (rem > 15 ? rem : 90) });
 				bus_call('zte.mesh.net', 'i1905_action', { cmd: 'l2_onboard_req' });
+			} else if (ev == 'wired_ctrl_announce' && state.role == 'agent' && !state.onboard_inflight) {
+				const new_ctrl = sanitize_hex_mac(smac);
+				const now_m = mono_time();
+				if (length(new_ctrl) == 12 && new_ctrl == state.controller_id) {
+					state.last_ctrl_seen_ts = now_m;
+					state.ctrl_ever_seen = true;
+				} else if (length(new_ctrl) == 12 && new_ctrl != state.controller_id) {
+					const manual_pair = (state.pair_mode == 'agent_onboard' || state.pair_mode == 'agent_resync');
+					const ctrl_gone = manual_pair || (!is_bound_controller_alive(15) && detect_controller_wired_port() == null);
+					if (ctrl_gone && (pkt?.auto_wired || manual_pair)) {
+						const uci = cursor();
+						uci.load('zte_mesh');
+						uci.set('zte_mesh', 'global', 'onboard_state', 'unconfigured');
+						uci.delete('zte_mesh', 'global', 'controller_id');
+						const nsec = `node_${sanitize_uci_sec(state.node_id)}`;
+						if (uci.get('zte_mesh', nsec))
+							uci.delete('zte_mesh', nsec);
+						uci.commit('zte_mesh');
+						state.controller_id = '';
+						state.controller_ip = '';
+						state.cfg.onboard_state = 'unconfigured';
+						state.cfg.controller_id = '';
+						state.last_ctrl_seen_ts = 0;
+						state.ctrl_ever_seen = false;
+						state.last_wireless_sig = '';
+						sync_transport_config({ pair_sec: 0, rebind: true });
+						bus_call('zte.mesh.net', 'i1905_action', { cmd: 'l2_onboard_req' });
+					}
+				}
 			} else if (ev == 'controller_conflict') {
 				state.pair_conflict_mac = smac;
 			} else if (ev == 'sta_roam_join' && type(pkt) == 'object') {
@@ -6126,7 +6246,7 @@ const ubus_methods = {
 				}
 			} else if (ev == 'wsc_m2_applied' && (state.role == 'agent' || state.pair_mode == 'agent_onboard') && type(pkt) == 'object') {
 				if (state.cfg.onboard_state == 'bound' && state.cfg.arch_mode == 'zwrt_hybrid' &&
-				    length(state.cfg.controller_id || '') == 12)
+				    length(state.cfg.controller_id || '') == 12 && is_bound_controller_alive(15))
 					return { ok: true };
 				const uci = cursor();
 				uci.load('zte_mesh');
@@ -6196,9 +6316,12 @@ const ubus_methods = {
 								uci.set('zte_mesh', 'global', 'key_5g', state.slave_m2_5g_key || '');
 								uci.set('zte_mesh', 'global', 'encryption_5g', state.slave_m2_5g_enc || 'psk2');
 							} else {
+								uci.set('zte_mesh', 'global', 'smart_connect', '1');
 								uci.set('zte_mesh', 'global', 'ssid', pkt.ssid);
 								uci.set('zte_mesh', 'global', 'key', pkt.key || '');
 								uci.set('zte_mesh', 'global', 'encryption', pkt.encryption || 'psk2');
+								uci.delete('zte_mesh', 'global', 'ssid_5g');
+								uci.delete('zte_mesh', 'global', 'key_5g');
 							}
 						}
 					}
@@ -6410,6 +6533,8 @@ const ubus_methods = {
 
 			if ((pkt.type == 'beacon' || pkt.type == 'report_ack') && state.role == 'agent') {
 				state.controller_id = pkt.node_id;
+				state.last_ctrl_seen_ts = mono_time();
+				state.ctrl_ever_seen = true;
 				if (length(rx_ip))
 					state.controller_ip = rx_ip;
 				confirm_agent_onboarding();
@@ -6489,14 +6614,18 @@ const ubus_methods = {
 				if (length(state.controller_id) == 12 && length(pkt.controller_id || '') == 12 &&
 				    sanitize_hex_mac(pkt.controller_id) != state.controller_id)
 					return { ok: false };
+				state.last_ctrl_seen_ts = mono_time();
+				state.ctrl_ever_seen = true;
 				state.pending_cfg_ver = +pkt.ver;
 				const uci = cursor();
 				if (uci.load('zte_mesh')) {
-					persist_agent_profile_uci(uci, pkt.profile);
+					persist_agent_profile_uci(uci, pkt.profile, false);
 					uci.commit('zte_mesh');
 					load_config();
 				}
-				const my_ov = pkt.profile.overrides?.[state.node_id] || state.cfg.overrides[state.node_id] || {};
+				const my_ov = (type(pkt.profile.overrides) == 'object') ?
+					      (pkt.profile.overrides[state.node_id] || {}) :
+					      (state.cfg.overrides[state.node_id] || {});
 				apply_local_wireless(state.cfg, my_ov, true);
 			} else if (pkt.type == 'node_cmd' && pkt.target == state.node_id) {
 				const do_persist = (pkt.persist !== false);
@@ -7308,6 +7437,42 @@ const ubus_methods = {
 		}
 	},
 
+	fttr_pon_event: {
+		args: { action: '', ifname: '', olt_equipment_id: '', pon_mode: '' },
+		call: function(req) {
+			const act = '' + (req.args?.action || '');
+			const olt = '' + (req.args?.olt_equipment_id || '');
+			if (act == 'fttr_ready' && index(olt, 'ZWRT-FTTR') == 0) {
+				state.fttr_pon_olt_ready = true;
+				/* If fiber moved to another master OLT, allow immediate migration on next wired_ctrl_announce */
+				if (state.role == 'agent') {
+					state.last_ctrl_seen_ts = 0;
+					state.ctrl_ever_seen = false;
+				}
+				if (state.cfg.enabled && !state.onboard_inflight &&
+				    (state.cfg.fttr_cascade || !is_local_fttr_olt_enabled())) {
+					sync_transport_config({ rebind: true });
+					const tier = compute_role_tier();
+					if (tier <= ZWRT_TIER_AUTO_STANDALONE) {
+						bus_call('zte.mesh.net', 'i1905_action', { cmd: 'l2_onboard_req' });
+						uloop.timer(1500, () => {
+							if (state.fttr_pon_olt_ready && !state.onboard_inflight &&
+							    compute_role_tier() <= ZWRT_TIER_AUTO_STANDALONE)
+								bus_call('zte.mesh.net', 'i1905_action', { cmd: 'l2_onboard_req' });
+						});
+					}
+				}
+				return { ok: true, state: 'ready' };
+			}
+			if (act == 'fttr_down') {
+				state.fttr_pon_olt_ready = false;
+				sync_transport_config();
+				return { ok: true, state: 'down' };
+			}
+			return { ok: true, ignored: true };
+		}
+	},
+
 	reload: {
 		args: { meta_only: false, radio_only: false, node_id: '' },
 		call: function(req) {
@@ -7487,6 +7652,8 @@ function periodic_tick() {
 			});
 			sync_i1905_child_overrides(false);
 		} else if (state.role == 'agent') {
+			if (length(state.controller_ip || '') > 0 && !is_bound_controller_alive(45))
+				state.controller_ip = '';
 			const allow_l2_auto = (state.cfg.arch_mode != 'easymesh_std' &&
 					       state.cfg.arch_mode != 'zte_oem_1905' &&
 					       state.cfg.backhaul_mode != 'wireless');

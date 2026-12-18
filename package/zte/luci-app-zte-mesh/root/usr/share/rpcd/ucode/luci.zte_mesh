@@ -424,6 +424,7 @@ const methods = {
 				role: canonical_role(g.role),
 				onboard_state: g.onboard_state || (uci_bool(g.enabled, false) ? 'standalone' : 'unconfigured'),
 				blind_plug_wan: uci_bool(g.blind_plug_wan, true),
+				fttr_cascade: uci_bool(g.fttr_cascade, false),
 				oem_direct_pair: uci_bool(g.oem_direct_pair, true),
 				wps_gate_1905: uci_bool(g.wps_gate_1905, true),
 				ssid: g.ssid || 'ZWRT',
@@ -597,6 +598,8 @@ const methods = {
 				uci.set('zte_mesh', 'global', 'role', role);
 				if (p.blind_plug_wan != null)
 					uci.set('zte_mesh', 'global', 'blind_plug_wan', p.blind_plug_wan ? '1' : '0');
+				if (p.fttr_cascade != null)
+					uci.set('zte_mesh', 'global', 'fttr_cascade', p.fttr_cascade ? '1' : '0');
 			}
 
 			if (need_wifi_cfg) {
@@ -668,7 +671,9 @@ const methods = {
 			} else if (want_en && role == 'agent') {
 				const nuci = cursor();
 				const lan_p = nuci.load('network') ? trim('' + (nuci.get('network', 'lan', 'proto') || 'static')) : 'static';
-				if (cur_onboard != 'bound' || lan_p == 'static') {
+				const live_st = bus_call('zte.mesh', 'status');
+				const orphaned = (type(live_st) == 'object' && !length(live_st.controller_ip || ''));
+				if (cur_onboard != 'bound' || lan_p == 'static' || orphaned) {
 					uci.set('zte_mesh', 'global', 'onboard_state', 'unconfigured');
 					uci.delete('zte_mesh', 'global', 'controller_id');
 				}

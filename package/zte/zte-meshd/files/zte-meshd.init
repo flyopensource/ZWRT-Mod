@@ -62,7 +62,7 @@ mesh_cleanup_interfaces() {
 	fi
 	rm -f /tmp/dnsmasq.d/zmesh-hold.conf /tmp/dnsmasq.d/zmesh-xiaomi-opt43.conf
 	rm -f /tmp/zte-mesh-survey.json /tmp/zte-mesh-survey.json.tmp
-	rm -f /var/run/zte-mesh-wps.pid /var/run/zte-mesh-wps.tok
+	rm -f /var/run/zte-mesh-wps.pid /var/run/zte-mesh-wps.tok /var/run/zte-mesh-pon-listen
 	if [ "$had_dns_tmp" -eq 1 ]; then
 		/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
 	fi

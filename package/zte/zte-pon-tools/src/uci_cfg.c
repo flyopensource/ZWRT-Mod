@@ -2731,8 +2731,51 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 			derive_model_short_id(fac ? fac->model : NULL,
 					      out->equipment_id, sizeof(out->equipment_id));
 		if (!sn_parsed) {
+			/*
+			 * Boards without OEM parameter tags still need a stable,
+			 * unique GPON SN for FTTR auto-admission. Derive the 4-byte
+			 * suffix from the board MAC instead of leaving 00000000.
+			 */
+			uint8_t mac_fb[6] = { 0 };
+			bool have_mac = false;
+
+			if (out->pon_mac_set) {
+				memcpy(mac_fb, out->pon_mac_bytes, 6U);
+				have_mac = true;
+			} else if (fac && fac->mac[0]) {
+				unsigned int b[6];
+				if (sscanf(fac->mac, "%x:%x:%x:%x:%x:%x",
+					   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
+					for (size_t mi = 0; mi < 6U; mi++)
+						mac_fb[mi] = (uint8_t)b[mi];
+					have_mac = true;
+				}
+			} else {
+				FILE *mfp = fopen("/sys/class/net/br-lan/address", "r");
+				if (!mfp)
+					mfp = fopen("/sys/class/net/eth0/address", "r");
+				if (mfp) {
+					unsigned int b[6];
+					if (fscanf(mfp, "%x:%x:%x:%x:%x:%x",
+						   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
+						for (size_t mi = 0; mi < 6U; mi++)
+							mac_fb[mi] = (uint8_t)b[mi];
+						have_mac = true;
+					}
+					fclose(mfp);
+				}
+			}
 			memcpy(out->sn_bytes, out->vendor_id, 4);
-			memset(&out->sn_bytes[4], 0, 4);
+			if (have_mac) {
+				memcpy(&out->sn_bytes[4], &mac_fb[2], 4U);
+				if (!out->sn[0])
+					snprintf(out->sn, sizeof(out->sn),
+						 "%.4s%02X%02X%02X%02X",
+						 out->vendor_id,
+						 mac_fb[2], mac_fb[3], mac_fb[4], mac_fb[5]);
+			} else {
+				memset(&out->sn_bytes[4], 0, 4);
+			}
 		}
 	}
 

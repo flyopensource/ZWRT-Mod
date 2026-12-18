@@ -286,7 +286,7 @@ hw_bridge_wanted() {
 }
 
 run() {
-	local link last='' count=0
+	local link last='' count=0 saw_drop=0
 
 	# The init script stops this and undoes the join once the mode is off
 	while enabled; do
@@ -307,7 +307,14 @@ run() {
 				case "$link" in
 				master)
 					hw_bridge_wanted && hw_bridge Y || hw_bridge N
+					if [ "$saw_drop" -eq 1 ]; then
+						saw_drop=0
+						ubus call network.interface.lan renew >/dev/null 2>&1 || true
+					fi
 					join_mesh
+					;;
+				none)
+					saw_drop=1
 					;;
 				other)
 					hw_bridge N

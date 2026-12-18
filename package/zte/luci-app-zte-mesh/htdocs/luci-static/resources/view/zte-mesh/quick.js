@@ -34,6 +34,7 @@ return view.extend({
 
 		var oemDirectChk = E('input', { 'type': 'checkbox', 'checked': cfg.oem_direct_pair !== false ? 'checked' : null });
 		var blindWanChk = E('input', { 'type': 'checkbox', 'checked': cfg.blind_plug_wan !== false ? 'checked' : null });
+		var fttrCascadeChk = E('input', { 'type': 'checkbox', 'checked': cfg.fttr_cascade === true ? 'checked' : null });
 		var disabledHint = E('div', { 'class': 'zmesh-banner zmesh-banner-warn', 'style': cfg.enabled ? 'display:none;' : '' }, [
 			E('span', {}, 'Mesh 总开关当前未启用：保存后将停止全部 Mesh 后台服务进程（zte-meshd / zte-mesh-transport），不占用系统资源且不干预原生 Wi-Fi 与 WPS。勾选「启用 Mesh」并保存即可启动服务。')
 		]);
@@ -269,7 +270,7 @@ return view.extend({
 			disabledHint.style.display = meshOn ? 'none' : '';
 			masterHint.style.display = (meshOn && roleSel.value === 'master') ? '' : 'none';
 			agentHint.style.display = (meshOn && agentMode) ? '' : 'none';
-			[ roleSel, blindWanChk ].forEach(function(el) {
+			[ roleSel, blindWanChk, fttrCascadeChk ].forEach(function(el) {
 				if (!meshOn)
 					el.setAttribute('disabled', 'disabled');
 				else
@@ -304,6 +305,7 @@ return view.extend({
 					role: roleSel.value,
 					oem_direct_pair: oemDirectChk.checked,
 					blind_plug_wan: blindWanChk.checked,
+					fttr_cascade: fttrCascadeChk.checked,
 					ssid: ssidInput.value,
 					key: keyInput.value,
 					encryption: encSel.value,
@@ -373,6 +375,13 @@ return view.extend({
 						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
 							blindWanChk,
 							' 作为子节点接入时，若上联网线插在 WAN 口则自动并入局域网网桥'
+						])
+					]),
+					E('div', { 'class': 'zmesh-row' }, [
+						E('label', {}, '允许 FTTR 级联中继'),
+						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
+							fttrCascadeChk,
+							' 默认关闭（严格 1:N 星型组网）；开启后允许已启用下行 FTTR 光口的设备通过 PON 上行级联接入且保留本地 mini-OLT'
 						])
 					])
 				])

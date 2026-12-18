@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Event bridge from zte-pond (/sbin/hotplug-call zte-pon) to zte-meshd.
+
+[ -x /bin/ubus ] || exit 0
+[ -n "$ACTION" ] || exit 0
+
+ubus -S list zte.mesh >/dev/null 2>&1 || exit 0
+ubus -t 2 call zte.mesh fttr_pon_event "{\"action\":\"$ACTION\",\"ifname\":\"${IFNAME:-pon}\",\"olt_equipment_id\":\"$OLT_EQUIPMENT_ID\",\"pon_mode\":\"$PON_MODE\"}" >/dev/null 2>&1 &

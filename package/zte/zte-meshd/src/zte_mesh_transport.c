@@ -151,16 +151,19 @@ static int g_nl_sock = -1;
 static int g_npu_fd = -1;
 static int g_lan_ifindex;
 static int g_wan_eth_ifindex;
+static int g_pon_ifindex;
 static int g_joined_ifindex;
 static uint32_t g_joined_ip_be;
 static int g_l2_mcast_ifindex;
 static int g_l2_mcast_wan_ifindex;
+static int g_l2_mcast_pon_ifindex;
 static int g_lldp_joined_ifs[16];
 static unsigned int g_lldp_joined_cnt;
 static int g_last_nl_ifindex;
 static int64_t g_last_lldp_tx_mono = -100;
 static char g_ifname[IFNAMSIZ] = "br-lan";
 static char g_wan_eth_ifname[IFNAMSIZ] = "";
+static char g_pon_ifname[IFNAMSIZ] = "";
 static struct uloop_fd g_ufd;
 static struct uloop_fd g_l2_ufd;
 static struct uloop_fd g_lldp_ufd;
@@ -453,9 +456,12 @@ static void refresh_lan_multicast(bool force_rebind)
 	g_wan_eth_ifindex = g_wan_eth_ifname[0] ?
 			    (int)if_nametoindex(g_wan_eth_ifname) : 0;
 	g_i1905.wan_ifindex = g_wan_eth_ifindex;
+	g_pon_ifindex = g_pon_ifname[0] ?
+			(int)if_nametoindex(g_pon_ifname) : 0;
 
 	join_l2_multicast(ifidx, &g_l2_mcast_ifindex);
 	join_l2_multicast(g_wan_eth_ifindex, &g_l2_mcast_wan_ifindex);
+	join_l2_multicast(g_pon_ifindex, &g_l2_mcast_pon_ifindex);
 	refresh_lldp_slave_mcast();
 
 	if (g_sock < 0 || ifidx <= 0)
@@ -755,6 +761,8 @@ static bool lookup_l2_is_wired(const uint8_t mac[6], int rx_ifindex,
 {
 	if (g_wan_eth_ifindex > 0 && rx_ifindex == g_wan_eth_ifindex)
 		return !is_wireless_netdev(rx_ifname);
+	if (g_pon_ifindex > 0 && rx_ifindex == g_pon_ifindex)
+		return true;
 
 	for (unsigned int i = 0; i < L2_PORT_HINT_MAX; i++) {
 		if (g_l2_port_hints[i].used &&
@@ -778,10 +786,18 @@ static bool is_allowed_l2_rx_if(int rx_ifindex, char ifn_out[IFNAMSIZ])
 	if (rx_ifindex <= 0 || !if_indextoname((unsigned int)rx_ifindex, ifn_out))
 		return false;
 	if (strcmp(ifn_out, "lo") == 0 ||
-	    strcmp(ifn_out, "pon") == 0 ||
 	    strncmp(ifn_out, "pon.", 4) == 0 ||
 	    strncmp(ifn_out, "pppoe-", 6) == 0)
 		return false;
+	if (strcmp(ifn_out, "pon") == 0) {
+		char pon_br[128];
+		snprintf(pon_br, sizeof(pon_br), "/sys/class/net/%s/brif/pon", g_ifname);
+		if (access(pon_br, F_OK) == 0)
+			return true;
+		return g_pon_ifindex > 0 && rx_ifindex == g_pon_ifindex &&
+		       (g_i1905.is_unconfigured_agent || !g_i1905.is_established_ctrl ||
+			g_i1905.role_tier <= ZWRT_TIER_AUTO_STANDALONE);
+	}
 	if (rx_ifindex == g_lan_ifindex)
 		return true;
 	if (g_wan_eth_ifindex > 0 && rx_ifindex == g_wan_eth_ifindex &&
@@ -825,7 +841,8 @@ static void l2_rx_cb(struct uloop_fd *u, unsigned int events)
 
 		int64_t now = mono_sec();
 		if (g_lan_ifindex > 0 && sll.sll_ifindex != g_lan_ifindex &&
-		    sll.sll_ifindex != g_wan_eth_ifindex) {
+		    sll.sll_ifindex != g_wan_eth_ifindex &&
+		    !(g_pon_ifindex > 0 && sll.sll_ifindex == g_pon_ifindex)) {
 			record_l2_port_hint(buf + 6, is_wireless_netdev(rx_ifn), now);
 			continue;
 		}
@@ -980,7 +997,8 @@ static void nl_rx_cb(struct uloop_fd *u, unsigned int events)
 				struct ifinfomsg *ifi = (struct ifinfomsg *)NLMSG_DATA(nh);
 				char rx_ifn[IFNAMSIZ];
 				if (is_allowed_l2_rx_if(ifi->ifi_index, rx_ifn) ||
-				    (g_wan_eth_ifindex > 0 && ifi->ifi_index == g_wan_eth_ifindex)) {
+				    (g_wan_eth_ifindex > 0 && ifi->ifi_index == g_wan_eth_ifindex) ||
+				    (g_pon_ifindex > 0 && ifi->ifi_index == g_pon_ifindex)) {
 					if (!is_wireless_netdev(rx_ifn)) {
 						g_last_nl_ifindex = ifi->ifi_index;
 						trigger = true;
@@ -1254,6 +1272,7 @@ enum {
 	CFG_DIAG_SEC,
 	CFG_IFNAME,
 	CFG_WAN_IFNAME,
+	CFG_PON_IFNAME,
 	CFG_AL_MAC,
 	CFG_HOSTNAME,
 	CFG_MODEL,
@@ -1368,6 +1387,7 @@ static const struct blobmsg_policy cfg_pol[__CFG_MAX] = {
 	[CFG_DIAG_SEC]       = { .name = "diag_sec",              .type = BLOBMSG_TYPE_INT32 },
 	[CFG_IFNAME]         = { .name = "ifname",                .type = BLOBMSG_TYPE_STRING },
 	[CFG_WAN_IFNAME]     = { .name = "wan_eth_ifname",        .type = BLOBMSG_TYPE_STRING },
+	[CFG_PON_IFNAME]     = { .name = "pon_ifname",            .type = BLOBMSG_TYPE_STRING },
 	[CFG_AL_MAC]         = { .name = "al_mac",                .type = BLOBMSG_TYPE_STRING },
 	[CFG_HOSTNAME]       = { .name = "hostname",              .type = BLOBMSG_TYPE_STRING },
 	[CFG_MODEL]          = { .name = "model",                 .type = BLOBMSG_TYPE_STRING },
@@ -1434,6 +1454,11 @@ static int net_configure(struct ubus_context *ctx, struct ubus_object *obj,
 		const char *wif = blobmsg_get_string(tb[CFG_WAN_IFNAME]);
 		if (wif && strlen(wif) < sizeof(g_wan_eth_ifname))
 			snprintf(g_wan_eth_ifname, sizeof(g_wan_eth_ifname), "%s", wif);
+	}
+	if (tb[CFG_PON_IFNAME]) {
+		const char *pif = blobmsg_get_string(tb[CFG_PON_IFNAME]);
+		if (pif && strlen(pif) < sizeof(g_pon_ifname))
+			snprintf(g_pon_ifname, sizeof(g_pon_ifname), "%s", pif);
 	}
 	if (tb[CFG_AL_MAC]) {
 		uint8_t m[6];
@@ -1856,6 +1881,10 @@ static int net_i1905_action(struct ubus_context *ctx, struct ubus_object *obj,
 		if (g_wan_eth_ifindex > 0 && g_wan_eth_ifindex != g_lan_ifindex)
 			(void)i1905_send_zwrt_onboard_req(&g_i1905, NULL,
 							  g_wan_eth_ifindex, mono_sec());
+		if (g_pon_ifindex > 0 && g_pon_ifindex != g_lan_ifindex &&
+		    g_pon_ifindex != g_wan_eth_ifindex)
+			(void)i1905_send_zwrt_onboard_req(&g_i1905, NULL,
+							  g_pon_ifindex, mono_sec());
 	} else if (strcmp(cmd, "l2_cmd") == 0 && tb[IACT_PAYLOAD] && g_token[0] != '\0') {
 		const char *body = blobmsg_get_string(tb[IACT_PAYLOAD]);
 		if (++g_tx_seq == 0U) {

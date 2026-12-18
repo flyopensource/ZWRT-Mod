@@ -19,6 +19,13 @@ var callSetGlobal = rpc.declare({
 	expect: { '': {} }
 });
 
+var callSetLoid = rpc.declare({
+	object: 'luci.zte_fttr',
+	method: 'set_loid',
+	params: ['payload'],
+	expect: { '': {} }
+});
+
 var callSaveOnu = rpc.declare({
 	object: 'luci.zte_fttr',
 	method: 'save_onu',
@@ -350,6 +357,7 @@ return baseclass.extend({
 	ensureCss: ensureCss,
 	getDashboard: callGetDashboard,
 	setGlobal: callSetGlobal,
+	setLoid: callSetLoid,
 	saveOnu: callSaveOnu,
 	deleteOnu: callDeleteOnu,
 	oltAction: callOltAction,

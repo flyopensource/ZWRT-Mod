@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# ZTE G100S/G100P-17N3 (512M) images carry compat_version 2.0 (464 MiB UBI
+# layout). config_generate only writes the device-side value into a new
+# /etc/config/system, so also fix configs kept across a sysupgrade from
+# other G100 firmware; otherwise the next sysupgrade would need -F.
+
+. /lib/functions.sh
+
+case "$(board_name)" in
+zte,g100s-17n3)
+	if [ "$(uci -q get system.@system[0].compat_version)" != "2.0" ]; then
+		uci -q set system.@system[0].compat_version="2.0"
+		uci -q commit system
+	fi
+	;;
+esac
+
+exit 0

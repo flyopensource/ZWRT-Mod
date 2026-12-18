@@ -116,7 +116,7 @@ return view.extend({
 		if (!data || !data.supported) {
 			return E('div', { 'class': 'zfttr-card' }, [
 				E('h3', { 'class': 'zfttr-title' }, '当前机型未检测到 FTTR 下行伴随光模块'),
-				E('p', { 'class': 'zfttr-sub' }, '本功能需要搭载 ZX279201 伴随 mini-OLT 与 UX3326 BOSA 的 FTTR 主网关硬件（如 ZTE ZXHN G7615AV5）。')
+				E('p', { 'class': 'zfttr-sub' }, '本功能需要搭载 ZX279201 伴随 mini-OLT 与 UX3326/UX3326S 下行 BOSA 的 FTTR 主网关硬件（如 ZTE G7615AV5、G100P-17N3 等）。')
 			]);
 		}
 

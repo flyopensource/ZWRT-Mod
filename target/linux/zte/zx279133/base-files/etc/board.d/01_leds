@@ -42,6 +42,15 @@ zte,zx279133-sr1010|zte,zx279133-sr1010-max)
 	ucidef_set_led_netdev "lan3" "LAN3" "sr1010:lan3" "$lan3_dev" "link"
 	ucidef_set_led_netdev "lan4" "LAN4" "sr1010:lan4" "$lan4_dev" "link"
 	;;
+zte,g100s-17n3)
+	# Port LEDs sit on a PCA9535 behind bit-bang I2C (green:lan1/2/3/5; lan4
+	# has none). Use plain "link" so traffic does not turn into I2C writes.
+	# green:pon/red:los follow zte-pond, green:fttr follows zte-fttrd.
+	for idx in 1 2 3 4 5; do
+		[ -e "/sys/class/leds/green:lan$idx" ] || continue
+		ucidef_set_led_netdev "lan$idx" "LAN$idx" "green:lan$idx" "lan$idx" "link"
+	done
+	;;
 *)
 	# Board-agnostic Ethernet socket LED discovery for direct-GE / PON ONUs:
 	# discover any DT-declared LED classdev whose function is lan1..lan4

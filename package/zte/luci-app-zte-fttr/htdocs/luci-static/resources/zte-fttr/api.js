@@ -273,6 +273,8 @@ function renderTopologySvg(data, selectedSn, onSelectOnu) {
 		}));
 
 		var distTxt = (o.online && o.distance_m > 0) ? (o.distance_m.toFixed(1) + 'm | ') : '';
+		if (o.online && o.us_rate === '2.488G')
+			distTxt = '2.5G对称 | ' + distTxt;
 		var pwrTxt = o.online ? (distTxt + fmtDbm(o.onu_rx_dbm !== null ? o.onu_rx_dbm : o.olt_rx_dbm)) : (o.blocked ? '已隔离' : '离线');
 		var g = svgEl('g', { 'class': 'zfttr-node-box' }, [
 			svgEl('rect', {

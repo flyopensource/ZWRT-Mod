@@ -392,6 +392,11 @@
 		 */
 		zte,fttr-bob = "ux3326s";
 		/*
+		 * Stock tag 40970 of the G100P reads '1' (mini-OLT pontype 0x31):
+		 * 1.244G G.984 slaves and 2.488G ZTE symmetric slaves.
+		 */
+		zte,miniolt-pontype = "1";
+		/*
 		 * Board pins: GPIO3 and GPIO4 are outputs driven high. The stock
 		 * table (chip201_gpio_tbl) sits in the encrypted stock kernel; a
 		 * G100S running stock firmware reads 0x38 = 0xffa70058, GPIO3/4/6

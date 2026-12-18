@@ -269,12 +269,8 @@ static bool ux3326_read_dt_str(const char *path, char *buf, size_t len)
 	return true;
 }
 
-/*
- * The BOSA behind the ZX279201 is named by the string property zte,fttr-bob
- * on the same node as zte,fttr-i2c. Boards without it carry a UX3326; an
- * unknown name keeps the laser off rather than guess.
- */
-enum fttr_bob_chip ux3326_detect_chip(void)
+/* A string property of the ZX279201 node (the one with zte,fttr-i2c) */
+bool fttr_dt_read_str(const char *prop, char *val, size_t len)
 {
 	static const char * const nodes[] = {
 		"/sys/firmware/devicetree/base/soc/spi@14f05000/ethernet-switch@0",
@@ -282,7 +278,7 @@ enum fttr_bob_chip ux3326_detect_chip(void)
 		"/sys/firmware/devicetree/base/soc/spi@10e06000/ethernet-switch@0",
 		NULL
 	};
-	char path[384], val[32];
+	char path[384];
 	bool found = false;
 	DIR *sd = opendir("/sys/bus/spi/devices");
 
@@ -293,16 +289,29 @@ enum fttr_bob_chip ux3326_detect_chip(void)
 			if (sde->d_name[0] == '.')
 				continue;
 			snprintf(path, sizeof(path),
-				 "/sys/bus/spi/devices/%s/of_node/zte,fttr-bob",
-				 sde->d_name);
-			found = ux3326_read_dt_str(path, val, sizeof(val));
+				 "/sys/bus/spi/devices/%s/of_node/%s",
+				 sde->d_name, prop);
+			found = ux3326_read_dt_str(path, val, len);
 		}
 		closedir(sd);
 	}
 	for (int i = 0; !found && nodes[i]; i++) {
-		snprintf(path, sizeof(path), "%s/zte,fttr-bob", nodes[i]);
-		found = ux3326_read_dt_str(path, val, sizeof(val));
+		snprintf(path, sizeof(path), "%s/%s", nodes[i], prop);
+		found = ux3326_read_dt_str(path, val, len);
 	}
+	return found;
+}
+
+/*
+ * The BOSA behind the ZX279201 is named by the string property zte,fttr-bob
+ * on the same node as zte,fttr-i2c. Boards without it carry a UX3326; an
+ * unknown name keeps the laser off rather than guess.
+ */
+enum fttr_bob_chip ux3326_detect_chip(void)
+{
+	char val[32];
+	bool found = fttr_dt_read_str("zte,fttr-bob", val, sizeof(val));
+
 	if (!found || strcmp(val, "ux3326") == 0)
 		return FTTR_BOB_UX3326;
 	if (strcmp(val, "ux3326s") == 0)

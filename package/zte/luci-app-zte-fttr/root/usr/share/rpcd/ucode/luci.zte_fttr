@@ -298,6 +298,7 @@ const methods = {
 						whitelisted: sv ? sv.whitelisted : !!o.whitelisted,
 						state: clean_ascii(o.state || 'OFFLINE', 24),
 						distance_m: o.distance_m ?? 0,
+						us_rate: (o.us_rate == '2.488G') ? '2.488G' : '1.244G',
 						olt_rx_dbm: valid_dbm(o.olt_rx_dbm),
 						onu_rx_dbm: valid_dbm(o.onu_rx_dbm),
 						onu_tx_dbm: valid_dbm(o.onu_tx_dbm),

@@ -236,6 +236,9 @@ static void load_uci_config(struct fttr_ctx *ctx)
 	ctx->cfg.drift_mode = FTTR_DRIFT_ON;
 	ctx->cfg.drift_limit = FTTR_DRIFT_LIMIT;
 	ctx->cfg.drift_interval_ms = FTTR_DRIFT_INTERVAL_MS;
+	ctx->cfg.sym_cfg = -1;
+	ctx->cfg.urx_profile = FTTR_URX_AUTO;
+	ctx->cfg.sym_tcont_ff = false;
 	ctx->cfg.guaranteed_mbps = 100;
 	ctx->cfg.max_mbps = 2400;
 	ctx->cfg.iptv_vlan = 0;
@@ -270,6 +273,17 @@ static void load_uci_config(struct fttr_ctx *ctx)
 					if (n >= 2 && n <= 16)
 						ctx->cfg.drift_limit = (uint8_t)n;
 				}
+				/* Read at start only: they shape the receiver setup */
+				if ((v = uci_lookup_option_string(u, s, "gpon_sym")))
+					ctx->cfg.sym_cfg = strcmp(v, "auto") == 0 ? -1 :
+							   strcmp(v, "only") == 0 ? FTTR_SYM_ONLY :
+							   atoi(v) ? FTTR_SYM_ON : FTTR_SYM_OFF;
+				if ((v = uci_lookup_option_string(u, s, "urx_profile")))
+					ctx->cfg.urx_profile = strcmp(v, "stock") == 0 ? FTTR_URX_STOCK :
+							       strcmp(v, "legacy") == 0 ? FTTR_URX_LEGACY :
+							       FTTR_URX_AUTO;
+				if ((v = uci_lookup_option_string(u, s, "sym_tcont_ff")))
+					ctx->cfg.sym_tcont_ff = atoi(v) != 0;
 				if ((v = uci_lookup_option_string(u, s, "drift_control_interval"))) {
 					int n = atoi(v);
 
@@ -356,6 +370,12 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 			   g_ctx.hw_ready && !g_ctx.drift_ind_ok ? "unavailable" :
 			   g_ctx.cfg.drift_mode == FTTR_DRIFT_ON ? "on" :
 			   g_ctx.cfg.drift_mode == FTTR_DRIFT_MONITOR ? "monitor" : "off");
+	blobmsg_add_string(&b, "gpon_sym", zx201_sym_mode_name(g_ctx.sym_mode));
+	blobmsg_add_string(&b, "gpon_sym_src", g_ctx.sym_uci ? "uci" : "dt");
+	blobmsg_add_string(&b, "urx_profile",
+			   g_ctx.urx_prof == FTTR_URX_STOCK ? "stock" : "legacy");
+	blobmsg_add_u32(&b, "sym_windows", g_ctx.sym_windows);
+	blobmsg_add_u32(&b, "sym_sn", g_ctx.sym_sn);
 	blobmsg_add_u8(&b, "laser_on", g_ctx.laser_on);
 	blobmsg_add_string(&b, "laser_guard", zx201_laser_lease_name(&g_ctx));
 	blobmsg_add_u32(&b, "laser_lease_ms",
@@ -406,6 +426,8 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 		blobmsg_add_u8(&b, "whitelisted", o->whitelisted);
 		blobmsg_add_string(&b, "state", onu_state_name(o->state));
 		blobmsg_add_double(&b, "distance_m", o->distance_m);
+		blobmsg_add_string(&b, "us_rate", o->rate == FTTR_RATE_SYM ? "2.488G" : "1.244G");
+		blobmsg_add_u8(&b, "distance_calibrated", o->rate == FTTR_RATE_GPON);
 		blobmsg_add_u32(&b, "eqd_bits", o->eqd_bits + o->eqd_adj);
 		blobmsg_add_u32(&b, "eqd_adj", o->eqd_adj);
 		blobmsg_add_u32(&b, "drift_net_bits", (uint32_t)o->drift_net);

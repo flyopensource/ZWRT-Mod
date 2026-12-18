@@ -56,7 +56,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 - **Zone G（`PC 5272..8191`，2,920 槽）**：`< 8192` 13-bit 条件分支黄金核心区（已用 `5272..5747`；**`PC 5748..8191` 共 `2,444+` 槽黄金预留池严格冻结**，仅限 `<= 16` 槽 `13-bit CBR/BREG` 直接跳转极小桩申请）。
 - **Zone E1（`PC 8192..10799`，2,608 槽）**：通用 `>= 8192` 扩展主池（已用 `8192..9063` 承载 RSS、ONU/PPPoE、OMCI 及 `ZX279132` 序言；**`PC 9064..10799` 共 `1,736` 槽开放申请**）。
 - **Zone E2A（`PC 10800..11799`，1,000 槽）**：流控/无线/伴侣/隧道扩展池（已用 `10800..11315`；**`PC 11316..11799` 共 `484` 槽开放申请**）。
-- **Zone E2B（`PC 11800..12207`，408 槽）**：代理/TUN/分片/加密扩展池（已用 `11800..11867`；**`PC 11868..12207` 共 `340` 槽开放申请**，`12208+` 为原厂静态尾表禁区）。
+- **Zone E2B（`PC 11800..12207`，408 槽）**：代理/TUN/分片/加密扩展池（已用 `11800..11879`；**`PC 11880..12207` 共 `328` 槽开放申请**，`12208+` 为原厂静态尾表禁区）。
 
 | ZFP 模块 | 所在区域 / PC 范围 | 核心功能说明 | 加载与硬件门控策略 |
 | :--- | :--- | :--- | :--- |
@@ -76,6 +76,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 | **`zfp-usb`** | Zone E2A (`11136..11163`) | USB 网卡 / 外设 NPU 硬件回环快转（独立 vport 47 / SSCH Port 0） | 按设备树活跃 xHCI 节点动态门控加载 |
 | **`zfp-tun`** | Zone E2B (`11800..11855`) | 多 TUN 零 `sk_buff` XDP 直通（8 路流哈希记忆化归并 + `ptr_ring` 锁合并 + Per-NAPI IPv6 路由微缓存）与双栈 Fake-IP Bit-Trie 硬件分流 | `ZX279133` / `ZX279132` 随 `kmod-npu-tun` 动态启用（停用即 100% 刷回 IDLE） |
 | **`zfp-frag`** | Zone E2B (`11856..11867`) | L3 MTU 检查与分片硬件协同处理 | `ZX279133` / `ZX279132` 全机型默认启用 |
+| **`zfp-tun-class`** | Zone E2B (`11868..11879`) | 全端口 TCP TUN 旁路硬件预分类（置位独立 `META3 BIT(27)`，与 `TUN_HINT`/`L3_UNFRAG` 正交，尾部回放 `PC 8779` 接入 `ZFP_RSS2`） | 默认关闭；`tun_classify=1` 冷加载且随 `zfp-tun` 动态启停 100% 刷回 IDLE |
 
 ### ZFP 指令槽「登记 · 注册 · 销毁」全生命周期开发铁律
 
@@ -259,7 +260,7 @@ zwrt-ppu-selftest --toggle-test   # 单独执行 NPU-SQM (zfp-sqm) 运行期动�
 5. **`5.zfp-omci-PON-SerDes`**：PON SerDes 声明式 HAL、Zone E1 `PC 8944` `zfp-omci` IDM 队列零阻塞及光模块健康检查（读取 `zx279133_pon/status` 的 `mode/init_stage/onu_state/pll_locked/rx_los` 等）；
 6. **`6.zfp-l2b-x2g5-mesh`**：去型号化 `zx279133-ge`、`zfp-l2b` / `zfp-l2b-epon` / `zfp-l2b-wifi` 二层桥接状态（读取 `zx279133-l2br` 的 `ppu_armed` 等）与 `ZX279201` `zfp-x2g5` / `zfp-mesh` 通路；
 7. **`7.zfp-sqm-split-ELFs`**：`zfp-sqm`（`PC 10800`）无损热重载、USCH 硬件队列遥测与 7 包解耦套件核心 ELF（`sqm-npu-ctl`/`sqm-npu-autorate`/`npu-qos`/`zte-client-limits`/`zte-wan-ports`/`zte-core`）完整性核验；
-8. **`8.zfp-tun-Prism`**：Zone E2 `PC 11800` `zfp-tun` 双栈 Fake-IP 位树钩子与 Prism / Mihomo / Sing-box XDP 直通协同状态；
+8. **`8.zfp-tun-Prism`**：Zone E2 `PC 11800` `zfp-tun` 双栈 Fake-IP 位树钩子、可选 `zfp-tun-class`（`PC 11868..11879`）TCP 旁路预分类与 Prism / Mihomo / Sing-box XDP 直通协同状态；
 9. **`9.zfp-usb-BTTL-SEC`**：DT `xHCI` 门控 `zfp-usb`（`PC 11136..11163`）与 `/dev/zx279133-sec`、`/proc/crypto` 硬件加解密引擎健康检查。
 
 ### 2. 分模块专项测试接口速查表（按故障类别选跑）

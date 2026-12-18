@@ -23,37 +23,9 @@ DHCP and PPU microcode translation auditing:
 
 Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 ---
---- a/drivers/net/ethernet/zte/zx279133.h
-+++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -34,7 +34,8 @@
-  *      zfp-tnl-rss @ 5724..5747) + 2,444-slot Golden Reserve (PC 5748..8191)
-  *   - Zone E1 (PC  8192..10799, 2,608 slots): Common >= 8192 extension pool
-  *     (zfp-rss @ 8192..8907, zfp-onu/pppoe @ 8908..8943, zfp-omci @ 8944..8955,
-- *      ZX279132 SE tramp @ 8956..8971 & cold-boot SPR prologue @ 8972..9063)
-+ *      ZX279132 SE tramp @ 8956..9211, SDT26 hit tail @ 9212..9231 &
-+ *      cold-boot SPR prologue @ 9232..9323)
-  *   - Zone E2 (PC 10800..12207, 1,408 slots): Accel >= 8192 extension pool
-  *     (zfp-sqm/acl/wifi/wmm/woe-punt @ 10800..10895, zfp-woe-mtk/qca high
-  *      overlay @ 10896..11099, zfp-l2b-wifi/epon-eg/x2g5-in/usb/x2g5-stub/
-@@ -751,10 +752,12 @@
- #define ZX279133_MCODE_INST_NUM	12288
- #define ZX279132_PPU_OEM_TAIL_START	16304U
- #define ZX279132_PPU_SE_TRAMP_PC	8956U
--#define ZX279132_PPU_SE_TRAMP_MAX	4U
--#define ZX279132_PPU_PROLOG_SUB_PC	8972U
-+#define ZX279132_PPU_SE_TRAMP_MAX	64U
-+#define ZX279132_PPU_SDT26_HIT_PC	9212U
-+#define ZX279132_PPU_SDT26_HIT_WORDS	20U
-+#define ZX279132_PPU_PROLOG_SUB_PC	9232U
- #define ZX279132_PPU_PROLOG_SUB_WORDS	16U
--#define ZX279132_PPU_PROLOG_STUB_PC	8988U
-+#define ZX279132_PPU_PROLOG_STUB_PC	9248U
- #define ZX279132_PPU_PROLOG_ENTRIES	19U
- #define ZX279133_MCODE_TAG_PKT_TYPE	0xbdbdbdbd
- #define ZX279133_MCODE_TAG_DUP		0xcccccccc
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -364,6 +364,8 @@
+@@ -364,6 +364,8 @@ static void zx279133_wan_port_work_fn(struct work_struct *work)
  			if (!zx279133_flow_offload_reset(eth) &&
  			    !zx279133_multi_sync_port_modes(eth, target))
  				zx279133_np_set_global_wan_port(eth, target);
@@ -62,7 +34,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		}
  		zx279133_program_spa_uc_macs(eth);
  		zx279133_tun_schedule_refresh(eth);
-@@ -1108,10 +1110,11 @@
+@@ -1117,10 +1119,11 @@ static int zx279133_tun_netdev_event(struct notifier_block *nb,
  	     event == NETDEV_GOING_DOWN || event == NETDEV_UNREGISTER))
  		zx279133_program_spa_uc_macs(eth);
  
@@ -79,7 +51,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	cur = rcu_dereference_protected(eth->tun_ctx,
 --- a/drivers/net/ethernet/zte/zx279133-netdev.c
 +++ b/drivers/net/ethernet/zte/zx279133-netdev.c
-@@ -286,6 +286,12 @@
+@@ -286,6 +286,12 @@ static int zx279133_open(struct net_device *ndev)
  		ret = zx279133_program_wanid_cpu_mac(eth, ndev->dev_addr);
  		if (ret)
  			goto out_unlock;
@@ -94,7 +66,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -56,10 +56,10 @@
+@@ -66,10 +66,10 @@ module_param(pon_sdt_wan_port, uint, 0644);
  MODULE_PARM_DESC(pon_sdt_wan_port,
  		 "SE ERAM SDT1 port_wan value when PON (hw_port 6) is WAN (default 0 per OEM glb_cfg_table_port_wan_set)");
  
@@ -108,7 +80,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  /* np.ko 0x7b5b8: PPS word 0x248b8 + 0x10 * field + 2 * ME.
   * fpga_read_reg(..., 1) selects PPS and scales word addresses by four.
-@@ -2891,10 +2891,13 @@
+@@ -2901,10 +2901,13 @@ int zx279133_np_set_global_wan_port(struct zx279133_eth *eth, u8 hw_port)
  	if (!no_wan && !is_pon_wan &&
  	    ((hw_port >= 1 && hw_port <= 5) ||
  	     (hw_port == 6 && eth->primary_hw_port == 6))) {
@@ -125,7 +97,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	}
  	writel(reg, eth->base + 0x10);
  
-@@ -3251,6 +3254,8 @@
+@@ -3261,6 +3264,8 @@ static int zx279133_multi_port_wan_apply_mask_locked(struct zx279133_eth *eth,
  			if (!ret)
  				ret = zx279133_direct_port_mode_write(eth, 6,
  								      true);
@@ -134,7 +106,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		}
  		if (!ret)
  			ret = zx279133_multi_sync_port_modes(eth, target);
-@@ -3424,12 +3429,11 @@
+@@ -3434,12 +3439,11 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
  
  int zx279133_direct_port_bringup(struct zx279133_eth *eth, u32 hw_port)
  {
@@ -148,7 +120,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	u32 reg;
  	int ret;
  
-@@ -4784,6 +4788,10 @@
+@@ -4794,6 +4798,10 @@ static_assert(ZFP_RSS0_PC == ZFP_ZONE_E1_START &&
  	      ZFP_RSS2_PC + ZFP_RSS2_WORDS == ZFP_ONU_V4_PREP_PC);
  static_assert(ZFP_ONU_EXT_END_PC == ZX279132_PPU_SE_TRAMP_PC &&
  	      ZX279132_PPU_SE_TRAMP_PC + 4U * ZX279132_PPU_SE_TRAMP_MAX ==
@@ -159,7 +131,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	      ZX279132_PPU_PROLOG_SUB_PC &&
  	      ZX279132_PPU_PROLOG_SUB_PC + ZX279132_PPU_PROLOG_SUB_WORDS ==
  	      ZX279132_PPU_PROLOG_STUB_PC &&
-@@ -8798,7 +8806,7 @@
+@@ -8889,7 +8897,7 @@ int zx279133_np_tun_runtime_sync(struct zx279133_eth *eth)
  static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
  					u64 *img, u32 first)
  {
@@ -168,7 +140,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	int ret;
  
  	for (pc = 0; pc < first; pc++) {
-@@ -8809,37 +8817,94 @@
+@@ -8900,37 +8908,94 @@ static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
  			u64 mid = (w >> 16) & 0xffffULL;
  			u64 sdt = (mid >> 5) & 0x7fULL;
  			u64 b29 = (mid >> 4) & 1ULL;
@@ -188,6 +160,25 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 -			} else {
 -				u32 tpc;
 -				u64 blk[4];
+-
+-				if (tramps >= ZX279132_PPU_SE_TRAMP_MAX)
+-					return dev_err_probe(eth->dev, -ENOSPC,
+-							     "ZX279132 PPU SE trampoline pool exhausted at PC %u\n",
+-							     pc);
+-				tpc = ZX279132_PPU_SE_TRAMP_PC + 4 * tramps;
+-				blk[0] = key_load;
+-				blk[1] = se_dir;
+-				blk[2] = 0x0108000000000520ULL |
+-					 ((u64)(tpc + 3) << 31) |
+-					 ((u64)(pc + 1) << 15);
+-				blk[3] = 0;
+-				ret = zx279133_ppu_hash_write(eth, tpc, blk);
+-				if (ret)
+-					return ret;
+-				img[pc] = 0x0108000000000520ULL |
+-					  ((u64)(pc + 1) << 31) |
+-					  ((u64)tpc << 15);
+-				tramps++;
 +			/*
 +			 * Preserve the OEM pc - 1 delay-slot NOP before every
 +			 * 0x533 lookup: ZX279132 PPU requires >= 2 cycles
@@ -210,25 +201,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +				return ret;
 +			img[pc] = ZX279133_PPU_JMP_INSN(tpc, pc);
 +			tramps++;
- 
--				if (tramps >= ZX279132_PPU_SE_TRAMP_MAX)
--					return dev_err_probe(eth->dev, -ENOSPC,
--							     "ZX279132 PPU SE trampoline pool exhausted at PC %u\n",
--							     pc);
--				tpc = ZX279132_PPU_SE_TRAMP_PC + 4 * tramps;
--				blk[0] = key_load;
--				blk[1] = se_dir;
--				blk[2] = 0x0108000000000520ULL |
--					 ((u64)(tpc + 3) << 31) |
--					 ((u64)(pc + 1) << 15);
--				blk[3] = 0;
--				ret = zx279133_ppu_hash_write(eth, tpc, blk);
--				if (ret)
--					return ret;
--				img[pc] = 0x0108000000000520ULL |
--					  ((u64)(pc + 1) << 31) |
--					  ((u64)tpc << 15);
--				tramps++;
++
 +			if (off4 > 8ULL) {
 +				u64 hit_prog[ZX279132_PPU_SDT26_HIT_WORDS];
 +				u32 k;
@@ -289,7 +262,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			}
  		} else if ((w >> 48) == 0x0018 && (w & 0xfffULL) == 0x002ULL &&
  			   (w & BIT_ULL(25))) {
-@@ -8869,8 +8934,8 @@
+@@ -8960,8 +9025,8 @@ static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
  	}
  
  	dev_info(eth->dev,
@@ -300,7 +273,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	return 0;
  }
  
-@@ -8878,8 +8943,8 @@
+@@ -8969,8 +9034,8 @@ static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
   * ZX279132 PPU hardware does not auto-zero microthread SPRs on cold boot or
   * between packets. Because SPA PORT_FLOW/PKT_TYPE (14-bit), PPU DUP[21:6]
   * (16-bit), CALL (16-bit) and BR (16-bit) all address >= 8192 natively, place
@@ -311,3 +284,31 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
   * keep stubs for unloaded optional features IDLE.
   */
  static int zx279132_ppu_prolog_prepare(struct zx279133_eth *eth,
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -34,7 +34,8 @@
+  *      zfp-tnl-rss @ 5724..5747) + 2,444-slot Golden Reserve (PC 5748..8191)
+  *   - Zone E1 (PC  8192..10799, 2,608 slots): Common >= 8192 extension pool
+  *     (zfp-rss @ 8192..8907, zfp-onu/pppoe @ 8908..8943, zfp-omci @ 8944..8955,
+- *      ZX279132 SE tramp @ 8956..8971 & cold-boot SPR prologue @ 8972..9063)
++ *      ZX279132 SE tramp @ 8956..9211, SDT26 hit tail @ 9212..9231 &
++ *      cold-boot SPR prologue @ 9232..9323)
+  *   - Zone E2 (PC 10800..12207, 1,408 slots): Accel >= 8192 extension pool
+  *     (zfp-sqm/acl/wifi/wmm/woe-punt @ 10800..10895, zfp-woe-mtk/qca high
+  *      overlay @ 10896..11099, zfp-l2b-wifi/epon-eg/x2g5-in/usb/x2g5-stub/
+@@ -758,10 +759,12 @@ extern void (*zx279133_pon_rx_omci_hook)(const u8 *data, unsigned int len,
+ #define ZX279133_MCODE_INST_NUM	12288
+ #define ZX279132_PPU_OEM_TAIL_START	16304U
+ #define ZX279132_PPU_SE_TRAMP_PC	8956U
+-#define ZX279132_PPU_SE_TRAMP_MAX	4U
+-#define ZX279132_PPU_PROLOG_SUB_PC	8972U
++#define ZX279132_PPU_SE_TRAMP_MAX	64U
++#define ZX279132_PPU_SDT26_HIT_PC	9212U
++#define ZX279132_PPU_SDT26_HIT_WORDS	20U
++#define ZX279132_PPU_PROLOG_SUB_PC	9232U
+ #define ZX279132_PPU_PROLOG_SUB_WORDS	16U
+-#define ZX279132_PPU_PROLOG_STUB_PC	8988U
++#define ZX279132_PPU_PROLOG_STUB_PC	9248U
+ #define ZX279132_PPU_PROLOG_ENTRIES	19U
+ #define ZX279133_MCODE_TAG_PKT_TYPE	0xbdbdbdbd
+ #define ZX279133_MCODE_TAG_DUP		0xcccccccc

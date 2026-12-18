@@ -762,7 +762,8 @@ static int16_t clamp_i16(long v)
 /*
  * Read live SFF-8472 A2 0x60..0x69 DDM telemetry and convert to ITU-T G.988
  * §9.2.1 ANI-G units:
- *  - Attr 13/14: 2's complement referred to 1 mW (dBm), 0.002 dB granularity
+ *  - Attr 10 (optical signal level) and 14 (transmit optical level): 2's
+ *    complement referred to 1 mW (dBm), 0.002 dB granularity
  *  - Test Result (0x07 Optical line supervision, 15B = 5 x 3B TLVs):
  *      0x01 Power feed voltage      : 2's complement, 20 mV resolution
  *      0x03 Received optical power  : 2's complement dBuW (dBm + 30), 0.002 dB
@@ -809,7 +810,7 @@ static bool anig_read_and_encode_ddm(struct zte_pond_ctx *ctx,
 	tx_002dbu = clamp_i16(lround((tx_dbm + 30.0) * 500.0));
 
 	if (anig) {
-		set_u16(anig, 13, (uint16_t)rx_002dbm);
+		set_u16(anig, 10, (uint16_t)rx_002dbm);
 		set_u16(anig, 14, (uint16_t)tx_002dbm);
 	}
 	if (tlv15) {
@@ -1455,7 +1456,7 @@ void zte_omci_mib_reset(struct zte_pond_ctx *ctx)
 	set_u8(e, 7, 9U);
 	set_u8(e, 11, 0xffU);
 	set_u8(e, 12, 0xffU);
-	set_u16(e, 13, (uint16_t)(int16_t)(-9000)); /* -18.0 dBm default */
+	set_u16(e, 10, (uint16_t)(int16_t)(-9000)); /* -18.0 dBm default */
 	set_u16(e, 14, 1250U);                      /* +2.5 dBm default */
 	set_u8(e, 15, 0x81U);
 	set_u8(e, 16, 0x81U);
@@ -2433,8 +2434,8 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 			set_u32(e, 10, (uint32_t)(zte_mono_ms() / 10ULL));
 
 		req_mask = get_be16(payload);
-		/* Refresh live ANI-G optical RX/TX power (attr 13/14) when polled */
-		if (e->class_id == 263 && (req_mask & (attr_bit(13) | attr_bit(14))))
+		/* Refresh live ANI-G optical RX/TX power (attr 10/14) when polled */
+		if (e->class_id == 263 && (req_mask & (attr_bit(10) | attr_bit(14))))
 			(void)anig_read_and_encode_ddm(ctx, e, NULL);
 		max_vals = (dev_id == 0x0bU) ? (ZTE_PON_OMCI_MAX_PDU - 20U) : 25U;
 		memset(body, 0, dev_id == 0x0bU ? 16U : 32U);

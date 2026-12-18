@@ -572,9 +572,11 @@ int omci_olt_poll_onu_telemetry(struct fttr_ctx *ctx, struct fttr_onu *onu)
 		c[0] = 0x40U;
 		return omci_send_pdu(ctx, onu->omci_gem, 0x49U, 257U, 0U, c);
 	}
-	/* ANI-G optical signal level and transmit level (ME 263, mask 0x0280) */
-	c[0] = 0x02U;
-	c[1] = 0x80U;
+	/* ANI-G optical signal level and transmit optical level: attributes 10
+	 * and 14 of ME 263, mask 0x0044
+	 */
+	c[0] = 0x00U;
+	c[1] = 0x44U;
 	return omci_send_pdu(ctx, onu->omci_gem, 0x49U, 263U, 0x8001U, c);
 }
 
@@ -644,7 +646,8 @@ void omci_olt_handle_rx(struct fttr_ctx *ctx)
 			}
 			if (eq[0])
 				snprintf(o->model, sizeof(o->model), "%s", eq);
-		} else if (action == 9U && me_class == 263U && f.content[0] == 0) {
+		} else if (action == 9U && me_class == 263U && f.content[0] == 0 &&
+			   f.content[1] == 0x00U && f.content[2] == 0x44U) {
 			/* ITU-T G.988 9.2.1 ANI-G: 2s complement in 0.002 dBm units */
 			int16_t rx_raw = (int16_t)(((uint16_t)f.content[3] << 8) | f.content[4]);
 			int16_t tx_raw = (int16_t)(((uint16_t)f.content[5] << 8) | f.content[6]);

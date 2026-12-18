@@ -25,6 +25,7 @@ return view.extend({
 		var enInput = E('input', { 'type': 'checkbox', 'checked': cfg.enabled === true ? 'checked' : null });
 		var brInput = E('input', { 'type': 'checkbox', 'checked': cfg.auto_bridge !== false ? 'checked' : null });
 		var hpInput = E('input', { 'type': 'checkbox', 'checked': cfg.hairpin !== false ? 'checked' : null });
+		var upInput = E('input', { 'type': 'checkbox', 'checked': cfg.hw_upstream !== false ? 'checked' : null });
 		var rgInput = E('input', { 'type': 'checkbox', 'checked': cfg.rogue_detect !== false ? 'checked' : null });
 		var authSel = E('select', { 'class': 'zfttr-select' }, [
 			E('option', { 'value': 'auto', 'selected': cfg.auth_mode !== 'whitelist' ? 'selected' : null }, '自动准入（即插即用自动测距上线）'),
@@ -72,6 +73,7 @@ return view.extend({
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '启用 FTTR 下行光口'), enInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '自动桥接 fttr0 至 br-lan'), brInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '允许不同从光猫间二层互访'), hpInput ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '从光猫上行硬件转发（NPU 直转，不经 CPU）'), upInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '流氓常发光光猫自动隔离'), rgInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '从光猫准入认证模式'), authSel ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '单节点保证上行带宽 (Mbps)'), gMbps ]),
@@ -88,6 +90,7 @@ return view.extend({
 									enabled: enInput.checked,
 									auto_bridge: brInput.checked,
 									hairpin: hpInput.checked,
+									hw_upstream: upInput.checked,
 									rogue_detect: rgInput.checked,
 									auth_mode: authSel.value,
 									guaranteed_mbps: Number(gMbps.value),

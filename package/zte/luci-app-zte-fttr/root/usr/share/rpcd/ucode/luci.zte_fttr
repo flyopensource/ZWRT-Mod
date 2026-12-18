@@ -215,6 +215,7 @@ const methods = {
 				auth_mode: g.auth_mode || 'auto',
 				auto_bridge: g.auto_bridge != '0',
 				hairpin: g.hairpin != '0',
+				hw_upstream: g.hw_upstream != '0',
 				rogue_detect: g.rogue_detect != '0',
 				guaranteed_mbps: +(g.guaranteed_mbps || 100),
 				max_mbps: +(g.max_mbps || 2400),
@@ -330,6 +331,7 @@ const methods = {
 			uci.set('zte_fttr', 'global', 'auth_mode', (p.auth_mode == 'whitelist') ? 'whitelist' : 'auto');
 			uci.set('zte_fttr', 'global', 'auto_bridge', p.auto_bridge ? '1' : '0');
 			uci.set('zte_fttr', 'global', 'hairpin', p.hairpin ? '1' : '0');
+			uci.set('zte_fttr', 'global', 'hw_upstream', (p.hw_upstream ?? true) ? '1' : '0');
 			uci.set('zte_fttr', 'global', 'rogue_detect', p.rogue_detect ? '1' : '0');
 			uci.set('zte_fttr', 'global', 'guaranteed_mbps', '' + g_mbps);
 			uci.set('zte_fttr', 'global', 'max_mbps', '' + m_mbps);

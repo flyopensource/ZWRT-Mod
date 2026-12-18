@@ -42,19 +42,24 @@ void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force)
 
 	if (!force && ctx->sysfs_synced &&
 	    mask == ctx->last_onu_mask &&
-	    ctx->cfg.hairpin == ctx->last_hairpin)
+	    ctx->cfg.hairpin == ctx->last_hairpin &&
+	    ctx->cfg.hw_upstream == ctx->last_hw_upstream)
 		return;
 
 	write_sysfs_str("/sys/class/net/fttr0/device/fttr_hairpin",
 			ctx->cfg.hairpin ? "1\n" : "0\n");
 	write_sysfs_str("/sys/class/net/fttr0/brport/hairpin_mode",
 			ctx->cfg.hairpin ? "1\n" : "0\n");
+	/* Known unicast from the slave ONUs is forwarded by the NPU, not the CPU */
+	write_sysfs_str("/sys/class/net/fttr0/device/fttr_up_hw",
+			ctx->cfg.hw_upstream ? "1\n" : "0\n");
 
 	snprintf(buf, sizeof(buf), "0x%08x\n", mask);
 	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", buf);
 
 	ctx->last_onu_mask = mask;
 	ctx->last_hairpin = ctx->cfg.hairpin;
+	ctx->last_hw_upstream = ctx->cfg.hw_upstream;
 	ctx->sysfs_synced = true;
 }
 
@@ -116,6 +121,7 @@ static void load_uci_config(struct fttr_ctx *ctx)
 	ctx->cfg.enabled = false;
 	ctx->cfg.auto_auth = true;
 	ctx->cfg.hairpin = true;
+	ctx->cfg.hw_upstream = true;
 	ctx->cfg.rogue_detect = true;
 	ctx->cfg.guaranteed_mbps = 100;
 	ctx->cfg.max_mbps = 2400;
@@ -135,6 +141,8 @@ static void load_uci_config(struct fttr_ctx *ctx)
 					ctx->cfg.auto_auth = strcmp(v, "whitelist") != 0;
 				if ((v = uci_lookup_option_string(u, s, "hairpin")))
 					ctx->cfg.hairpin = atoi(v) != 0;
+				if ((v = uci_lookup_option_string(u, s, "hw_upstream")))
+					ctx->cfg.hw_upstream = atoi(v) != 0;
 				if ((v = uci_lookup_option_string(u, s, "rogue_detect")))
 					ctx->cfg.rogue_detect = atoi(v) != 0;
 				if ((v = uci_lookup_option_string(u, s, "guaranteed_mbps")))

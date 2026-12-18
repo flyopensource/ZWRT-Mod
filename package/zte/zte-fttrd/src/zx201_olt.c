@@ -326,8 +326,9 @@ static void zx201_urx_set_lead(struct fttr_ctx *ctx, uint32_t lead)
  * These are the values the factory driver programs in that SerDes mode
  * (fpp_dev_init + Drv_G_LinkCfgSet + Drv_Tdmdba_SetDefaultCfg). bit_order_en
  * (0x03004a BIT8) is left alone: this daemon reverses bits in rxcfg instead.
- * plo_byte_g2 is ours: stock writes 0x51014200, this preamble/delimiter set
- * was chosen on the bench and has run clean with the G7615AV5 slaves.
+ * plo_byte_g2 belongs to the bit order profile below: stock writes 0x51014200
+ * (only in this dual-rate mode); 0x56014700 was chosen on the bench and has
+ * run clean with the G7615AV5 slaves.
  *
  * Boards whose SerDes runs the 1.244G profile keep the previous window/reset
  * settings, so the choice follows the SerDes and not the board name.
@@ -344,7 +345,6 @@ static int zx201_urx_apply_rate(struct fttr_ctx *ctx, uint32_t id)
 		{ ZX201_REG_URX_BCDR_RSTCFG, 0x0000142eU, "bcdr_rstcfg" },
 		{ ZX201_REG_URX_BCDR_SETCFG, 0x00001430U, "bcdr_setcfg" },
 		{ ZX201_REG_URX_PON_201, 0x07fd07ffU, "pon_201" },
-		{ ZX201_REG_DBA_PLO_BYTE_G2, 0x56014700U, "plo_byte_g2" },
 		{ ZX201_REG_DBA_PLO_BYTE_G, 0x31013100U, "plo_byte_g" },
 	};
 	uint32_t rate = 0, sel = 0;
@@ -385,17 +385,20 @@ static int zx201_urx_apply_rate(struct fttr_ctx *ctx, uint32_t id)
 	if (zx201_reg_read(ctx, ZX201_REG_GREG_XGPON_SEL, &sel) < 0)
 		return -EIO;
 	/* Bit order: legacy reverses it in the URX (rxcfg rx_bit_order with
-	 * pon_width), stock in the greg (xgpon_sel bit_order_en) with rxcfg
-	 * 0x10c (+ hecrtl). Written in full either way, so a restart of this
-	 * daemon undoes a test of the other profile.
+	 * pon_width, hecrtl 3), stock in the greg: fpp_dev_init writes
+	 * xgpon_sel 0xf54 (bit_order_en, gpon_bcdr_ratesel) and rxcfg ends at
+	 * 0x10c. Written in full either way, so a restart of this daemon undoes
+	 * a test of the other profile.
 	 */
 	const bool stock = ctx->urx_prof == FTTR_URX_STOCK;
 
 	sel |= (1U << 11) | (1U << 10);
-	sel = stock ? (sel | (1U << 8)) : (sel & ~(1U << 8));
+	sel = stock ? 0x00000f54U : (sel & ~(1U << 8));
 	if (zx201_write_checked(ctx, ZX201_REG_GREG_XGPON_SEL, sel, id, "xgpon_sel") < 0 ||
 	    zx201_write_checked(ctx, ZX201_REG_URX_RXCFG,
-				stock ? 0x0000016cU : 0x000010eeU, id, "rxcfg") < 0 ||
+				stock ? 0x0000010cU : 0x000010eeU, id, "rxcfg") < 0 ||
+	    zx201_write_checked(ctx, ZX201_REG_DBA_PLO_BYTE_G2,
+				stock ? 0x51014200U : 0x56014700U, id, "plo_byte_g2") < 0 ||
 	    zx201_write_checked(ctx, ZX201_REG_URX_DEL_CFG1,
 				stock ? 0x2fab5983U : 0x0fab5983U, id, "delcfg1") < 0 ||
 	    zx201_write_checked(ctx, ZX201_REG_URX_NBCDR,
@@ -1185,6 +1188,16 @@ static void zx201_set_service_gems(struct fttr_ctx *ctx, const struct fttr_onu *
 	(void)zx201_set_gem_dest(ctx, 0x0ffeU, 1U);     /* Broadcast GEM */
 }
 
+static bool zx201_sym_online(const struct fttr_ctx *ctx)
+{
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		if (ctx->onus[i].present && ctx->onus[i].online &&
+		    ctx->onus[i].rate == FTTR_RATE_SYM)
+			return true;
+	}
+	return false;
+}
+
 static int zx201_online_count(const struct fttr_ctx *ctx)
 {
 	int n = 0;
@@ -1276,11 +1289,14 @@ static bool zx201_tune_onu(struct fttr_ctx *ctx, struct fttr_onu *o)
 	before = zx201_upstream_errors(ctx, FTTR_TUNE_VERIFY_MS);
 	if (before <= FTTR_TUNE_MAX_ERRORS)
 		return true;
-	if (o->rate == FTTR_RATE_SYM) {
-		/* set[] moves 2x sample phases; a 2.488G burst is not decimated */
-		fprintf(stderr, "zte-fttrd: onu=%u SN=%s 2.488G, %u upstream errors, not tuned\n",
+	/* set[] moves 2x sample phases; a 2.488G burst is not decimated. The
+	 * error count covers every ONU, so with a 2.488G slave online it says
+	 * nothing about this one either. Not swept, and no relock.
+	 */
+	if (o->rate == FTTR_RATE_SYM || zx201_sym_online(ctx)) {
+		fprintf(stderr, "zte-fttrd: onu=%u SN=%s %u upstream errors with a 2.488G slave online, not tuned\n",
 			o->onu_id, o->sn, before);
-		return false;
+		return true;
 	}
 
 	ctx->drift_disturbed = true;
@@ -1323,7 +1339,9 @@ static void zx201_onu_offline(struct fttr_ctx *ctx, struct fttr_onu *o);
  */
 static bool zx201_relock(struct fttr_ctx *ctx, struct fttr_onu *o)
 {
-	if (zx201_online_count(ctx) != 1 || ctx->relocks >= FTTR_MAX_RELOCKS)
+	/* For the 2x sample phase of 1.244G bursts only */
+	if (zx201_online_count(ctx) != 1 || ctx->relocks >= FTTR_MAX_RELOCKS ||
+	    o->rate != FTTR_RATE_GPON)
 		return false;
 	ctx->relocks++;
 	ctx->drift_disturbed = true;
@@ -1391,7 +1409,9 @@ static void zx201_drift_onu(struct fttr_ctx *ctx, struct fttr_onu *o,
 	avg_n = tot ? (neg & 0xffffU) / tot : 0U;
 	o->drift_avg_pos = (uint16_t)avg_p;
 	o->drift_avg_neg = (uint16_t)avg_n;
-	if (ctx->cfg.drift_mode != FTTR_DRIFT_ON || (!avg_p && !avg_n))
+	/* 2.488G: measured only until its EqD zero point has been checked */
+	if (ctx->cfg.drift_mode != FTTR_DRIFT_ON || o->rate != FTTR_RATE_GPON ||
+	    (!avg_p && !avg_n))
 		return;
 
 	if (avg_p >= lim && avg_n <= lim) {
@@ -1924,8 +1944,15 @@ static void zx201_discover_gpon(struct fttr_ctx *ctx, uint8_t t3,
 		if (zx201_drain_ploamu(ctx, mask_changed, garbled))
 			*active = true;
 		zx201_dba_rebuild_steady_map(ctx);
-		if (*garbled)
+		if (*garbled) {
+			static uint32_t rounds;
+
 			tries = 6;
+			if (ctx->sym_mode != FTTR_SYM_OFF &&
+			    (++rounds <= 10U || !(rounds % 100U)))
+				fprintf(stderr, "zte-fttrd: 1.244G window: %u garbled PLOAMu (round %u)\n",
+					*garbled, rounds);
+		}
 		for (int i = 0; i < FTTR_MAX_ONUS; i++)
 			*has_ranging |= ctx->onus[i].present &&
 					ctx->onus[i].state == ONU_STATE_O4_RANGING;
@@ -1987,9 +2014,19 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 			(void)zx201_olt_isolate_onu(ctx, bad_id, true);
 	}
 
-	/* 2. Drain any pending upstream PLOAMu messages first */
-	if (zx201_drain_ploamu(ctx, &mask_changed, &garbled))
-		active = true;
+	/* 2. Drain any pending upstream PLOAMu messages first. Late answers are
+	 *    taken as 1.244G (a 2.488G one still shows by its burst start), and
+	 *    CRC errors left by a 2.488G window do not make worktype 0 retry.
+	 */
+	{
+		const bool after_sym = ctx->qwin_rate == FTTR_RATE_SYM;
+
+		ctx->qwin_rate = FTTR_RATE_GPON;
+		if (zx201_drain_ploamu(ctx, &mask_changed, &garbled))
+			active = true;
+		if (after_sym)
+			garbled = 0;
+	}
 
 	/* 3. Process any ONUs waiting in O4 (Ranging) */
 	bool has_ranging = false;

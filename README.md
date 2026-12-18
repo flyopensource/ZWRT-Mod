@@ -3,23 +3,24 @@
 # ZWRT — ImmortalWrt for ZTE ZX279133 / ZX279132
 
 > [!NOTE]
-> **这里是 ZWRT-Mod**：[fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支（`7ed52d7361`）的修改版。本节以下是上游的原文。
+> **这里是 ZWRT-Mod**：基于上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支（当前同步至 `665d5841a3`）的增强修改版。本节以下为上游原文。
 >
-> **比上游多的功能**
-> - **同一 PON 口下的 ONU 列表**：OLT 分配 ONU-ID 时会向整个 PON 口广播，本机把听到的 ONU 按序列号去重后记录下来，重启和升级都保留。在 LuCI「PON 光口接入 → 诊断与备份」页面或用 `zte-ponctl peers` 查看。只被动监听，不发送任何内容；一直在线、没有重新注册的 ONU 看不到，所以台数是下限。EPON 模式不支持。
-> - **FTTR 主从组网（G7615AV5）**：主光猫的 FTTR 口可以带刷了 ZWRT 的从光猫，大家在同一个局域网里。
->   - 主光猫：修了 mini-OLT 的上行接收、测距和 OMCI 下发，从光猫能稳定注册并通数据（已提给上游：[fxfall/ZWRT#304](https://github.com/fxfall/ZWRT/pull/304)）。
->   - 从光猫：识别到主光猫后，自动把 PON 口并入 LAN、把 LAN 改成 DHCP 客户端、关掉自己的 DHCP 服务器；光纤改接运营商 OLT 时恢复原来的设置。Lite 固件默认开启，其他固件用 `zte-fttr-slave enable` 或 LuCI「PON 光口接入」里的「FTTR 从光猫模式」开关。主从之间另有网线时，STP 保留光纤、阻断网线。
->   - 从光猫的硬件转发：加入主光猫后，光纤和从光猫的网口、Wi-Fi 之间由芯片直接转发，不再经过 CPU（两台 G7615AV5 实测：Wi-Fi 下行由约 400 Mbit/s 提高到 700～1350 Mbit/s，从光猫 CPU 空闲由约 45% 升到约 90%）。接运营商 OLT 时不启用。退回软件转发：`uci set pon.main.fttr_hw_bridge=0; uci commit pon`，`zte-fttr-slave status` 可以看当前状态。
->   - 主光猫的硬件转发：从光猫方向来的流量由芯片直接转发，不再经过主光猫的 CPU，包括去主光猫网口和 Wi-Fi 的二层转发，以及经主光猫路由 / NAT 出去的流量；上联口进来、成员在从光猫或 2.5G 网口上的组播也由芯片复制。两台 G7615AV5 实测：从光猫侧 400 Mbit/s 上行时，主光猫软中断占用由约 45% 降到 1% 以下；经主光猫 NAT 上传约 670～690 Mbit/s 时由约 47% 降到约 1%。默认开启；关闭用 LuCI「FTTR 全光组网 → 从光猫准入与业务」里的「光口硬件转发」，或 `uci set zte_fttr.global.hw_upstream=0; uci commit zte_fttr; ubus call zte.fttr reload`。打开后三分钟内设备如果异常重启（死机、看门狗复位、断电；正常执行重启不算），下次开机保持关闭（`ubus call zte.fttr status` 里 `hw_upstream` 显示 `held`），重新保存 FTTR 配置后恢复。这个开关管光口上行和往光口的组播，往 2.5G 网口的组播复制不归它管。驱动的 `fttr_client_isolate`（从光猫下的终端互相隔离）打开时自动退回 CPU 转发。组播要走芯片，需要在 LAN 网桥上打开 IGMP snooping（默认没开，不开时组播照常由 CPU 转发）；芯片复制的组播走广播 GEM 口，CPU 转发的走组播 GEM 口；GEM 口的编号与原厂主光猫不同，原厂系统的从光猫能否接入没有验证。
->   - 接线、光衰要求、实测数据和已知限制见 [ZWRT-G7615AV5](https://github.com/vhu231/ZWRT-G7615AV5) 的 README。只用两台 G7615AV5 实测过；一主多从、菊花链和其他机型作从光猫都没有测。
-> - **2.5G 网口（带 ZX279201 伴随芯片的机型）**：到 2.5G 口的上联按网口实际速率限速，Wi-Fi 往 2.5G 口的大流量不再在交换芯片里丢包；2.5G 之后协商到 1G 不再出现大量 CRC 错误的坏链路；接过 10M / 100M 设备后，2.5G 口不再“有链路但收不到包”。
-> - **Mesh**：修复 `zte-meshd` 启动即崩溃；主光猫上显示的从光猫收发光功率改为真实值（原来固定显示 4.6 dBm），光太强时提示加衰减而不是“光衰偏大”。新装时「双频合一」和无线回程默认关闭（`smart_connect=0`、`backhaul_mode=wired`），需要时在 Mesh 页面打开（回程模式为仅有线 / 光纤时主光猫不创建无线回程接口，要用无线回程或无线方式配对子节点得先改回程模式）；配置里已经写着这两项的，保留配置升级后不变。
-> - **从 OLT 自动校时**：光猫没有 RTC，桥接时也可能连不上 NTP。每次向 OLT 注册时，用 OLT 下发的时间校准时钟；NTP 已同步时以 NTP 为准。关闭方法：`uci set pon.main.olt_time=0; uci commit pon; /etc/init.d/zte-pond restart`。
+> ### ZWRT-Mod 与上游 `fxfall/ZWRT` 核心区别对比
 >
-> **预编译固件**：见 [Releases](https://github.com/vhu231/ZWRT-Mod/releases)，有 F7005MV3 和 G7615AV5。G7615AV5 分两版：Full（主光猫，功能齐全）和 Lite（从光猫，接上主光猫的 FTTR 口后自动加入它的网络；没接时是普通路由）。
+> | 领域 | 上游 `fxfall/ZWRT` (`next@665d5841a3`) | 本仓库 `ZWRT-Mod` | 上游 PR 状态 |
+> | :--- | :--- | :--- | :--- |
+> | **FTTR 主光猫 mini-OLT** | 已有 `zte-fttrd` 基础框架，但尚未合入完整测距/OMCI/误码自愈 | 2 倍过采样接收、测距/OMCI 完整闭环、持续 `URX_BIP_ERR` 误码监控与异常测距相位自动 `zx201_relock()` 重锁（`zte-fttrd r16`），已通过 3 台 G7615AV5 两跳菊花链实测 | [#304](https://github.com/fxfall/ZWRT/pull/304)（已合入核心部分，自愈在 Mod） |
+> | **FTTR 从光猫零配置接入** | 需手工桥接与改网口配置 | `zte-fttr-slave` 自动识别主光猫并桥接 `pon` 至 `br-lan`、关本机 DHCP、改 DHCP 客户端、保留 `169.254.x.x` 应急地址、STP 优先光纤；支持默认开启的 `fttr_auto_mesh` 在接入光网后约 3.4 秒免按键自动加入 Mesh 集群；断纤改接运营商 OLT 时自动还原原网络与 Mesh 配置 | [#309](https://github.com/fxfall/ZWRT/pull/309)、[#317](https://github.com/fxfall/ZWRT/pull/317) |
+> | **NPU 硬件转发（FTTR 主/从 + 2.5G + 漫游）** | FTTR 伴随光口上行、从光猫无标签桥接与下行组播走 CPU；伴随 2.5G 上联限速与若干边界状态未加固 | ① 从光猫无标签 GPON 硬件直转（`l2br_gpon_untagged`，下行 1450–1590 Mbit/s，CPU 空闲 90%+）；② 主光猫光口上行二层/NAT 与组播硬件复制（`hw_upstream`，CPU 软中断 <1%，含 3 分钟异常硬复位重启保护 `held`）；③ 补丁 737/739 加固（`pon` 网桥 STP/`BR_ISOLATED` 校验、单终端漫游免全局 `topology_reset()`、`PPU_CORE_AGCLK` 恢复门控、`fttr_up_hw_sync` 锁保护、MISS Q4 标记、RJ45 Q4 避让与动态端口、移除 `920M` 限速下限、过滤失效 `vid!=0` SDT `0x0c` 与活跃流保活） | [#308](https://github.com/fxfall/ZWRT/pull/308)（2.5G 限速已提）；FTTR NPU 硬件转发与加固在 Mod |
+> | **Mesh 节点合并与多级拓扑** | 同一台从光猫同时显示为 Mesh 节点和独立 `fttr-<sn>` 节点；`brif/fttr0/port_no` 十六进制解析失效；子节点模式保存时强制要求填 Wi-Fi 密码 | 按 GPON SN 自动合并 FTTR 光路遥测进对应 Mesh 节点（零重复节点，原厂非 Mesh 从光猫保留独立显示），精确解析多跳菊花链 `parent_node_id`；修复子节点免密码保存；FTTR 从光猫接入时无损绑定 `zte_mesh` 不中断 LAN/SSH；新装默认关双频合一与无线回程（`smart_connect=0`、`backhaul_mode=wired`） | [#306](https://github.com/fxfall/ZWRT/pull/306)（已合入）、[#315](https://github.com/fxfall/ZWRT/pull/315)、[#317](https://github.com/fxfall/ZWRT/pull/317) |
+> | **LuCI FTTR / PON / Mesh 界面** | `lan_pool` 未排除 `fttr0`；FTTR 缺 `hw_upstream`/`bip_errors`/`relocks`/`held` 横幅且存在 `-40 dBm` / `cal_crc32` 符号扩展等问题；PON 缺部分 EPON 与从光猫汉化 | 全套审查修订：`luci-app-zte-pon` 排除 `fttr*`/`mini-olt` 防锁死并新增 FTTR 从光猫状态卡、`fttr_hw_bridge`/`fttr_auto_mesh`/`olt_time` 开关与全量 EPON 中文翻译；`luci-app-zte-fttr` 补全硬件转发/误码重锁/`held` 告警与中继模式展示；`luci-app-zte-mesh` 统一文案与光功率展示 | [#317](https://github.com/fxfall/ZWRT/pull/317)（核心合并与防锁死已提） |
+> | **G7615AV5 Full 冷启 Wi-Fi 60s EEPROM 超时** | 大体量 Full 固件首次/冷启时 `mt7915e` 在 `preinit` 后与 `autosamba`/`automount` 竞争可能触发 60s EEPROM 固件加载超时 | `zte-wlan-caldata r3` 提前至 `/lib/preinit/86_zte_wlan_caldata` 准备校准（冷启约 18–21s 直接加载零超时），移除 `autosamba` 死等 30s 并过滤 `automount` 非块设备 | Mod 专属修复（对应 [ZWRT-G7615AV5#10](https://github.com/vhu231/ZWRT-G7615AV5/issues/10)） |
+> | **PON 实用功能** | 无同口 ONU 被动统计与 OLT 校时开关 | 被动监听记录同一 PON 口注册过的 ONU 列表（`zte-ponctl peers` / LuCI 诊断页，EPON 不支持）；注册时从 OLT 自动校时（`pon.main.olt_time=1`，NTP 同步后以 NTP 为准） | Mod 专属增强 |
+> | **预编译固件与发布规范** | 需自行编译 | 同步发布带版本号与 commit 前缀的 G7615AV5 Full / Lite 及 F7005MV3 预编译固件（[Releases](https://github.com/vhu231/ZWRT-Mod/releases)） | — |
 >
-> **刷机工具和教程**：[ZWRT-F7005MV3](https://github.com/vhu231/ZWRT-F7005MV3)、[ZWRT-G7615AV5](https://github.com/vhu231/ZWRT-G7615AV5)。
+> **预编译固件**：见 [Releases](https://github.com/vhu231/ZWRT-Mod/releases)，包含 F7005MV3 与 G7615AV5（Full 主光猫 / Lite 从光猫，支持即插即用光路接入、多级菊花链与自动加入 Mesh）。
+>
+> **刷机工具、详细接线与实测报告**：[ZWRT-G7615AV5](https://github.com/vhu231/ZWRT-G7615AV5)、[ZWRT-F7005MV3](https://github.com/vhu231/ZWRT-F7005MV3)。
 
 基于 [ImmortalWrt](https://github.com/immortalwrt/immortalwrt) `openwrt-25.12` 与 **Linux 7.3.9** 内核，面向中兴 **ZX279133 / ZX279132 (ARM64 Cortex-A53)** 路由与光猫家族的开源统一适配项目。
 

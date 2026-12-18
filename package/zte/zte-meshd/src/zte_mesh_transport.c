@@ -241,6 +241,23 @@ static bool read_if_hwaddr(const char *ifn, uint8_t mac[6])
 	return ok;
 }
 
+static void ensure_if_up(const char *ifn)
+{
+	struct ifreq ifr;
+	int s = (g_sock >= 0) ? g_sock : socket(AF_INET, SOCK_DGRAM | O_CLOEXEC, 0);
+
+	if (s < 0 || !ifn || !ifn[0])
+		return;
+	memset(&ifr, 0, sizeof(ifr));
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifn);
+	if (ioctl(s, SIOCGIFFLAGS, &ifr) == 0 && !(ifr.ifr_flags & IFF_UP)) {
+		ifr.ifr_flags |= IFF_UP;
+		(void)ioctl(s, SIOCSIFFLAGS, &ifr);
+	}
+	if (s != g_sock)
+		close(s);
+}
+
 static uint32_t read_if_ipv4_be(const char *ifn, uint8_t ip4_out[4])
 {
 	struct ifreq ifr;
@@ -459,6 +476,8 @@ static void refresh_lan_multicast(bool force_rebind)
 	g_pon_ifindex = g_pon_ifname[0] ?
 			(int)if_nametoindex(g_pon_ifname) : 0;
 	g_i1905.pon_ifindex = g_pon_ifindex;
+	if (g_pon_ifindex > 0)
+		ensure_if_up(g_pon_ifname);
 
 	join_l2_multicast(ifidx, &g_l2_mcast_ifindex);
 	join_l2_multicast(g_wan_eth_ifindex, &g_l2_mcast_wan_ifindex);

@@ -1587,9 +1587,11 @@ function sync_transport_config(extra) {
 	const is_wired_ac = (length(state.hal?.probe_radios ? state.hal.probe_radios() : []) == 0);
 	const is_est = is_ctrl && state.cfg.enabled && !state.auto_bootstrapped &&
 		       (role_tier >= ZWRT_TIER_AUTO_WAN_CTRL);
-	const is_uncfg = (role_tier == ZWRT_TIER_FACTORY_UNCFG || role_tier == ZWRT_TIER_UNBOUND_AGENT);
-	const allow_blind = (is_uncfg || role_tier <= ZWRT_TIER_AUTO_STANDALONE ||
-			     state.pair_mode == 'agent_onboard' || state.auto_bootstrapped);
+	const manual_onb = (state.pair_mode == 'agent_onboard');
+	const is_uncfg = !state.cfg.user_disabled &&
+			 (role_tier == ZWRT_TIER_FACTORY_UNCFG || role_tier == ZWRT_TIER_UNBOUND_AGENT);
+	const allow_blind = manual_onb || (!state.cfg.user_disabled &&
+			    (is_uncfg || role_tier <= ZWRT_TIER_AUTO_STANDALONE || state.auto_bootstrapped));
 	const listen_wan = allow_blind ? (state.wan_eth_ifname || '') : '';
 	const listen_pon = (state.cfg.enabled && allow_blind && can_pon_blind_onboard()) ? 'pon' : '';
 	if (listen_pon == 'pon') {
@@ -1611,7 +1613,7 @@ function sync_transport_config(extra) {
 		enabled: !!state.cfg.enabled,
 		is_controller: is_ctrl,
 		is_established_ctrl: is_est,
-		is_unconfigured_agent: is_uncfg || (state.pair_mode == 'agent_onboard'),
+		is_unconfigured_agent: is_uncfg || manual_onb,
 		role_tier: role_tier,
 		is_wired_ac: is_wired_ac,
 		mesh_v2: !!state.cfg.mesh_v2,
@@ -1809,6 +1811,7 @@ function load_config() {
 
 	state.cfg = {
 		enabled: uci_bool(g.enabled, false),
+		user_disabled: uci_bool(g.user_disabled, false),
 		arch_mode: g.arch_mode || 'zwrt_hybrid',
 		role_cfg: g.role || 'auto',
 		onboard_state: g.onboard_state || (uci_bool(g.enabled, false) ? 'standalone' : 'unconfigured'),
@@ -6143,6 +6146,8 @@ const ubus_methods = {
 			restore_network_backup(true, true);
 			load_config();
 			set_wps_led('off');
+			if (!state.cfg.enabled)
+				uloop.timer(250, () => { system('/etc/init.d/zte-meshd stop >/dev/null 2>&1 &'); });
 			return { ok: true };
 		}
 	},

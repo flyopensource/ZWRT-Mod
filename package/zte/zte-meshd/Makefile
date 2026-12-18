@@ -4,7 +4,7 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=zte-meshd
 PKG_VERSION:=3.0.0
-PKG_RELEASE:=16
+PKG_RELEASE:=17
 PKG_FILE_DEPENDS:=$(CURDIR)/src $(CURDIR)/files
 PKG_LICENSE:=GPL-2.0-only
 

@@ -844,7 +844,7 @@ function peer_claim_outdated(mac, peer_age) {
 	if (!state.local_clients[mac] || since == null)
 		return false;
 	const own_age = mono_time() - since;
-	if (peer_age > 0 ? (peer_age <= own_age + 2) : (own_age >= ROAM_CLAIM_GRACE))
+	if (peer_age > 0 ? (own_age < 2 ? peer_age < own_age : peer_age <= own_age + 2) : (own_age >= ROAM_CLAIM_GRACE))
 		return false;
 	state.roam_stats.ignored_claims++;
 	return true;
@@ -3833,10 +3833,14 @@ function push_config_to_agents() {
 	sync_transport_config();
 
 	if (!is_ctrl) {
-		if (state.role == 'agent' && state.cfg.enabled)
-			apply_local_wireless(state.cfg, state.cfg.overrides[state.node_id], false);
-		else if (!state.cfg.enabled)
+		if (state.role == 'agent' && state.cfg.enabled) {
+			if (state.cfg.onboard_state == 'bound' || length(state.cfg.bsta_ssid || '') > 0)
+				apply_local_wireless(state.cfg, state.cfg.overrides[state.node_id], false);
+			else if (state.cfg.onboard_state == 'unconfigured' && state.pair_mode != 'agent_onboard')
+				teardown_managed_wireless();
+		} else if (!state.cfg.enabled) {
 			teardown_managed_wireless();
+		}
 		return;
 	}
 	if (!state.cfg.enabled) {

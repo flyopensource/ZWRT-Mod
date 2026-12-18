@@ -12,14 +12,14 @@
 
 LOCK_FILE="/var/lock/autosamba.lock"
 
-wait_for_init() {
-	local i=0
-	while [ "$i" -lt 30 ]; do
-		[ -e /tmp/procd.done ] && return 0
+wait_for_mount() {
+	local path="$1" i=0
+	while [ "$i" -lt 15 ]; do
+		grep -qs "^$path " /proc/mounts && return 0
 		sleep 1
 		i=$((i + 1))
 	done
-	return 0
+	return 1
 }
 
 decode_mount_path() {
@@ -63,10 +63,9 @@ autosamba_main() {
 			esac
 
 			path="/dev/$device"
-			wait_for_init
-
 			mkdir -p /var/lock
 			(
+				wait_for_mount "$path" || exit 0
 				if command -v flock >/dev/null 2>&1; then
 					flock -w 10 9 || exit 0
 				fi
@@ -110,7 +109,7 @@ autosamba_main() {
 					uci -q commit samba4
 					/etc/init.d/samba4 reload
 				fi
-			) 9>"$LOCK_FILE"
+			) 9>"$LOCK_FILE" </dev/null >/dev/null 2>&1 &
 			;;
 
 		remove)

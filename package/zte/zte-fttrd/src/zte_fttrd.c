@@ -233,6 +233,12 @@ static void load_uci_config(struct fttr_ctx *ctx)
 	ctx->cfg.hairpin = true;
 	ctx->cfg.hw_upstream = true;
 	ctx->cfg.rogue_detect = true;
+	ctx->cfg.drift_mode = FTTR_DRIFT_ON;
+	ctx->cfg.drift_limit = FTTR_DRIFT_LIMIT;
+	ctx->cfg.drift_interval_ms = FTTR_DRIFT_INTERVAL_MS;
+	ctx->cfg.sym_cfg = -1;
+	ctx->cfg.urx_profile = FTTR_URX_AUTO;
+	ctx->cfg.sym_tcont_ff = false;
 	ctx->cfg.guaranteed_mbps = 100;
 	ctx->cfg.max_mbps = 2400;
 	ctx->cfg.iptv_vlan = 0;
@@ -255,6 +261,35 @@ static void load_uci_config(struct fttr_ctx *ctx)
 					ctx->cfg.hw_upstream = atoi(v) != 0;
 				if ((v = uci_lookup_option_string(u, s, "rogue_detect")))
 					ctx->cfg.rogue_detect = atoi(v) != 0;
+				/* Stock names; its Verify allows limit <= 16 and
+				 * interval >= 100 ms. The step is limit / 2, so >= 2.
+				 */
+				if ((v = uci_lookup_option_string(u, s, "drift_control")))
+					ctx->cfg.drift_mode = strcmp(v, "monitor") == 0 ? FTTR_DRIFT_MONITOR :
+							      atoi(v) ? FTTR_DRIFT_ON : FTTR_DRIFT_OFF;
+				if ((v = uci_lookup_option_string(u, s, "drift_control_limit"))) {
+					int n = atoi(v);
+
+					if (n >= 2 && n <= 16)
+						ctx->cfg.drift_limit = (uint8_t)n;
+				}
+				/* Read at start only: they shape the receiver setup */
+				if ((v = uci_lookup_option_string(u, s, "gpon_sym")))
+					ctx->cfg.sym_cfg = strcmp(v, "auto") == 0 ? -1 :
+							   strcmp(v, "only") == 0 ? FTTR_SYM_ONLY :
+							   atoi(v) ? FTTR_SYM_ON : FTTR_SYM_OFF;
+				if ((v = uci_lookup_option_string(u, s, "urx_profile")))
+					ctx->cfg.urx_profile = strcmp(v, "stock") == 0 ? FTTR_URX_STOCK :
+							       strcmp(v, "legacy") == 0 ? FTTR_URX_LEGACY :
+							       FTTR_URX_AUTO;
+				if ((v = uci_lookup_option_string(u, s, "sym_tcont_ff")))
+					ctx->cfg.sym_tcont_ff = atoi(v) != 0;
+				if ((v = uci_lookup_option_string(u, s, "drift_control_interval"))) {
+					int n = atoi(v);
+
+					if (n >= 100 && n <= 10000)
+						ctx->cfg.drift_interval_ms = (uint16_t)n;
+				}
 				if ((v = uci_lookup_option_string(u, s, "guaranteed_mbps")))
 					ctx->cfg.guaranteed_mbps = (uint32_t)atoi(v);
 				if ((v = uci_lookup_option_string(u, s, "max_mbps")))
@@ -331,6 +366,16 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_u32(&b, "bip_errors", g_ctx.bip_watch_total);
 	blobmsg_add_u32(&b, "bip_last_delta", g_ctx.bip_watch_last_delta);
 	blobmsg_add_u32(&b, "relocks", g_ctx.relocks);
+	blobmsg_add_string(&b, "drift_control",
+			   g_ctx.hw_ready && !g_ctx.drift_ind_ok ? "unavailable" :
+			   g_ctx.cfg.drift_mode == FTTR_DRIFT_ON ? "on" :
+			   g_ctx.cfg.drift_mode == FTTR_DRIFT_MONITOR ? "monitor" : "off");
+	blobmsg_add_string(&b, "gpon_sym", zx201_sym_mode_name(g_ctx.sym_mode));
+	blobmsg_add_string(&b, "gpon_sym_src", g_ctx.sym_uci ? "uci" : "dt");
+	blobmsg_add_string(&b, "urx_profile",
+			   g_ctx.urx_prof == FTTR_URX_STOCK ? "stock" : "legacy");
+	blobmsg_add_u32(&b, "sym_windows", g_ctx.sym_windows);
+	blobmsg_add_u32(&b, "sym_sn", g_ctx.sym_sn);
 	blobmsg_add_u8(&b, "laser_on", g_ctx.laser_on);
 	blobmsg_add_string(&b, "laser_guard", zx201_laser_lease_name(&g_ctx));
 	blobmsg_add_u32(&b, "laser_lease_ms",
@@ -381,6 +426,17 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 		blobmsg_add_u8(&b, "whitelisted", o->whitelisted);
 		blobmsg_add_string(&b, "state", onu_state_name(o->state));
 		blobmsg_add_double(&b, "distance_m", o->distance_m);
+		blobmsg_add_string(&b, "us_rate", o->rate == FTTR_RATE_SYM ? "2.488G" : "1.244G");
+		blobmsg_add_u8(&b, "distance_calibrated", o->rate == FTTR_RATE_GPON);
+		blobmsg_add_u32(&b, "eqd_bits", o->eqd_bits + o->eqd_adj);
+		blobmsg_add_u32(&b, "eqd_adj", o->eqd_adj);
+		blobmsg_add_u32(&b, "drift_net_bits", (uint32_t)o->drift_net);
+		blobmsg_add_u32(&b, "drift_steps", o->drift_steps);
+		blobmsg_add_u32(&b, "drift_no_dowi", o->drift_no_dowi);
+		blobmsg_add_u32(&b, "drift_both", o->drift_both);
+		blobmsg_add_u32(&b, "drift_avg_pos", o->drift_avg_pos);
+		blobmsg_add_u32(&b, "drift_avg_neg", o->drift_avg_neg);
+		blobmsg_add_u8(&b, "dowi", o->drift_dowi);
 		blobmsg_add_double(&b, "olt_rx_dbm", o->olt_rx_dbm);
 		blobmsg_add_double(&b, "onu_rx_dbm", o->onu_rx_dbm);
 		blobmsg_add_double(&b, "onu_tx_dbm", o->onu_tx_dbm);
@@ -418,12 +474,14 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 enum {
 	ACT_ONU_ID,
 	ACT_CMD,
+	ACT_VALUE,
 	__ACT_MAX,
 };
 
 static const struct blobmsg_policy act_policy[__ACT_MAX] = {
 	[ACT_ONU_ID] = { .name = "onu_id", .type = BLOBMSG_TYPE_INT32 },
 	[ACT_CMD]    = { .name = "cmd",    .type = BLOBMSG_TYPE_STRING },
+	[ACT_VALUE]  = { .name = "value",  .type = BLOBMSG_TYPE_INT32 },
 };
 
 static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
@@ -461,6 +519,11 @@ static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
 		rc = g_ctx.hw_ready ? zx201_olt_reauth(&g_ctx, onu_id) : -ENODEV;
 		if (!g_prov_timer.pending)
 			uloop_timeout_set(&g_prov_timer, 250);
+	} else if (strcmp(cmd, "eqd_nudge") == 0 && onu_id >= 0 && tb[ACT_VALUE]) {
+		/* Test only: shift one burst by +-32 bits at most */
+		rc = g_ctx.hw_ready ?
+		     zx201_olt_eqd_nudge(&g_ctx, onu_id, (int)(int32_t)blobmsg_get_u32(tb[ACT_VALUE])) :
+		     -ENODEV;
 	} else {
 		rc = -EINVAL;
 	}
@@ -540,6 +603,19 @@ static void lease_timer_cb(struct uloop_timeout *t)
 }
 
 static struct uloop_timeout g_lease_timer = { .cb = lease_timer_cb };
+
+/* Stock restarts its one-shot drift timer at the end of every pass */
+static void drift_timer_cb(struct uloop_timeout *t)
+{
+	bool run = g_ctx.cfg.enabled && g_ctx.laser_on &&
+		   g_ctx.cfg.drift_mode != FTTR_DRIFT_OFF;
+
+	if (run)
+		zx201_olt_drift_tick(&g_ctx);
+	uloop_timeout_set(t, run ? (int)g_ctx.cfg.drift_interval_ms : 1000);
+}
+
+static struct uloop_timeout g_drift_timer = { .cb = drift_timer_cb };
 
 static void poll_timer_cb(struct uloop_timeout *t)
 {
@@ -730,6 +806,7 @@ int main(int argc, char **argv)
 	g_poll_timer.cb = poll_timer_cb;
 	uloop_timeout_set(&g_poll_timer, 1000);
 	uloop_timeout_set(&g_lease_timer, FTTR_LASER_LEASE_FEED_MS);
+	uloop_timeout_set(&g_drift_timer, 1000);
 	uloop_run();
 
 	/* A clean stop is not a bad start: first of all, before anything can

@@ -47,6 +47,19 @@
 #define FTTR_LOST_BURST_WEIGHT	8U	/* BIP errors a lost burst counts for */
 #define FTTR_MAX_RELOCKS	3U
 #define FTTR_RELOCK_MS		300U
+/*
+ * Drift control, as the stock Sub_Drift_Control_Timeout_Process (xpondrv
+ * @0x443da8) does it for GPON links: every interval the average drift per
+ * drifted burst is compared with L = limit / 2 and the EqD moves one step of
+ * L bits, only while the receiver flags DOWi. Stock defaults; its Verify
+ * allows interval >= 100 ms and limit <= 16.
+ */
+#define FTTR_DRIFT_INTERVAL_MS	100U
+#define FTTR_DRIFT_LIMIT	8U
+#define FTTR_DRIFT_MAX_NET	64	/* ours: never further from the ranged EqD */
+#define FTTR_DRIFT_STALE_MS	1000LL	/* ours: a longer window mixed settings */
+#define FTTR_DRIFT_SETTLE_SEC	4LL	/* BIP errors this soon after a step are the drift */
+#define FTTR_DRIFT_HOLD_TICKS	3U	/* watch ticks a step may hold back retune/relock */
 #define FTTR_TUNE_MIN_SEC	30LL
 #define FTTR_TUNE_MAX_SEC	600LL
 /* Kernel laser lease (743-mfd-zx279201-laser-failsafe): while the laser is on,
@@ -92,6 +105,17 @@
 #define ZX201_REG_URX_IND_CMD		0x030205U /* urx_ind_cmd: [28]=rw(0=WR,1=RD),[27:20]=mem_id,[19:0]=addr */
 #define ZX201_REG_URX_IND_STA		0x030206U /* urx_ind_sta: BIT0=indirect_access_done */
 #define ZX201_REG_URX_IND_DATA0		0x030207U /* urx_ind_data0 */
+#define ZX201_URX_IND_RD		(1U << 28) /* urx_ind_cmd read_write: read */
+#define ZX201_URX_MEM_ONU_INFO		0x0U	/* urx_onu_info, 0x18 words per ONU */
+#define ZX201_URX_MEM_TCONT		0x3U	/* urx_tcont_entry, indexed by Alloc-ID */
+#define ZX201_URX_MEM_ONU_ALARM		0x4U	/* urx_onu_alarm, one word per ONU */
+#define ZX201_URX_ONU_INFO_WORDS	0x18U
+#define ZX201_URX_INFO_DRIFT_POS	0x09U	/* [31:16]=drift_cnt [15:0]=pos_cnt */
+#define ZX201_URX_INFO_DRIFT_NEG	0x0aU	/* [31:16]=drift_cnt [15:0]=neg_cnt */
+#define ZX201_URX_INFO_DRIFT_DOW	0x0bU	/* [31]=dir [30:16]=bit [15:0]=drift0_cnt */
+#define ZX201_URX_INFO_BURST		0x0cU	/* [31:16]=burst_detect [15:0]=burst_lost */
+#define ZX201_URX_INFO_BIP		0x0dU
+#define ZX201_URX_ALARM_DOWI		(1U << 2)
 #define ZX201_REG_URX_TRDIS		0x030220U /* logic distance: [31:16]=bytes, [3:0]=frames */
 #define ZX201_REG_URX_RXCFG		0x030221U /* rxcfg: BIT7=rx_bit_order_cfg */
 #define ZX201_REG_URX_DEL_CFG0		0x030223U /* delcfg (mod=5 raw=0x1088c) */
@@ -234,6 +258,16 @@ struct fttr_onu {
 	uint32_t eqd_bits;
 	uint8_t eqd_adj;	/* bits added to eqd_bits by the receiver tuning */
 	uint8_t t3_ranged;	/* type 3 preamble length chosen by the receiver tuning */
+	int32_t drift_net;	/* bits drift control moved eqd_bits since ranging */
+	uint32_t drift_steps;
+	uint32_t drift_no_dowi;	/* windows over the limit while DOWi was clear */
+	uint32_t drift_both;	/* windows over the limit in both directions */
+	uint32_t drift_sig;	/* eqd_bits + eqd_adj the running window was sent with */
+	int64_t drift_read_ms;	/* 0: the next read only starts a window */
+	uint16_t drift_avg_pos;
+	uint16_t drift_avg_neg;
+	bool drift_dowi;
+	bool drift_capped;
 	double distance_m;
 	double olt_rx_dbm;	/* OLT burst RX power via 0x03022d + UX3326 */
 	double onu_rx_dbm;	/* ONU remote RX power via OMCI ME 263 */
@@ -321,6 +355,9 @@ struct fttr_cfg {
 	bool hairpin;
 	bool hw_upstream;
 	bool rogue_detect;
+	uint8_t drift_mode;	/* enum fttr_drift_mode */
+	uint8_t drift_limit;	/* stock drift_control_limit */
+	uint16_t drift_interval_ms;	/* stock drift_control_interval */
 	uint32_t guaranteed_mbps;
 	uint32_t max_mbps;
 	uint16_t iptv_vlan;
@@ -336,6 +373,12 @@ struct fttr_cfg {
 	uint16_t loid_retry_sec;
 	uint8_t loid[FTTR_LOID_LEN];	/* in effect, NUL padded */
 	uint8_t loid_pw[FTTR_LOID_PW_LEN];
+};
+
+enum fttr_drift_mode {
+	FTTR_DRIFT_OFF = 0,
+	FTTR_DRIFT_ON,		/* stock behaviour */
+	FTTR_DRIFT_MONITOR,	/* read and log, never move an EqD */
 };
 
 enum fttr_lease_state {
@@ -380,6 +423,10 @@ struct fttr_ctx {
 	uint32_t lease_forced;	/* times the kernel forced the laser off */
 	int64_t tune_mono;	/* last run of the receiver tuning */
 	int64_t tune_wait;	/* seconds before the next one */
+	bool drift_disturbed;	/* quiet window, retune or relock since the last tick */
+	bool drift_ind_ok;	/* URX indirect read passed its self-test */
+	int64_t drift_step_mono;	/* last EqD step (or test nudge), seconds */
+	uint8_t drift_hold_ticks;
 	struct fttr_cfg cfg;
 	struct ux3326_ctx bosa;
 	struct fttr_onu onus[FTTR_MAX_ONUS];
@@ -464,6 +511,8 @@ void zx201_led_update(struct fttr_ctx *ctx);
 void zx201_olt_open_service(struct fttr_ctx *ctx, struct fttr_onu *o);
 void zx201_olt_auth_policy_changed(struct fttr_ctx *ctx);
 int zx201_olt_reauth(struct fttr_ctx *ctx, int onu_id);
+void zx201_olt_drift_tick(struct fttr_ctx *ctx);
+int zx201_olt_eqd_nudge(struct fttr_ctx *ctx, int onu_id, int bits);
 
 /* omci_olt.c */
 int omci_olt_open(struct fttr_ctx *ctx);

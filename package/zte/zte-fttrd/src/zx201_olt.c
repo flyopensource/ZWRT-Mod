@@ -133,6 +133,8 @@ static int zx201_write_checked(struct fttr_ctx *ctx, uint32_t reg, uint32_t val,
 static int zx201_set_tcont_entry(struct fttr_ctx *ctx, uint16_t alloc_id,
 				 uint8_t onu_id, bool enable);
 static int zx201_set_gem_dest(struct fttr_ctx *ctx, uint16_t gem_port, uint8_t dest);
+static int zx201_urx_read(struct fttr_ctx *ctx, uint32_t mem_id, uint32_t addr,
+			  uint32_t *val);
 
 static int zx201_dba_init_maps(struct fttr_ctx *ctx, uint32_t id);
 
@@ -466,6 +468,25 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 	/* Enable broadcast discovery Alloc-ID 0x00fe in GURX T-CONT table */
 	(void)zx201_set_tcont_entry(ctx, 0x00feU, 0xfeU, true);
 
+	/* Drift control reads the URX tables. Check the indirect read path
+	 * with known answers that differ from what data0 last held: write an
+	 * unused entry (Alloc-ID 0x00fd) to 0, then read 0x00fe back (0x1fe)
+	 * and 0x00fd (0). A read that did not run leaves data0 unchanged.
+	 */
+	{
+		uint32_t v1 = 0, v2 = 0xffffffffU;
+
+		ctx->drift_ind_ok =
+			zx201_set_tcont_entry(ctx, 0x00fdU, 0U, false) == 0 &&
+			zx201_urx_read(ctx, ZX201_URX_MEM_TCONT, 0x00feU, &v1) == 0 &&
+			(v1 & 0x1ffU) == 0x1feU &&
+			zx201_urx_read(ctx, ZX201_URX_MEM_TCONT, 0x00fdU, &v2) == 0 &&
+			(v2 & 0x1ffU) == 0U;
+		if (!ctx->drift_ind_ok)
+			fprintf(stderr, "zte-fttrd: URX indirect read failed (0x%08x 0x%08x), drift control off\n",
+				v1, v2);
+	}
+
 	/* With LOID authentication nothing may be left open by an earlier run
 	 * of this daemon: close every data T-CONT and GEM until a slave passes.
 	 */
@@ -789,6 +810,34 @@ static int zx201_ind_write2(struct fttr_ctx *ctx, uint32_t cmd_reg,
 	return -ETIMEDOUT;
 }
 
+/* Indirect read, stock fpp_pon_ind_read (@0x1c7848): cmd with the read bit,
+ * poll sta BIT0, then data0. Single-word entries only.
+ */
+static int zx201_ind_read1(struct fttr_ctx *ctx, uint32_t cmd_reg,
+			   uint32_t sta_reg, uint32_t data0_reg,
+			   uint32_t mem_id, uint32_t addr, uint32_t *val)
+{
+	uint32_t cmd = ZX201_URX_IND_RD | ((mem_id & 0x0fU) << 20) |
+		       (addr & 0xfffffU);
+	uint32_t sta = 0;
+
+	if (zx201_reg_write(ctx, cmd_reg, cmd) < 0)
+		return -EIO;
+	for (int i = 0; i < 200; i++) {
+		if (zx201_reg_read(ctx, sta_reg, &sta) == 0 && (sta & 1U))
+			return zx201_reg_read(ctx, data0_reg, val) < 0 ? -EIO : 0;
+		usleep(20);
+	}
+	return -ETIMEDOUT;
+}
+
+static int zx201_urx_read(struct fttr_ctx *ctx, uint32_t mem_id, uint32_t addr,
+			  uint32_t *val)
+{
+	return zx201_ind_read1(ctx, ZX201_REG_URX_IND_CMD, ZX201_REG_URX_IND_STA,
+			       ZX201_REG_URX_IND_DATA0, mem_id, addr, val);
+}
+
 /* GURX urx_tcont_entry (mem_id=0x03 via 0x030205): BIT8=tconten, [7:0]=onuid */
 static int zx201_set_tcont_entry(struct fttr_ctx *ctx, uint16_t alloc_id,
 				 uint8_t onu_id, bool enable)
@@ -1008,6 +1057,10 @@ static void zx201_dba_open_quiet_window(struct fttr_ctx *ctx, uint16_t alloc_id,
 			   ZX201_BWM_PLOAM_EN |
 			   (is_sn ? ZX201_BWM_SN_ACCESS : ZX201_BWM_RANG_ACCESS);
 
+	/* The other reset lead changes how online ONUs are received too */
+	if (alt)
+		ctx->drift_disturbed = true;
+
 	qwin[0] = zx201_make_bwm(0x00ffU, 30, 19439,
 				 ZX201_BWM_FIRST_OF_BURST | ZX201_BWM_RANG_WIN |
 				 ZX201_BWM_END_OF_FRM);
@@ -1136,6 +1189,7 @@ static bool zx201_tune_onu(struct fttr_ctx *ctx, struct fttr_onu *o)
 	if (before <= FTTR_TUNE_MAX_ERRORS)
 		return true;
 
+	ctx->drift_disturbed = true;
 	best = before;
 	t3 = o->t3_ranged;
 	adj = o->eqd_adj;
@@ -1178,6 +1232,7 @@ static bool zx201_relock(struct fttr_ctx *ctx, struct fttr_onu *o)
 	if (zx201_online_count(ctx) != 1 || ctx->relocks >= FTTR_MAX_RELOCKS)
 		return false;
 	ctx->relocks++;
+	ctx->drift_disturbed = true;
 	fprintf(stderr, "zte-fttrd: onu=%u SN=%s no clean receiver setting, restarting laser (%u/%u)\n",
 		o->onu_id, o->sn, ctx->relocks, FTTR_MAX_RELOCKS);
 	zx201_onu_offline(ctx, o);
@@ -1185,6 +1240,149 @@ static bool zx201_relock(struct fttr_ctx *ctx, struct fttr_onu *o)
 	usleep(FTTR_RELOCK_MS * 1000U);
 	(void)zx201_olt_set_laser(ctx, true);
 	return true;
+}
+
+/* Monitor mode: everything raw, for the live tests */
+static void zx201_drift_dump(struct fttr_ctx *ctx, const struct fttr_onu *o,
+			     uint32_t pos, uint32_t neg)
+{
+	uint32_t base = (uint32_t)o->onu_id * ZX201_URX_ONU_INFO_WORDS;
+	uint32_t dow = 0, burst = 0, bip = 0, alm = 0;
+
+	(void)zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_DRIFT_DOW, &dow);
+	(void)zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_BURST, &burst);
+	(void)zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_BIP, &bip);
+	(void)zx201_urx_read(ctx, ZX201_URX_MEM_ONU_ALARM, o->onu_id, &alm);
+	fprintf(stderr, "zte-fttrd: drift onu=%u t=%lld pos=0x%08x neg=0x%08x dow=0x%08x burst=0x%08x bip=%u alm=0x%02x eqd=%u\n",
+		o->onu_id, (long long)fttr_mono_ms(), pos, neg, dow, burst, bip,
+		alm & 0xffU, o->eqd_bits + o->eqd_adj);
+}
+
+/*
+ * Stock Sub_Update_Upstream_ONU_Del_Drift_Counter (@0x4462e0) and
+ * Sub_ModifyEqd (@0x445e7c): the average drift per drifted burst against
+ * L = limit / 2, one step of L bits, and only while the receiver flags DOWi.
+ * The counters clear on read, so every read closes a window.
+ */
+static void zx201_drift_onu(struct fttr_ctx *ctx, struct fttr_onu *o,
+			    int64_t now_ms, bool disturbed)
+{
+	const uint32_t lim = ctx->cfg.drift_limit >> 1;
+	const uint32_t base = (uint32_t)o->onu_id * ZX201_URX_ONU_INFO_WORDS;
+	uint32_t pos = 0, neg = 0, alm = 0, tot, avg_p, avg_n, old;
+	uint32_t sig = o->eqd_bits + o->eqd_adj;
+	bool fresh;
+	int step;
+
+	if (zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_DRIFT_POS, &pos) < 0 ||
+	    zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_DRIFT_NEG, &neg) < 0) {
+		o->drift_read_ms = 0;	/* stock: "Error while reading driftpos/driftneg" */
+		return;
+	}
+	if (ctx->cfg.drift_mode == FTTR_DRIFT_MONITOR)
+		zx201_drift_dump(ctx, o, pos, neg);
+
+	/* Ours: a window that spans a ranging, a retune, a quiet window with the
+	 * other reset lead, or a long stall measured more than one setting.
+	 */
+	fresh = disturbed || !o->drift_read_ms || o->drift_sig != sig ||
+		now_ms - o->drift_read_ms > FTTR_DRIFT_STALE_MS;
+	o->drift_read_ms = now_ms;
+	o->drift_sig = sig;
+	if (fresh)
+		return;
+
+	tot = (pos >> 16) + (neg >> 16);
+	avg_p = tot ? (pos & 0xffffU) / tot : 0U;
+	avg_n = tot ? (neg & 0xffffU) / tot : 0U;
+	o->drift_avg_pos = (uint16_t)avg_p;
+	o->drift_avg_neg = (uint16_t)avg_n;
+	if (ctx->cfg.drift_mode != FTTR_DRIFT_ON || (!avg_p && !avg_n))
+		return;
+
+	if (avg_p >= lim && avg_n <= lim) {
+		step = -(int)lim;	/* POSITIVE_DRIFT: EqD - L */
+	} else if (avg_p <= lim && avg_n >= lim) {
+		step = (int)lim;	/* NEGTIVE_DRIFT: EqD + L */
+	} else {
+		if ((avg_p > lim || avg_n > lim) && !(o->drift_both++ & 0x3fU))
+			fprintf(stderr, "zte-fttrd: onu=%u SN=%s drift out of limits both ways (pos %u neg %u, limit %u)\n",
+				o->onu_id, o->sn, avg_p, avg_n, lim);
+		return;
+	}
+
+	/* Sub_ModifyEqd: without DOWi the result is dropped */
+	if (zx201_urx_read(ctx, ZX201_URX_MEM_ONU_ALARM, o->onu_id, &alm) < 0)
+		return;
+	o->drift_dowi = (alm & ZX201_URX_ALARM_DOWI) != 0;
+	if (!o->drift_dowi) {
+		o->drift_no_dowi++;
+		return;
+	}
+	if (o->drift_net + step > FTTR_DRIFT_MAX_NET ||
+	    o->drift_net + step < -FTTR_DRIFT_MAX_NET ||
+	    (step < 0 && o->eqd_bits < lim)) {
+		if (!o->drift_capped)
+			fprintf(stderr, "zte-fttrd: onu=%u SN=%s drift control at its limit (%+d bits), leaving it to the BIP watch\n",
+				o->onu_id, o->sn, o->drift_net);
+		o->drift_capped = true;
+		return;
+	}
+
+	old = sig;
+	o->eqd_bits = (uint32_t)((int64_t)o->eqd_bits + step);	/* eqd_adj stays */
+	o->drift_net += step;
+	o->drift_steps++;
+	o->drift_sig = o->eqd_bits + o->eqd_adj;
+	zx201_send_ranging_time(ctx, o);	/* msg 0x04, path 0, EqD BE */
+	ctx->drift_step_mono = fttr_mono_sec();
+	if (o->drift_steps <= 32U || !(o->drift_steps & 0x1fU))
+		fprintf(stderr, "zte-fttrd: onu=%u SN=%s %s drift (pos %u neg %u bits/burst over %u, limit %u): EqD %u -> %u (net %+d, step %u)\n",
+			o->onu_id, o->sn, step < 0 ? "positive" : "negative",
+			avg_p, avg_n, tot, lim, old, o->drift_sig, o->drift_net,
+			o->drift_steps);
+}
+
+void zx201_olt_drift_tick(struct fttr_ctx *ctx)
+{
+	int64_t now_ms = fttr_mono_ms();
+	bool disturbed = ctx->drift_disturbed;
+
+	ctx->drift_disturbed = false;
+	if (!ctx->hw_ready || !ctx->laser_on || !ctx->drift_ind_ok ||
+	    ctx->cfg.drift_mode == FTTR_DRIFT_OFF)
+		return;
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		struct fttr_onu *o = &ctx->onus[i];
+
+		/* stock: every active ONU (ranged, before and after OMCI) */
+		if (!o->present || !o->online || o->blocked) {
+			o->drift_read_ms = 0;
+			continue;
+		}
+		zx201_drift_onu(ctx, o, now_ms, disturbed);
+	}
+}
+
+/* Test only: move one ONU's burst by a known amount. Holds the BIP watch
+ * back like a drift step does, so a short nudge does not end in a relock.
+ */
+int zx201_olt_eqd_nudge(struct fttr_ctx *ctx, int onu_id, int bits)
+{
+	struct fttr_onu *o;
+
+	if (onu_id < 0 || onu_id >= FTTR_MAX_ONUS || bits < -32 || bits > 32)
+		return -EINVAL;
+	o = &ctx->onus[onu_id];
+	if (!o->online || (bits < 0 && o->eqd_bits < (uint32_t)-bits))
+		return -ENODEV;
+	o->eqd_bits = (uint32_t)((int64_t)o->eqd_bits + bits);
+	zx201_send_ranging_time(ctx, o);
+	ctx->drift_step_mono = fttr_mono_sec();
+	ctx->drift_hold_ticks = 0;
+	fprintf(stderr, "zte-fttrd: onu=%u SN=%s EqD nudged %+d to %u (test)\n",
+		o->onu_id, o->sn, bits, o->eqd_bits + o->eqd_adj);
+	return 0;
 }
 
 /*
@@ -1217,6 +1415,7 @@ static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now)
 		ctx->bip_watch_last_delta = 0;
 		ctx->bip_clean_since_mono = mono_now;
 		ctx->us_bad_ticks = 0;
+		ctx->drift_hold_ticks = 0;
 		return;
 	}
 
@@ -1227,6 +1426,7 @@ static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now)
 
 	if (delta == 0U) {
 		ctx->us_bad_ticks = 0;
+		ctx->drift_hold_ticks = 0;
 		if (ctx->relocks > 0 && ctx->bip_clean_since_mono > 0 &&
 		    (mono_now - ctx->bip_clean_since_mono) >= FTTR_RELOCK_CLEAN_SEC)
 			ctx->relocks = 0;
@@ -1234,6 +1434,21 @@ static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now)
 	}
 
 	ctx->bip_clean_since_mono = mono_now;
+
+	/* Drift control moved an EqD a moment ago: these errors are most likely
+	 * the drift it is still following. Hold back retune and relock for a
+	 * few ticks; after that they run as before.
+	 */
+	if (ctx->drift_step_mono > 0 &&
+	    mono_now - ctx->drift_step_mono <= FTTR_DRIFT_SETTLE_SEC &&
+	    ctx->drift_hold_ticks < FTTR_DRIFT_HOLD_TICKS) {
+		ctx->drift_hold_ticks++;
+		ctx->us_bad_ticks = 0;
+		fprintf(stderr, "zte-fttrd: BIP errors (%u) while drift control follows the EqD, retune held (%u/%u)\n",
+			delta, ctx->drift_hold_ticks, FTTR_DRIFT_HOLD_TICKS);
+		return;
+	}
+
 	if (++ctx->us_bad_ticks < FTTR_TUNE_BAD_TICKS &&
 	    delta <= FTTR_BIP_BURST_THRESH)
 		return;
@@ -1421,6 +1636,12 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			/* 1. Extended_Burst_Length (0x14) and Ranging_Time (0x04) */
 			o->eqd_adj = ctx->urx_2x ? FTTR_EQD_ADJ_2X : 0U;
 			o->t3_ranged = FTTR_T3_RANGED;
+			o->drift_net = 0;
+			o->drift_steps = 0;
+			o->drift_no_dowi = 0;
+			o->drift_both = 0;
+			o->drift_read_ms = 0;
+			o->drift_capped = false;
 			zx201_send_burst_length(ctx, o->onu_id, o->t3_ranged);
 			zx201_send_ranging_time(ctx, o);
 

@@ -428,6 +428,12 @@ return view.extend({
 		o.default = '1';
 		o.rmempty = false;
 
+		o = s.taboption('general', form.Flag, 'fttr_auto_mesh', _('FTTR Slave Auto-Join Mesh'),
+			_('Automatically enable Mesh agent mode and onboard to the upstream ZWRT FTTR master over fibre once joined to its LAN. Restores previous Mesh settings when leaving FTTR mode.'));
+		o.depends('fttr_slave', '1');
+		o.default = '1';
+		o.rmempty = false;
+
 		o = s.taboption('general', form.Value, 'device', _('PON Network Interface'),
 			_('Leave blank to auto-detect from Device Tree / sysfs (%s).').format(ponName));
 		o.placeholder = ponName;

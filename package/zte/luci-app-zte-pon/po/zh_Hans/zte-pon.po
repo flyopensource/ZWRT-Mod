@@ -1671,6 +1671,12 @@ msgstr "FTTR 从光猫硬件转发"
 msgid "Enable NPU untagged GPON L2 bridge hardware forwarding while operating as an FTTR slave, offloading fibre traffic from CPU."
 msgstr "在 FTTR 从光猫模式下启用 NPU 无标签 GPON 二层桥接硬件转发，将光纤流量从 CPU 卸载至硬件。"
 
+msgid "FTTR Slave Auto-Join Mesh"
+msgstr "FTTR 从光猫自动加入 Mesh"
+
+msgid "Automatically enable Mesh agent mode and onboard to the upstream ZWRT FTTR master over fibre once joined to its LAN. Restores previous Mesh settings when leaving FTTR mode."
+msgstr "接入上级 ZWRT FTTR 主光猫局域网后，自动启用 Mesh 子节点模式并通过光纤免按键完成配对与 Wi-Fi 同步；退出 FTTR 从光猫模式时自动恢复原 Mesh 设置。"
+
 msgid "Select the optical line protocol matching your ISP OLT. Dual-module Combo optics detected (10G + 2.5G GPON). Select GPON when joining a ZWRT FTTR master as an FTTR slave."
 msgstr "选择与运营商 OLT 匹配的光路制式。检测到双模 Combo 光模块（10G + 2.5G GPON）；作为 FTTR 从光猫接入另一台 ZWRT 主光猫时请选择 GPON。"
 

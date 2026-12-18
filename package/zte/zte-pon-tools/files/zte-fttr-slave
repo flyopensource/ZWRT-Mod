@@ -159,12 +159,66 @@ join() {
 	uci -q commit network
 	log "Joined the network of the FTTR master over $pon"
 	reload_network
+	join_mesh
+}
+
+auto_mesh_wanted() {
+	[ "$(uci -q get pon.main.fttr_auto_mesh)" != 0 ] &&
+		[ -f "$CONF/zte_mesh" ] &&
+		[ -x /etc/init.d/zte-meshd ]
+}
+
+join_mesh() {
+	auto_mesh_wanted || return 0
+	[ -f "$STATE/mesh_auto_done" ] && return 0
+	if [ "$(uci -q get zte_mesh.global.enabled)" = 1 ]; then
+		mkdir -p "$STATE" && touch "$STATE/mesh_auto_done"
+		return 0
+	fi
+	if [ -n "$(uci -q changes zte_mesh)" ]; then
+		log "Deferring Mesh auto-join: zte_mesh settings are being edited"
+		return 0
+	fi
+
+	mkdir -p "$STATE" && chmod 700 "$STATE" || return 1
+	[ -s "$STATE/zte_mesh" ] || cp -p "$CONF/zte_mesh" "$STATE/zte_mesh" || return 1
+
+	uci -q batch <<-'EOF'
+		set zte_mesh.global.enabled='1'
+		set zte_mesh.global.role='agent'
+		set zte_mesh.global.onboard_state='unconfigured'
+		set zte_mesh.global.fttr_auto_joined='1'
+		delete zte_mesh.global.controller_id
+		commit zte_mesh
+	EOF
+	chmod 0600 "$CONF/zte_mesh" 2>/dev/null || true
+	touch "$STATE/mesh_auto_done"
+	sync
+	log "Enabled Mesh agent for zero-touch onboarding behind FTTR master"
+	/etc/init.d/zte-meshd restart >/dev/null 2>&1 || true
+}
+
+leave_mesh() {
+	[ -f "$CONF/zte_mesh" ] || return 0
+	[ "$(uci -q get zte_mesh.global.fttr_auto_joined)" = 1 ] || return 0
+	uci -q revert zte_mesh
+	if [ -s "$STATE/zte_mesh" ]; then
+		cp -p "$STATE/zte_mesh" "$CONF/.zte_mesh.fttr" &&
+			mv "$CONF/.zte_mesh.fttr" "$CONF/zte_mesh" || return 1
+		chmod 0600 "$CONF/zte_mesh" 2>/dev/null || true
+	else
+		uci -q set zte_mesh.global.enabled='0'
+		uci -q delete zte_mesh.global.fttr_auto_joined
+		uci -q commit zte_mesh
+	fi
+	[ ! -x /etc/init.d/zte-meshd ] || /etc/init.d/zte-meshd restart >/dev/null 2>&1 || true
 }
 
 leave() {
 	local br
 
 	hw_bridge N
+	leave_mesh
 	uci -q revert network
 	uci -q revert dhcp
 	if [ -s "$STATE/network" ] && [ -s "$STATE/dhcp" ]; then
@@ -253,6 +307,7 @@ run() {
 				case "$link" in
 				master)
 					hw_bridge_wanted && hw_bridge Y || hw_bridge N
+					join_mesh
 					;;
 				other)
 					hw_bridge N
@@ -304,6 +359,7 @@ status)
 		else
 			echo "hardware forwarding: off"
 		fi
+		auto_mesh_wanted && echo "auto mesh: on" || echo "auto mesh: off"
 	else
 		echo "joined: no"
 	fi

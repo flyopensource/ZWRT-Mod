@@ -2552,6 +2552,53 @@ function apply_agent_network(bundle, ctrl_mac, rx_ifname) {
 	if (length(tok) < 16 || type(prof) != 'object')
 		return false;
 
+	const uci = cursor();
+	const fttr_joined = !!(uci.load('network') && uci.get('network', 'lan', 'fttr_slave') == '1');
+	const ctrl_id = sanitize_hex_mac(bundle.controller_id || ctrl_mac);
+
+	/*
+	 * FTTR slave already joined the master's LAN via zte-fttr-slave (pon bridged to
+	 * br-lan, DHCP client active, local DHCP server disabled, hostname ZWRT-Slave-XXXX).
+	 * Bind Mesh credentials and Wi-Fi profile directly without clobbering network/dhcp
+	 * or triggering a disruptive network reload / rollback timer.
+	 */
+	if (fttr_joined) {
+		state.auto_bootstrapped = false;
+		state.pair_until = 0;
+		state.pair_mode = 'idle';
+		set_temp_dhcp_hold(false);
+
+		uci.load('zte_mesh');
+		if (!uci.get('zte_mesh', 'global'))
+			uci.set('zte_mesh', 'global', 'mesh');
+		uci.set('zte_mesh', 'global', 'enabled', '1');
+		uci.set('zte_mesh', 'global', 'role', 'agent');
+		uci.set('zte_mesh', 'global', 'onboard_state', 'bound');
+		uci.set('zte_mesh', 'global', 'controller_id', ctrl_id);
+		uci.set('zte_mesh', 'global', 'mesh_token', tok);
+		persist_agent_profile_uci(uci, prof);
+		uci.commit('zte_mesh');
+
+		state.controller_id = ctrl_id;
+		state.controller_ip = bundle.controller_ip || '';
+		state.pending_cfg_ver = +(bundle.ver || 1);
+		state.acked_cfg_ver = state.pending_cfg_ver;
+		state.tx_status = 'synced';
+		state.onboard_inflight = false;
+
+		load_config();
+		apply_local_wireless(state.cfg, state.cfg.overrides[state.node_id] || {}, false, false);
+		npu_roam_flush('', '', true);
+		sync_transport_config({ pair_sec: 0, rebind: true });
+		set_wps_led('solid5s');
+		bus_call('zte.mesh.net', 'send', {
+			dst_ip: state.controller_ip || '239.255.76.15',
+			also_l2: true,
+			payload: sprintf('%J', build_self_report())
+		});
+		return true;
+	}
+
 	state.onboard_inflight = true;
 	state.auto_bootstrapped = false;
 	state.pair_until = 0;
@@ -2568,8 +2615,6 @@ function apply_agent_network(bundle, ctrl_mac, rx_ifname) {
 	}
 	writefile(NET_PENDING_SENTINEL, '' + mono_time());
 	set_temp_dhcp_hold(false);
-
-	const uci = cursor();
 
 	/* Silence local LAN DHCPv4, DHCPv6, RA & NDP immediately (D-014) */
 	if (uci.load('dhcp')) {
@@ -2617,7 +2662,6 @@ function apply_agent_network(bundle, ctrl_mac, rx_ifname) {
 		uci.commit('network');
 	}
 
-	const ctrl_id = sanitize_hex_mac(bundle.controller_id || ctrl_mac);
 	uci.load('zte_mesh');
 	if (!uci.get('zte_mesh', 'global'))
 		uci.set('zte_mesh', 'global', 'mesh');
@@ -7414,6 +7458,11 @@ function periodic_tick() {
 			});
 			sync_i1905_child_overrides(false);
 		} else if (state.role == 'agent') {
+			if (state.cfg.onboard_state != 'bound' && state.lan_proto == 'dhcp' &&
+			    !state.onboard_inflight && (now - (state.last_auto_onboard_ts || 0)) >= 8) {
+				state.last_auto_onboard_ts = now;
+				bus_call('zte.mesh.net', 'i1905_action', { cmd: 'l2_onboard_req' });
+			}
 			bus_call('zte.mesh.net', 'send', {
 				dst_ip: state.controller_ip || '239.255.76.15',
 				payload: sprintf('%J', build_self_report())

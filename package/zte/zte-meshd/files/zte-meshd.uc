@@ -948,11 +948,15 @@ function select_hal() {
 function restore_network_backup(force_default_fallback, is_explicit_unbind) {
 	let restored = false;
 	const uci_chk = cursor();
-	const is_active_fttr_slave = !!(is_explicit_unbind && !access(NET_PENDING_SENTINEL) &&
+	const is_active_fttr_slave = !!(is_explicit_unbind &&
 		(access('/sys/class/net/br-lan/brif/pon') ||
 		 (uci_chk.load('network') && uci_chk.get('network', 'lan', 'fttr_slave') == '1')));
 
 	if (is_active_fttr_slave) {
+		if (state.net_rollback_timer) {
+			state.net_rollback_timer.cancel();
+			state.net_rollback_timer = null;
+		}
 		for (let f in [ 'network', 'dhcp', 'firewall', 'wireless', 'zte_mesh' ])
 			unlink(`${NET_BAK_DIR}/${f}`);
 		const uci = cursor();
@@ -1046,7 +1050,7 @@ function restore_network_backup(force_default_fallback, is_explicit_unbind) {
 	if (restored) {
 		system('/etc/init.d/dnsmasq reload >/dev/null 2>&1');
 		system('/etc/init.d/odhcpd reload >/dev/null 2>&1');
-		system('(/etc/init.d/network reload; ifup lan; ifup wan) >/dev/null 2>&1 &');
+		system('(/etc/init.d/network reload; ifup lan; ifup wan; sleep 3; /etc/init.d/dropbear reload) >/dev/null 2>&1 &');
 		system('/etc/init.d/firewall reload >/dev/null 2>&1 &');
 		system('/sbin/wifi reload >/dev/null 2>&1 &');
 	}

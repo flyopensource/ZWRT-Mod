@@ -20,14 +20,18 @@ static struct ubus_context *g_ubus;
 static struct uloop_fd g_omci_ufd;
 static struct uloop_timeout g_poll_timer;
 
-static void write_sysfs_str(const char *path, const char *val)
+static bool write_sysfs_str(const char *path, const char *val)
 {
 	int fd = open(path, O_WRONLY | O_CLOEXEC);
+	size_t len;
+	ssize_t n;
 
 	if (fd < 0)
-		return;
-	(void)write(fd, val, strlen(val));
+		return false;
+	len = strlen(val);
+	n = write(fd, val, len);
 	close(fd);
+	return n == (ssize_t)len;
 }
 
 /*
@@ -142,10 +146,10 @@ void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force)
 	 * CPU, and so is a multicast group that has members behind them.
 	 */
 	hw = fttr_up_hw_allowed(ctx);
-	write_sysfs_str("/sys/class/net/fttr0/device/fttr_up_hw",
-			hw ? "1\n" : "0\n");
-	write_sysfs_str("/sys/module/npu/parameters/mcast_fttr",
-			hw ? "1\n" : "0\n");
+	ctx->up_hw_active = write_sysfs_str("/sys/class/net/fttr0/device/fttr_up_hw",
+					    hw ? "1\n" : "0\n") && hw;
+	(void)write_sysfs_str("/sys/module/npu/parameters/mcast_fttr",
+			      ctx->up_hw_active ? "1\n" : "0\n");
 
 	snprintf(buf, sizeof(buf), "0x%08x\n", mask);
 	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", buf);
@@ -178,7 +182,9 @@ static int fttr_stop_hw_only(void)
 	} else {
 		zx201_led_update(&tmp);
 	}
-	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", "0x00000000\n");
+	(void)write_sysfs_str("/sys/class/net/fttr0/device/fttr_up_hw", "0\n");
+	(void)write_sysfs_str("/sys/module/npu/parameters/mcast_fttr", "0\n");
+	(void)write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", "0x00000000\n");
 
 	s = socket(AF_INET, SOCK_DGRAM | O_CLOEXEC, 0);
 	if (s >= 0) {
@@ -292,7 +298,11 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_u8(&b, "hw_ready", g_ctx.hw_ready);
 	blobmsg_add_string(&b, "hw_upstream",
 			   !g_ctx.cfg.hw_upstream ? "off" :
-			   g_ctx.up_hw_tripped ? "held" : "on");
+			   g_ctx.up_hw_tripped ? "held" :
+			   g_ctx.up_hw_active ? "on" : "off");
+	blobmsg_add_u32(&b, "bip_errors", g_ctx.bip_watch_total);
+	blobmsg_add_u32(&b, "bip_last_delta", g_ctx.bip_watch_last_delta);
+	blobmsg_add_u32(&b, "relocks", g_ctx.relocks);
 	blobmsg_add_u8(&b, "laser_on", g_ctx.laser_on);
 	blobmsg_add_u8(&b, "calibrated", g_ctx.bosa.calibrated);
 	blobmsg_add_u32(&b, "cal_crc32", g_ctx.bosa.cal_crc32);
@@ -578,7 +588,9 @@ int main(int argc, char **argv)
 	/* Guaranteed laser safety shutdown (paired with kernel .release fallback) */
 	(void)zx201_olt_set_laser(&g_ctx, false);
 	(void)zx201_reg_write(&g_ctx, ZX201_REG_GPIO_OUT, 0U);
-	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", "0x00000000\n");
+	(void)write_sysfs_str("/sys/class/net/fttr0/device/fttr_up_hw", "0\n");
+	(void)write_sysfs_str("/sys/module/npu/parameters/mcast_fttr", "0\n");
+	(void)write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", "0x00000000\n");
 	if (g_ubus)
 		ubus_free(g_ubus);
 	omci_olt_close(&g_ctx);

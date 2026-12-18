@@ -36,10 +36,12 @@
 #define FTTR_EQD_ADJ_2X		1U
 /* Receiver tuning: samples in ms, errors tolerated in a sample, pause between runs */
 #define FTTR_TUNE_SAMPLE_MS	120U
-#define FTTR_TUNE_VERIFY_MS	250U
+#define FTTR_TUNE_VERIFY_MS	450U
 #define FTTR_TUNE_WATCH_MS	60U
 #define FTTR_TUNE_MAX_ERRORS	2U
 #define FTTR_TUNE_BAD_TICKS	3U
+#define FTTR_BIP_BURST_THRESH	4U
+#define FTTR_RELOCK_CLEAN_SEC	60LL
 #define FTTR_LOST_BURST_WEIGHT	8U	/* BIP errors a lost burst counts for */
 #define FTTR_MAX_RELOCKS	3U
 #define FTTR_RELOCK_MS		300U
@@ -259,12 +261,19 @@ struct fttr_ctx {
 	uint32_t last_onu_mask;
 	bool last_hairpin;
 	bool last_hw_upstream;
+	bool up_hw_active;
 	bool up_hw_armed;
 	bool up_hw_tripped;
 	uint32_t idle_ticks;
 	uint32_t poll_tick;
 	bool dba_active;
 	bool urx_2x;		/* 1.244G upstream received with 2x oversampling */
+	bool bip_watch_valid;
+	uint32_t bip_watch_prev;
+	uint32_t bip_watch_last_delta;
+	uint32_t bip_watch_total;
+	uint32_t bip_watch_online;
+	int64_t bip_clean_since_mono;
 	uint8_t us_bad_ticks;	/* consecutive polls with upstream errors */
 	uint8_t relocks;	/* laser restarts in a row without a clean signal */
 	int64_t tune_mono;	/* last run of the receiver tuning */

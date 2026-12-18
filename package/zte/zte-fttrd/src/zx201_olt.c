@@ -1020,31 +1020,92 @@ static bool zx201_relock(struct fttr_ctx *ctx, struct fttr_onu *o)
 	return true;
 }
 
-/* Retune ONUs in O5 when upstream errors persist */
+/*
+ * Continuous 100%-duty-cycle BIP counter delta monitor.
+ * Clean 2x-oversampled phases produce 0 BIP errors even at 1 Gbps load;
+ * marginal clock phases accumulate BIP errors under traffic and cannot always
+ * be fixed by (t3, eqd_adj) alone. Escalate persistent or recurring errors to
+ * zx201_relock() when a single ONU is online so it re-locks on a clean phase.
+ */
 static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now)
 {
-	uint32_t err;
+	uint32_t online = (uint32_t)zx201_online_count(ctx);
+	uint32_t bip = 0, delta;
+	struct fttr_onu *single = NULL;
 	bool ok = true;
 
-	if (!ctx->urx_2x || !zx201_online_count(ctx))
-		return;
-	err = zx201_upstream_errors(ctx, FTTR_TUNE_WATCH_MS);
-	/* Hardly a burst from one of them: it is gone, not badly received */
-	if (err <= FTTR_TUNE_MAX_ERRORS ||
-	    err >= FTTR_TUNE_WATCH_MS * 8U * FTTR_LOST_BURST_WEIGHT * 7U / 8U) {
+	if (!ctx->urx_2x || !online) {
+		ctx->bip_watch_valid = false;
+		ctx->bip_watch_online = 0;
 		ctx->us_bad_ticks = 0;
 		return;
 	}
-	if (++ctx->us_bad_ticks < FTTR_TUNE_BAD_TICKS ||
-	    mono_now - ctx->tune_mono < ctx->tune_wait)
+	if (zx201_reg_read(ctx, ZX201_REG_URX_BIP_ERR, &bip) != 0)
+		return;
+
+	if (!ctx->bip_watch_valid || ctx->bip_watch_online != online) {
+		ctx->bip_watch_prev = bip;
+		ctx->bip_watch_online = online;
+		ctx->bip_watch_valid = true;
+		ctx->bip_watch_last_delta = 0;
+		ctx->bip_clean_since_mono = mono_now;
+		ctx->us_bad_ticks = 0;
+		return;
+	}
+
+	delta = (bip - ctx->bip_watch_prev) & 0xffffffU;
+	ctx->bip_watch_prev = bip;
+	ctx->bip_watch_last_delta = delta;
+	ctx->bip_watch_total += delta;
+
+	if (delta == 0U) {
+		ctx->us_bad_ticks = 0;
+		if (ctx->relocks > 0 && ctx->bip_clean_since_mono > 0 &&
+		    (mono_now - ctx->bip_clean_since_mono) >= FTTR_RELOCK_CLEAN_SEC)
+			ctx->relocks = 0;
+		return;
+	}
+
+	ctx->bip_clean_since_mono = mono_now;
+	if (++ctx->us_bad_ticks < FTTR_TUNE_BAD_TICKS &&
+	    delta <= FTTR_BIP_BURST_THRESH)
+		return;
+
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		if (ctx->onus[i].online) {
+			single = &ctx->onus[i];
+			break;
+		}
+	}
+
+	/* Errors returning soon after a runtime retune indicate a bad sub-bit
+	 * clock phase rather than a preamble issue: relock immediately when
+	 * only one ONU is attached.
+	 */
+	if (online == 1U && single && ctx->tune_mono > 0 &&
+	    (mono_now - ctx->tune_mono) <= FTTR_RELOCK_CLEAN_SEC) {
+		fprintf(stderr, "zte-fttrd: onu=%u SN=%s BIP errors recurred (%u) after retune, relocking\n",
+			single->onu_id, single->sn, delta);
+		if (zx201_relock(ctx, single)) {
+			ctx->bip_watch_valid = false;
+			ctx->us_bad_ticks = 0;
+			ctx->tune_mono = mono_now;
+			return;
+		}
+	}
+
+	if (mono_now - ctx->tune_mono < ctx->tune_wait)
 		return;
 
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
 		if (ctx->onus[i].online)
 			ok = zx201_tune_onu(ctx, &ctx->onus[i]) && ok;
 	}
+	ctx->bip_watch_valid = false;
 	ctx->us_bad_ticks = 0;
 	ctx->tune_mono = mono_now;
+	if (!ok && online == 1U && single && zx201_relock(ctx, single))
+		return;
 	ctx->tune_wait = ok ? FTTR_TUNE_MIN_SEC : ctx->tune_wait * 2;
 	if (ctx->tune_wait < FTTR_TUNE_MIN_SEC)
 		ctx->tune_wait = FTTR_TUNE_MIN_SEC;
@@ -1222,12 +1283,14 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			 */
 			zx201_dba_rebuild_steady_map(ctx);
 			usleep(20000);
-			if (zx201_tune_onu(ctx, o)) {
-				ctx->relocks = 0;
-			} else if (zx201_relock(ctx, o)) {
-				*mask_changed = true;
-				return true;
+			if (!zx201_tune_onu(ctx, o)) {
+				if (zx201_relock(ctx, o)) {
+					*mask_changed = true;
+					return true;
+				}
 			}
+			ctx->bip_watch_valid = false;
+			ctx->bip_clean_since_mono = mono_now;
 			o->prov_tries = 0;
 			(void)omci_olt_provision_onu(ctx, o);
 			*mask_changed = true;

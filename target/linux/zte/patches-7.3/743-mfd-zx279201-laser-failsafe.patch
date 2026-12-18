@@ -1,0 +1,298 @@
+From: ZWRT Engineering <dev@zwrt.local>
+Subject: [PATCH] mfd: zx279201: turn the FTTR laser off when its owner dies or hangs
+
+So far closing the fd that switched the 1490nm laser on only set TX_DIS
+(0x004400 BIT0), and only a write to 0x004400 made an fd the owner. The
+laser is switched on with pondis_soft (0x030400 BIT0) cleared as well, so
+after a crash it could stay on, and a hung daemon kept it on for good.
+
+- zx201_laser_off_locked() sets TX_DIS and, while the PON SerDes is on
+  (the condition the ioctl uses for the GPON block), pondis_soft. Other
+  bits are kept. GPIO6 (BoB reset) is not touched here, so a daemon that is
+  still alive keeps its BoB calibration; the power-off paths still pull it
+  low. Owner release, miniolt_power=0, removal and shutdown use it.
+- A write that clears pondis_soft makes the fd the owner, too.
+- ZX201_IOC_LASER_LEASE (_IOWR('z', 0x37), 16-byte request, data[] = BE32
+  ms, 0 = disarm, clamped to 500..30000) lets the owner, or anyone while
+  there is none, arm a lease; arming makes the caller the owner. If it is
+  not renewed in time a delayed work turns the laser off and logs one line.
+  If the kernel forced a lit laser off (lease expiry, or the owner closed
+  the device while a lease was armed) renewals fail with -ETIMEDOUT until
+  an ioctl write switches the laser on again, so a daemon that comes back
+  knows its laser is dark; disarming does not clear this. Older kernels
+  return -ENOTTY.
+- Read-only sysfs laser_guard: owner, lease_ms, forced_off, expiries.
+
+The work takes zx201_miniolt_lock, so under that lock it is only cancelled
+without _sync and it checks a deadline itself; unregister cancels it with
+_sync after dropping the lock.
+
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -124,6 +124,18 @@ MODULE_PARM_DESC(miniolt_compat,
+ 
+ #define ZX201_IOC_READ	0x35
+ #define ZX201_IOC_WRITE	0x36
++/*
++ * Laser lease: data[] holds a big-endian timeout in ms (0 = disarm), result
++ * returns the timeout in effect. If the owner of the 1490nm laser does not
++ * renew the lease in time, the laser is forced off. -ETIMEDOUT tells the owner
++ * that the kernel forced the laser off; it must switch the laser on again.
++ */
++#define ZX201_IOC_LASER_LEASE	_IOWR('z', 0x37, struct zx201_miniolt_request)
++#define ZX201_LASER_LEASE_MIN_MS	500U
++#define ZX201_LASER_LEASE_MAX_MS	30000U
++/* GPON dtx_tx_cfg BIT0 = pondis_soft, only reachable with the PON SerDes on */
++#define ZX201_GPON_DTX_TX_CFG		0x030400
++#define ZX201_GPON_PONDIS_SOFT		BIT(0)
+ 
+ struct zx201_miniolt_request {
+ 	u8 bus;
+@@ -141,6 +153,12 @@ static DEFINE_MUTEX(zx201_miniolt_lock);
+ static struct regmap *zx201_miniolt_map;
+ static struct file *zx201_laser_owner;
+ static bool zx201_pon_serdes_enabled;
++static unsigned int zx201_laser_lease_ms;	/* 0 = no lease armed */
++static unsigned long zx201_laser_lease_deadline;
++static bool zx201_laser_forced_off;
++static unsigned int zx201_laser_lease_expiries;
++static void zx201_laser_lease_expire(struct work_struct *work);
++static DECLARE_DELAYED_WORK(zx201_laser_lease_work, zx201_laser_lease_expire);
+ static bool zx201_miniolt_dt_present;
+ static struct {
+ 	u64 reads;
+@@ -165,8 +183,24 @@ static ssize_t miniolt_spi_stats_show(st
+ }
+ static DEVICE_ATTR_RO(miniolt_spi_stats);
+ 
++static ssize_t laser_guard_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	ssize_t len;
++
++	mutex_lock(&zx201_miniolt_lock);
++	len = sysfs_emit(buf, "owner=%u lease_ms=%u forced_off=%u expiries=%u\n",
++			 zx201_laser_owner ? 1U : 0U, zx201_laser_lease_ms,
++			 zx201_laser_forced_off ? 1U : 0U,
++			 zx201_laser_lease_expiries);
++	mutex_unlock(&zx201_miniolt_lock);
++	return len;
++}
++static DEVICE_ATTR_RO(laser_guard);
++
+ static struct attribute *zx201_miniolt_spi_attrs[] = {
+ 	&dev_attr_miniolt_spi_stats.attr,
++	&dev_attr_laser_guard.attr,
+ 	NULL,
+ };
+ 
+@@ -209,6 +243,115 @@ static bool zx201_reg_needs_pon_serdes(u
+ 	       (reg >= 0x050000 && reg <= 0x050fff);
+ }
+ 
++/*
++ * Caller holds zx201_miniolt_lock. Never cancel_delayed_work_sync() here: the
++ * lease work takes the same lock. A run already waiting for the lock sees
++ * zx201_laser_lease_ms == 0 and does nothing.
++ */
++static void zx201_laser_forget_locked(void)
++{
++	zx201_laser_owner = NULL;
++	zx201_laser_lease_ms = 0;
++	cancel_delayed_work(&zx201_laser_lease_work);
++}
++
++/*
++ * Common 1490nm laser shutoff: TX_DIS (0x004400 BIT0) and, while the PON
++ * SerDes clocks the GPON block, pondis_soft (0x030400 BIT0). Other bits stay.
++ * GPIO6 (BoB reset) is left alone so a live daemon keeps its BoB calibration.
++ */
++static void zx201_laser_off_locked(struct regmap *map)
++{
++	zx201_laser_forget_locked();
++	if (!map)
++		return;
++	regmap_set_bits(map, ZX201_MINIOLT_TX_DIS_REG, ZX201_MINIOLT_TX_DIS_BIT);
++	if (zx201_pon_serdes_enabled)
++		regmap_set_bits(map, ZX201_GPON_DTX_TX_CFG,
++				ZX201_GPON_PONDIS_SOFT);
++}
++
++/* Whether either control bit still lets the laser light (read errors: yes). */
++static bool zx201_laser_lit_locked(struct regmap *map)
++{
++	unsigned int val;
++
++	if (regmap_read(map, ZX201_MINIOLT_TX_DIS_REG, &val) ||
++	    !(val & ZX201_MINIOLT_TX_DIS_BIT))
++		return true;
++	return zx201_pon_serdes_enabled &&
++	       (regmap_read(map, ZX201_GPON_DTX_TX_CFG, &val) ||
++		!(val & ZX201_GPON_PONDIS_SOFT));
++}
++
++static void zx201_laser_lease_expire(struct work_struct *work)
++{
++	unsigned int ms;
++	bool lit;
++
++	mutex_lock(&zx201_miniolt_lock);
++	ms = zx201_laser_lease_ms;
++	/* Renewed while this run waited for the lock: the renewal requeued it. */
++	if (!ms || !zx201_miniolt_map ||
++	    time_before(jiffies, zx201_laser_lease_deadline)) {
++		mutex_unlock(&zx201_miniolt_lock);
++		return;
++	}
++	lit = zx201_laser_lit_locked(zx201_miniolt_map);
++	zx201_laser_off_locked(zx201_miniolt_map);
++	zx201_laser_lease_expiries++;
++	/* Already dark (e.g. miniolt_power=0): nothing for the owner to redo. */
++	if (lit) {
++		zx201_laser_forced_off = true;
++		pr_warn("zx279201: laser lease of %u ms not renewed, 1490nm laser forced off\n",
++			ms);
++	}
++	mutex_unlock(&zx201_miniolt_lock);
++}
++
++static long zx201_laser_lease_ioctl(struct file *file, void __user *buf)
++{
++	struct zx201_miniolt_request request;
++	unsigned int ms;
++	int ret = 0;
++
++	if (!capable(CAP_SYS_RAWIO))
++		return -EPERM;
++	if (copy_from_user(&request, buf, sizeof(request)))
++		return -EFAULT;
++	if (request.bus || request.mode || get_unaligned_be32(request.address) ||
++	    request.reserved[0] || request.reserved[1])
++		return -EINVAL;
++	ms = get_unaligned_be32(request.data);
++	if (ms)
++		ms = clamp(ms, ZX201_LASER_LEASE_MIN_MS, ZX201_LASER_LEASE_MAX_MS);
++
++	mutex_lock(&zx201_miniolt_lock);
++	if (!zx201_miniolt_map) {
++		ret = -ENODEV;
++	} else if (zx201_laser_owner && zx201_laser_owner != file) {
++		ret = -EBUSY;
++	} else if (!ms) {
++		zx201_laser_lease_ms = 0;
++		cancel_delayed_work(&zx201_laser_lease_work);
++	} else if (zx201_laser_forced_off) {
++		ret = -ETIMEDOUT;
++	} else {
++		/* The lease holder owns the laser: closing its fd turns it off. */
++		zx201_laser_owner = file;
++		zx201_laser_lease_ms = ms;
++		zx201_laser_lease_deadline = jiffies + msecs_to_jiffies(ms);
++		mod_delayed_work(system_dfl_wq, &zx201_laser_lease_work,
++				 msecs_to_jiffies(ms));
++	}
++	mutex_unlock(&zx201_miniolt_lock);
++	if (ret)
++		return ret;
++
++	request.result = cpu_to_le32(ms);
++	return copy_to_user(buf, &request, sizeof(request)) ? -EFAULT : 0;
++}
++
+ static long zx201_miniolt_ioctl(struct file *file, unsigned int cmd,
+ 			       unsigned long arg)
+ {
+@@ -218,6 +361,8 @@ static long zx201_miniolt_ioctl(struct f
+ 	bool write;
+ 	int ret;
+ 
++	if (cmd == ZX201_IOC_LASER_LEASE)
++		return zx201_laser_lease_ioctl(file, buf);
+ 	if (cmd != ZX201_IOC_READ && cmd != ZX201_IOC_WRITE)
+ 		return -ENOTTY;
+ 	if (!capable(CAP_SYS_RAWIO))
+@@ -255,9 +400,16 @@ static long zx201_miniolt_ioctl(struct f
+ 						 wval & ZX201_MINIOLT_TX_DIS_BIT);
+ 		else
+ 			ret = regmap_write(zx201_miniolt_map, reg, wval);
+-		if (!ret && reg == ZX201_MINIOLT_TX_DIS_REG)
+-			zx201_laser_owner = (wval & ZX201_MINIOLT_TX_DIS_BIT) ?
+-					    NULL : file;
++		if (!ret && reg == ZX201_MINIOLT_TX_DIS_REG &&
++		    (wval & ZX201_MINIOLT_TX_DIS_BIT)) {
++			zx201_laser_forget_locked();
++		} else if (!ret && (reg == ZX201_MINIOLT_TX_DIS_REG ||
++				    (reg == ZX201_GPON_DTX_TX_CFG &&
++				     !(wval & ZX201_GPON_PONDIS_SOFT)))) {
++			/* This fd switched the laser on: it owns it now. */
++			zx201_laser_owner = file;
++			zx201_laser_forced_off = false;
++		}
+ 	}
+ 	else {
+ 		ret = regmap_read(zx201_miniolt_map, reg, &value);
+@@ -279,11 +431,15 @@ static int zx201_miniolt_release(struct
+ {
+ 	mutex_lock(&zx201_miniolt_lock);
+ 	if (zx201_laser_owner == file) {
+-		zx201_laser_owner = NULL;
+-		if (zx201_miniolt_map)
+-			regmap_set_bits(zx201_miniolt_map,
+-					ZX201_MINIOLT_TX_DIS_REG,
+-					ZX201_MINIOLT_TX_DIS_BIT);
++		bool lit = zx201_miniolt_map &&
++			   zx201_laser_lit_locked(zx201_miniolt_map);
++
++		/* A lease holder that comes back must learn about this. */
++		if (lit && zx201_laser_lease_ms)
++			zx201_laser_forced_off = true;
++		zx201_laser_off_locked(zx201_miniolt_map);
++		if (lit)
++			pr_warn("zx279201: laser owner closed the device, 1490nm laser forced off\n");
+ 	}
+ 	mutex_unlock(&zx201_miniolt_lock);
+ 	return 0;
+@@ -306,13 +462,12 @@ static struct miscdevice zx201_miniolt_d
+ static void zx201_miniolt_unregister(void *unused)
+ {
+ 	mutex_lock(&zx201_miniolt_lock);
+-	zx201_laser_owner = NULL;
+-	if (zx201_miniolt_map)
+-		regmap_set_bits(zx201_miniolt_map, ZX201_MINIOLT_TX_DIS_REG,
+-				ZX201_MINIOLT_TX_DIS_BIT);
++	zx201_laser_off_locked(zx201_miniolt_map);
+ 	misc_deregister(&zx201_miniolt_dev);
+ 	zx201_miniolt_map = NULL;
+ 	mutex_unlock(&zx201_miniolt_lock);
++	/* Without the lock: a run waiting for it now sees no map and returns. */
++	cancel_delayed_work_sync(&zx201_laser_lease_work);
+ }
+ 
+ static int zx201_miniolt_register(struct device *dev, struct regmap *map)
+@@ -943,11 +1098,10 @@ static void zx201_disable_pon(void *cont
+ 	struct regmap *map = dev_get_drvdata(dev);
+ 
+ 	mutex_lock(&zx201_miniolt_lock);
+-	zx201_laser_owner = NULL;
++	zx201_laser_forget_locked();
+ 	if (map) {
+ 		if (of_property_read_bool(dev->of_node, "zte,miniolt-enable")) {
+-			regmap_set_bits(map, ZX201_MINIOLT_TX_DIS_REG,
+-					ZX201_MINIOLT_TX_DIS_BIT);
++			zx201_laser_off_locked(map);
+ 			if (of_property_present(dev->of_node, "ux3326-reset-gpios"))
+ 				regmap_clear_bits(map, ZX201_GPIO_OUT_REG,
+ 						  ZX201_UX3326_RST_N_BIT);
+@@ -961,10 +1115,9 @@ static void zx201_disable_pon(void *cont
+ 
+ static void zx201_pon_power_off_locked(struct device *dev, struct regmap *map)
+ {
+-	zx201_laser_owner = NULL;
++	zx201_laser_forget_locked();
+ 	if (dev && of_property_read_bool(dev->of_node, "zte,miniolt-enable")) {
+-		regmap_set_bits(map, ZX201_MINIOLT_TX_DIS_REG,
+-				ZX201_MINIOLT_TX_DIS_BIT);
++		zx201_laser_off_locked(map);
+ 		if (of_property_present(dev->of_node, "ux3326-reset-gpios"))
+ 			regmap_clear_bits(map, ZX201_GPIO_OUT_REG,
+ 					  ZX201_UX3326_RST_N_BIT);

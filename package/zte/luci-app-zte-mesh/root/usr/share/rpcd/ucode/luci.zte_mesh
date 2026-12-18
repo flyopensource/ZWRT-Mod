@@ -465,7 +465,7 @@ const methods = {
 				mesh_id: g.mesh_id || 'ZWRT-11S-BACKHAUL',
 				mesh_key: g.mesh_key || '',
 				mesh_rssi_threshold: +(g.mesh_rssi_threshold || -78),
-				woe_offload: (live_woe != null) ? live_woe : uci_bool(g.woe_offload, true),
+				woe_offload: uci_bool(g.woe_offload, true),
 				market_sign: g.market_sign || '8000',
 				mesh_v2: uci_bool(g.mesh_v2, false),
 				acl_mode: (g.acl_mode in [ 'deny', 'allow' ]) ? g.acl_mode : 'disabled',

@@ -123,6 +123,12 @@ stop_service() {
 	fttr_lock
 	fttr_quiesce_hw
 	fttr_unlock
+	# FTTR switched off without a reload: zte-meshd commits
+	# global.enabled=0 on a slave enrolled over the fibre and then calls
+	# stop, which fires no reload trigger. Take the master's management
+	# VLAN away now (only what zte-fttr-mgmt tagged), not at the next start.
+	# A stop or restart with FTTR on leaves it alone.
+	[ "$(uci -q get zte_fttr.global.enabled)" = 1 ] || fttr_mgmt_sync
 }
 
 service_triggers() {

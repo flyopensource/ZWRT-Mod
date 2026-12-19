@@ -308,6 +308,13 @@ enum fttr_mgmt_state {
 	FTTR_MGMT_FAILED,	/* port or filter refused, or IP host not switched on */
 };
 
+/* The optional multicast GEM 0x0fff on one ONU (omci_olt.c shared_gem) */
+enum fttr_mcgem_state {
+	FTTR_MCGEM_UNKNOWN = 0,	/* no provisioning run has got that far yet */
+	FTTR_MCGEM_OK,		/* GEM, interworking TP and bridge port in place */
+	FTTR_MCGEM_MISSING,	/* a step refused or unanswered */
+};
+
 /* Where the LOID is read; also the ME an ONU answered on (0 = none) */
 enum fttr_loid_me {
 	FTTR_LOID_ME_AUTO = 0,
@@ -392,6 +399,12 @@ struct fttr_onu {
 	uint16_t omci_us_queue;	/* ME 277 */
 	uint16_t omci_usq_tcont;	/* the T-CONT that queue feeds */
 	uint16_t omci_ds_queue;
+	/* GEM 0x0fff: outcome of the last run that reached it; kept across
+	 * runs so a slave that lacked it counts as lacking until a run says
+	 * otherwise
+	 */
+	uint8_t omci_mcgem;	/* enum fttr_mcgem_state */
+	bool omci_mcgem_bad;	/* a 0x0fff step failed in this run */
 	/* Management VLAN (zte_fttr.mgmt) */
 	bool omci_has_iphost;
 	bool omci_iphost_warned;	/* "no ME 134" logged; cleared when one is seen */
@@ -569,6 +582,7 @@ struct fttr_ctx {
 	bool last_hw_upstream;
 	bool up_hw_active;
 	bool up_hw_armed;
+	bool mcgem_fallback;	/* fttr_mc_gem lowered from 0x0fff to 0x0ffd by us */
 	bool up_hw_tripped;	/* held: kept off by the reboot guard */
 	bool up_hw_checked;	/* marker read since the daemon started */
 	bool up_hw_retry_due;	/* a held unit may arm once more */

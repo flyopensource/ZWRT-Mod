@@ -156,6 +156,7 @@ struct omci_req {
 	uint8_t c[32];
 	bool must;	/* the slave carries no traffic without it */
 	bool mgmt;	/* management VLAN step: a timeout skips it */
+	bool mcgem;	/* step of the multicast GEM 0x0fff: a refusal or a timeout skips it */
 };
 
 static void put16(uint8_t *p, uint16_t v)
@@ -214,8 +215,12 @@ static bool omci_cfg_step(const struct fttr_onu *onu, unsigned int step,
 	 * 0x0ffe carries broadcast and unknown unicast, 0x0ffd multicast from
 	 * the CPU, 0x0fff the hardware multicast copies (fttr_mc_gem, default
 	 * 0x0fff). 0x0fff is the stock master's multicast GEM (GetMulticast-
-	 * GemPortId; ME 268/281/47 created by omciCreateDefaultMulticastOfOnt);
-	 * a slave that refuses it still works on 0x0ffe/0x0ffd.
+	 * GemPortId; ME 268/281/47 created by omciCreateDefaultMulticastOfOnt,
+	 * whose result omciDefaultConfigOfOnt ignores). Here too a refused or
+	 * unanswered 0x0fff step is skipped and the run goes on. Such a slave
+	 * still gets unicast, broadcast and CPU multicast, but not the hardware
+	 * copies on 0x0fff: while one is in service, fttr_sync_mc_gem() moves
+	 * those to 0x0ffd, which every slave in service has.
 	 */
 	static const struct {
 		uint16_t gem;
@@ -345,6 +350,7 @@ static bool omci_cfg_step(const struct fttr_onu *onu, unsigned int step,
 			r->c[4] = 2U; /* ANI-to-UNI, no T-CONT */
 			put16(&r->c[9], onu->omci_ds_queue);
 			r->must = shared_gem[i].must;
+			r->mcgem = !shared_gem[i].must;
 			return true;
 		}
 		if (step == n++) {
@@ -355,11 +361,13 @@ static bool omci_cfg_step(const struct fttr_onu *onu, unsigned int step,
 			put16(&r->c[3], OMCI_BRIDGE);
 			put16(&r->c[7], OMCI_BRIDGE);
 			r->must = shared_gem[i].must;
+			r->mcgem = !shared_gem[i].must;
 			return true;
 		}
 		if (step == n++) {
 			omci_bridge_port(r, (uint16_t)(OMCI_BP_ANI + 1U + i),
 					 (uint8_t)(0x41U + i), 6U, shared_gem[i].gem);
+			r->mcgem = !shared_gem[i].must;
 			return true;
 		}
 	}
@@ -458,6 +466,17 @@ static bool omci_prov_req(const struct fttr_onu *onu, struct omci_req *r)
 	}
 }
 
+/* GEM 0x0fff state of one ONU; a change may move the hardware copies */
+static void omci_mcgem_set(struct fttr_ctx *ctx, struct fttr_onu *onu, uint8_t st)
+{
+	if (st == FTTR_MCGEM_MISSING)
+		onu->omci_mcgem_bad = true;
+	if (onu->omci_mcgem == st)
+		return;
+	onu->omci_mcgem = st;
+	fttr_sync_datapath_sysfs(ctx, false);
+}
+
 static void omci_prov_send(struct fttr_ctx *ctx, struct fttr_onu *onu, bool resend)
 {
 	struct omci_req r;
@@ -508,6 +527,8 @@ int omci_olt_provision_onu(struct fttr_ctx *ctx, struct fttr_onu *onu)
 		onu->prov_tries++;
 	onu->prov_failed = false;
 	onu->mib_counts = false;
+	/* omci_mcgem stays until this run reaches GEM 0x0fff */
+	onu->omci_mcgem_bad = false;
 	onu->telemetry_turn = 0U;
 	onu->omci_uni_cnt = 0U;
 	onu->omci_has_veip = false;
@@ -919,6 +940,11 @@ static void omci_prov_reply(struct fttr_ctx *ctx, struct fttr_onu *onu,
 				onu->prov_failed = true;
 			if (r.mgmt && r.type == OMCI_ACT_CREATE)
 				onu->omci_mgmt_ok = false;
+			if (r.mcgem)
+				omci_mcgem_set(ctx, onu, FTTR_MCGEM_MISSING);
+		} else if (r.mcgem && r.me_class == 47U && !onu->omci_mcgem_bad) {
+			/* The bridge port is the last of the three 0x0fff steps */
+			omci_mcgem_set(ctx, onu, FTTR_MCGEM_OK);
 		}
 		/* Last management step: IP host switched on, or the port deleted */
 		if (r.mgmt && r.type != OMCI_ACT_CREATE)
@@ -976,9 +1002,16 @@ bool omci_olt_provision_tick(struct fttr_ctx *ctx)
 		}
 		/* A management VLAN step is optional: go on without it. A Create
 		 * that may or may not have been applied keeps the IP host off.
+		 * So is a step of the multicast GEM 0x0fff, as a refusal is: the
+		 * slave then counts as without it (omci_mcgem_set()).
 		 */
-		if (o->prov_phase == OMCI_PROV_CONFIG && omci_prov_req(o, &r) && r.mgmt) {
-			if (r.type == OMCI_ACT_GET) {
+		if (o->prov_phase == OMCI_PROV_CONFIG && omci_prov_req(o, &r) &&
+		    (r.mgmt || r.mcgem)) {
+			if (r.mcgem) {
+				fprintf(stderr, "zte-fttrd: onu=%u OMCI timeout on ME %u inst 0x%x (optional)\n",
+					o->onu_id, r.me_class, r.me_inst);
+				omci_mcgem_set(ctx, o, FTTR_MCGEM_MISSING);
+			} else if (r.type == OMCI_ACT_GET) {
 				/* Marker probe: a slave without the ME may stay silent */
 				omci_zwrt_probe_done(o, NULL);
 			} else {

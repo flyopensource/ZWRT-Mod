@@ -1039,19 +1039,19 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 + * GEM here. r18[25:24] = DA type from meta[0x1840][13:12], loaded at ingress
 + * and at the DUP copy entry (PC 1810): 1 multicast, 2 broadcast, 0 unicast;
 + * nothing on 344/921 -> zfp-x2g5 -> zfp-fttr writes r18. Multicast takes
-+ * the multicast GEM, the rest 0x0ffe. r2 is scratch: nothing on the MISS
-+ * path reads it after the branch at 11321, and the x2g5 stub and core set
-+ * r2[0] = r15[0] before the CALL, so OEM PC 345/922 cannot rely on it; this
-+ * path returns with r2[0] = "multicast DA" instead of 1 (MISS).
++ * the multicast GEM, the rest 0x0ffe. +0 borrows r2[0] (the MISS flag PC
++ * 11319 copied from r56[31]) for the DA test; +3 copies r56[31] back, and a
++ * multicast DA already leaves r2[0] = 1, so every MISS returns with r2[0] = 1
++ * as in 739. No OEM reader of r2 after 345/922 is proven; this keeps it.
 + */
 +static const u64 zx279133_zfp_fttr_mcgem_prog[ZFP_FTTR_MCGEM_WORDS] = {
 +	0x0500809600008520ULL, /* +0: copy r2[0] <- r18[24], clr=1 */
-+	0x0000000000000000ULL, /* +1: 1-cycle RAW guard */
++	ZFP_FTTR_MISS_ORIG_INSN, /* +1: st_pkt16 [h1+14] <- 0x0ffe (RAW guard) */
 +	ZX279133_PPU_BR_INSN(ZFP_FTTR_MCGEM_STORE_PC, ZFP_FTTR_MCGEM_PC + 3U,
 +			     0x1000U), /* +2: multicast DA -> +5 */
-+	ZFP_FTTR_MISS_ORIG_INSN, /* +3: st_pkt16 [h1+14] <- 0x0ffe */
++	0x050081c7c0008520ULL, /* +3: copy r2[0] <- r56[31], clr=1 (1=MISS) */
 +	ZX279133_PPU_JMP_INSN(ZFP_FTTR_TX_PC + 10U, ZFP_FTTR_MCGEM_PC + 4U),
-+	/* +5: st_pkt16 [h1+14] <- multicast GEM, rewritten at runtime */
++	/* +5: st_pkt16 [h1+14] <- multicast GEM (over +1), runtime word */
 +	ZFP_FTTR_ST_GEM_INSN(ZX279133_ZX201_FTTR_BC_GEM),
 +	ZX279133_PPU_JMP_INSN(ZFP_FTTR_TX_PC + 10U, ZFP_FTTR_MCGEM_PC + 6U),
 +	ZX279133_PPU_IDLE_INSN,

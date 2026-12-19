@@ -38,7 +38,8 @@ Extend the native multicast offload of patch 740:
    from module parameter fttr_mc_gem_boot, default 0x0fff like stock: the
    mini-OLT must provision 0x0fff on every ONU (zte-fttrd shared_gem) in
    the same image, or the ONUs drop the copies. fttr_mc_gem_boot=0 keeps
-   0x0ffe.
+   0x0ffe. While a slave in service lacks 0x0fff (refused or unanswered),
+   zte-fttrd lowers fttr_mc_gem to 0x0ffd and raises it again afterwards.
 
 5. CPU member (module parameter mcast_cpu_copy, default 1): a
    group with members the hardware cannot reach (Wi-Fi without WOE or

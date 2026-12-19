@@ -1373,10 +1373,6 @@ int main(int argc, char **argv)
 	write_sysfs_str("/sys/module/npu/parameters/mcast_fttr", "0\n");
 	if (g_ctx.up_hw_armed)
 		unlink(FTTR_UP_HW_MARKER);
-	/* No slave is served any more; what cannot be undone now is undone at
-	 * the next start or by --stop-hw
-	 */
-	fttr_sync_mc_gem(&g_ctx, false);
 
 	cancel_pending_relight();
 	uloop_timeout_cancel(&g_lease_timer);
@@ -1386,6 +1382,10 @@ int main(int argc, char **argv)
 	(void)write_sysfs_str("/sys/class/net/fttr0/device/fttr_up_hw", "0\n");
 	(void)write_sysfs_str("/sys/module/npu/parameters/mcast_fttr", "0\n");
 	(void)write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", "0x00000000\n");
+	/* No slave is served any more (laser off first); what cannot be undone
+	 * now is undone at the next start or by --stop-hw
+	 */
+	fttr_sync_mc_gem(&g_ctx, false);
 	if (g_ubus)
 		ubus_free(g_ubus);
 	omci_olt_close(&g_ctx);

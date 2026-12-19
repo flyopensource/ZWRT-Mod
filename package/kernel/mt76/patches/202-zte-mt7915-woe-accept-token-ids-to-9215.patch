@@ -11,7 +11,7 @@ params woe_band0_tokens / woe_band1_tokens still passes.
 
 --- a/mt7915/zte_woe.c
 +++ b/mt7915/zte_woe.c
-@@ -1292,8 +1292,12 @@ void mt7915_zte_woe_init(struct mt7915_dev *dev)
+@@ -1457,8 +1457,12 @@ void mt7915_zte_woe_init(struct mt7915_d
  			continue;
  		if (zte_woe_get_ring_info(i, &b->info))
  			continue;
@@ -25,7 +25,7 @@ params woe_band0_tokens / woe_band1_tokens still passes.
  			dev_err(mdev->dev,
  				"WOE%u invalid MT7916 token partition [%u..%u), skipping\n",
  				i, b->info.token_start,
-@@ -1333,7 +1337,7 @@ void mt7915_zte_woe_init(struct mt7915_dev *dev)
+@@ -1498,7 +1502,7 @@ void mt7915_zte_woe_init(struct mt7915_d
  		dev_info(mdev->dev,
  			 "mt7915-woe: zte_woe_hw_reorder=0, RX BA sessions use mt76 software reorder\n");
  

@@ -6510,10 +6510,15 @@ const ubus_methods = {
 				 * A stock ZTE FTTR master answers the M1 of every agent
 				 * (AV5 multiapd acdsRcvApAutoConfigSearch sub_5754C, no
 				 * pairing gate), and a stock G1615 on the fibre keeps
-				 * sending M1 until it is configured. An agent learned on
-				 * our own FTTR port already passed ONU registration on
-				 * this master's fibre: enroll it, the next M1 (10-20 s)
-				 * gets M2. Agents on LAN or Wi-Fi keep the pairing gate.
+				 * sending M1 until it is configured. Enroll any agent
+				 * whose AL MAC (or frame source) the bridge learned on
+				 * our FTTR port, the next M1 (10-20 s) gets M2. That is
+				 * not only the slaves themselves, which passed ONU
+				 * registration: a slave bridges its own LAN and Wi-Fi
+				 * onto the fibre, so an agent behind one (a third-party
+				 * EasyMesh repeater, say) is learned on fttr0 too and
+				 * gets in without the pairing window, as on stock.
+				 * Agents on our own LAN or Wi-Fi keep the pairing gate.
 				 */
 				const fdb_m = state.cfg.fttr_auto_enroll && is_local_fttr_olt_enabled()
 					? read_bridge_fdb_info().mac_to_port : {};

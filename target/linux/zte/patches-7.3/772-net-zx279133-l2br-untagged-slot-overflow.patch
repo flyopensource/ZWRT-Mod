@@ -361,9 +361,9 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
   *      @ 11392..11403: UNI 56 hairpin, client isolation, FTTR priority
 - *      queue), 11448..11575 tunnel-hw, 11576..11607 wired-wan-hw,
 - *      11608..11671 av5-wifi-mesh, 11672..11799 reserve,
-+ *      queue), 11448..11575 tunnel-hw, 11576..11607 wired-wan-hw
-+ *      (zfp-l2b-ut-ovf @ 11576..11579), 11608..11671 av5-wifi-mesh,
-+ *      11672..11799 reserve,
++ *      queue), 11448..11575 tunnel-hw (zfp-6in4 @ 11448..11539, experimental,
++ *      default off), 11576..11607 wired-wan-hw (zfp-l2b-ut-ovf @ 11576..11579),
++ *      11608..11671 av5-wifi-mesh, 11672..11799 reserve,
   *      zfp-tun/zfp-frag @ 11800..11867, zfp-tun-class @ 11868..11879)
   *      before OEM tail (12208 / 16304)
   */

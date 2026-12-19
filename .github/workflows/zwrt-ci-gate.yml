@@ -436,10 +436,19 @@ jobs:
                   parts.append(expand_device(parent, seen))
               return "\n".join(parts)
 
+          own_pkgs_re = re.compile(r"^\s*DEVICE_PACKAGES\s*:=", re.M)
+          no_images_re = re.compile(r"^\s*IMAGES\s*:=\s*$", re.M)
           for dev in sorted(targets):
               body = expand_device(dev)
+              own = defined.get(dev, "")
               if "ZTE_SR1010_COMMON_PACKAGES" in body or "kmod-zte-rtl8372n" in body:
                   role = "dsa-router"
+              elif (own_pkgs_re.search(own) and no_images_re.search(own) and
+                    "ZTE_ONU_COMMON_PACKAGES" not in own and "kmod-zte-npu-pon" not in own):
+                  # RAM transit / installer (e.g. zte_g100s-17n3-migrate): built on
+                  # an ONU template, but no flash image and its own
+                  # DEVICE_PACKAGES := replaces the ONU package set.
+                  role = "transit"
               elif "Device/zte-xgpon-onu" in body or "ZTE_ONU_COMMON_PACKAGES" in body or "kmod-zte-npu-pon" in body:
                   role = "pon-onu"
               else:
@@ -465,6 +474,10 @@ jobs:
                   echo "[FAIL] Router profile ${dev} unexpectedly enabled kmod-zte-npu-pon"
                   exit 1
                 fi
+                if grep -q "^CONFIG_PACKAGE_zte-mcast-offload=y" .config; then
+                  echo "[FAIL] Router profile ${dev} unexpectedly enabled zte-mcast-offload (ONU-only)"
+                  exit 1
+                fi
                 grep -q "^CONFIG_PACKAGE_kmod-zte-rtl8372n=y" .config
                 echo "  [OK] ${dev}: DSA router packages enabled, PON modules isolated"
                 ;;
@@ -476,8 +489,21 @@ jobs:
                 grep -q "^CONFIG_PACKAGE_kmod-zte-npu-pon=y" .config
                 grep -q "^CONFIG_PACKAGE_kmod-zte-direct-ge=y" .config
                 grep -q "^CONFIG_PACKAGE_zte-pon-tools=y" .config
+                grep -q "^CONFIG_PACKAGE_zte-mcast-offload=y" .config
                 grep -q "^CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y" .config
                 echo "  [OK] ${dev}: PON ONU packages & separate initramfs enabled, DSA switch isolated"
+                ;;
+              transit)
+                # RAM transit initramfs (hard size limit): no PON stack, no DSA
+                # switch, no multicast defaults.
+                for pkg in kmod-zte-npu-pon zte-pon-tools kmod-zte-rtl8372n zte-mcast-offload; do
+                  if grep -q "^CONFIG_PACKAGE_${pkg}=y" .config; then
+                    echo "[FAIL] Transit profile ${dev} unexpectedly enabled ${pkg}"
+                    exit 1
+                  fi
+                done
+                grep -q "^CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y" .config
+                echo "  [OK] ${dev}: RAM transit profile, PON stack and multicast defaults left out"
                 ;;
               *)
                 if grep -q "^CONFIG_PACKAGE_kmod-zte-npu-pon=y" .config; then

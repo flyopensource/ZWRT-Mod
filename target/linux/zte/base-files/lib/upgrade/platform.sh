@@ -1205,6 +1205,35 @@ zte_g100_check_image() {
 	return 0
 }
 
+# Heroicus' two-try rescue env (zwrt_perm, bootcmd "run zwrt_arm1"...) only
+# stays armed while the running firmware re-arms bootcmd after each good
+# boot. This firmware never writes the env, so such a unit would step down
+# to zwrt_rescue after a few boots. Refuse, but -F may override (return 1,
+# not 74): going back to a firmware that re-arms the env must stay possible.
+# The env is only read; if it cannot be read, warn and go on, so upgrades
+# never depend on the env.
+zte_g100_check_env() {
+	local rc
+
+	. /lib/functions/zte_uboot_env.sh
+	zte_uboot_env_heroicus_rescue
+	rc=$?
+	case "$rc" in
+	0)
+		v "G100: the U-Boot env is Heroicus' two-try rescue env ($ZTE_UBOOT_ENV_DESC)."
+		v "G100: this firmware never re-arms it, so U-Boot would fall back to zwrt_rescue"
+		v "G100: after a few boots. Clear zwrt_perm and set bootcmd to"
+		v "G100: \"run zwrt_load_k zwrt_boot\" over TTL first, or flash a firmware that"
+		v "G100: supports the two-try env. Refusing (-F overrides)."
+		return 1
+		;;
+	2)
+		v "G100: warning: cannot read the U-Boot env (fw_printenv); not checked for Heroicus' two-try rescue env"
+		;;
+	esac
+	return 0
+}
+
 # Called once the flash may already be half written. Rebooting now could
 # leave an old kernel with a new rootfs, or no kernel at all, so stay up,
 # say so on the console and in the log, and leave a shell on the serial
@@ -1428,6 +1457,8 @@ platform_check_image() {
 		zte,g100s-17n3)
 			# 74: broken, not even -F may flash it (would brick).
 			zte_g100_check_image "$1" || return 74
+			# 1: Heroicus two-try env; -F may override.
+			zte_g100_check_env || return 1
 			;;
 		zte,zx279133-sr1010)
 			zte-fwslot check "$1"

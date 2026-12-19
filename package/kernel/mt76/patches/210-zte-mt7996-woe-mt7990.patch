@@ -13,7 +13,12 @@ G100P firmware (mtk_pci.ko / mt_wifi.ko / np.ko, woe cfg chip_id=0):
 - TX: WOE0 -> TX ring 18 (band0), WOE1 -> TX ring 19 (band1), MT7915
   76-byte TXD template, software doorbell; TXFREE returns WOE tokens.
 - PPU punts (ARP/DHCP/EAPOL, unknown stations) reach mac80211 through
-  the RXDMAD_C NAPI. No NPPT reorder: the MT7993 reorders on chip.
+  the RXDMAD_C NAPI. The RXDMAD_C header offset (DW1[12:11] == 1,
+  DW1[6:0]) is honoured as stock does; REPEAT/OLDPKT are dropped.
+  No NPPT reorder: the MT7993 reorders on chip (RRO 3.1).
+- WOE token ranges come from kernel 428 (stock: 2048..9215 and
+  9216..25599); the only limit here is the 15-bit TXFREE MSDU id.
+- debugfs zte_woe: token ranges, punt and header-offset counters.
 - WLTBL (vport + station) from vif/sta hooks; MLO stations stay on the
   CPU path. RX header translation is kept on while WOE is active.
 - flowtable forward path DEV_PATH_IEEE80211 when WOE is active.
@@ -25,7 +30,7 @@ a single HIF, no WED/NPU and zte_woe_available() (WOE DT node enabled).
 mt7996e.zte_woe_en=0 turns it off at load time.
 
 The PPU side (mcode_mtk7992 RX overlay for the connac3 RXD) comes with
-kernel patch 755 and the np.c selection; the G100P DT must not enable
+kernel patch 790 and the np.c selection; the G100P DT must not enable
 the WOE node before that, or the MT7916 RX overlay would run.
 
 Signed-off-by: vhu231
@@ -66,6 +71,18 @@ index 69d2d4b..c5fa56d 100644
 +mt7996e-y += zte_woe.o
 +endif
 +endif
+diff --git a/mt7996/debugfs.c b/mt7996/debugfs.c
+index ef9a920..f301d2b 100644
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -904,6 +904,7 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
+ 				    mt7996_rdd_monitor);
+ 
+ 	dev->debugfs_dir = dir;
++	mt7996_zte_woe_debugfs(dev, dir);
+ 
+ 	return 0;
+ }
 diff --git a/mt7996/init.c b/mt7996/init.c
 index 6899fb9..4ccabdc 100644
 --- a/mt7996/init.c
@@ -327,10 +344,10 @@ index 12523dd..6fcd02e 100644
  		goto free_hif2_irq;
 diff --git a/mt7996/zte_woe.c b/mt7996/zte_woe.c
 new file mode 100644
-index 0000000..3f9fe07
+index 0000000..2295f71
 --- /dev/null
 +++ b/mt7996/zte_woe.c
-@@ -0,0 +1,1408 @@
+@@ -0,0 +1,1574 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 hardware WOE adapter for mt76 / mt7996e (MT7993, "MT7990")
@@ -356,10 +373,12 @@ index 0000000..3f9fe07
 +#include <linux/atomic.h>
 +#include <linux/bitmap.h>
 +#include <linux/build_bug.h>
++#include <linux/debugfs.h>
 +#include <linux/delay.h>
 +#include <linux/jiffies.h>
 +#include <linux/moduleparam.h>
 +#include <linux/pci.h>
++#include <linux/seq_file.h>
 +#include <linux/percpu.h>
 +#include <linux/skbuff.h>
 +#include <linux/unaligned.h>
@@ -384,6 +403,8 @@ index 0000000..3f9fe07
 +#define MT7996_ZTE_WOE_STA_KEEPALIVE	(HZ / 4)
 +#define MT7996_ZTE_WOE_BA_RETRY		(2 * HZ)
 +#define MT7996_ZTE_WOE_RX_WOE_ID	0U
++#define MT7996_ZTE_WOE_HOST_TOKENS	1024U	/* mt76 token_size */
++#define MT7996_ZTE_WOE_TOKEN_END	(FIELD_MAX(MT_TXFREE_INFO_MSDU_ID) + 1U)
 +
 +struct mt7996_zte_woe_free_batch {
 +	u16 tokens[ZTE_WOE_MAX_PORTS][MT7996_ZTE_WOE_BATCH_MAX];
@@ -430,6 +451,7 @@ index 0000000..3f9fe07
 +	struct sk_buff_head punt_q;
 +	spinlock_t sg_lock;
 +	struct sk_buff *sg_skb;
++	bool sg_discard;	/* drop fragments up to the next LS */
 +
 +	unsigned long sta_keepalive_next[MT7996_ZTE_WOE_WCID_MAX];
 +	unsigned long sta_active_next[MT7996_ZTE_WOE_WCID_MAX];
@@ -437,6 +459,15 @@ index 0000000..3f9fe07
 +	DECLARE_BITMAP(sta_valid, MT7996_ZTE_WOE_WCID_MAX);
 +
 +	struct mt7996_woe_band bands[ZTE_WOE_MAX_PORTS];
++
++	/* punt path counters, debugfs "zte_woe" */
++	atomic_t st_punt;
++	atomic_t st_punt_ind_drop;
++	atomic_t st_punt_bad;
++	atomic_t st_punt_nomem;
++	atomic_t st_hdr_off;
++	atomic_t st_hdr_fix;
++	atomic_t st_hdr_bad;
 +};
 +
 +static inline struct mt7996_zte_woe_ctx *
@@ -519,7 +550,8 @@ index 0000000..3f9fe07
 +	.notify_rx_ready = mt7996_woe_cb_notify_rx_ready,
 +};
 +
-+static void mt7996_woe_sg_reset(struct mt7996_zte_woe_ctx *ctx)
++/* drop the frame being gathered; @more: the dropped buffer was not LS */
++static void mt7996_woe_sg_abort(struct mt7996_zte_woe_ctx *ctx, bool more)
 +{
 +	struct sk_buff *old;
 +	unsigned long flags;
@@ -527,27 +559,107 @@ index 0000000..3f9fe07
 +	spin_lock_irqsave(&ctx->sg_lock, flags);
 +	old = ctx->sg_skb;
 +	ctx->sg_skb = NULL;
++	ctx->sg_discard = more;
 +	spin_unlock_irqrestore(&ctx->sg_lock, flags);
 +	if (old)
 +		dev_kfree_skb_any(old);
 +}
 +
++static void mt7996_woe_sg_reset(struct mt7996_zte_woe_ctx *ctx)
++{
++	mt7996_woe_sg_abort(ctx, false);
++}
++
++/*
++ * RXDMAD_C DW1[12:11] == 1: DW1[6:0] gives the 802.11/802.3 header start in
++ * 2-byte units from the buffer start. Stock (mtk_pci
++ * wlan_offload_rx_trap_rxdmad_c_process + mtk_hwifi bmac_rx_data) then takes
++ * the payload at buf + 2 * off with length SDL0 - 2 * off instead of the
++ * length the RXD groups and HDR_OFFSET give. mt76 always parses the RXD, so
++ * when the two disagree the copy drops the bytes in between: RXD (as long as
++ * mt76 will parse it), then the payload where the hardware put it.
++ */
++#define MT7996_WOE_RXDMAD_HDR_MODE	GENMASK(12, 11)
++#define MT7996_WOE_RXDMAD_HDR_OFF	GENMASK(6, 0)
++
++static u32 mt7996_woe_rxd_hdr_len(const u8 *va)
++{
++	u32 rxd1 = get_unaligned_le32(va + 4);
++	u32 rxd2 = get_unaligned_le32(va + 8);
++	u32 len = 32;	/* mt7996_mac_fill_rx: rxd += 8 */
++
++	if (rxd1 & MT_RXD1_NORMAL_GROUP_4)
++		len += 16;
++	if (rxd1 & MT_RXD1_NORMAL_GROUP_1)
++		len += 16;
++	if (rxd1 & MT_RXD1_NORMAL_GROUP_2)
++		len += 16;
++	if (rxd1 & MT_RXD1_NORMAL_GROUP_3) {
++		len += 16;
++		if (rxd1 & MT_RXD1_NORMAL_GROUP_5)
++			len += 96;
++	}
++	return len + 2 * FIELD_GET(MT_RXD2_NORMAL_HDR_OFFSET, rxd2);
++}
++
++/* copy plan for the first buffer of a frame: keep @head bytes, skip @skip */
++static bool mt7996_woe_rx_hdr_plan(struct mt7996_zte_woe_ctx *ctx,
++				   const u8 *va, u32 len, u32 dw1,
++				   u32 *head, u32 *skip)
++{
++	u32 off, exp;
++
++	*head = len;
++	*skip = 0;
++	if (FIELD_GET(MT7996_WOE_RXDMAD_HDR_MODE, dw1) != 1)
++		return true;
++
++	atomic_inc(&ctx->st_hdr_off);
++	off = 2 * FIELD_GET(MT7996_WOE_RXDMAD_HDR_OFF, dw1);
++	if (len < 32 || off > len)
++		goto bad;
++	exp = mt7996_woe_rxd_hdr_len(va);
++	if (exp == off)
++		return true;
++	if (exp > off)
++		goto bad;	/* RXD claims bytes the hardware did not write */
++	*head = exp;
++	*skip = off - exp;
++	atomic_inc(&ctx->st_hdr_fix);
++	return true;
++bad:
++	atomic_inc(&ctx->st_hdr_bad);
++	return false;
++}
++
++static void mt7996_woe_rx_copy(struct sk_buff *skb, const u8 *va, u32 len,
++			       u32 head, u32 skip)
++{
++	memcpy(skb_put(skb, head), va, head);
++	if (len > head + skip)
++		memcpy(skb_put(skb, len - head - skip), va + head + skip,
++		       len - head - skip);
++}
++
 +/*
 + * PPU punt (Origin Desc): the trap payload starts with the RXDMAD_C words in
 + * LE32 (see the mt7915 adapter for the IDM swap). DW0 = buffer PA (low 32),
-+ * DW1 = SDL0[29:16] | LS[30], DW2 = token[31:16] | ind_reason[15:12] |
-+ * PA[35:32] (stock wlan_offload_rx_trap_rxdmad_c_process). The buffer holds
-+ * the connac3 RXD followed by the frame. Copy it out, return the slab slot
-+ * at once and deliver from the RXDMAD_C NAPI.
++ * DW1 = SDL0[29:16] | LS[30] | hdr mode[12:11] | hdr off[6:0], DW2 =
++ * token[31:16] | ind_reason[15:12] | PA[35:32] (stock
++ * wlan_offload_rx_trap_rxdmad_c_process). The buffer holds the connac3 RXD
++ * followed by the frame. Copy it out, return the slab slot at once and
++ * deliver from the RXDMAD_C NAPI. REPEAT / OLDPKT are dropped, as mt76
++ * mt76_dma_get_rxdmad_c_buf does (stock drops REPEAT and, by default, OLDPKT).
 + */
 +static void mt7996_woe_rx_trap_cb(void *priv,
 +				  const struct zte_wifi_rx_trap_info *info,
 +				  struct sk_buff *trap_skb)
 +{
 +	struct mt7996_zte_woe_ctx *ctx = priv;
-+	struct sk_buff *skb = NULL;
-+	u32 dw0, dw1, dw2 = 0, slot_pa = 0, frame_len;
-+	bool ls0, drop = false;
++	struct sk_buff *skb = NULL, *sg;
++	u32 dw0, dw1, dw2 = 0, slot_pa = 0, frame_len, head, skip;
++	unsigned long flags;
++	bool ls0, drop = false, first;
 +	u8 reason;
 +	void *va;
 +
@@ -565,40 +677,65 @@ index 0000000..3f9fe07
 +	if (trap_skb->len >= 12U)
 +		dw2 = get_unaligned_le32(trap_skb->data + 8U);
 +	dev_kfree_skb_any(trap_skb);
++	atomic_inc(&ctx->st_punt);
 +
 +	frame_len = FIELD_GET(RRO_RXDMAD_DATA1_SDL0_MASK, dw1);
 +	ls0 = !!(dw1 & RRO_RXDMAD_DATA1_LS_MASK);
 +	reason = FIELD_GET(RRO_RXDMAD_DATA2_IND_REASON_MASK, dw2);
 +	if (reason == MT_DMA_WED_IND_REASON_REPEAT ||
-+	    reason == MT_DMA_WED_IND_REASON_OLDPKT)
++	    reason == MT_DMA_WED_IND_REASON_OLDPKT) {
++		atomic_inc(&ctx->st_punt_ind_drop);
 +		drop = true;
++	}
 +
 +	if (!dw0 || (dw2 & MT_DMA_CTL_SDP0_H)) {
-+		mt7996_woe_sg_reset(ctx);
++		atomic_inc(&ctx->st_punt_bad);
++		mt7996_woe_sg_abort(ctx, !ls0);
 +		return;
 +	}
 +
 +	va = zte_woe_rx_slab_pa_to_va(MT7996_ZTE_WOE_RX_WOE_ID, dw0, &slot_pa);
 +	if (!va) {
-+		mt7996_woe_sg_reset(ctx);
++		atomic_inc(&ctx->st_punt_bad);
++		mt7996_woe_sg_abort(ctx, !ls0);
 +		return;
 +	}
 +
 +	if (drop || !ctx->rx_bound || !frame_len ||
 +	    frame_len > ZTE_WOE_RX_SLAB_SLOT_SIZE ||
 +	    skb_queue_len(&ctx->punt_q) >= MT7996_ZTE_WOE_PUNT_Q_MAX) {
++		if (!drop)
++			atomic_inc(&ctx->st_punt_bad);
 +		zte_woe_rx_slab_recycle_any(MT7996_ZTE_WOE_RX_WOE_ID, slot_pa);
-+		mt7996_woe_sg_reset(ctx);
++		mt7996_woe_sg_abort(ctx, !ls0);
 +		return;
 +	}
 +
 +	dma_rmb();
-+	if (!ls0) {
-+		struct sk_buff *sg;
-+		unsigned long flags;
++	spin_lock_irqsave(&ctx->sg_lock, flags);
++	if (ctx->sg_discard) {
++		ctx->sg_discard = !ls0;
++		spin_unlock_irqrestore(&ctx->sg_lock, flags);
++		zte_woe_rx_slab_recycle_any(MT7996_ZTE_WOE_RX_WOE_ID, slot_pa);
++		return;
++	}
++	sg = ctx->sg_skb;
++	first = !sg;
++	if (first) {
++		if (!mt7996_woe_rx_hdr_plan(ctx, va, frame_len, dw1, &head,
++					    &skip)) {
++			ctx->sg_discard = !ls0;
++			spin_unlock_irqrestore(&ctx->sg_lock, flags);
++			zte_woe_rx_slab_recycle_any(MT7996_ZTE_WOE_RX_WOE_ID,
++						    slot_pa);
++			return;
++		}
++	} else {
++		head = frame_len;
++		skip = 0;
++	}
 +
-+		spin_lock_irqsave(&ctx->sg_lock, flags);
-+		sg = ctx->sg_skb;
++	if (!ls0) {
 +		if (!sg) {
 +			sg = dev_alloc_skb(ZTE_WOE_RX_SLAB_SLOT_SIZE * 4U + 64U);
 +			if (sg) {
@@ -608,39 +745,34 @@ index 0000000..3f9fe07
 +			}
 +		}
 +		if (sg && skb_tailroom(sg) >= frame_len) {
-+			memcpy(skb_put(sg, frame_len), va, frame_len);
-+		} else if (sg) {
-+			ctx->sg_skb = NULL;
-+			dev_kfree_skb_any(sg);
++			mt7996_woe_rx_copy(sg, va, frame_len, head, skip);
++		} else {
++			if (sg) {
++				ctx->sg_skb = NULL;
++				dev_kfree_skb_any(sg);
++			}
++			ctx->sg_discard = true;
++			atomic_inc(&ctx->st_punt_nomem);
 +		}
 +		spin_unlock_irqrestore(&ctx->sg_lock, flags);
 +		zte_woe_rx_slab_recycle_any(MT7996_ZTE_WOE_RX_WOE_ID, slot_pa);
 +		return;
 +	}
 +
-+	{
-+		struct sk_buff *sg;
-+		unsigned long flags;
-+
-+		spin_lock_irqsave(&ctx->sg_lock, flags);
-+		sg = ctx->sg_skb;
-+		ctx->sg_skb = NULL;
-+		spin_unlock_irqrestore(&ctx->sg_lock, flags);
-+		if (sg) {
-+			if (skb_tailroom(sg) >= frame_len) {
-+				memcpy(skb_put(sg, frame_len), va, frame_len);
-+				skb = sg;
-+			} else {
-+				dev_kfree_skb_any(sg);
-+			}
++	ctx->sg_skb = NULL;
++	spin_unlock_irqrestore(&ctx->sg_lock, flags);
++	if (sg) {
++		if (skb_tailroom(sg) >= frame_len) {
++			mt7996_woe_rx_copy(sg, va, frame_len, head, skip);
++			skb = sg;
++		} else {
++			dev_kfree_skb_any(sg);
 +		}
-+	}
-+
-+	if (!skb) {
++	} else {
 +		skb = dev_alloc_skb(frame_len + 64U);
 +		if (likely(skb)) {
 +			skb_reserve(skb, 64U);
-+			memcpy(skb_put(skb, frame_len), va, frame_len);
++			mt7996_woe_rx_copy(skb, va, frame_len, head, skip);
 +			skb->zte_wifi_punted = 1;
 +		}
 +	}
@@ -650,6 +782,8 @@ index 0000000..3f9fe07
 +	if (likely(skb)) {
 +		skb_queue_tail(&ctx->punt_q, skb);
 +		napi_schedule(&ctx->dev->mt76.napi[MT_RXQ_RRO_RXDMAD_C]);
++	} else {
++		atomic_inc(&ctx->st_punt_nomem);
 +	}
 +}
 +
@@ -1273,8 +1407,15 @@ index 0000000..3f9fe07
 +			continue;
 +		if (zte_woe_get_ring_info(i, &b->info))
 +			continue;
-+		if (!b->info.token_count || b->info.token_start < 1024U ||
-+		    b->info.token_start + b->info.token_count > 8192U) {
++		/*
++		 * 428 decides the ranges (stock G100P: 2048..9215 and
++		 * 9216..25599). MT7993 has no WA token ceiling: the limit is
++		 * the 15-bit TXFREE MSDU id; 0..token_size-1 stay host tokens.
++		 */
++		if (!b->info.token_count ||
++		    b->info.token_start < MT7996_ZTE_WOE_HOST_TOKENS ||
++		    b->info.token_start + b->info.token_count >
++		    MT7996_ZTE_WOE_TOKEN_END) {
 +			dev_err(mdev->dev,
 +				"ZTE WOE%u: invalid token partition [%u..%u)\n",
 +				i, b->info.token_start,
@@ -1302,12 +1443,12 @@ index 0000000..3f9fe07
 +	}
 +
 +	/*
-+	 * CPU tokens [0..1023]; WOE owns Band0 [1024..3071] + Band1
-+	 * [4096..8191]. Publish the context before binding the TX rings:
-+	 * tx_sync_idx looks the band up through mdev->woe.
++	 * CPU tokens [0..MT7996_ZTE_WOE_HOST_TOKENS); the WOE bands own the
++	 * ranges 428 reported above. Publish the context before binding the
++	 * TX rings: tx_sync_idx looks the band up through mdev->woe.
 +	 */
 +	mdev->token_start = 0;
-+	mdev->token_size = 1024;
++	mdev->token_size = MT7996_ZTE_WOE_HOST_TOKENS;
 +	mdev->woe_ops = &mt7996_mt76_woe_ops;
 +	WRITE_ONCE(ctx->active, true);
 +	WRITE_ONCE(mdev->woe, ctx);
@@ -1342,6 +1483,48 @@ index 0000000..3f9fe07
 +{
 +	if (mt7996_zte_woe_is_active(dev))
 +		mt7996_irq_disable(dev, MT_INT_RX(MT_RXQ_RRO_BAND0));
++}
++
++static int mt7996_zte_woe_debugfs_show(struct seq_file *s, void *data)
++{
++	struct mt7996_dev *dev = dev_get_drvdata(s->private);
++	struct mt7996_zte_woe_ctx *ctx = READ_ONCE(dev->mt76.woe);
++	u32 i;
++
++	if (!ctx) {
++		seq_puts(s, "active=0\n");
++		return 0;
++	}
++	seq_printf(s, "active=%u ser=%u rx_bound=%u host_tokens=%u\n",
++		   READ_ONCE(ctx->active), READ_ONCE(ctx->ser_in_progress),
++		   ctx->rx_bound, dev->mt76.token_size);
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct mt7996_woe_band *b = &ctx->bands[i];
++
++		if (!b->configured)
++			continue;
++		seq_printf(s, "band%u: woe%u en=%u tokens=%u..%u (%u)\n", i,
++			   b->woe_id, READ_ONCE(b->enabled), b->token_start,
++			   b->token_end, b->token_end - b->token_start + 1U);
++	}
++	seq_printf(s, "punt=%u ind_drop=%u bad=%u nomem=%u q=%u\n",
++		   atomic_read(&ctx->st_punt),
++		   atomic_read(&ctx->st_punt_ind_drop),
++		   atomic_read(&ctx->st_punt_bad),
++		   atomic_read(&ctx->st_punt_nomem),
++		   skb_queue_len(&ctx->punt_q));
++	seq_printf(s, "hdr_off=%u hdr_fix=%u hdr_bad=%u\n",
++		   atomic_read(&ctx->st_hdr_off),
++		   atomic_read(&ctx->st_hdr_fix),
++		   atomic_read(&ctx->st_hdr_bad));
++	return 0;
++}
++
++void mt7996_zte_woe_debugfs(struct mt7996_dev *dev, struct dentry *dir)
++{
++	if (READ_ONCE(dev->mt76.woe))
++		debugfs_create_devm_seqfile(dev->mt76.dev, "zte_woe", dir,
++					    mt7996_zte_woe_debugfs_show);
 +}
 +
 +void mt7996_zte_woe_exit(struct mt7996_dev *dev)
@@ -1741,10 +1924,10 @@ index 0000000..3f9fe07
 +}
 diff --git a/mt7996/zte_woe.h b/mt7996/zte_woe.h
 new file mode 100644
-index 0000000..e2294d0
+index 0000000..8c7882a
 --- /dev/null
 +++ b/mt7996/zte_woe.h
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,87 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef __MT7996_ZTE_WOE_H
 +#define __MT7996_ZTE_WOE_H
@@ -1755,6 +1938,7 @@ index 0000000..e2294d0
 +struct ieee80211_vif;
 +struct ieee80211_sta;
 +struct ieee80211_link_sta;
++struct dentry;
 +
 +#ifdef CONFIG_MT7996_ZTE_WOE
 +
@@ -1786,6 +1970,7 @@ index 0000000..e2294d0
 +void mt7996_zte_woe_ser_enter(struct mt7996_dev *dev);
 +void mt7996_zte_woe_ser_reset(struct mt7996_dev *dev);
 +void mt7996_zte_woe_ser_exit(struct mt7996_dev *dev);
++void mt7996_zte_woe_debugfs(struct mt7996_dev *dev, struct dentry *dir);
 +
 +#else
 +
@@ -1824,6 +2009,8 @@ index 0000000..e2294d0
 +static inline void mt7996_zte_woe_ser_enter(struct mt7996_dev *dev) {}
 +static inline void mt7996_zte_woe_ser_reset(struct mt7996_dev *dev) {}
 +static inline void mt7996_zte_woe_ser_exit(struct mt7996_dev *dev) {}
++static inline void mt7996_zte_woe_debugfs(struct mt7996_dev *dev,
++					  struct dentry *dir) {}
 +
 +#endif
 +

@@ -20,7 +20,7 @@ Signed-off-by: vhu231
 ---
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-ppu-woe-mt7992.h
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,212 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * ZX279133 PPU WOE overlay, Variant C: MT7993 ("MT7990", connac3 RXD,
@@ -213,5 +213,23 @@ Signed-off-by: vhu231
 +	/* 11092 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
 +	/* 11096 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
 +};
++
++/*
++ * Slot ledger, Variant C. It uses only the MTK WOE RX (D-16b) slots,
++ * which are exclusive per WOE type: no Zone E2A word.
++ *   Zone G  5704..5705 (CBR trap area)
++ *   Zone E2 10924..11005
++ * The arrays were generated for these PCs: refuse to build if they move.
++ */
++static_assert(ZFP_WOE_MTK_RX_LOW_PC == 5664U);
++static_assert(ZFP_WOE_MTK_RX_LOW_WORDS == 52U);
++static_assert(ZFP_WOE_MTK_RX_CBR_LOW_PC == 5704U);
++static_assert(ZFP_WOE_MTK_RX_CBR_LOW_PC + 2U <= ZFP_WOE_MTK_RX_LOW_PC + ZFP_WOE_MTK_RX_LOW_WORDS);
++static_assert(ZFP_WOE_MTK_RX_CBR_LOW_PC + 2U < 8192U);	/* 13-bit CBR target */
++static_assert(ZFP_WOE_MTK_RX_EXT_PC == 10924U);
++static_assert(ZFP_WOE_MTK_RX_EXT_WORDS == 176U);
++static_assert(11005U < ZFP_WOE_MTK_RX_EXT_PC + ZFP_WOE_MTK_RX_EXT_WORDS);
++static_assert(ZFP_WOE_PUNT_PC == 10876U);
++static_assert(ZX279133_PPU_D16C_TX_NOP_IDX < ZX279133_PPU_WIFI_D16A_EXT_WORDS);
 +
 +#endif

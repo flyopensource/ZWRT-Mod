@@ -18,7 +18,13 @@ zfp-6in4 (Zone E2A 11448..11539 of the 11448..11575 ledger range) is armed
 on demand by the first 6in4 rule and taken out by the last; one tunnel at a
 time. Before arming, every hook site (PC 42, 591, 288, 5718) and every stock
 word the program copies or enters is compared with the stock image; any
-difference refuses the rule (refused_stale).
+difference refuses the rule (refused_stale). PC 2958, the branch after the
+inner IPv6 lookup (hit 2959, miss 2979), may also hold the 4-Bulk DDR
+miss-chain hook of 741/746: the chain only adds the SDT 0x47..0x49 lookups
+on a miss and keeps both targets, so that word is accepted too, whatever
+the chain state. A re-arm check finds a hook site lost (a PPU reload, or
+ppu_mcode_restore() rewriting block 588 with PC 591) at any of the four
+sites, counts hook_lost and takes the rest out before arming again.
 
 - Ingress: PC 42/591 keep the EoGRE branch, then accept protocol 41, IHL 5,
   no fragment and the armed endpoints, move the L3 window past the outer
@@ -68,7 +74,7 @@ new file mode 100644
 index 0000000..eae2f98
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-6in4.c
-@@ -0,0 +1,439 @@
+@@ -0,0 +1,495 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * zfp-6in4: on-demand PPU program for 6in4/6rd (sit) hardware forwarding.
@@ -134,6 +140,8 @@ index 0000000..eae2f98
 +/* BR/JMP targets are 15 bits; the egress dispatcher reuses zfp-tnl-ret. */
 +static_assert(ZFP_6IN4_PC + ZFP_6IN4_WORDS < 0x8000U &&
 +	      ZFP_TNL_RET_PC == 11196U && ZFP_TNL_DISP_PC == 5716U);
++/* Zone E2A order: the fttr-olt-hw lane ends where this one starts. */
++static_assert(ZFP_FTTR_OLT_LANE_END <= ZFP_6IN4_PC);
 +
 +static const u64 zfp_6in4_prog[ZFP_6IN4_WORDS] = {
 +	0x0108165c858b3120ULL, /* 11448: if r11.9 (EoGRE) -> 2838, as stock PC 42/591 */
@@ -240,6 +248,30 @@ index 0000000..eae2f98
 +#define ZFP_6IN4_PC5718_HOOK	ZFP_6IN4_JMP(ZFP_6IN4_PC + ZFP_6IN4_EGRESS_OFF, \
 +					     ZFP_TNL_DISP_PC + 2U)
 +
++/*
++ * PC 2958 is no hook site: it is the stock branch after the inner IPv6 SDT
++ * 0x0e lookup at 2949 (hit 2959, miss 2979 = exception 0x54). The 4-Bulk
++ * DDR miss-chain (741/746) rewrites only its miss target, to chain stub 2
++ * at zx279133_ppu_ddr4_chain_pc() + 2 * stride, which looks the key up in
++ * SDT 0x47/0x48/0x49 and also ends in 2959 on a hit and 2979 on the last
++ * miss. zfp-6in4 enters at 2920, needs only those two targets and never
++ * writes 2958, so the stock word and the chain word are both accepted,
++ * whatever the chain state. The chain word is 741's
++ * zx279132_ppu_miss_br_insn(stub, 2959) in this file's BR encoder; the
++ * asserts pin it to the stock word and to the values worked out for both
++ * SoCs, so a move of the chain fails the build here.
++ */
++#define ZFP_6IN4_PC2958		2958U
++#define ZFP_6IN4_PC2958_STOCK	ZFP_6IN4_BR(2979U, 2959U, 0x4be0U)
++#define ZFP_6IN4_PC2958_CHAIN(chain_pc) \
++	ZFP_6IN4_BR((chain_pc) + 2U * ZX279132_PPU_DDR4_CHAIN_STRIDE, \
++		    2959U, 0x4be0U)
++static_assert(ZFP_6IN4_PC2958_STOCK == 0x010805c785d1cbe0ULL);
++static_assert(ZFP_6IN4_PC2958_CHAIN(ZX279133_PPU_DDR4_CHAIN_PC) ==
++	      0x010805c7923e4be0ULL &&
++	      ZFP_6IN4_PC2958_CHAIN(ZX279132_PPU_DDR4_CHAIN_PC) ==
++	      0x010805c799024be0ULL);
++
 +struct zfp_6in4_site {
 +	u16 pc;
 +	u64 stock;
@@ -274,7 +306,7 @@ index 0000000..eae2f98
 +	{ 2921U, 0x0102880000000520ULL },
 +	{ 2923U, 0x0102860002000520ULL },
 +	{ 2949U, 0x0018000560800004ULL },
-+	{ 2958U, 0x010805c785d1cbe0ULL },
++	/* 2958: stock or DDR miss-chain word, see zfp_6in4_check_locked() */
 +	{ 2964U, 0x0610c030148000e7ULL },
 +	{ 2965U, 0x0505203000000527ULL },
 +	{ 2966U, 0x061500a0030001efULL },
@@ -351,6 +383,12 @@ index 0000000..eae2f98
 +		if (word != zfp_6in4_stock[i].word)
 +			return -ESTALE;
 +	}
++	ret = zfp_6in4_word_read(eth, ZFP_6IN4_PC2958, &word);
++	if (ret)
++		return ret;
++	if (word != ZFP_6IN4_PC2958_STOCK &&
++	    word != ZFP_6IN4_PC2958_CHAIN(zx279133_ppu_ddr4_chain_pc(eth)))
++		return -ESTALE;
 +	for (i = 0; i < ARRAY_SIZE(zfp_6in4_sites); i++) {
 +		ret = zfp_6in4_word_read(eth, zfp_6in4_sites[i].pc, &word);
 +		if (ret)
@@ -360,6 +398,23 @@ index 0000000..eae2f98
 +			return -ESTALE;
 +	}
 +	return 0;
++}
++
++/* np_ind_lock + core clock held. 1: all sites hooked, 0: one lost, or error. */
++static int zfp_6in4_hooked_locked(struct zx279133_eth *eth)
++{
++	unsigned int i;
++	u64 word;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(zfp_6in4_sites); i++) {
++		ret = zfp_6in4_word_read(eth, zfp_6in4_sites[i].pc, &word);
++		if (ret)
++			return ret;
++		if (word != zfp_6in4_sites[i].hook)
++			return 0;
++	}
++	return 1;
 +}
 +
 +static int zfp_6in4_unhook_locked(struct zx279133_eth *eth)
@@ -424,7 +479,6 @@ index 0000000..eae2f98
 +int zx279133_6in4_get(struct zx279133_eth *eth, __be32 local, __be32 remote)
 +{
 +	u32 gate;
-+	u64 word;
 +	int ret;
 +
 +	lockdep_assert_held(&eth->datapath_lock);
@@ -440,14 +494,22 @@ index 0000000..eae2f98
 +	mutex_lock(&eth->np_ind_lock);
 +	gate = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
 +	if (zfp_6in4.armed) {
-+		/* A PPU reload since arming puts back the stock words. */
-+		ret = zfp_6in4_word_read(eth, zfp_6in4_sites[0].pc, &word);
-+		if (ret)
++		/*
++		 * A PPU reload since arming puts back the stock words, and
++		 * ppu_mcode_restore() rewrites block 588 (PC 591) from the
++		 * image without asking: every site must still be hooked.
++		 * Otherwise take out what is left, then check and arm again.
++		 */
++		ret = zfp_6in4_hooked_locked(eth);
++		if (ret < 0)
 +			goto out;
-+		if (word == zfp_6in4_sites[0].hook)
++		if (ret)
 +			goto out_get;
 +		zfp_6in4.hook_lost++;
 +		zfp_6in4.armed = false;
++		ret = zfp_6in4_unhook_locked(eth);
++		if (ret)
++			goto out;
 +	}
 +	ret = zfp_6in4_check_locked(eth, false);
 +	if (ret) {

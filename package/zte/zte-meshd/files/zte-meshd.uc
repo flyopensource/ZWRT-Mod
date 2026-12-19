@@ -5779,6 +5779,19 @@ function gen_random_hex16() {
 	return sprintf('%08x%08x%08x%08x', mono_time(), time(), 0x5a575254, 0x4d455348);
 }
 
+function controller_wireless_unmanaged() {
+	const uci = cursor();
+	if (!uci.load('wireless'))
+		return false;
+	let radios = 0, managed = 0;
+	uci.foreach('wireless', 'wifi-device', () => { radios++; });
+	uci.foreach('wireless', 'wifi-iface', (s) => {
+		if (s.zmesh_managed == '1')
+			managed++;
+	});
+	return radios > 0 && managed == 0;
+}
+
 function bootstrap_local_controller(prefer_role, is_tentative_auto) {
 	const radios = state.hal.probe_radios();
 	const chosen_role = (prefer_role == 'master' || length(radios) == 0) ? 'master' : 'controller';
@@ -5803,7 +5816,8 @@ function bootstrap_local_controller(prefer_role, is_tentative_auto) {
 		});
 		if (best) {
 			let base_ssid = '' + best.ssid;
-			if (length(base_ssid) > 3 && (substr(base_ssid, length(base_ssid) - 3) == '-5G' || substr(base_ssid, length(base_ssid) - 3) == '_5G'))
+			const band_sfx = (length(base_ssid) > 3) ? substr(base_ssid, length(base_ssid) - 3) : '';
+			if (band_sfx in [ '-5G', '_5G', '-2G', '_2G' ])
 				base_ssid = substr(base_ssid, 0, length(base_ssid) - 3);
 			uci.set('zte_mesh', 'global', 'ssid', base_ssid);
 			if (length(best.key || '') >= 8) {
@@ -7587,6 +7601,13 @@ recover_pending_rollback();
 load_config();
 if (state.cfg.enabled && (state.role == 'controller' || state.role == 'master'))
 	ensure_controller_lan_dhcp();
+/* A controller switched on through uci alone (uci-defaults, a restored
+ * backup) never went through bootstrap_local_controller(), so it has no
+ * managed front-haul and its own Wi-Fi does not match what the agents get.
+ * Bootstrap it once: inherit the current SSID/key, create the managed
+ * VAPs. Later starts find the managed sections and skip this. */
+if (state.cfg.enabled && state.role == 'controller' && controller_wireless_unmanaged())
+	bootstrap_local_controller('controller', false);
 if (_ubus_conn) {
 	_ubus_conn.publish('zte.mesh', ubus_methods);
 	_ubus_conn.listener('wps_credentials', (ev, msg) => {

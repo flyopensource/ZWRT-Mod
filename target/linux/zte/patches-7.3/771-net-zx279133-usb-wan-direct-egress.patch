@@ -12,12 +12,19 @@ can leave the same way, as a Wi-Fi WAN vport does: the flow targets vport
 While WOE owns PC 4842 the PPU traps it as a Wi-Fi TX miss (0x64) instead,
 which is caught the same way.
 
-usb_wan_egress = auto (loop when SMAC0 is free, else direct), loop, direct
-or off. Direct egress has no loop and no 940 Mbit/s cap; the software qdisc
-of the USB netdev replaces the port-0 shaper. "Offload possible" is split
+usb_wan_egress = loop (default), auto (loop when SMAC0 is free, else
+direct), direct or off. Direct egress has no loop and no 940 Mbit/s cap;
+the software qdisc of the USB netdev replaces the port-0 shaper. "Offload possible" is split
 from "SMAC0 free", the D22 program also loads on SMAC0-less boards (only its
 ingress half runs there), and the USB debugfs reports the egress mode and
 direct_wf_pkts / direct_trap_pkts.
+
+Experimental hook, off by default: stock firmware has no USB WAN, and the
+direct path is not bench-verified. The default "loop" keeps USB WAN as it
+was before this patch (the SMAC0 loop where SMAC0 is free, the CPU path
+elsewhere); no direct egress runs until it is enabled by hand with
+"echo direct > /sys/module/npu/parameters/usb_wan_egress". vport 47 stays
+reserved for USB WAN.
 
 Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 ---
@@ -165,7 +172,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		rcu_read_lock();
 --- a/drivers/net/ethernet/zte/zx279133-usb.c
 +++ b/drivers/net/ethernet/zte/zx279133-usb.c
-@@ -31,6 +31,76 @@
+@@ -31,6 +31,82 @@
  
  static struct zx279133_eth __rcu *zx279133_usb_primary_eth;
  static DEFINE_MUTEX(zx279133_usb_hook_lock);
@@ -180,6 +187,12 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 + * port-0 shaper. "auto" takes the loop when SMAC0 is free, else direct
 + * (boards where a GE port owns SMAC0, such as the G100P lan5). "off" keeps
 + * USB WAN on the CPU path.
++ *
++ * Experimental hook, default "loop": stock firmware has no USB WAN, and the
++ * direct path ("auto"/"direct" without a free SMAC0) is not bench-verified.
++ * With "loop" USB WAN works as before this hook: the SMAC0 loop where SMAC0
++ * is free, the CPU path elsewhere. vport 47 stays reserved for USB WAN.
++ * Enable by hand with: echo direct > /sys/module/npu/parameters/usb_wan_egress
 + */
 +enum {
 +	ZX279133_USB_EGRESS_AUTO = 0,
@@ -195,7 +208,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +	[ZX279133_USB_EGRESS_OFF] = "off",
 +};
 +
-+static int usb_wan_egress = ZX279133_USB_EGRESS_AUTO;
++static int usb_wan_egress = ZX279133_USB_EGRESS_LOOP;
 +
 +static int zx279133_usb_egress_set(const char *val,
 +				   const struct kernel_param *kp)
@@ -238,11 +251,11 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +};
 +module_param_cb(usb_wan_egress, &zx279133_usb_egress_ops, NULL, 0644);
 +MODULE_PARM_DESC(usb_wan_egress,
-+		 "USB WAN hardware egress: auto (SMAC0/PHY10 loop when SMAC0 is free, else vport 47 direct), loop, direct, off (CPU path)");
++		 "USB WAN hardware egress: loop (default: SMAC0/PHY10 loop when SMAC0 is free, else CPU path), auto (loop, else vport 47 direct), direct, off (CPU path); direct is an experimental, not bench-verified hook");
  
  static const char *zx279133_usb_driver(const struct net_device *dev)
  {
-@@ -153,6 +223,39 @@ static bool zx279133_usb_dt_uses_smac0(const struct zx279133_eth *eth)
+@@ -153,6 +229,39 @@ static bool zx279133_usb_dt_uses_smac0(const struct zx279133_eth *eth)
  	return used;
  }
  
@@ -282,7 +295,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  bool zx279133_usb_smac0_available(const struct zx279133_eth *eth)
  {
  	unsigned int port;
-@@ -306,6 +409,19 @@ void zx279133_usb_smac0_loopback_disable_locked(struct zx279133_eth *eth)
+@@ -306,6 +415,19 @@ void zx279133_usb_smac0_loopback_disable_locked(struct zx279133_eth *eth)
  	usb->phy_bus = NULL;
  }
  
@@ -302,7 +315,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  void zx279133_usb_idm_egress_xmit(struct zx279133_eth *eth,
  				  struct sk_buff *skb)
  {
-@@ -455,6 +571,14 @@ int zx279133_usb_start_locked(struct zx279133_eth *eth)
+@@ -455,6 +577,14 @@ int zx279133_usb_start_locked(struct zx279133_eth *eth)
  		goto unlock;
  	usb->vport_hw_active = true;
  
@@ -317,7 +330,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	ret = zx279133_usb_smac0_loopback_enable_locked(eth);
  	if (ret) {
  		(void)zx279133_np_usb_port_teardown(eth, usb->vport);
-@@ -487,7 +611,11 @@ void zx279133_usb_stop_locked(struct zx279133_eth *eth)
+@@ -487,7 +617,11 @@ void zx279133_usb_stop_locked(struct zx279133_eth *eth)
  	lockdep_assert_held(&eth->datapath_lock);
  	mutex_lock(&zx279133_usb_hook_lock);
  	zx279133_wifi_set_usb_slot_up(eth, false);
@@ -330,7 +343,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		static_branch_disable(&zte_usb_offload_needed_key);
  		zte_usb_offload_clear_tx_hook(zx279133_usb_offload_tx_cb);
  		if (rcu_access_pointer(zx279133_usb_primary_eth) == eth) {
-@@ -527,7 +655,7 @@ static bool zx279133_usb_bind_eligible(struct zx279133_eth *eth,
+@@ -527,7 +661,7 @@ static bool zx279133_usb_bind_eligible(struct zx279133_eth *eth,
  	return ndev && ndev->reg_state == NETREG_REGISTERED &&
  	       zx279133_usb_is_candidate_dev(ndev) &&
  	       !netif_is_bridge_port(ndev) &&
@@ -339,7 +352,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  }
  
  /*
-@@ -647,7 +775,7 @@ static void zx279133_usb_work(struct work_struct *work)
+@@ -647,7 +781,7 @@ static void zx279133_usb_work(struct work_struct *work)
  		mutex_lock(&eth->datapath_lock);
  		ndev = NULL;
  	}
@@ -348,7 +361,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		struct net_device *iter;
  
  		/* Prefer a running carrier-ready candidate if multiple exist */
-@@ -701,9 +829,14 @@ static void zx279133_usb_work(struct work_struct *work)
+@@ -701,9 +835,14 @@ static void zx279133_usb_work(struct work_struct *work)
  	if (ndev) {
  		zx279133_wifi_sync_usb_ifname(eth, ndev);
  		if (eth->hardware_prepared) {
@@ -364,7 +377,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  				ret = zx279133_usb_start_locked(eth);
  				if (ret)
  					dev_warn(eth->dev,
-@@ -712,7 +845,8 @@ static void zx279133_usb_work(struct work_struct *work)
+@@ -712,7 +851,8 @@ static void zx279133_usb_work(struct work_struct *work)
  			} else {
  				zx279133_usb_stop_locked(eth);
  			}
@@ -374,7 +387,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  				changed = true;
  			zx279133_program_spa_uc_macs(eth);
  		}
-@@ -785,12 +919,24 @@ static int zx279133_usb_debugfs_show(struct seq_file *seq, void *unused)
+@@ -785,12 +925,24 @@ static int zx279133_usb_debugfs_show(struct seq_file *seq, void *unused)
  			put_device(&bus->dev);
  	}
  	seq_printf(seq,
@@ -401,7 +414,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	seq_printf(seq, "rx_ppu_pkts=%lld rx_ppu_bytes=%lld rx_punt_pkts=%lld\n",
  		   slot ? (long long)atomic64_read(&slot->up_ppu_packets) : 0LL,
  		   slot ? (long long)atomic64_read(&slot->up_ppu_bytes) : 0LL,
-@@ -819,6 +965,10 @@ void zx279133_usb_exit(struct zx279133_eth *eth)
+@@ -819,6 +971,10 @@ void zx279133_usb_exit(struct zx279133_eth *eth)
  {
  	if (!eth->usb.initialized)
  		return;
@@ -412,7 +425,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	debugfs_remove(eth->usb.debugfs);
  	eth->usb.debugfs = NULL;
  	if (eth->usb.nb_registered) {
-@@ -842,10 +992,11 @@ int zx279133_usb_init(struct zx279133_eth *eth)
+@@ -842,10 +998,11 @@ int zx279133_usb_init(struct zx279133_eth *eth)
  	int ret;
  
  	/*
@@ -427,7 +440,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		return 0;
  
  	INIT_WORK(&eth->usb.work, zx279133_usb_work);
-@@ -861,6 +1012,9 @@ int zx279133_usb_init(struct zx279133_eth *eth)
+@@ -861,6 +1018,9 @@ int zx279133_usb_init(struct zx279133_eth *eth)
  		return ret;
  	}
  	eth->usb.nb_registered = true;

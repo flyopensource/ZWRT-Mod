@@ -132,7 +132,7 @@
 | 功能 | 补丁 / 包 | 开关（默认值） | 原厂 | 验收 |
 |---|---|---|---|---|
 | FTTR mini-OLT 硬件 DBA（ZX201 SR-DBA） | `zte-fttrd`（`zx201_dba.c`、`zx201_olt.c`），`luci-app-zte-fttr` | uci `zte_fttr.global.dba_mode`（`hw`） | **照原厂** | 统一验收：门槛 0 + T1..T8 |
-| 有线同口路由回环（NAT loopback、单口多子网 / 多 VLAN） | 746（参数）、755（UNI 56 / 57 例外） | `fnoffload.lan_hairpin`（Y），旧名 `experimental_lan_hairpin` 是别名 | **偏离原厂（自研）** | 统一验收：B1..B7 |
+| 有线同口路由回环（NAT loopback、单口多子网 / 多 VLAN） | 746（参数）、755（UNI 56 例外；UNI 57 跟参数走） | `fnoffload.lan_hairpin`（Y），旧名 `experimental_lan_hairpin` 是别名 | **偏离原厂（自研）** | 统一验收：B1..B7 |
 | 带标签 LAN/PON 转无标签 Wi-Fi（D-21 tagged） | 735（模板 `PC 5464`、`zfp-l2b-tpid`）、780、783 | `npu.wifi_d21_tagged`（Y） | **照原厂** | 统一验收：第 0..8 项，第 6、7 项必过 |
 
 ### FTTR mini-OLT 硬件 DBA（`dba_mode`，默认 `hw`）
@@ -172,7 +172,7 @@
 
 - **做什么**：从同一个有线 LAN 口进出的 LAN↔LAN 路由流（NAT loopback 的 SNAT + DNAT 双改写，或同一个口上的两个子网 / 两个 VLAN 之间的路由），带不带 VLAN 都下发硬件。只对多口机型（`multi_port`）的有线 LAN 口生效；非多口机型的有线同口行为不变。
 - **原厂**：**偏离原厂，自研设计**。原厂 `switch.ko` 的 `chip_tm_init` 给每个有线口的 PORTOUT 置自身位，路由 HIT 路径经过 PORTOUT 检查（intel `PC 849 → 2634`，mtk `900 → 2272`，丢弃计入 `isolate_drop`），所以原厂硬件从不把有线帧从进来的口路由回去。ZWRT 的有线 SDT 6 行不置自身位，所以硬件能放行。这条路径没有原厂可对照，只能靠统一验收证明。
-- **ZX201 伴随口 UNI 57（AV5 / G7715V5 的 2.5G `lan1`）**：有线口，同口路由和其它有线口一样跟 `lan_hairpin` 走（以前单独留在 CPU，原因是 `fnoffload: ZX201 UNI 57 same-port route kept in software`，这条拒绝已删除）。SDT 6 第 57 行不置自身位；帧的路径是 NPU → ZX201 上联 → UNI 57，ZX201 从上联收、从 UNI 57 发，不会从帧进来的口发回去。这是推理，要在台架 B5 确认。
+- **ZX201 伴随口 UNI 57（带 ZX201 伴随桥的机型上的 `lan1`，例如 AV5、G7715V5、G7615V2、G100S-17N3）**：有线口，同口路由和其它有线口一样跟 `lan_hairpin` 走（以前单独留在 CPU，原因是 `fnoffload: ZX201 UNI 57 same-port route kept in software`，这条拒绝已删除）。SDT 6 第 57 行不置自身位；帧的路径是 NPU → ZX201 上联 → UNI 57，ZX201 从上联收、从 UNI 57 发，不会从帧进来的口发回去。这是推理，要在台架 B5 确认。
 - **始终留在 CPU 的情况**（各有独立的拒绝原因，见 `/proc/net/nf_flowtable_hw`）：
   - Wi-Fi 同 VAP 路由：`fnoffload: Wi-Fi same-VAP route kept in software (SDT 6)`。Wi-Fi 的 SDT 6 行置了自身位，进硬件会被 `PC 849 → 2634` 静默丢掉，所以所有机型都留在 CPU（修掉了以前打开 `experimental_lan_hairpin` 时 Wi-Fi 同 VAP 被黑洞的问题）；
   - FTTR 主猫 UNI 56（`fttr0`）同口路由：`fnoffload: FTTR UNI 56 same-port route kept in software`（`zfp-fttr-hp` 分不清路由帧和桥接帧，例如从猫下的客户端访问从猫管理地址 `fttr0.4000`）；

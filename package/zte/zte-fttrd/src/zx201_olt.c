@@ -458,7 +458,9 @@ static void zx201_urx_set_lead(struct fttr_ctx *ctx, uint32_t lead)
  * (set_gurx_win_cfg, set_gurx_ponrst_cfg, set_gurx_urxr2urc_hunt_time,
  * set_gurx_bcdr_prerst), not read off a V2. stock_full also takes its bit
  * order pair (xgpon_sel bit_order_en with rxcfg 0x10c, one without the other
- * reverses the bits twice) and plo_byte1_g.
+ * reverses the bits twice) and plo_byte1_g. Stock sets bit_order_en alone
+ * (set_greg_xgpon_bit_order_en reads xgpon_sel first), so here it goes on top
+ * of the value from before the first stock run, not over the whole register.
  *
  * The daemon never wrote the extra registers on this chip. So that a restart
  * with legacy puts them back, their values from before the first stock run
@@ -466,6 +468,7 @@ static void zx201_urx_set_lead(struct fttr_ctx *ctx, uint32_t lead)
  * and written back from there.
  */
 #define ZX201_URX_NATIVE_SAVE	"/var/run/zte-fttrd.urx-native.orig"
+#define ZX201_XGPON_BIT_ORDER_EN	(1U << 8)	/* xgpon_sel bit_order_en */
 
 static const uint32_t zx201_native_saved_regs[4] = {
 	ZX201_REG_URX_HUNT_TIME, ZX201_REG_URX_NBCDR,
@@ -568,8 +571,12 @@ static int zx201_urx_apply_native(struct fttr_ctx *ctx, uint32_t id, uint32_t ra
 
 	switch (prof) {
 	case FTTR_URX_NATIVE_STOCK_FULL:
-		/* bit_order_en with rx_bit_order_cfg 0, as stock pairs them */
-		if (zx201_write_checked(ctx, ZX201_REG_GREG_XGPON_SEL, 0x00000100U, id, "xgpon_sel") < 0 ||
+		/* bit_order_en with rx_bit_order_cfg 0, as stock pairs them. Stock
+		 * sets the one bit (read-modify-write); from the kept value, so a
+		 * restart writes the same and legacy can put it back.
+		 */
+		if (zx201_write_checked(ctx, ZX201_REG_GREG_XGPON_SEL,
+					saved[2] | ZX201_XGPON_BIT_ORDER_EN, id, "xgpon_sel") < 0 ||
 		    zx201_write_checked(ctx, ZX201_REG_URX_RXCFG, 0x0000010cU, id, "rxcfg") < 0 ||
 		    zx201_write_checked(ctx, ZX201_REG_DBA_PLO_BYTE_G, 0x31013100U, id, "plo_byte_g") < 0)
 			return -EIO;
@@ -2278,6 +2285,8 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			o->burst_lost_delta = 0;
 			o->burst_det_o5 = 0;
 			o->burst_seen_mono = mono_now;
+			o->omci_rx_mono = 0;
+			o->burst_kept = false;
 			(void)zx201_onu_burst_read(ctx, o, NULL);
 			o->burst_det_pend = 0;
 			o->burst_lost_pend = 0;
@@ -2480,8 +2489,8 @@ static void zx201_discover_sym(struct fttr_ctx *ctx, bool *mask_changed,
 }
 
 /*
- * Bursts counted for an ONU in O5 since the last poll. Warns once when there
- * are none for FTTR_O5_NOBURST_WARN_SEC. On a native 1.244G receiver it then
+ * Bursts counted for an ONU in O5 since the last poll. Warns once when a
+ * 1.244G ONU has none for FTTR_O5_NOBURST_WARN_SEC. On a native 1.244G receiver it then
  * deactivates the ONU after FTTR_O5_NOBURST_DEACT_SEC, so it registers again
  * sooner, but only if nothing else came from it either (no PLOAMu, no OMCI):
  * a counter that does not work on some chip cannot drop a working slave.
@@ -2515,13 +2524,13 @@ static bool zx201_onu_burst_tick(struct fttr_ctx *ctx, struct fttr_onu *o,
 		o->burst_warned = false;
 		o->burst_deact_streak = 0;
 		o->burst_seen_mono = mono_now;
-		/* uci keepalive_by_burst: the receiver hears it, so it is alive */
-		if (ctx->cfg.keepalive_by_burst)
-			o->last_seen_mono = mono_now;
 		return false;
 	}
 
-	if (idle < FTTR_O5_NOBURST_WARN_SEC)
+	/* Counting was only checked for 1.244G bursts: at 2.488G (sym) a
+	 * counter that never moves would warn on every O5
+	 */
+	if (idle < FTTR_O5_NOBURST_WARN_SEC || o->rate != FTTR_RATE_GPON)
 		return false;
 	if (!o->burst_warned) {
 		o->burst_warned = true;
@@ -2560,6 +2569,35 @@ warned:
 		"delimiters found, none for this ONU-ID: check EqD",
 		sum);
 	zx201_onu_offline(ctx, o);
+	return true;
+}
+
+/*
+ * uci keepalive_by_burst: an ONU with no PLOAMu or OMCI for FTTR_ONU_STALE_SEC
+ * stays online while the receiver still counts its bursts (last_seen_mono
+ * itself only ever means PLOAMu or OMCI). Fallback for a slave that hangs but
+ * keeps sending: once it has answered OMCI in this O5, FTTR_KEEPALIVE_OMCI_SEC
+ * without an answer ends it. One that never answered OMCI (its OMCC does not
+ * reach this daemon) is held for as long as it sends bursts.
+ */
+static bool zx201_burst_keepalive(struct fttr_ctx *ctx, struct fttr_onu *o,
+				  int64_t mono_now)
+{
+	if (!ctx->cfg.keepalive_by_burst || !o->burst_valid ||
+	    mono_now - o->burst_seen_mono > FTTR_ONU_STALE_SEC)
+		return false;
+	if (o->omci_rx_mono > 0 &&
+	    mono_now - o->omci_rx_mono > FTTR_KEEPALIVE_OMCI_SEC) {
+		fprintf(stderr, "zte-fttrd: onu=%u still sends bursts but has not answered OMCI for %llds, keepalive_by_burst no longer holds it\n",
+			o->onu_id, (long long)(mono_now - o->omci_rx_mono));
+		return false;
+	}
+	if (!o->burst_kept) {
+		o->burst_kept = true;
+		fprintf(stderr, "zte-fttrd: onu=%u no PLOAMu or OMCI for %llds, held online by its bursts (keepalive_by_burst%s)\n",
+			o->onu_id, (long long)(mono_now - o->last_seen_mono),
+			o->omci_rx_mono ? "" : ", never answered OMCI");
+	}
 	return true;
 }
 
@@ -2661,13 +2699,16 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 		struct fttr_onu *o = &ctx->onus[i];
 		if (!o->present || !o->online)
 			continue;
-		/* Bursts counted for it: warning, keepalive_by_burst, watchdog */
+		/* Bursts counted for it: warning, watchdog (keepalive_by_burst below) */
 		if (zx201_onu_burst_tick(ctx, o, mono_now)) {
 			mask_changed = true;
 			continue;
 		}
+		if (mono_now - o->last_seen_mono <= FTTR_ONU_STALE_SEC)
+			o->burst_kept = false;
 		if (o->last_seen_mono > 0 &&
-		    (mono_now - o->last_seen_mono) > FTTR_ONU_STALE_SEC) {
+		    (mono_now - o->last_seen_mono) > FTTR_ONU_STALE_SEC &&
+		    !zx201_burst_keepalive(ctx, o, mono_now)) {
 			fprintf(stderr, "zte-fttrd: onu=%u SN=%s silent for %llds, offline\n",
 				o->onu_id, o->sn, (long long)FTTR_ONU_STALE_SEC);
 			zx201_onu_offline(ctx, o);

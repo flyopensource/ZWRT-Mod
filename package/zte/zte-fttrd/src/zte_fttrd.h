@@ -31,9 +31,15 @@
 #define FTTR_QWIN_CYCLES	4U	/* quiet windows played per discovery, 250 us each */
 /* Type 3 preamble in bytes (Extended_Burst_Length): before and after ranging.
  * uci t3_preranged / t3_ranged replace them on a 1.244G native receiver only.
+ * Before ranging a burst answers a grant at 14201 in a quiet window, so any
+ * length fits. After ranging the preamble sits in the FTTR_BURST_GAP between
+ * two ONUs with the guard time (0x20 bits) and the delimiter (3 bytes) of the
+ * Upstream_Overhead; a few bytes are kept spare.
  */
 #define FTTR_T3_PRERANGED	0x28U
 #define FTTR_T3_RANGED		0x20U
+#define FTTR_T3_PRERANGED_MAX	0xffU
+#define FTTR_T3_RANGED_MAX	(FTTR_BURST_GAP - 4U - 3U - 4U)	/* 133 */
 /* An ONU in O5 whose bursts the receiver does not count: warn after this long,
  * and on a native 1.244G receiver deactivate it after the second one (only if
  * no PLOAMu or OMCI came from it either, so it only comes before the 30 s
@@ -41,6 +47,11 @@
  */
 #define FTTR_O5_NOBURST_WARN_SEC	5LL
 #define FTTR_O5_NOBURST_DEACT_SEC	10LL
+/* uci keepalive_by_burst: a slave that answered OMCI in this O5 (telemetry asks
+ * every poll) and then stops answering for this long is no longer kept online
+ * by its bursts alone, so one that hangs but keeps sending still goes offline.
+ */
+#define FTTR_KEEPALIVE_OMCI_SEC	120LL
 #define FTTR_DEBUG_GARBLED_MAX	16U	/* garbled PLOAMu logged per drain in debug mode */
 /* Bits added to the calculated EqD when the receiver oversamples twice: it moves
  * bursts that would sit on the edge between two samples.
@@ -380,6 +391,8 @@ struct fttr_onu {
 	uint32_t burst_lost_delta;
 	uint32_t burst_det_o5;	/* since O5 */
 	int64_t burst_seen_mono;	/* last poll with a burst, or O5 entry */
+	int64_t omci_rx_mono;	/* last OMCI frame from it in this O5, 0 = none */
+	bool burst_kept;	/* silent, held online by keepalive_by_burst */
 	uint32_t burst_deacts;	/* deactivated for no bursts in O5 (native) */
 	uint32_t burst_deact_streak;	/* of those, since the last counted burst */
 	/* Request_Password (uci request_password): replies are counted, the

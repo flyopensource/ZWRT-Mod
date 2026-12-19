@@ -81,7 +81,7 @@ return view.extend({
 		var unWin = E('input', { 'class': 'zfttr-input', 'maxlength': '10', 'value': cfg.urx_native_wincfg || '', 'placeholder': '留空 = 跟随配置档，例如 0x00041f1b' });
 		var unRst = E('input', { 'class': 'zfttr-input', 'maxlength': '10', 'value': cfg.urx_native_ponrst || '', 'placeholder': '留空 = 跟随配置档，例如 0x902c8300' });
 		var t3pIn = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '1', 'max': '255', 'value': cfg.t3_preranged || '', 'placeholder': '留空 = 默认 40' });
-		var t3rIn = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '1', 'max': '255', 'value': cfg.t3_ranged || '', 'placeholder': '留空 = 默认 32' });
+		var t3rIn = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '1', 'max': '133', 'value': cfg.t3_ranged || '', 'placeholder': '留空 = 默认 32，最大 133' });
 		var kaInput = E('input', { 'type': 'checkbox', 'checked': cfg.keepalive_by_burst ? 'checked' : null });
 		var pwInput = E('input', { 'type': 'checkbox', 'checked': cfg.request_password ? 'checked' : null });
 		var wdInput = E('input', { 'type': 'checkbox', 'checked': cfg.o5_burst_watchdog !== false ? 'checked' : null });

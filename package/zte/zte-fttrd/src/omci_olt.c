@@ -901,6 +901,7 @@ void omci_olt_handle_rx(struct fttr_ctx *ctx)
 		if (!o)
 			continue;
 		o->last_seen_mono = mono_now;
+		o->omci_rx_mono = mono_now;
 		ctx->idle_ticks = 0;
 		uint16_t me_class = ntohs(f.me_class_be);
 		uint8_t action = f.msg_type & 0x1fU;

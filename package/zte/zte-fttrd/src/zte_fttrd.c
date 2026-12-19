@@ -237,15 +237,15 @@ static bool parse_u32(const char *v, uint32_t *out)
 	return true;
 }
 
-/* Type 3 preamble override: 1..255 bytes, anything else is the default */
-static uint8_t parse_t3(const char *name, const char *v)
+/* Type 3 preamble override: 1..max bytes, anything else is the default */
+static uint8_t parse_t3(const char *name, const char *v, uint32_t max)
 {
 	uint32_t n = 0;
 
 	if (!v || !v[0])
 		return 0;
-	if (!parse_u32(v, &n) || n < 1U || n > 255U) {
-		fprintf(stderr, "zte-fttrd: uci %s '%s' ignored (1..255)\n", name, v);
+	if (!parse_u32(v, &n) || n < 1U || n > max) {
+		fprintf(stderr, "zte-fttrd: uci %s '%s' ignored (1..%u)\n", name, v, max);
 		return 0;
 	}
 	return (uint8_t)n;
@@ -350,9 +350,11 @@ static void load_uci_config(struct fttr_ctx *ctx)
 						fprintf(stderr, "zte-fttrd: uci urx_native_ponrst '%s' ignored\n", v);
 				}
 				if ((v = uci_lookup_option_string(u, s, "t3_preranged")))
-					ctx->cfg.t3_preranged = parse_t3("t3_preranged", v);
+					ctx->cfg.t3_preranged = parse_t3("t3_preranged", v,
+										FTTR_T3_PRERANGED_MAX);
 				if ((v = uci_lookup_option_string(u, s, "t3_ranged")))
-					ctx->cfg.t3_ranged = parse_t3("t3_ranged", v);
+					ctx->cfg.t3_ranged = parse_t3("t3_ranged", v,
+								     FTTR_T3_RANGED_MAX);
 				if ((v = uci_lookup_option_string(u, s, "keepalive_by_burst")))
 					ctx->cfg.keepalive_by_burst = atoi(v) != 0;
 				if ((v = uci_lookup_option_string(u, s, "request_password")))
@@ -473,13 +475,25 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_u8(&b, "o5_burst_watchdog", g_ctx.cfg.o5_burst_watchdog);
 	{
 		void *t = blobmsg_open_table(&b, "urx");
+		const int64_t age = g_ctx.urx_ctr_have ?
+				    fttr_mono_ms() - g_ctx.urx_ctr_read_ms : 0;
+		/* Only read while the poll runs (laser on): with the laser off,
+		 * or past the longest idle poll interval (10 s) times three,
+		 * the last difference is history, not live
+		 */
+		const bool live = g_ctx.urx_ctr_valid && g_ctx.hw_ready &&
+				  g_ctx.cfg.enabled && g_ctx.laser_on &&
+				  age >= 0 && age <= 30000;
 
 		/* Differences over the last poll; raw values beside them, in
 		 * case a register turns out to clear on read after all
 		 */
-		blobmsg_add_u8(&b, "valid", g_ctx.urx_ctr_valid);
+		blobmsg_add_u8(&b, "valid", live);
 		blobmsg_add_u32(&b, "interval_ms", g_ctx.urx_ctr_ms);
-		if (g_ctx.urx_ctr_valid) {
+		if (g_ctx.urx_ctr_have)
+			blobmsg_add_u32(&b, "age_ms", age > 0 && age < UINT32_MAX ?
+					(uint32_t)age : 0U);
+		if (live) {
 			for (unsigned int i = 0; i < ZX201_URX_CTR_FIELDS; i++)
 				blobmsg_add_u32(&b, zx201_urx_ctr_name(i), g_ctx.urx_ctr_delta[i]);
 		}
@@ -583,6 +597,8 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 					(uint32_t)(mono_now - o->burst_seen_mono) : 0U);
 		}
 		blobmsg_add_u32(&b, "burst_deacts", o->burst_deacts);
+		if (g_ctx.cfg.keepalive_by_burst && o->online)
+			blobmsg_add_u8(&b, "kept_by_burst", o->burst_kept);
 		if (g_ctx.cfg.request_password || o->pw_replies)
 			blobmsg_add_u32(&b, "password_replies", o->pw_replies);
 		void *uarr = blobmsg_open_array(&b, "unis");

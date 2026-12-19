@@ -5,11 +5,20 @@ Kernel-lane follow-up to the FTTR and 4-Bulk DDR work:
 
 1. 4-Bulk DDR robustness (ZX279133 and ZX279132):
    - fnoffload re-reads the supplier layout (DDR ways, IKEY/stat/age depth,
-     age sweep) before each new rule and after each reset, and takes it over
-     while no hardware index is in use; until then new rules stay in
-     software.  It used to keep the snapshot taken at module load, before
-     the NPU was prepared.  IKEY/stat/age bitmaps are sized for the largest
-     layout and the cookie hash is fixed at 2^16.
+     age sweep) after each reset and before each new placement, and takes it
+     over while no hardware index is in use.  It used to keep the snapshot
+     taken at module load, before the NPU was prepared, so a unit booted the
+     usual way ran one DDR way, ZCAM-first placement, 4096 IKEYs and 1-bit
+     RCLR age.  With this change 4-Bulk DDR placement (DDR-first by default),
+     the 8192-IKEY table and the Bank0 age sweep run for the first time; none
+     of them has been run on hardware yet.  zcam_first=1 changes only the
+     placement order and is not a full return to the old behaviour.
+   - While a new layout waits, unchanged and QoS-only updates of installed
+     rules still go through in place; only new placements stay in software.
+     Quarantined entries that hold indices are retried at most once a second
+     so they cannot keep the wait going.
+   - IKEY/stat/age bitmaps are sized for the largest layout and the cookie
+     hash is fixed at 2^16.
    - Single-way DDR buckets stay inside bulk 0 (2^16 buckets, depth 16 as
      zx279133_se_hash_prepare() programs it).  They used a 2^18 mask, so
      three quarters of the single-way placements were never looked up.
@@ -24,25 +33,40 @@ Kernel-lane follow-up to the FTTR and 4-Bulk DDR work:
      layout and placement are shown on a "geometry" line of the fnoffload
      control summary and a "se_ddr4" line of zx279133-tm.
    - A rule carrying both a 4in6 tunnel and IPv6/NAT66 fields, which share
-     one union in the flow spec, is refused.
-2. FTTR companion RJ45 port: routed flows to lan1 without an explicit
-   priority use Q0 with the bridged frames, so one RJ45-paced queue carries
-   them instead of up to eight; an explicit priority 4 maps to Q3.  The QoS
-   resync keeps that choice.
+     one union in the flow spec, is refused with a one-time warning.
+2. FTTR companion RJ45 port: while FTTR is switched on, every routed flow
+   to lan1, with or without an SQM priority, uses Q0, where zfp-l2b puts
+   the bridged frames (r16[24:16] <- 0), so one RJ45-paced queue carries
+   them; the SSCH has no shaping level between port and queue.  With FTTR
+   off the port shaper is the RJ45 rate and the flows keep their SQM queue
+   (a hashed Q4 still moves to Q3).  Switching FTTR resyncs the flows.
 3. Read-only counters in debugfs: zx279133-tm-drops (RED, QMG and SSCH
-   drop counters decoded as stock np.ko prints them, the QMG per-queue
-   monitors as already selected, and the RED depth of every SSCH queue);
-   zx279133-idm-punt (opt-in histogram of CPU RX per ingress port, queue and
-   trap type/reason); "punt[k]" lines in zx279133-l2br with the reason each
-   frame of an armed L2B bridge reached the CPU, replayed in the driver from
-   the SDT 9 rows (opt-in through npu l2br_punt_stats, frames on the
-   bridge's own VLAN only; no PPU slot used).
-4. Untagged same-port LAN-to-LAN flows (NAT loopback) keep their software
-   path with a specific refusal reason in /proc/net/nf_flowtable_hw;
-   experimental_lan_hairpin=1 admits them for bench tests.
+   drop counters decoded as stock np.ko prints them, ZX279133-only fields
+   skipped on ZX279132, the QMG monitors with the queue their unprogrammed
+   selectors hold, and the RED depth of every SSCH queue); zx279133-idm-punt
+   (opt-in histogram of CPU RX per ingress port, queue and trap
+   type/reason); "punt[k]" lines in zx279133-l2br with the reason each frame
+   of an armed L2B bridge reached the CPU, replayed in the driver from the
+   SDT 9 rows (opt-in through npu l2br_punt_stats, frames on the bridge's
+   own VLAN only; no PPU slot used).
+4. Same-port LAN-to-LAN flows (NAT loopback) that arrive untagged and push
+   no VLAN keep their software path with a specific refusal reason in
+   /proc/net/nf_flowtable_hw; experimental_lan_hairpin=1 admits them for
+   bench tests.  Tagged same-port flows were admitted before and still are.
 
 Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 ---
+--- a/drivers/net/ethernet/zte/zx279133-fttr.c
++++ b/drivers/net/ethernet/zte/zx279133-fttr.c
+@@ -1205,6 +1205,8 @@ static ssize_t fttr_enable_store(struct device *dev,
+ 	zx279133_miniolt_update_carrier(eth);
+ 	if (en != prev) {
+ 		zx279133_qos_companion_pace(eth);
++		/* Move routed lan1 flows onto, or off, the shared Q0. */
++		zx279133_flow_offload_resync(eth);
+ 		zx279133_nppt_wan_port_sync(eth);
+ 		if (en && !READ_ONCE(eth->fttr_stopping))
+ 			schedule_work(&eth->fttr_zcam_work);
 --- a/drivers/net/ethernet/zte/zx279133-host.c
 +++ b/drivers/net/ethernet/zte/zx279133-host.c
 @@ -1720,6 +1720,33 @@ void zx279133_hosts_destroy(struct zx279133_host_manager *manager)
@@ -277,16 +301,25 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  out_unlock:
  	mutex_unlock(&eth->datapath_lock);
-@@ -1944,6 +1949,116 @@ out_unlock:
+@@ -1944,6 +1949,140 @@ out_unlock:
  }
  DEFINE_SHOW_ATTRIBUTE(zx279133_tm_debug);
  
 +/*
 + * Read-only TM drop counters, decoded as stock np.ko red_drop_stats(),
-+ * qmg_queue_stats() and ssch_stats() print them.  Nothing is written: the
-+ * eight QMG per-queue monitors show whichever queues their selectors
-+ * (0x24040..0x2405c) already hold, and the counters may clear on read and
-+ * wrap at 8 or 16 bits, so compare two reads taken a few seconds apart.
++ * qmg_queue_stats() and ssch_stats() print them.  No register is written.
++ * Stock prints everything after the RED in/out totals only on ZX279133
++ * (isCpuType_133), so ZX279132 gets the totals alone.  The counters may clear
++ * on read and wrap at 8 or 16 bits: compare two reads a few seconds apart.
++ *
++ * There is no per-queue drop counter without a write: the eight QMG monitors
++ * count the queues their selectors (0x24040..0x2405c, 9 bits) hold, which
++ * this driver never programs, so they show the reset selection, printed as
++ * queue=.  Stock sets them only through qmg_set_queue_cnt_id(), which has no
++ * caller inside np.ko, and how its queue number maps onto SSCH queues is not
++ * confirmed, so the selectors are left alone.  ssch_qlen is the RED output
++ * depth of each SSCH queue (port * 8 + queue), read through the RED
++ * indirect window as the QoS code does; it is a depth, not a drop count.
 + */
 +#define ZX279133_RED_IN_FWD_CNT		0x20204
 +#define ZX279133_RED_IN_DROP_CNT	0x20208
@@ -323,11 +356,16 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +		goto out_unlock;
 +	}
 +
-+	seq_printf(s, "red_total in_fwd=%u in_drop=%u out_fwd=%u out_drop=%u bmu_bp_fail=%u\n",
++	seq_printf(s, "red_total in_fwd=%u in_drop=%u out_fwd=%u out_drop=%u\n",
 +		   readl(eth->base + ZX279133_RED_IN_FWD_CNT),
 +		   readl(eth->base + ZX279133_RED_IN_DROP_CNT),
 +		   readl(eth->base + ZX279133_RED_OUT_FWD_CNT),
-+		   readl(eth->base + ZX279133_RED_OUT_DROP_CNT),
++		   readl(eth->base + ZX279133_RED_OUT_DROP_CNT));
++	if (eth->is_zx279132) {
++		seq_puts(s, "red_detail not decoded on ZX279132 (stock prints it on ZX279133 only)\n");
++		goto qmg;
++	}
++	seq_printf(s, "red_bmu bp_fail=%u\n",
 +		   readl(eth->base + ZX279133_RED_BMU_BP_CNT) >> 16);
 +	v = readl(eth->base + ZX279133_RED_DISCARD0);
 +	v1 = readl(eth->base + ZX279133_RED_DISCARD1);
@@ -353,6 +391,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +		   v >> 24, (v >> 16) & 0xffU, (v >> 8) & 0xffU, v & 0xffU,
 +		   v1 >> 24, (v1 >> 16) & 0xffU, (v1 >> 8) & 0xffU,
 +		   v1 & 0xffU);
++qmg:
 +	seq_printf(s, "qmg enq_drop=%u\n",
 +		   readl(eth->base + ZX279133_QMG_ENQ_DROP) >> 16);
 +	for (n = 0; n < ZX279133_QMG_CNT_MONITORS; n++) {
@@ -368,14 +407,23 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +		   v1 & 0xfU, (v1 >> 4) & 0xfU, (v1 >> 8) & 0xfU,
 +		   (v1 >> 12) & 0xfU, (v1 >> 16) & 0xfU, (v1 >> 20) & 0xfU,
 +		   (v1 >> 24) & 0xfU, v1 >> 28);
-+	/* RED output queue depth of every SSCH queue (port * 8 + queue). */
++	/*
++	 * RED output queue depth of every SSCH queue (port * 8 + queue).  Stop
++	 * at the first indirect timeout rather than wait 72 times.
++	 */
 +	for (port = 0; port < ZX279133_RED_SSCH_PORTS; port++) {
 +		u32 qlen[8] = {};
++		int ret = 0;
 +
-+		for (q = 0; q < 8U; q++)
-+			(void)zx279133_native_red_output_qlen_get(eth,
++		for (q = 0; q < 8U && !ret; q++)
++			ret = zx279133_native_red_output_qlen_get(eth,
 +				ZX279133_RED_SSCH_QUEUE_BASE + port * 8U + q,
 +				&qlen[q]);
++		if (ret) {
++			seq_printf(s, "ssch_qlen port%u read failed: %d\n",
++				   port, ret);
++			break;
++		}
 +		seq_printf(s, "ssch_qlen port%u%s q0=%u q1=%u q2=%u q3=%u q4=%u q5=%u q6=%u q7=%u\n",
 +			   port,
 +			   eth->zx201_tagging &&
@@ -394,7 +442,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static const char *zx279133_l2br_reject_str(u8 reason)
  {
  	switch (reason) {
-@@ -2036,6 +2151,29 @@ static int zx279133_l2br_debug_show(struct seq_file *s, void *unused)
+@@ -2036,6 +2175,29 @@ static int zx279133_l2br_debug_show(struct seq_file *s, void *unused)
  			   zx279133_l2br_reject_str(dg->reason));
  	}
  	rcu_read_unlock();
@@ -424,7 +472,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	mutex_unlock(&eth->datapath_lock);
  	return 0;
  }
-@@ -2056,6 +2194,7 @@ static void zx279133_wanid_debugfs_remove(void *data)
+@@ -2056,6 +2218,7 @@ static void zx279133_wanid_debugfs_remove(void *data)
  int zx279133_wanid_debugfs_init(struct zx279133_eth *eth)
  {
  	struct dentry *dentry, *tm_dentry, *l2_dentry, *mc_dentry;
@@ -432,7 +480,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	int ret;
  
  	dentry = debugfs_create_file("zx279133-wanid", 0400, NULL, eth,
-@@ -2073,6 +2212,26 @@ int zx279133_wanid_debugfs_init(struct zx279133_eth *eth)
+@@ -2073,6 +2236,26 @@ int zx279133_wanid_debugfs_init(struct zx279133_eth *eth)
  	if (ret)
  		return ret;
  
@@ -459,7 +507,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	l2_dentry = debugfs_create_file("zx279133-l2br", 0400, NULL, eth,
  					&zx279133_l2br_debug_fops);
  	ret = devm_add_action_or_reset(eth->dev,
-@@ -4018,6 +4177,15 @@ static int zx279133_se_stat_sdt_write(struct zx279133_eth *eth, u32 sdt_no,
+@@ -4018,6 +4201,15 @@ static int zx279133_se_stat_sdt_write(struct zx279133_eth *eth, u32 sdt_no,
  	return ret;
  }
  
@@ -475,7 +523,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static int zx279133_se_hash_sdt_create_id(struct zx279133_eth *eth, u32 sdt_no,
  					  u32 key_len, u32 tf, int fixed_t)
  {
-@@ -4049,7 +4217,8 @@ static int zx279133_se_hash_sdt_create_id(struct zx279133_eth *eth, u32 sdt_no,
+@@ -4049,7 +4241,8 @@ static int zx279133_se_hash_sdt_create_id(struct zx279133_eth *eth, u32 sdt_no,
  				return -EBUSY;
  			t = (u32)fixed_t;
  		} else {
@@ -485,7 +533,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			if (t >= 32)
  				return -ENOSPC;
  		}
-@@ -4489,16 +4658,33 @@ static int zx279133_se_sdt_create(struct zx279133_eth *eth)
+@@ -4489,16 +4682,33 @@ static int zx279133_se_sdt_create(struct zx279133_eth *eth)
  			};
  			unsigned int d;
  
@@ -523,7 +571,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			}
  		}
  		zx279133_age_rclr128_probe(eth);
-@@ -9629,6 +9815,26 @@ err_scrub:
+@@ -9629,6 +9839,26 @@ err_scrub:
  	return ret;
  }
  
@@ -550,7 +598,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static void zx279133_ppu_ddr4_chain_restore(struct zx279133_eth *eth)
  {
  	u32 chain_pc = zx279133_ppu_ddr4_chain_pc(eth);
-@@ -9926,9 +10132,33 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+@@ -9926,9 +10156,33 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
  			if (ret)
  				goto out_gate;
  		}
@@ -767,6 +815,26 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  void zx279133_nppt_l2br_fdb_stats(struct zx279133_eth *eth,
  				  u16 *cache_used, u16 *hw_programmed,
  				  u16 slot_learned[ZX279133_MAX_L2_PON_BRIDGES],
+@@ -5009,6 +5133,19 @@ bool zte_nppt_is_companion_lan_fttr(struct zte_nppt *np,
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_is_companion_lan_fttr);
+ 
++/*
++ * FTTR is switched on and shares the companion SSCH port with the RJ45 port,
++ * the same test as zx279133_companion_fttr_paced().
++ */
++bool zte_nppt_companion_fttr_active(struct zte_nppt *np)
++{
++	struct zx279133_eth *eth = np ? np->eth : NULL;
++
++	return eth && eth->zx201_tagging && eth->companion_fttr &&
++	       READ_ONCE(eth->fttr_enabled);
++}
++EXPORT_SYMBOL_GPL(zte_nppt_companion_fttr_active);
++
+ u64 zte_nppt_sqm_port_hits(struct zte_nppt *np)
+ {
+ 	return np && np->eth ? atomic64_read(&np->eth->rx_sqm_port_hints) : 0ULL;
 --- a/drivers/net/ethernet/zte/zx279133-offload-debug.h
 +++ b/drivers/net/ethernet/zte/zx279133-offload-debug.h
 @@ -496,6 +496,15 @@ static ssize_t zx279133_diag_write(struct file *file, const char __user *buf,
@@ -820,30 +888,41 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  #define ZX279133_HASH_CRC32_POLY		0x04c11db7
  #define ZX279132_HASH_CRC32_POLY1	0xf4acfb13U
  #define ZX279132_HASH_CRC32_POLY2	0x20044009U
-@@ -191,8 +210,30 @@ struct zx279133_flow_data {
+@@ -191,8 +210,41 @@ struct zx279133_flow_data {
  	bool traffic_class_set;
  	bool egress_queue_set;
  	bool prio_explicit;
++	/* Queue an explicit priority asked for, before the companion mapping. */
++	u8 prio_queue;
 +	/* Egress is the companion RJ45 port of an FTTR board (lan1 via ZX201). */
 +	bool companion_lan;
  };
  
 +/*
 + * FTTR boards: the companion RJ45 port (lan1 behind the ZX201) and the FTTR
-+ * GPON share one SSCH port, and each of its queues is paced at the RJ45 link
-+ * rate on its own (zx279133_ssch_companion_queue_fill()).  Routed flows hashed
-+ * over Q0..Q7 could then together feed the ZX201 several times what lan1 can
-+ * send.  Without an explicit priority they all go to Q0, so one RJ45-paced
-+ * queue carries them.  An explicit priority keeps its queue, but never Q4:
-+ * that is the FTTR queue, paced at 2.2G.
++ * GPON share one SSCH port.  The SSCH has only a port and a queue shaping
++ * level (stock np.ko: ssch_set_uni_sharp_fill / ssch_set_uni_que_sharp_fill).
++ * With FTTR on, the port is paced at 5.5G for both, and each queue is paced
++ * at the RJ45 link rate on its own (zx279133_ssch_companion_queue_fill()), so
++ * routed flows spread over Q0..Q7 could together feed the ZX201 several times
++ * what lan1 can send, with any SQM priority as well.  While FTTR is on, every
++ * routed flow to lan1 therefore goes to Q0, where zfp-l2b also puts the
++ * bridged frames (MOVI r16[24:16] <- 0; r16[18:16] is the queue field that
++ * zfp_fttr_tx sets to Q4), so one RJ45-paced queue carries them all.  lan1
++ * then has no SQM priority split.  With FTTR off the port itself is paced at
++ * the RJ45 rate and the flows keep their SQM queue; a hashed Q4 still moves
++ * to Q3, as before, since Q4 is the FTTR queue.
 + */
 +#define ZX279133_COMPANION_LAN_QUEUE	0U
 +#define ZX279133_COMPANION_FTTR_QUEUE	4U
 +
-+static u8 zx279133_companion_lan_queue(const struct zx279133_flow_data *data)
++static u8 zx279133_companion_lan_queue(struct zte_nppt *np,
++				       const struct zx279133_flow_data *data)
 +{
-+	if (!data->prio_explicit)
++	if (zte_nppt_companion_fttr_active(np))
 +		return ZX279133_COMPANION_LAN_QUEUE;
++	if (data->prio_explicit)
++		return data->prio_queue;
 +	return data->egress_queue == ZX279133_COMPANION_FTTR_QUEUE ?
 +	       3U : data->egress_queue;
 +}
@@ -851,7 +930,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  /* Choose a deterministic queue across active qmask (0xff = uniform Q0..Q7). */
  static u8 zx279133_sqm_queue(const struct zx279133_flow_data *data,
  			     bool ipv6, u8 ip_proto, u8 qmask)
-@@ -385,6 +426,12 @@ struct zx279133_flow_offload {
+@@ -385,6 +437,14 @@ struct zx279133_flow_offload {
  	u32 age_sweep_gen;
  	bool age_sweep_valid;
  	u8 ddr_ways;
@@ -861,10 +940,12 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +	/* A new supplier layout waits until no hardware resource is in use. */
 +	bool geom_pending;
 +	u32 geom_syncs;
++	/* Next retry of quarantined entries while a layout change waits. */
++	unsigned long geom_retry_jiffies;
  	u32 ikey_depth;
  	u32 stat_depth;
  	u32 age_depth;
-@@ -713,7 +760,7 @@ static int zx279133_ddr_alloc(struct zx279133_flow_offload *offload,
+@@ -713,7 +773,7 @@ static int zx279133_ddr_alloc(struct zx279133_flow_offload *offload,
  		memcpy(hash_input + 1, entry->key, ZX279133_FAST_KEY_SIZE);
  		crc = zx279133_crc32(ZX279133_HASH_CRC32_POLY, hash_input,
  				     sizeof(hash_input));
@@ -873,7 +954,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		entry->ddr_way = 0;
  		if (test_and_set_bit(entry->ddr_bucket, offload->ddr_used))
  			return -ENOSPC;
-@@ -782,6 +829,17 @@ static int zx279133_ddr_alloc(struct zx279133_flow_offload *offload,
+@@ -782,6 +842,17 @@ static int zx279133_ddr_alloc(struct zx279133_flow_offload *offload,
  	return -ENOSPC;
  }
  
@@ -891,7 +972,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static int zx279133_flow_slot_alloc(struct zx279133_flow_offload *offload,
  				    struct zx279133_flow_entry *entry,
  				    u8 selector)
-@@ -792,8 +850,8 @@ static int zx279133_flow_slot_alloc(struct zx279133_flow_offload *offload,
+@@ -792,8 +863,8 @@ static int zx279133_flow_slot_alloc(struct zx279133_flow_offload *offload,
  		(zte_nppt_zcam_used(offload->np) + offload->zcam_reserve <
  		 offload->zcam_slots);
  
@@ -902,7 +983,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		ret = zx279133_ddr_alloc(offload, entry, selector);
  		if (ret != -ENOSPC)
  			return ret;
-@@ -865,7 +923,7 @@ static int zx279133_flow_storage_alloc(struct zx279133_flow_offload *offload,
+@@ -865,7 +936,7 @@ static int zx279133_flow_storage_alloc(struct zx279133_flow_offload *offload,
  {
  	int ret;
  
@@ -911,7 +992,15 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		entry->full = true;
  		return zx279133_flow_slot_alloc(offload, entry,
  						ZX279133_FAST_FULL_SELECTOR);
-@@ -1802,9 +1860,9 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+@@ -1778,6 +1849,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 			}
+ 			if (zte_nppt_qos_split_enabled(offload->np)) {
+ 				data->egress_queue = act->priority;
++				data->prio_queue = act->priority;
+ 				data->prio_explicit = true;
+ 				data->egress_queue_set = true;
+ 			}
+@@ -1802,9 +1874,10 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
  		NL_SET_ERR_MSG_MOD(f->common.extack, "missing redirect or Ethernet rewrite");
  		return -EOPNOTSUPP;
  	}
@@ -920,11 +1009,12 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 -		data->egress_queue = 3;
 +	data->companion_lan = zte_nppt_is_companion_lan_fttr(offload->np, odev);
 +	if (data->companion_lan)
-+		data->egress_queue = zx279133_companion_lan_queue(data);
++		data->egress_queue = zx279133_companion_lan_queue(offload->np,
++								  data);
  	/*
  	 * When L3 terminates directly on a VLAN-filtering bridge (no br.VID
  	 * upper) or another caller omits the switchdev ingress VLAN, an
-@@ -1925,13 +1983,26 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+@@ -1925,13 +1998,27 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
  		    ((*egress == ZX279133_FLOW_PORT_LAN ||
  		      spec->wan_egress_ssch) && !*gemport) ||
  		    (*ingress == ZX279133_FLOW_PORT_WAN &&
@@ -939,8 +1029,9 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +		/*
 +		 * Untagged LAN-to-LAN routing back out of the ingress port: NAT
 +		 * loopback, or two subnets on one port.  Same-port egress is
-+		 * admitted when the rule changes or pushes a VLAN, but the
-+		 * untagged case has never been run on hardware, and the zfp-l2b
++		 * admitted, as before, when the frame arrives tagged or the rule
++		 * pushes a VLAN; whether the hardware sends either case back out
++		 * of its ingress port is not established, and the zfp-l2b
 +		 * bridge path punts in_port == da_port to the CPU on purpose.
 +		 * Keep it in software unless experimental_lan_hairpin is set.
 +		 */
@@ -955,15 +1046,16 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		/*
  		 * zfp-wmm: single-pass multi_port L3 Wi-Fi egress carries SQM hw_q
  		 * in SPR[16][18:16] and valid marker in SPR[16][24] (fast[29] BIT(0)).
-@@ -2139,6 +2210,7 @@ static bool zx279133_flow_spec_equal(const struct zx279133_flow_spec *a,
+@@ -2139,6 +2226,8 @@ static bool zx279133_flow_spec_equal(const struct zx279133_flow_spec *a,
  	       a->data.traffic_class_set == b->data.traffic_class_set &&
  	       a->data.egress_queue == b->data.egress_queue &&
  	       a->data.prio_explicit == b->data.prio_explicit &&
++	       a->data.prio_queue == b->data.prio_queue &&
 +	       a->data.companion_lan == b->data.companion_lan &&
  	       a->data.pon_tcont == b->data.pon_tcont &&
  	       a->data.egress_queue_set == b->data.egress_queue_set &&
  	       !memcmp(&a->xlate, &b->xlate, sizeof(a->xlate)) &&
-@@ -2425,6 +2497,145 @@ zx279133_flow_notify_sqm_queue(bool flowtable, unsigned long cookie,
+@@ -2425,6 +2514,177 @@ zx279133_flow_notify_sqm_queue(bool flowtable, unsigned long cookie,
  					   spec->data.egress_queue);
  }
  
@@ -1041,6 +1133,29 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +}
 +
 +/*
++ * A quarantined (stale) entry keeps its indices until a delete succeeds,
++ * which nf_flow_table only asks for when the connection ends.  While a new
++ * layout waits for an idle table, retry those deletes at most once a second,
++ * retiring the entries as a reset does, so they cannot hold every new flow
++ * in software.  A retired entry holds no hardware index.
++ */
++static void zx279133_offload_stale_retry(struct zx279133_flow_offload *o)
++{
++	struct zx279133_flow_entry *entry;
++	struct hlist_node *tmp;
++	u32 bkt;
++
++	if (time_before(jiffies, o->geom_retry_jiffies))
++		return;
++	o->geom_retry_jiffies = jiffies + HZ;
++	zx279133_flows_for_each_safe(o, bkt, tmp, entry)
++		if (entry->stale && !entry->retired)
++			(void)zx279133_flow_entry_remove(o, entry,
++							 entry->cookie, NULL,
++							 true);
++}
++
++/*
 + * fnoffload attaches when the module loads, usually before the supplier has
 + * prepared the hardware, when zte_nppt_get_info() still reports the default
 + * layout (one DDR way, default IKEY/stat/age depths).  A reset can also bring
@@ -1049,6 +1164,13 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 + * after every reset, and take a new layout over while nothing is allocated
 + * in hardware.  Both callers hold the supplier datapath, so a ready supplier
 + * cannot change its layout under us.
++ *
++ * With the attach-time snapshot, a unit booted the usual way ran one DDR way
++ * with ZCAM-first placement, 4096 IKEYs and 1-bit RCLR age.  Taking the real
++ * layout over is the first time 4-Bulk DDR placement (DDR-first unless
++ * zcam_first=1), the 8192-IKEY table and the Bank0 age sweep actually run;
++ * none of them has been run on hardware yet.  zcam_first=1 changes only the
++ * placement order, so it is not a full return to the old behaviour.
 + */
 +static void zx279133_offload_geometry_sync(struct zx279133_flow_offload *o)
 +{
@@ -1069,6 +1191,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +		o->geom_pending = false;
 +		return;
 +	}
++	if (zx279133_info_geom_valid(&info) && !zx279133_offload_hw_idle(o))
++		zx279133_offload_stale_retry(o);
 +	if (!zx279133_info_geom_valid(&info) ||
 +	    !zx279133_offload_hw_idle(o)) {
 +		if (!o->geom_pending)
@@ -1109,39 +1233,40 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
  				 struct zx279133_flow_block *block,
  				 struct flow_cls_offload *f)
-@@ -2437,7 +2648,7 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
- 	u32 ikey[ZX279133_FAST_IKEY_SIZE / sizeof(u32)];
- 	u32 table[ZX279133_ZCAM_ENTRY_SIZE / sizeof(u32)];
- 	unsigned int table_words;
--	bool pppoe, full;
-+	bool pppoe, full, geom_pending;
- 	int ret;
- 
- 	ret = zte_nppt_flow_ready(offload->np);
-@@ -2446,7 +2657,22 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
- 				   "NPPT topology synchronization pending or failed");
+@@ -2447,6 +2707,12 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
  		return ret;
  	}
-+	mutex_lock(&offload->lock);
-+	zx279133_offload_geometry_sync(offload);
-+	geom_pending = offload->geom_pending;
-+	mutex_unlock(&offload->lock);
  	ret = zx279133_flow_parse(offload, bind_dev, f, &spec);
-+	if (!ret && WARN_ON_ONCE(zx279133_flow_union_clash(&spec))) {
++	if (!ret && WARN_ONCE(zx279133_flow_union_clash(&spec),
++			      "fnoffload: flow spec union clash: 4in6 tunnel with IPv6/NAT66 refused\n")) {
 +		NL_SET_ERR_MSG_MOD(f->common.extack,
 +				   "NPPT 4in6 tunnel cannot share a rule with IPv6/NAT66");
 +		ret = -EOPNOTSUPP;
 +	}
-+	/* Placing with the old layout could use buckets the NPU no longer reads. */
-+	if (!ret && geom_pending) {
-+		NL_SET_ERR_MSG_MOD(f->common.extack,
-+				   "NPU layout change pending, flow kept in software");
-+		ret = -EAGAIN;
-+	}
  	if (ret) {
  		int remove_ret = 0;
  
-@@ -4177,9 +4403,7 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
+@@ -2627,6 +2893,19 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 			goto out_free;
+ 		}
+ 	}
++	/*
++	 * Only now, with an unchanged or QoS-only update of an installed rule
++	 * already handled in place, may a new placement start.  Take a new
++	 * supplier layout over if the table is idle; while it still waits,
++	 * placing with the old layout could use buckets the NPU no longer reads.
++	 */
++	zx279133_offload_geometry_sync(offload);
++	if (offload->geom_pending) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "NPU layout change pending, flow kept in software");
++		ret = -EAGAIN;
++		goto out_free;
++	}
+ 	/*
+ 	 * The hardware adds a PPPoE header only on the way out of the WAN
+ 	 * port: an entry for a session on a LAN port, a second WAN, is never
+@@ -4177,9 +4456,7 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
  
  	zte_nppt_get_info(np, &info);
  	if (info.api_version != ZTE_NPPT_API_VERSION ||
@@ -1152,7 +1277,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	    info.ddr_bytes != ZTE_NPPT_DDR_BYTES)
  		return ERR_PTR(-EPROTONOSUPPORT);
  	offload = kzalloc(sizeof(*offload), GFP_KERNEL);
-@@ -4192,14 +4416,15 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
+@@ -4192,14 +4469,15 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
  	offload->age_depth = info.age_depth;
  	offload->zcam_slots = info.zcam_slots ?: ZTE_NPPT_ZCAM_SLOTS;
  	offload->zcam_reserve = info.zcam_reserve;
@@ -1174,7 +1299,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	if (!offload->ddr_used || !offload->ikey_used ||
  	    !offload->age_used || !offload->stat_used) {
  		ret = -ENOMEM;
-@@ -4212,23 +4437,7 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
+@@ -4212,23 +4490,7 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
  		if (!offload->ddr_owners)
  			dev_warn(dev, "DDR4 Cuckoo owner map alloc failed; using 4-left cascade\n");
  	}
@@ -1199,7 +1324,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	if (offload->ddr_ways > 1U || offload->age_last_gen)
  		dev_info(dev,
  			 "NPU flow scale-up active: ddr_ways=%u cuckoo=%u age_sweep=%u bidir_age=%u entry_sz=%zu\n",
-@@ -4239,7 +4448,7 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
+@@ -4239,7 +4501,7 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
  	spin_lock_init(&offload->addr_lock);
  	INIT_DELAYED_WORK(&offload->addr_work, zx279133_offload_addr_work);
  	INIT_LIST_HEAD(&offload->instance_node);
@@ -1208,7 +1333,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	offload->cookie_ht = kvcalloc(1U << offload->cookie_ht_bits,
  				      sizeof(*offload->cookie_ht), GFP_KERNEL);
  	if (!offload->cookie_ht) {
-@@ -4300,8 +4509,13 @@ static bool zx279133_offload_active(void *priv)
+@@ -4300,8 +4562,13 @@ static bool zx279133_offload_active(void *priv)
  
  static int zx279133_offload_reset(void *priv)
  {
@@ -1222,20 +1347,29 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	schedule_work(&zx279133_ft_resync_work);
  	return ret;
  }
-@@ -4391,6 +4605,10 @@ static void zx279133_offload_recalc_queues_locked(
+@@ -4387,10 +4654,18 @@ static void zx279133_offload_recalc_queues_locked(
+ 					new_spec.gemport <= 46U && split;
+ 		if (!split || !entry->spec.data.prio_explicit) {
+ 			new_spec.data.prio_explicit = false;
++			new_spec.data.prio_queue = 0;
+ 			new_spec.data.egress_queue = zx279133_sqm_queue(
  				&new_spec.data, new_spec.ipv6,
  				new_spec.ip_proto, qmask);
- 		}
-+		/* A QoS resync must not undo the companion RJ45 queue choice. */
+-		}
++		} else if (new_spec.data.companion_lan) {
++			new_spec.data.egress_queue = new_spec.data.prio_queue;
++		}
++		/* Follow the FTTR switch for the companion RJ45 queue choice. */
 +		if (new_spec.data.companion_lan)
 +			new_spec.data.egress_queue =
-+				zx279133_companion_lan_queue(&new_spec.data);
++				zx279133_companion_lan_queue(offload->np,
++							     &new_spec.data);
  		if (zx279133_flow_spec_equal(&entry->spec, &new_spec))
  			continue;
  		stat = entry->stat;
 --- a/drivers/net/ethernet/zte/zx279133-tm.c
 +++ b/drivers/net/ethernet/zte/zx279133-tm.c
-@@ -908,11 +908,11 @@ u32 zx279133_ssch_companion_fill(struct zx279133_eth *eth)
+@@ -908,11 +908,13 @@ u32 zx279133_ssch_companion_fill(struct zx279133_eth *eth)
  /*
   * With FTTR active the two ports share the uplink shaper.  CPU frames for FTTR
   * have ZX279133_FTTR_SSCH_QID to themselves, which is bound by the 2.488G FTTR
@@ -1247,12 +1381,14 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 + * downstream.  The other queues carry hardware-forwarded frames for the RJ45
 + * port.  Each of them is paced at the RJ45 link rate (92% of a 10M, 100M or
 + * 1G link, 2.2G at 2.5G) with no floor, so no queue feeds the RJ45 port faster
-+ * than it can send.  fnoffload puts routed flows without an explicit priority
-+ * on Q0, so they share one such queue.  Only the FTTR queue runs at 2.2G.
++ * than it can send.  The port runs at 5.5G for both, so the queues alone
++ * bound the RJ45 traffic: while FTTR is on, fnoffload puts every routed flow
++ * for the RJ45 port on Q0, where zfp-l2b puts the bridged frames.  Only the
++ * FTTR queue runs at 2.2G.
   */
  u32 zx279133_ssch_companion_queue_fill(struct zx279133_eth *eth, u8 queue)
  {
-@@ -1538,8 +1538,10 @@ static void zx279133_se_frontend_restore(struct zx279133_eth *eth)
+@@ -1538,8 +1540,10 @@ static void zx279133_se_frontend_restore(struct zx279133_eth *eth)
  }
  
  /*
@@ -1265,7 +1401,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
   */
  static int zx279133_se_hash_prepare(struct zx279133_eth *eth)
  {
-@@ -1629,6 +1631,7 @@ static void zx279133_se_hash_restore(struct zx279133_eth *eth)
+@@ -1629,6 +1633,7 @@ static void zx279133_se_hash_restore(struct zx279133_eth *eth)
  	       ZX279133_SE_ALG_HASH_DEPTH1);
  	memset(eth->se_hash_id_map, 0, sizeof(eth->se_hash_id_map));
  	eth->se_multi_idx_map = 0;
@@ -1394,3 +1530,11 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  enum zx279133_flow_port {
  	ZX279133_FLOW_PORT_NONE,
+@@ -218,6 +220,7 @@ bool zte_nppt_qos_split_enabled(struct zte_nppt *np);
+ u8 zte_nppt_qos_default_qmask(struct zte_nppt *np);
+ void zte_nppt_fttr_touch_mac(struct zte_nppt *np, const u8 *mac);
+ bool zte_nppt_is_companion_lan_fttr(struct zte_nppt *np, const struct net_device *dev);
++bool zte_nppt_companion_fttr_active(struct zte_nppt *np);
+ u64 zte_nppt_sqm_port_hits(struct zte_nppt *np);
+ bool zte_nppt_wan_mac_admitted(struct zte_nppt *np, const u8 *mac);
+ 

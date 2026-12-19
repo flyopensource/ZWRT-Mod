@@ -5,8 +5,11 @@ CPU_TYPE:=cortex-a53
 KERNELNAME:=Image dtbs
 
 # ZX279133 SoC-wide default hardware acceleration & diagnostics packages:
-# 1. NPPT NPU L2/L3/VLAN/PPPoE/NAT44/NAT66/4in6 flowtable hardware offload
-# 2. Cross-family tunnel fastpath (DS-Lite/MAP-E/IPIP6, 6in4/6rd, IPIP, GRE, WG, VXLAN)
+# 1. NPPT NPU L2/L3/VLAN/PPPoE/NAT44/4in6 flowtable hardware offload (NAT66
+#    stays on the CPU unless fnoffload experimental_nat66=1)
+# 2. Tunnels: DS-Lite/MAP-E/IPIP6 (4in6) in NPU hardware; 6in4/6rd, IPIP, GRE
+#    and WireGuard through the software flowtable on the CPU; VXLAN has no
+#    fast path
 # 3. Unified NPU Smart SQM v5 + 16 MiB se-hash (enabled
 #    across SR1010 and PON ONUs via routers.mk/pon-onus.mk; experimental_sqm=0 default)
 # 4. BTTL SEC + TRNG hardware crypto (24 algs: AES-GCM/RFC4106/CCM/CBC/CTR/ECB,

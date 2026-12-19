@@ -11,7 +11,7 @@
 > | :--- | :--- | :--- | :--- |
 > | **FTTR 主光猫 mini-OLT** | 已有 `zte-fttrd` 完整测距/OMCI 基础，但缺持续 BIP 误码自动重锁 | 持续 `URX_BIP_ERR` 误码监控与异常测距相位自动 `zx201_relock()` 重锁（`zte-fttrd r16`），已通过 3 台 G7615AV5 两跳菊花链实测 | [#304](https://github.com/fxfall/ZWRT/pull/304) 已合入核心；BIP 自动重锁待提 PR |
 > | **FTTR / 有线从节点零配置接入** | 已合入有线 `l2_onboard_req` 与节点合并，但尚无自动桥接 `pon` 的从光猫接入方案 | `zte-fttr-slave`（`zte-pon-tools r24`）自动识别主光猫并桥接 `pon` 至 `br-lan`、关本机 DHCP、改 DHCP 客户端、STP 优先光纤；`zte-meshd` 保留 `network.lan.fttr_slave=1` 无损免中断绑定快路径，配合 Lite 固件实现插光纤/插网线免按键自动入 Mesh（默认 `backhaul_mode=wired`、`smart_connect=0`）；改接运营商 OLT 自动还原 | [#317](https://github.com/fxfall/ZWRT/pull/317) 已合入（`977721b313`/`1ae14c6229`）；[#309](https://github.com/fxfall/ZWRT/pull/309) 由 Mod 独立维护 |
-> | **NPU 硬件转发（FTTR 主/从 + 2.5G + 漫游）** | 已合入 2.5G companion 上行限速加固版（`d61c1b5ac0`）；FTTR 主从硬件转发与部分边界保护尚未合入 | ① 从光猫无标签 GPON 硬件直转（`l2br_gpon_untagged`，下行 1450–1590 Mbit/s，CPU 空闲 90%+）；② 主光猫光口上行二层/NAT 与组播硬件复制（`hw_upstream`，CPU 软中断 <1%，含 3 分钟异常硬复位重启保护 `held`）；③ 补丁 737/739 加固（`pon` 网桥 STP/`BR_ISOLATED` 校验、单终端漫游免全局 `topology_reset()`、`PPU_CORE_AGCLK` 恢复门控、`fttr_up_hw_sync` 锁保护、MISS Q4 标记、RJ45 Q4 避让与动态端口、活跃流保活与 FDB 老化） | [#308](https://github.com/fxfall/ZWRT/pull/308) 已合入（`d61c1b5ac0`）；NPU 边界加固待提 PR，FTTR 硬件转发在 Mod |
+> | **NPU 硬件转发（FTTR 主/从 + 2.5G + 漫游）** | 已合入 2.5G companion 上行限速加固版（`d61c1b5ac0`）；FTTR 主从硬件转发与部分边界保护尚未合入 | ① 从光猫无标签 GPON 硬件直转（`l2br_gpon_untagged`，下行 1450–1590 Mbit/s，CPU 空闲 90%+）；② 主光猫光口上行二层/NAT 与组播硬件复制（`hw_upstream`，CPU 软中断 <1%，含重启保护：开启后 3 分钟内异常重启连续 2 次才暂停为 `held`，开机稳定 10 分钟后自动重试，连续 4 次失败后需重新保存配置）；③ 补丁 737/739 加固（`pon` 网桥 STP/`BR_ISOLATED` 校验、单终端漫游免全局 `topology_reset()`、`PPU_CORE_AGCLK` 恢复门控、`fttr_up_hw_sync` 锁保护、MISS Q4 标记、RJ45 Q4 避让与动态端口、活跃流保活与 FDB 老化） | [#308](https://github.com/fxfall/ZWRT/pull/308) 已合入（`d61c1b5ac0`）；NPU 边界加固待提 PR，FTTR 硬件转发在 Mod |
 > | **Mesh 漫游与节点合并** | 已合入节点合并（`1ae14c6229`）与 Agent 免密保存（`543fbf3906`） | 在上游加固版基础上额外保留 `nl80211` 关联时长防陈旧漫游声明冲刷（`2s` 窗口）、FTTR 从光猫无损绑定快路径，以及默认关闭双频合一与无线回程 | [#306](https://github.com/fxfall/ZWRT/pull/306)、[#315](https://github.com/fxfall/ZWRT/pull/315)、[#317](https://github.com/fxfall/ZWRT/pull/317) 均已合入上游 |
 > | **双 BoB GPON APD 懒探测（G7615AV5）** | `gpio2.4` APD 升压极性懒探测仅覆盖 XG-PON/XGS-PON 模式 | 补丁 `743` 将 `gpio2.4` 懒探测安全扩展到 GPON 模式（对 `GN25L95` 单字节 I2C 读 `0x51:0x68/0x69/0x6e` 判暗），兼顾 AC1T 零干扰与 V2.0/AC2T 高电平有效批次 | 待实测并提 PR（对应 [ZWRT-G7615AV5#4](https://github.com/vhu231/ZWRT-G7615AV5/issues/4)） |
 > | **G7615AV5 Full 冷启 Wi-Fi 60s EEPROM 超时** | 大体量 Full 固件首次/冷启时 `mt7915e` 在 `preinit` 后与 `autosamba`/`automount` 竞争可能触发 60s EEPROM 固件加载超时 | `zte-wlan-caldata r3` 提前至 `/lib/preinit/86_zte_wlan_caldata` 准备校准（冷启约 18–21s 直接加载零超时），移除 `autosamba` 死等 30s 并过滤 `automount` 非块设备 | 待提 PR（对应 [ZWRT-G7615AV5#10](https://github.com/vhu231/ZWRT-G7615AV5/issues/10)） |
@@ -45,7 +45,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
    - **TUN XDP 直通与路由微缓存**：`tun_xdp_xmit` 实现栈上零分配 8 路 L3/L4 流哈希记忆化同流归并、多队列对称分发与单次 `ptr_ring` 锁合并，配合 `zx279133-idm` Per-NAPI 无锁 `rt_genid_ipv6` 路由微缓存与 DSA VLAN 过滤网桥 `PVID` 隔离校验；
    - **BTTL SEC `64B` 安全 DMA 与批门铃回收**：所有写内存零拷贝入口强制 `64B` Cacheline 双端对齐（根除非一致性 ARM64 `DC CIVAC` 越界踩踏），新增原地加解密 `Half-ZC`（`ZX_BPOOL_DST_ONLY`，拷贝 `2 → 1` 且零 `kmalloc`）、单锁位图批量归还 PD0 弹跳槽与统计批聚合；
    - **O(1) 硬件表索引、低开销遥测与无线自愈**：`zx279133-host` 256 桶 `O(1)` MAC 哈希、`PLCR-4K` `O(1)` 共享限速桶哈希与 `7-bit cap_gen`（`128` 代）、仅按活跃端口单字读取 `SE-DDR` RED 队列深度（削减 `66.7%~85%` 间接寄存器轮询）、`ZX279201` `lan1`（SSCH Port 4）硬件整形与 `0x0703` 伴随帧硬件 `RXHASH` 保留、`wifi_wcid_valid` 位图加速与下行 WMM 优先级恢复，以及 `QCN9224`（`ath12k`）WOE 发送池故障 **SER 在线排空重武装自愈状态机**。
-5. **`zte-core` 7 包域解耦、去品牌化驱动抽象与一站式自检**：保持 7 个独立原生 ELF/APK 软件包边界、通用 `zx279133-ge` 与 12 组声明式 PON SerDes HAL（`zx279133-pon-serdes.c`）、DebugFS 控制节点交互式 TTY 行缓冲分片幂等写入兼容，以及 `zwrt-ppu-selftest` 9 大加速域一键自检。
+5. **`zte-core` 7 包域解耦、去品牌化驱动抽象与一站式自检**：保持 7 个独立原生 ELF/APK 软件包边界、通用 `zx279133-ge` 与 12 组声明式 PON SerDes HAL（`zx279133-pon-serdes.c`）、DebugFS 控制节点交互式 TTY 行缓冲分片幂等写入兼容，以及 `zwrt-ppu-selftest` 10 个测试域一键自检。
 6. **FTTR / Mesh 通路预留、二层防环与发行版标识统一**：预留 FTTR `UNI56`（`zfp-mesh`）快转通路，隔离 802.11s `MESH_POINT` 与 WLTBL，豁免 4-addr WDS 回程客户端隔离，为 `zfp-l2b` 增加 STP `BR_STATE_FORWARDING` 防环守卫；默认系统标识、主机名与无线 SSID 统一为 `ZWRT 25.12-SNAPSHOT` 与 `ZWRT-2G` / `ZWRT-5G`。
 
 ---
@@ -55,8 +55,8 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 `ZFP V4.0` 将 NPU PPU 指令 SRAM（`ZX279133` `12,288` 槽 / `ZX279132` `16,384` 槽）划分为原厂基线区（`Zone B: PC 0..5271`）、`< 8192` 黄金区与三大 `>= 8192` 开放扩展区，在不新增额外微码槽占用的前提下实现 **`ZX279133` / `ZX279132` 双 SoC 核心微码平权与动态模块 100% `IDLE` 擦除闭环**。所有加速模块统一以 `zfp-*` 命名，可在实机执行 `zwrt-ppu-selftest`（支持 `--toggle-test` 无损动态切换测试）核验加载状态：
 
 - **Zone G（`PC 5272..8191`，2,920 槽）**：`< 8192` 13-bit 条件分支黄金核心区（已用 `5272..5747`；**`PC 5748..8191` 共 `2,444+` 槽黄金预留池严格冻结**，仅限 `<= 16` 槽 `13-bit CBR/BREG` 直接跳转极小桩申请）。
-- **Zone E1（`PC 8192..10799`，2,608 槽）**：通用 `>= 8192` 扩展主池（已用 `8192..9063` 承载 RSS、ONU/PPPoE、OMCI 及 `ZX279132` 序言；**`PC 9064..10799` 共 `1,736` 槽开放申请**）。
-- **Zone E2A（`PC 10800..11799`，1,000 槽）**：流控/无线/伴侣/隧道扩展池（已用 `10800..11335`，其中 `zfp-fttr` 占 `11316..11335`；**`PC 11336..11799` 共 `464` 槽开放申请**）。
+- **Zone E1（`PC 8192..10799`，2,608 槽）**：通用 `>= 8192` 扩展主池（已用 `8192..9063` 承载 RSS、ONU/PPPoE、OMCI 及 `ZX279132` 序言，另有 `9324..9355` 为 4-Bulk DDR Miss-Chain；**`PC 9064..9323` 与 `9356..10799` 共 `1,704` 槽开放申请**）。
+- **Zone E2A（`PC 10800..11799`，1,000 槽）**：流控/无线/伴侣/隧道扩展池（已用 `10800..11335`，其中 `zfp-fttr` 下行占 `11316..11327`、上行 GEM CPU 尾占 `11328..11335`；**`PC 11336..11799` 共 `464` 槽开放申请**）。
 - **Zone E2B（`PC 11800..12207`，408 槽）**：代理/TUN/分片/加密扩展池（已用 `11800..11879`；**`PC 11880..12207` 共 `328` 槽开放申请**，`12208+` 为原厂静态尾表禁区）。
 
 | ZFP 模块 | 所在区域 / PC 范围 | 核心功能说明 | 加载与硬件门控策略 |
@@ -65,6 +65,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 | **`zfp-esp`** | Zone G (`5272..5303`) | IPsec ESP 硬件接收分流与 GRO 卸载（Sub1/Sub2 入口补设 `L3` 偏移基址并联动下游 `zfp-tnl-rss`），配合 BTTL SEC `64B` 安全零拷贝 / `Half-ZC` 硬件加解密 | `ZX279133` / `ZX279132` 全机型默认启用 |
 | **`zfp-pppoe`** / **`zfp-onu`** | Zone G (`5304..5315`)<br>Zone E1 (`8908..8943`) | PPPoE 与直连 ONU 光口硬件封解包、OMCI VLAN 翻译卸载及 `8` 槽 `SPA_ONU_MAC` 准入协同 | 全机型 / 直连光猫按需启用 |
 | **`zfp-omci`** | Zone E1 (`8944..8955`) | 原生光猫 OMCI 管理通道 IDM 硬件收发加速 | 仅 PON 机型启用；非 PON 机型 0 槽 IDLE |
+| **4-Bulk DDR Miss-Chain** | Zone E1 (`9324..9355`)<br>`ZX279132`：`12788..12819` | SE-DDR 硬件流表 4 路（4-Bulk）查找：首路未命中时链式查其余各路，使 DDR 流表扩到 `ddr_ways=4` | PPU 准备阶段装载并逐字读回校验（dmesg `PPU 4-Bulk DDR Miss-Chain installed`） |
 | **`zfp-l2b`** / **`zfp-l2b-epon`** / **`zfp-l2b-wifi`** | Zone G (`5356..5639`)<br>Zone E2A (`11100..11123`) | 纯二层透明桥、LAN↔LAN、EPON 裸桥及有线↔无线二层单播硬件快转，带 STP 转发态守卫 | 按桥接模式动态加载；纯 L3 模式下自动擦除回 IDLE |
 | **`zfp-tnl`** | Zone G (`5716..5723`)<br>Zone E2A (`11196..11199`) | 单通 / 双通 4in6、PPPoE+4in6（默认动态 Flow Label 归一化收敛 WANID）与 NAT66 的 ZCAM 硬件内联封装 | 全机型支持，默认启用 PPPoE+4in6 加速 |
 | **`zfp-tnl-rss`** | Zone G (`5724..5747`)<br>Zone E2A (`11200..11315`) | 隧道封装流量（4in6 / 6in4 / GRE 等）按内层五元组对称哈希 RSS 分发 | `ZX279133` / `ZX279132` 全机型默认启用 |
@@ -93,7 +94,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 > [!IMPORTANT]
 > **Wi-Fi 驱动架构与机型实测状态说明**
 > - **ZTE ZXHN G7615AV5 已完成实机测试验收**：默认内置原生开源 `mac80211/mt76`（`kmod-mt7915e` + `kmod-mt7916-firmware` + `wpad-openssl` + 只读 `zte-wlan-caldata`）与 0-CPU WOE / `zfp-l2b-wifi` 二层硬件桥接卸载，实机 `LAN ↔ 5GHz HE160` 连续 `1000s` 压测不断流（平均 `913 Mbits/sec`）；`2.5G lan1`（`ZX279201A` `UNI57` + `RTL8226B`）与 Combo PON（XG-PON / GPON / 10G-EPON）均已实测通过（下行 FTTR mini-OLT 暂未适配，已屏蔽未支持端口）。
-> - **其余带 Wi-Fi 硬件的 PON 机型仍处于【测试 / 实机验证中】阶段**（**ZTE ZXHN G7615**、**Skyworth SK-D849N CU**、**ZTE ZXHN F7615UV3b**、**ZTE ZXHN F7615MV3**、**ZTE ZXHN F7615MV30**、**ZTE ZXHN G7615V2**、**ZTE ZXHN G7715V5**；其中 `F7615MV30` 已实机跑通 `sysupgrade` 落盘冷启、MT7916 WOE、2.5G/1G、双 USB 与 `zwrt-ppu-selftest 9/9 PASS`，仅待带纤验证 O5 注册），欢迎有真机的开发者提交 Issue 反馈（建议附 `zwrt-ppu-selftest --all`、`lspci`、`dmesg | grep -E 'pcie|woe|wifi|mt79|ath12k'`、`/sys/kernel/debug/zx279133-wifi/status` 与校准提取日志）。
+> - **其余带 Wi-Fi 硬件的 PON 机型仍处于【测试 / 实机验证中】阶段**（**ZTE ZXHN G7615**、**Skyworth SK-D849N CU**、**ZTE ZXHN F7615UV3b**、**ZTE ZXHN F7615MV3**、**ZTE ZXHN F7615MV30**、**ZTE ZXHN G7615V2**、**ZTE ZXHN G7715V5**；其中 `F7615MV30` 已实机跑通 `sysupgrade` 落盘冷启、MT7916 WOE、2.5G/1G、双 USB 与 `zwrt-ppu-selftest 9/9 PASS`，仅待带纤验证 O5 注册），欢迎有真机的开发者提交 Issue 反馈（建议附 `zwrt-ppu-selftest --all`、`lspci`、`dmesg | grep -E 'pcie|woe|wifi|mt79|ath12k'`、`/sys/kernel/debug/zx279133_wifi`（单文件）与校准提取日志）。
 > - **ZTE ZXHN G7715V5 已完成持久化 NAND、PON 与 USB 实机验证**：`16 MiB kernel @0x1700000` + `217 MiB UBI @0x2700000`，断电冷启动稳定；XG-PON O5 / LOID 认证 / PPPoE 与双路 USB xHCI 存储枚举已验证；`QCN9224` Wi-Fi 7 仍待修复。
 > - **MT7916 Wi-Fi 6 架构统一为原生 `mac80211/mt76`**：仓库已全线退役树外闭源 `mtwifi`（`kmod-zte-mt7916-mtwifi`、`zte-mtwifi-support`、`luci-app-zte-mtwifi`），统一采用上游 `kmod-mt7915e` + 32 MiB `woe-ddr` 0-CPU WOE / `zfp-l2b-wifi` 硬件快转 + 只读 `zte-wlan-caldata`（`11-mt7916-caldata` 按需提取 `"wlan"` 分区校准）+ 标准 LuCI 无线管理（`09-zte-mt76-mac` 自动清理跨版本残留的旧 `mtwifi` 配置并派生出厂 BSSID）。
 >   - **默认内置原生 `mt76`**：`G7615AV5`、`F7615UV3b`、`F7615MV3`、`F7615MV30`、`G7615V2`、`G7615` 机型配置已默认装配 `kmod-mt7915e` + `kmod-mt7916-firmware` + `wpad-openssl` + `zte-wlan-caldata`，无需额外勾选（注：`G7615` 因 `ZX279132` 冷启动避让暂在 DTS 禁用 PCIe/WOE）。
@@ -104,7 +105,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 
 ## 核心特性
 
-- **ZFP V4.0 三层全栈硬件转发架构**：标准 `nf_flow_table`（4 分片对称五元组保序队列 + `NF_FLOW_WANT_DEL` 零漏拆 + RCU 无锁终端绑定）→ `fnoffload.ko`（半字节无分支 CRC-32 + 邻居 MAC 变更精准淘汰 + `SE-DDR` 硬件发布屏障）→ `npu.ko` 三层架构，完整支持 IPv4/IPv6、`802.1ad+802.1Q` 双层 QinQ、`802.1p PCP` 优先级透传、PPPoE、NAT44/NAT66 及 DS-Lite / 4in6（`zfp-tnl`）NPU 硬件隧道卸载；同时通过内核软件 `nf_flow_table` 快转支持 6in4 / 6rd / IPIP / GREv0 / VXLAN / WireGuard 等三层隧道（IPsec AES-GCM/SM4 另支持 BTTL SEC 硬件加解密），并实现 `ZX279133` 与 `ZX279132` 双 SoC 微码能力平权。
+- **ZFP V4.0 三层全栈硬件转发架构**：标准 `nf_flow_table`（4 分片对称五元组保序队列 + `NF_FLOW_WANT_DEL` 零漏拆 + RCU 无锁终端绑定）→ `fnoffload.ko`（半字节无分支 CRC-32 + 邻居 MAC 变更精准淘汰 + `SE-DDR` 硬件发布屏障）→ `npu.ko` 三层架构，完整支持 IPv4/IPv6、`802.1ad+802.1Q` 双层 QinQ、`802.1p PCP` 优先级透传、PPPoE、NAT44 及 DS-Lite / 4in6（`zfp-tnl`）NPU 硬件隧道卸载；以下走 CPU、不在 NPU 硬件里：NAT66（默认关闭，`experimental_nat66=1` 才尝试卸载）、6in4 / 6rd / IPIP / GREv0 / WireGuard（内核软件 `nf_flow_table` 快转，仍由 CPU 逐包处理）以及 VXLAN（没有快转，走完整内核协议栈）；IPsec AES-GCM/SM4 另由 BTTL SEC 硬件加解密，并实现 `ZX279133` 与 `ZX279132` 双 SoC 微码能力平权。
 - **NPU Smart SQM v5 与 L7 应用流控**：全机型启用 32 MiB `se-ddr`、内联 `struct nf_conn` 无锁零驱逐 SQM 标签、1000 槽 PPU 纯 SRAM 硬件 DPI、`2,028` 桶 `PLCR-4K` `O(1)` 共享桶硬件限速、活跃端口单字 RED 遥测、内置 `ZOAF v2` 应用特征库、按应用/终端时长与流量配额管控及独立内存隔离守护 `sqm-npu-autorate`（默认 `experimental_sqm=0` 保持线速透传，开启时与 `4in6` 硬件隧道零冲突共存）。
 - **TUN 零 `sk_buff` XDP 直通与同流归并加速**：`kmod-npu-tun` 替代标准 `kmod-tun`，提供 64 帧批量 XDP 直灌、8 路流哈希记忆化同流归并、`ptr_ring` 单锁合并、Per-NAPI 无锁 IPv6 路由微缓存与硬件 L4 校验和卸载，支持 Mihomo / Sing-box / Prism / Tailscale / EasyTier / ZeroTier / OpenVPN。
 - **BTTL SEC / TRNG `64B` 安全零拷贝与 `Half-ZC` 硬件加解密**：支持 AES-GCM / CBC / CTR / CCM、SM4 / SM3、SHA1–512 等 26 项算法，严格守护 ARM64 `64B` Cacheline DMA 边界安全，提供非对齐原地加解密 `Half-ZC` 单拷贝快径与 PD0 位图批量回收，配套 `/dev/crypto`、OpenSSL 硬件引擎、kTLS 与 IPsec ESP GRO 卸载。
@@ -158,7 +159,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 | **原生 PON 管理** | `zte-pon-tools`、`luci-app-zte-pon` | SG350H / HX5-9saLite / F7005MV3 / F7005TV3 / G7615 / G7615AV5 / SK-D849N CU / SK-D840N / SK-D847N / F7615UV3b / F7615MV3 / F7615MV30 / G7615V2 / F7015UV3b / F7015MV3 / G7715V5 | PON O1–O5 状态、光功率 DDM、独立 `zte-pon-calibrate` BOSA 校准、OMCI、SN/MAC 修改与脱敏诊断导出 |
 | **原生 Wi-Fi 驱动** | `kmod-mt7915e`、`kmod-mt7916-firmware`、`wpad-openssl`、`zte-wlan-caldata`（MT7916）；`kmod-ath12k`、`ath12k-firmware-qcn9274`、`wpad-openssl`（QCN9224） | G7615AV5 / SK-D847N / F7615UV3b / F7615MV3 / F7615MV30 / G7615V2 / G7615；G7715V5 | 上游开源 `mac80211/mt76`（`zfp-woe-mtk` + `zfp-l2b-wifi`）与 `ath12k` Wi-Fi 7 驱动、只读 `"wlan"` 校准提取及原生 LuCI 无线管理 |
 | **双槽切换管理** | `zte-fwslot`、`zte-sr1010-shared-overlay`、`luci-app-zte-fwslot` | SR1010（双槽） | SR1010 原厂/ZWRT 双槽切换与 `Plugin/.owrt` 共享叠加层（`SR1010 Max` 仅保留 `zte-fwslot`） |
-| **基础 LuCI 与系统** | `luci-base`、`luci-mod-admin-full`、`luci-app-firewall`、`luci-theme-design`、`luci-theme-bootstrap`、`luci-app-cpufreq`、`autocore`、`firewall4` | 全部机型 | 完整 LuCI Web 管理（默认 Design 主题与中文界面）、防火墙、CPU 调频与硬件流表状态 |
+| **基础 LuCI 与系统** | `luci-base`、`luci-mod-admin-full`、`luci-app-firewall`、`luci-theme-design`、`luci-theme-bootstrap`、`luci-app-cpufreq`、`autocore`、`firewall4` | 全部机型（例外见说明） | 完整 LuCI Web 管理（默认 Design 主题与中文界面）、防火墙、CPU 调频与硬件流表状态；ZWRT-Mod 发布的 G7615AV5 Full / Lite 固件不含 `cpufreq` / `luci-app-cpufreq`（没有 CPU 调频），G100S/G100P 不带 `luci-app-cpufreq` |
 
 ### 2. 仓库内置可选插件（`make menuconfig` 按需勾选）
 
@@ -242,7 +243,7 @@ ZWRT v4.0（`ZFP V4.0`）随固件内置了一整套一站式自检与分域原�
 所有固件默认在 `/usr/sbin/zwrt-ppu-selftest` 内置四分区 `ZFP V4.0` 全自动硬件自检命令，会自动识别当前设备画像（`ZX279133/ZX279132`、`DSA / 直连 ONU / ZX279201 伴随桥`、`0-WOE / mt76 / ath12k`、`PON`、`USB`、`BTTL SEC`）并逐域输出 `PASS / FAIL / SKIP` 矩阵：
 
 ```bash
-# 默认全量自检（推荐提 Issue 时首先执行：覆盖全部 9 大加速域 + 网关流量探测 + zfp-sqm 无损热切换测试）
+# 默认全量自检（推荐提 Issue 时首先执行：覆盖全部 10 个测试域 + 网关流量探测 + zfp-sqm 无损热切换测试）
 zwrt-ppu-selftest --all
 
 # 导出单行结构化 JSON 汇总报告（提 Issue 必贴！与 --all 组合可拿到全量探测结果）
@@ -255,16 +256,17 @@ zwrt-ppu-selftest --live-traffic  # 单独执行 ZCAM 硬件流表命中与 BMU 
 zwrt-ppu-selftest --toggle-test   # 单独执行 NPU-SQM (zfp-sqm) 运行期动态挂载/卸载与无损恢复测试
 ```
 
-`zwrt-ppu-selftest` 覆盖的 9 大测试域说明：
+`zwrt-ppu-selftest` 覆盖的 10 个测试域说明：
 1. **`1.zfp-rss-esp-tnlrss`**：`npu.ko` 微码版本、Zone E1 `zfp-rss`、Zone G `zfp-esp`、隧道内层对称散列 `zfp-tnl-rss`、Zone E2 `zfp-frag`（`ZX279132` 同步校验 `PC 8972..9063` 冷启动 SPR 清零序言与双 SoC 平权模块装载状态）；
 2. **`2.zfp-wifi-woe-overlay`**：`zx279133_wifi` 状态核验——`zfp-wifi` 无线快转槽位为全机型常驻；`0-WOE` 机型要求导出字段 `d16/d17/d21` 为 0 且 `woe_present=0`，`mt76` / `ath12k` 机型校验各自 WOE 覆盖区；
-3. **`3.zfp-pppoe-tnl-acl`**：WAN 双栈 PPPoE/IPoE、`zfp-tnl` 单/双趟 `4in6` & `PPPoE+4in6`（`tun_4in6_pppoe`）及 `zfp-acl` 源 MAC 限速门控（读取 `zx279133-wanid` 记录并统计 `pppoe`/`4in6` 条数）；
+3. **`3.zfp-pppoe-tnl-acl`**：WAN 双栈 PPPoE/IPoE、`zfp-tnl` 单/双趟 `4in6` & `PPPoE+4in6`（`tun_4in6_pppoe`）及 `zfp-acl` 源 MAC 限速门控（读取 `zx279133-wanid` 记录并统计 `pppoe`/`4in6` 条数）；DS-Lite / MAP-E / IPIP6 配了数字 `encaplimit`（会多出 8 字节目的选项头，隧道只能走 CPU）时判 FAIL；
 4. **`4.fnoffload-ZCAM-BMU`**：`fnoffload.ko` ZCAM 硬件流表、IPv6 地址/前缀变更与邻居 MAC 更新流表驱逐，以及 `zx279133-tm` BMU 页池（`bppe_cnt + bppi_cnt`，漂移 `<= 128`）零泄漏审计；
 5. **`5.zfp-omci-PON-SerDes`**：PON SerDes 声明式 HAL、Zone E1 `PC 8944` `zfp-omci` IDM 队列零阻塞及光模块健康检查（读取 `zx279133_pon/status` 的 `mode/init_stage/onu_state/pll_locked/rx_los` 等）；
 6. **`6.zfp-l2b-x2g5-mesh`**：去型号化 `zx279133-ge`、`zfp-l2b` / `zfp-l2b-epon` / `zfp-l2b-wifi` 二层桥接状态（读取 `zx279133-l2br` 的 `ppu_armed` 等）与 `ZX279201` `zfp-x2g5` / `zfp-mesh` 通路；
 7. **`7.zfp-sqm-split-ELFs`**：`zfp-sqm`（`PC 10800`）无损热重载、USCH 硬件队列遥测与 7 包解耦套件核心 ELF（`sqm-npu-ctl`/`sqm-npu-autorate`/`npu-qos`/`zte-client-limits`/`zte-wan-ports`/`zte-core`）完整性核验；
-8. **`8.zfp-tun-Prism`**：Zone E2 `PC 11800` `zfp-tun` 双栈 Fake-IP 位树钩子、可选 `zfp-tun-class`（`PC 11868..11879`）TCP 旁路预分类与 Prism / Mihomo / Sing-box XDP 直通协同状态；
-9. **`9.zfp-usb-BTTL-SEC`**：DT `xHCI` 门控 `zfp-usb`（`PC 11136..11163`）与 `/dev/zx279133-sec`、`/proc/crypto` 硬件加解密引擎健康检查。
+8. **`8.zfp-tun-Prism`**：读取 NPU 平台设备的 `npu_tun` 属性，只有 TUN 硬件分流已启用、已绑定 TUN 设备且 Zone E2 `PC 11800` `zfp-tun` 程序已武装（`ppu_armed=1`）才判 PASS，并列出 `rx_xmit_packets` / `rx_fallbacks` / `rx_ring_drops`；仅加载 `tun` 模块不算通过；
+9. **`9.zfp-usb-BTTL-SEC`**：DT `xHCI` 门控 `zfp-usb`（读取单文件 `zx279133-usb` 的 `d22_pc=11136..11163` 与 `rx_ppu_pkts` / `rx_punt_pkts`）与 `/dev/zx279133-sec`、`/proc/crypto` 硬件加解密引擎健康检查；
+10. **`10.flowtable-hw-share`**：`/proc/net/nf_flowtable_summary` 的 `hw/connections` 占比、`/proc/net/nf_flowtable_hw` 各方向 `state=` 统计与未卸载原因（`reason=`，取前 5 条），以及 `fnoffload` 控制节点 `summary` 的 `submitted/refused/ikey/ddr/zcam`；没有任何流进硬件、出现 `unsupported` / `quarantined` 方向或 `refused > 0` 时判 FAIL（`--json` 另输出 `flowtable` 对象）。
 
 ### 2. 分模块专项测试接口速查表（按故障类别选跑）
 
@@ -272,11 +274,11 @@ zwrt-ppu-selftest --toggle-test   # 单独执行 NPU-SQM (zfp-sqm) 运行期动�
 | :--- | :--- | :--- |
 | **PON 光口注册 / O5 状态 / 光衰校准** | `zte-ponctl status`、`zte-ponctl status --json`<br>`zte-ponctl ddm`（光功率/温度/偏置电流）<br>`zte-ponctl datapath`、`zte-ponctl omci-dump`<br>`zte-pon-calibrate`（独立 BOSA 校准器）<br>**`zte-onu-diag snapshot`**（打印现场文本快照，公开前需自行脱敏） | `/sys/kernel/debug/zx279133_pon/status`、`/sys/kernel/debug/zx279133_pon/hw_regs`<br>`/tmp/run/zte-pon-calib.state` |
 | **纯二层光猫桥 / IPTV 桥 / 2.5G 伴随口** | `zte-ponctl l2br --json`<br>`zte-onu-bridge-test`<br>`zte-miniolt-ctl`（`ZX279201` 伴随桥状态） | `/sys/kernel/debug/zx279133-l2br`（单文件，含 `ppu_armed` 等）<br>`/sys/bus/spi/drivers/zx279201/*` |
-| **WAN/LAN 端口映射 / 硬件流表 / 4in6 隧道** | `/usr/libexec/zx279133-wan-ports` | `/sys/kernel/debug/zx279133-wanid`（单文件，每行一个 WANID）<br>`/sys/kernel/debug/zx279133-flows*`<br>`/sys/kernel/debug/zx279133-tm`（单文件，含 `bppe_cnt/bppi_cnt`）<br>`/sys/module/fnoffload/parameters/tun_4in6_pppoe`<br>`cat /proc/net/nf_flowtable_summary`、`cat /proc/net/nf_flowtable_clients` |
-| **Wi-Fi 6 (`mt76`) / Wi-Fi 7 (`ath12k`) 硬件卸载** | `iw dev`、`lspci` | `/sys/kernel/debug/zx279133_wifi`（单文件，含 `d15/d16/d17/d21/woe_present`）<br>`/sys/kernel/debug/zx279133-woe`（MT7916 机型）<br>`/sys/kernel/debug/zx279133-qca-woe`（QCN9224 机型） |
+| **WAN/LAN 端口映射 / 硬件流表 / 4in6 隧道** | `/usr/libexec/zx279133-wan-ports` | `/sys/kernel/debug/zx279133-wanid`（单文件，每行一个 WANID）<br>`/sys/kernel/debug/zx279133-flows*`<br>`/sys/kernel/debug/zx279133-tm`（单文件，含 `bppe_cnt/bppi_cnt`）<br>`/sys/module/fnoffload/parameters/tun_4in6_pppoe`<br>`cat /proc/net/nf_flowtable_summary`、`cat /proc/net/nf_flowtable_hw`、`cat /proc/net/nf_flowtable_clients`<br>`/sys/kernel/debug/zte-fnoffload-*/control`（同一 fd 写入 `summary` 再读回） |
+| **Wi-Fi 6 (`mt76`) / Wi-Fi 7 (`ath12k`) 硬件卸载** | `iw dev`、`lspci` | `/sys/kernel/debug/zx279133_wifi`（单文件，含 `d15/d16/d17/d21/woe_present`）<br>`/sys/kernel/debug/zx279133_woe`（单文件，别名 `zte_woe`；MT7916 与 QCN9224 机型共用，内容随后端不同） |
 | **NPU Smart SQM v5 / USCH 整形 / 单机限速** | `sqm-npu-ctl status`<br>`npu-qos status`<br>`zte-client-limits list` | `sqm-npu-ctl status` JSON（队列/计数器/`policy_gen`）；`zx279133-tm` 中的排队/BMU 计数 |
-| **TUN 透明代理直通（Prism / Mihomo / Sing-box）** | `zwrt-ppu-selftest --quick`、`zx-sec-ctl` | `/sys/module/tun`（`kmod-npu-tun` 加载状态） |
-| **USB WAN 硬件卸载 & BTTL SEC 硬件加密** | `zx-sec-ctl`（如已安装） | `/sys/kernel/debug/zx279133_usb`（USB 机型单文件）<br>`grep zx279133 /proc/crypto` |
+| **TUN 透明代理直通（Prism / Mihomo / Sing-box）** | `zwrt-ppu-selftest --quick`、`zx-sec-ctl` | `/sys/bus/platform/devices/*.ethernet/npu_tun`（`enabled` / `active` / `ppu_armed` 与 RX 分流计数） |
+| **USB WAN 硬件卸载 & BTTL SEC 硬件加密** | `zx-sec-ctl`（如已安装） | `/sys/kernel/debug/zx279133-usb`（USB 机型单文件）<br>`grep zx279133 /proc/crypto` |
 | **SR1010 双分区槽位查询与切换** | `zte-fwslot status` | `/proc/mtd` |
 
 ### 3. 提交 Issue 必填信息与一键采集命令

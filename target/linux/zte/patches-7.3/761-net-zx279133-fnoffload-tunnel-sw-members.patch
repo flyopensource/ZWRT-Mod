@@ -18,13 +18,13 @@ hardware entries. The control file summary lists the members.
 Module parameter tunnel_sw_members (default Y) turns this off.
 
 diff --git a/drivers/net/ethernet/zte/zx279133-offload-debug.h b/drivers/net/ethernet/zte/zx279133-offload-debug.h
-index 9585171..b60eb02 100644
+index 9585171..6b8b4b1 100644
 --- a/drivers/net/ethernet/zte/zx279133-offload-debug.h
 +++ b/drivers/net/ethernet/zte/zx279133-offload-debug.h
-@@ -496,6 +496,32 @@ static ssize_t zx279133_diag_write(struct file *file, const char __user *buf,
- 				    o->zcam_slots);
- 	}
- 		zx279133_diag_print(s, "stat_groups=%u stats_mode=endpoint-shared group_sample_ms=1000 per_connection_bytes=not_attributed\n", o->stat_group_count);
+@@ -472,6 +472,32 @@ static ssize_t zx279133_diag_write(struct file *file, const char __user *buf,
+ 	case DIAG_SUMMARY: {
+ 		unsigned int tun4in6 = 0;
+ 
 +		{
 +			struct flow_block_cb *block_cb;
 +			unsigned int npu_members = 0, sw_members = 0;
@@ -51,11 +51,11 @@ index 9585171..b60eb02 100644
 +							    b->flowtable ? 1U : 0U);
 +			}
 +		}
- 		break;
- 	case DIAG_LIST:
- 		bkt = (u32)r.cookie;
+ 		zx279133_flows_for_each_safe(o, bkt, tmp, entry) {
+ 			retired += entry->retired;
+ 			refused += entry->refused;
 diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
-index 8e39ba8..5690d6a 100644
+index 8e39ba8..e7a6a8a 100644
 --- a/drivers/net/ethernet/zte/zx279133-offload.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload.c
 @@ -37,6 +37,7 @@
@@ -66,9 +66,13 @@ index 8e39ba8..5690d6a 100644
  
  #include <linux/kref.h>
  #include <linux/module.h>
-@@ -103,6 +104,34 @@ static bool multi_port_queues;
- module_param(multi_port_queues, bool, 0644);
- MODULE_PARM_DESC(multi_port_queues, "Enable multi-queue SQM hashing on multi-port PON boards (disabled pre-32M; flat Q0)");
+@@ -537,8 +538,38 @@ struct zx279133_flow_block {
+ 	/* The flowtable's block; it is shared by all its devices. */
+ 	struct flow_block *fblock;
+ 	bool flowtable;
++	/* Tunnel netdev bound only so it can be a software flowtable member. */
++	bool sw_member;
+ };
  
 +/*
 + * Tunnel and VPN netdevs have no NPU datapath, but a flow is offloaded at all
@@ -98,18 +102,9 @@ index 8e39ba8..5690d6a 100644
 +			    ops->kind) >= 0;
 +}
 +
- static bool zx279133_tun_4in6_enabled(struct zte_nppt *np)
- {
- 	struct zte_nppt_info info;
-@@ -537,6 +566,8 @@ struct zx279133_flow_block {
- 	/* The flowtable's block; it is shared by all its devices. */
- 	struct flow_block *fblock;
- 	bool flowtable;
-+	/* Tunnel netdev bound only so it can be a software flowtable member. */
-+	bool sw_member;
- };
- 
  static int zx279133_fast_index_alloc(unsigned long *used,
+ 				      unsigned int depth, u16 *index)
+ {
 @@ -3324,7 +3355,8 @@ static int zx279133_flow_block_cb(enum tc_setup_type type, void *type_data,
  	struct flow_cls_offload *f = type_data;
  	int ret;

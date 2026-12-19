@@ -1,0 +1,195 @@
+From: vhu231
+Subject: [PATCH] net: ethernet: zte: select WOE PPU Variant C for MT7993
+
+DT "zte,woe-rx-connac3" on the nppt node (ZX279133 only, not together
+with "zte,woe-ext-desc-32b") selects PPU overlay Variant C from patch
+790: Variant A's slots and TX side, with the MT7993 connac3 RX arrays
+in the D-16b slots and d16a_ext_133[1] (AV5 stock PC 4439, no-STA wcid
+0x3ff) written as NOP, as the stock G100P mcode_mtk7992 does. If that
+word is not the expected one, the overlay is skipped like a busy slot
+range (the rest of the PPU image loads, WOE stays off). The entry PC
+stays 10924. One log line names the overlay that was loaded.
+
+The woe driver reads the same flag from the nppt node at probe and
+exports zte_woe_rx_connac3(); mt7996e (mt76 patch 210) arms WOE only
+when it is set. It is a DT check, like zte_woe_available(): the PPU
+image is loaded later, when the NPPT netdev opens.
+
+Signed-off-by: vhu231
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-main.c b/drivers/net/ethernet/zte/zx279133-main.c
+index 08a2407..fcebf56 100644
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -1676,6 +1676,9 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 	}
+ 	eth->woe_ext_desc_32b = eth->has_hw_woe && !eth->is_zx279132 &&
+ 		of_property_read_bool(dev->of_node, "zte,woe-ext-desc-32b");
++	eth->woe_rx_connac3 = eth->has_hw_woe && !eth->is_zx279132 &&
++		!eth->woe_ext_desc_32b &&
++		of_property_read_bool(dev->of_node, "zte,woe-rx-connac3");
+ 	eth->zx201_tagging = !eth->is_zx279132 && eth->multi_port_mode &&
+ 		eth->primary_hw_port == 5 &&
+ 		of_property_read_bool(dev->of_node, "zte,companion-port");
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index 03404cc..7b44900 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -27,6 +27,7 @@
+ #include "zx279133-native.h"
+ #include "zx279133-rx-hash.h"
+ #include "zx279133-rx-hash-ipv6.h"
++#include "zx279133-ppu-woe-mt7992.h"
+ 
+ /* Cold-load only: key layout and SE mask must never change under live flows. */
+ static bool vlan_offload = true;
+@@ -6263,6 +6264,9 @@ static const u64 zx279133_wifi_d15_ext_p
+  *  - Mutually-exclusive dual overlay across Zone G (5640..5715) & Zone E2 (10896..11099):
+  *      * Variant A (!woe_ext_desc_32b, mt76 MT7916): Zone G 5640..5715 (76/72) + Zone E2 10896..11099 (204/192)
+  *      * Variant B (woe_ext_desc_32b, ath12k QCN9224): Zone G 5640..5647 (8) + Zone E2 10896..11027 (132)
++ *      * Variant C (woe_rx_connac3, mt76 MT7993, zx279133-ppu-woe-mt7992.h): Variant A with
++ *        the D-16b RX arrays replaced (Zone G 5704..5705 + Zone E2 10924..11005 used) and
++ *        d16a_ext_133[1] written as NOP, as the stock G100P mcode_mtk7992 RX path does
+  */
+ #define ZX279133_PPU_WOE_RX_ORIG_PC		5174U
+ #define ZX279133_PPU_PC4757_ORIG		0x0108094b00053620ULL
+@@ -6653,7 +6657,12 @@ static int zx279133_ppu_wifi_d15_prepare
+ 		}
+ 		eth->ppu_wifi_d18_loaded = true;
+ 	} else {
+-		/* Dual Overlay Variant A: mt76 MT7916 (Zone G 76/72 + Zone E2 204/192) */
++		/*
++		 * Dual Overlay Variant A: mt76 MT7916 (Zone G 76/72 + Zone E2 204/192).
++		 * Variant C (MT7993) reuses A's slots and TX side with its own RX arrays.
++		 */
++		bool connac3 = !eth->is_zx279132 && eth->woe_rx_connac3;
++		u64 d16a_ext_c[ZX279133_PPU_WIFI_D16A_EXT_WORDS];
+ 		const u64 *d16a_low = eth->is_zx279132 ?
+ 				      zx279133_ppu_d16a_low_132 :
+ 				      zx279133_ppu_d16a_low_133;
+@@ -6668,9 +6677,11 @@ static int zx279133_ppu_wifi_d15_prepare
+ 				      ARRAY_SIZE(zx279133_ppu_d16a_ext_133);
+ 		const u64 *d16b_low = eth->is_zx279132 ?
+ 				      zx279133_ppu_d16b_low_132 :
++				      connac3 ? zx279133_ppu_d16c_low_133 :
+ 				      zx279133_ppu_d16b_low_133;
+ 		const u64 *d16b_ext = eth->is_zx279132 ?
+ 				      zx279133_ppu_d16b_ext_132 :
++				      connac3 ? zx279133_ppu_d16c_ext_133 :
+ 				      zx279133_ppu_d16b_ext_133;
+ 		u32 d16b_ext_pc = eth->is_zx279132 ?
+ 				  ZX279132_PPU_WIFI_D16B_EXT_PC :
+@@ -6681,6 +6692,21 @@ static int zx279133_ppu_wifi_d15_prepare
+ 		    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_WOE_HIGH_OVERLAY_PC,
+ 						  ZX279133_PPU_WOE_HIGH_OVERLAY_WORDS))
+ 			return 0;
++		if (connac3) {
++			memcpy(d16a_ext_c, zx279133_ppu_d16a_ext_133,
++			       sizeof(d16a_ext_c));
++			/* skip the overlay, as for a busy slot: WOE stays off */
++			if (d16a_ext_c[ZX279133_PPU_D16C_TX_NOP_IDX] !=
++			    ZX279133_PPU_D16C_TX_NOP_ORIG) {
++				dev_err(eth->dev,
++					"PPU WOE Variant C: d16a_ext word %u changed, overlay not loaded\n",
++					ZX279133_PPU_D16C_TX_NOP_IDX);
++				return 0;
++			}
++			/* stock G drops AV5 PC 4439 (no-STA wcid 0x3ff) */
++			d16a_ext_c[ZX279133_PPU_D16C_TX_NOP_IDX] = 0;
++			d16a_ext = d16a_ext_c;
++		}
+ 		for (i = 0; i < d16a_low_len; i += 4) {
+ 			ret = zx279133_ppu_hash_write(
+ 				eth, ZX279133_PPU_WIFI_D16A_LOW_PC + i,
+@@ -6709,6 +6735,9 @@ static int zx279133_ppu_wifi_d15_prepare
+ 				return ret;
+ 		}
+ 		eth->ppu_wifi_d16_loaded = true;
++		dev_info(eth->dev, "PPU WOE overlay: Variant %c (%s)\n",
++			 connac3 ? 'C' : 'A',
++			 connac3 ? "MT7993 connac3 RX" : "MT7916");
+ 	}
+ 	return 0;
+ }
+diff --git a/drivers/net/ethernet/zte/zx279133-woe.c b/drivers/net/ethernet/zte/zx279133-woe.c
+index 595b115..32c61da 100644
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -345,6 +345,7 @@ struct zte_woe_dev {
+ 	u32 shared_irq_users;
+ 	bool fmt_133_programmed;
+ 	bool tkpla_initialized;
++	bool rx_connac3;	/* DT nppt zte,woe-rx-connac3 (PPU Variant C) */
+ 	spinlock_t tkpla_lock;
+ 	spinlock_t hw_reg_lock;
+ 	struct tasklet_struct tkpla_tasklet;
+@@ -1592,6 +1593,20 @@ bool zte_woe_available(void)
+ }
+ EXPORT_SYMBOL_GPL(zte_woe_available);
+ 
++/*
++ * The board asks for PPU overlay Variant C (MT7993 connac3 RX, patch 791).
++ * mt7996e arms WOE only then: Variant A's RX path is for the MT7916. Read
++ * from DT at probe, like zte_woe_available(), because the PPU image itself
++ * is loaded later, when the NPPT netdev opens.
++ */
++bool zte_woe_rx_connac3(void)
++{
++	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
++
++	return w && w->rx_connac3;
++}
++EXPORT_SYMBOL_GPL(zte_woe_rx_connac3);
++
+ bool zte_woe_any_enabled(void)
+ {
+ 	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
+@@ -4177,6 +4192,7 @@ static int zx279133_woe_probe(struct pla
+ 	struct reserved_mem *rmem;
+ 	struct zte_woe_dev *w;
+ 	struct resource *res;
++	bool rx_connac3;
+ 	unsigned int i;
+ 
+ 	soc = of_device_get_match_data(dev);
+@@ -4189,6 +4205,8 @@ static int zx279133_woe_probe(struct pla
+ 		bool ext_desc_32b = nppt_np &&
+ 			of_property_read_bool(nppt_np, "zte,woe-ext-desc-32b");
+ 
++		rx_connac3 = nppt_np && !soc->is_zx279132 &&
++			of_property_read_bool(nppt_np, "zte,woe-rx-connac3");
+ 		of_node_put(nppt_np);
+ 		if (ext_desc_32b)
+ 			return -ENODEV;
+@@ -4200,6 +4218,7 @@ static int zx279133_woe_probe(struct pla
+ 
+ 	w->dev = dev;
+ 	w->soc = soc;
++	w->rx_connac3 = rx_connac3;
+ 	mutex_init(&w->lock);
+ 	spin_lock_init(&w->tkpla_lock);
+ 	spin_lock_init(&w->hw_reg_lock);
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index 07e31d2..f87ec18 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1383,6 +1383,7 @@ struct zx279133_eth {
+ 	bool multi_port_mode;
+ 	bool has_hw_woe;
+ 	bool woe_ext_desc_32b;
++	bool woe_rx_connac3;	/* MT7993 connac3 RX overlay (Variant C) */
+ 	bool zx201_tagging;
+ 	bool companion_miniolt;
+ 	bool companion_fttr;
+diff --git a/include/linux/zte_woe.h b/include/linux/zte_woe.h
+index 2b2c704..7a00153 100644
+--- a/include/linux/zte_woe.h
++++ b/include/linux/zte_woe.h
+@@ -452,6 +452,7 @@ struct zte_woe_wifi_ops {
+ };
+ 
+ bool zte_woe_available(void);
++bool zte_woe_rx_connac3(void);
+ bool zte_woe_any_enabled(void);
+ int zte_woe_get_ring_info(u32 woe_id, struct zte_woe_ring_info *info);
+ int zte_woe_register_wifi_ops(u32 woe_id, const struct zte_woe_wifi_ops *ops,

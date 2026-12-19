@@ -61,6 +61,18 @@
 	};
 
 	reserved-memory {
+		/*
+		 * Hardware WOE DDR (woe@19200000): TX buffer pools, rings,
+		 * TKPLA. 64 MiB at the G7615AV5 base: the stock G100P band
+		 * sizes (8192 + 16384 TX buffers) need more than AV5's 32 MiB.
+		 * Free in the G100P map (fixed: ipsec 0x8f800000, secmon
+		 * 0x9ff70000; FIT load window 0x88000000 is U-Boot only).
+		 */
+		woe_ddr_reserved: buffer@93000000 {
+			reg = <0x0 0x93000000 0x0 0x04000000>;
+			no-map;
+		};
+
 		/* cmdline patch=9ff70000: EL3 Secure Monitor / PSCI resident region */
 		secmon_reserved: buffer@9ff70000 {
 			reg = <0x0 0x9ff70000 0x0 0x00090000>;
@@ -473,12 +485,24 @@
 	zte,companion-lan = <&zx201_lan>;
 	zte,companion-miniolt;
 	zte,companion-fttr;
+	/* MT7993 behind WOE: PPU overlay Variant C (connac3 RX), patch 791 */
+	zte,woe-rx-connac3;
 	phy-mode = "10gbase-r";
 
 	fixed-link {
 		speed = <10000>;
 		full-duplex;
 	};
+};
+
+/*
+ * Hardware Wi-Fi forwarding for the MT7993 (mt7996e ZTE WOE adapter, mt76
+ * patch 210): WOE0 = RRO 3.1 RXDMAD_C + TX ring 18, WOE1 = TX ring 19.
+ * mt7996e.zte_woe_en=0 keeps Wi-Fi on the CPU.
+ */
+&woe {
+	memory-region = <&woe_ddr_reserved>;
+	status = "okay";
 };
 
 &direct_ge_ports {

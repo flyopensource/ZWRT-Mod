@@ -28,8 +28,10 @@ define Device/zte_g7615av5
 	zte-wlan-caldata \
 	zte-fttrd \
 	zte-meshd \
+	zte-roompon \
 	luci-app-zte-fttr \
-	luci-app-zte-mesh
+	luci-app-zte-mesh \
+	luci-app-zte-roompon
   SUPPORTED_DEVICES := zte,g7615av5 zte,zxhn-g7615av5
 endef
 TARGET_DEVICES += zte_g7615av5

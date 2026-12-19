@@ -1922,7 +1922,8 @@ static uint8_t zx201_discovery_t3(const struct fttr_ctx *ctx, bool *mixed)
 /* Worktype 0: G.984 ONUs (UO/EBL to 0xff, SN grant Alloc-ID 0xfe) */
 static void zx201_discover_gpon(struct fttr_ctx *ctx, uint8_t t3,
 				unsigned int *garbled, bool *mask_changed,
-				bool *active, bool *has_ranging)
+				bool *active, bool *has_ranging,
+				unsigned int *round_garbled, bool *decoded)
 {
 	static const uint8_t overhead[10] = {
 		0x20, 0x00, 0x00, 0xaa, 0xab, 0x59, 0x83, 0x00, 0x00, 0x00
@@ -1944,9 +1945,12 @@ static void zx201_discover_gpon(struct fttr_ctx *ctx, uint8_t t3,
 		*garbled = 0;
 		zx201_dba_open_quiet_window(ctx, 0x00feU, true, n & 1,
 					    FTTR_RATE_GPON);
-		if (zx201_drain_ploamu(ctx, mask_changed, garbled))
+		if (zx201_drain_ploamu(ctx, mask_changed, garbled)) {
 			*active = true;
+			*decoded = true;
+		}
 		zx201_dba_rebuild_steady_map(ctx);
+		*round_garbled += *garbled;
 		if (*garbled) {
 			static uint32_t rounds;
 
@@ -1963,12 +1967,64 @@ static void zx201_discover_gpon(struct fttr_ctx *ctx, uint8_t t3,
 }
 
 /*
+ * An ONU whose SN answers all arrive with a CRC error: the receiver sees every
+ * burst and its delimiter, but each answer has the same few bits wrong, the
+ * last 0 before a rising edge, burst after burst. The phase the ONU locked to
+ * at this start does not suit the 2x sampling. No receiver setting helped on
+ * the bench, nor a broadcast Deactivate_ONU-ID that moved the burst; the ONU
+ * stays like this for up to minutes. Losing the downstream makes it lock
+ * again, and that cured it. As zx201_relock(), only when no ONU is online.
+ * The new lock may be bad too (about one in three on the bench), so it
+ * repeats: a few times quickly, then once a minute.
+ * Stock firmware filters CRC errors in the receiver and has nothing for this.
+ */
+static void zx201_garbled_relight(struct fttr_ctx *ctx, unsigned int garbled,
+				  bool decoded, bool has_ranging)
+{
+	int64_t mono_now = fttr_mono_sec();
+	int64_t gap;
+
+	if (zx201_online_count(ctx)) {
+		ctx->garbled_streak = 0;
+		ctx->garbled_relights = 0;
+		return;
+	}
+	/* A decoded answer that fails later in ranging keeps the count */
+	if (has_ranging || decoded)
+		return;
+	if (!garbled) {
+		ctx->garbled_streak = 0;
+		return;
+	}
+	if (ctx->garbled_streak < 0xffU)
+		ctx->garbled_streak++;
+	if (ctx->garbled_streak < FTTR_GARBLED_ROUNDS)
+		return;
+	gap = !ctx->garbled_relights ? 0 :
+	      ctx->garbled_relights < FTTR_GARBLED_FAST ? FTTR_GARBLED_GAP_SEC :
+	      FTTR_GARBLED_GAP_MAX;
+	if (mono_now - ctx->garbled_relight_mono < gap)
+		return;
+	if (ctx->garbled_relights < 0xffU)
+		ctx->garbled_relights++;
+	ctx->garbled_relight_total++;
+	ctx->garbled_relight_mono = mono_now;
+	fprintf(stderr, "zte-fttrd: SN answers garbled for %u rounds, none decoded, restarting laser (%u)\n",
+		ctx->garbled_streak, ctx->garbled_relights);
+	ctx->garbled_streak = 0;
+	ctx->drift_disturbed = true;
+	(void)zx201_olt_set_laser(ctx, false);
+	usleep(FTTR_RELOCK_MS * 1000U);
+	(void)zx201_olt_set_laser(ctx, true);
+}
+
+/*
  * Worktype 1: ZTE symmetric ONUs. Stock alternates the two worktypes, one per
  * SN interval; here a worktype 1 window follows every worktype 0 round, so the
  * discovery of G.984 ONUs keeps its pace.
  */
 static void zx201_discover_sym(struct fttr_ctx *ctx, bool *mask_changed,
-			       bool *active, bool *has_ranging)
+			       bool *active, bool *has_ranging, bool *decoded)
 {
 	static uint32_t garbled_rounds;
 	int tries = zx201_online_count(ctx) ? 1 : 2;
@@ -1980,8 +2036,10 @@ static void zx201_discover_sym(struct fttr_ctx *ctx, bool *mask_changed,
 		ctx->sym_windows++;
 		zx201_dba_open_quiet_window(ctx, FTTR_SYM_SN_ALLOC, true, false,
 					    FTTR_RATE_SYM);
-		if (zx201_drain_ploamu(ctx, mask_changed, &garbled))
+		if (zx201_drain_ploamu(ctx, mask_changed, &garbled)) {
 			*active = true;
+			*decoded = true;
+		}
 		zx201_dba_rebuild_steady_map(ctx);
 		if (garbled && (++garbled_rounds <= 10U || !(garbled_rounds % 100U)))
 			fprintf(stderr, "zte-fttrd: 2.488G window: %u garbled PLOAMu (round %u)\n",
@@ -2064,11 +2122,20 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 
 	if (!has_ranging &&
 	    (ctx->poll_tick % (mixed_t3 ? 15U : 3U) == 1U || !ctx->dba_active)) {
+		unsigned int round_garbled = 0;
+		bool decoded = false;
+
 		if (ctx->sym_mode != FTTR_SYM_ONLY)
 			zx201_discover_gpon(ctx, t3, &garbled, &mask_changed,
-					    &active, &has_ranging);
+					    &active, &has_ranging,
+					    &round_garbled, &decoded);
 		if (ctx->sym_mode != FTTR_SYM_OFF && !has_ranging)
-			zx201_discover_sym(ctx, &mask_changed, &active, &has_ranging);
+			zx201_discover_sym(ctx, &mask_changed, &active,
+					   &has_ranging, &decoded);
+		/* A 2.488G ONU decoded in its own window keeps the laser on */
+		if (ctx->sym_mode != FTTR_SYM_ONLY)
+			zx201_garbled_relight(ctx, round_garbled, decoded,
+					      has_ranging);
 	}
 
 	/* 5. Monitor verified upstream PLOAM CRC-OK counter (0x030234) */

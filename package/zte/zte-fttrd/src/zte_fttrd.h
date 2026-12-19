@@ -63,6 +63,15 @@
 #define FTTR_MAX_RELOCKS	3U
 #define FTTR_RELOCK_MS		300U
 /*
+ * Discovery windows (about 6 s apart while answers come in garbled) in which
+ * every SN answer failed its CRC and none decoded, before the laser restarts.
+ * One such window also happens on a clean start, two never did on the bench.
+ */
+#define FTTR_GARBLED_ROUNDS	2U
+#define FTTR_GARBLED_GAP_SEC	15LL	/* least time between two restarts */
+#define FTTR_GARBLED_FAST	4U	/* restarts that far apart, then FTTR_GARBLED_GAP_MAX */
+#define FTTR_GARBLED_GAP_MAX	60LL
+/*
  * Drift control, as the stock Sub_Drift_Control_Timeout_Process (xpondrv
  * @0x443da8) does it for GPON links: every interval the average drift per
  * drifted burst is compared with L = limit / 2 and the EqD moves one step of
@@ -466,6 +475,10 @@ struct fttr_ctx {
 	uint8_t urx_prof;	/* FTTR_URX_LEGACY or FTTR_URX_STOCK in effect */
 	uint8_t qwin_rate;	/* rate of the quiet window played last */
 	uint32_t sym_windows;	/* worktype 1 windows played */
+	uint8_t garbled_streak;	/* discovery rounds with only garbled SN answers */
+	uint8_t garbled_relights;	/* laser restarts for them since the last O5 */
+	uint32_t garbled_relight_total;
+	int64_t garbled_relight_mono;
 	uint32_t sym_sn;	/* serial numbers answered at 2.488G */
 	struct fttr_cfg cfg;
 	struct ux3326_ctx bosa;

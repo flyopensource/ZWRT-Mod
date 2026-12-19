@@ -2285,7 +2285,13 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			o->burst_lost_delta = 0;
 			o->burst_det_o5 = 0;
 			o->burst_seen_mono = mono_now;
-			o->omci_rx_mono = 0;
+			/* Kept across registrations of the same SN: one that
+			 * answered OMCI before gets FTTR_KEEPALIVE_OMCI_SEC from
+			 * here, so a hung slave that ranges again after being
+			 * dropped is not held by its bursts for good
+			 */
+			if (o->omci_rx_mono > 0)
+				o->omci_rx_mono = mono_now;
 			o->burst_kept = false;
 			(void)zx201_onu_burst_read(ctx, o, NULL);
 			o->burst_det_pend = 0;
@@ -2576,9 +2582,10 @@ warned:
  * uci keepalive_by_burst: an ONU with no PLOAMu or OMCI for FTTR_ONU_STALE_SEC
  * stays online while the receiver still counts its bursts (last_seen_mono
  * itself only ever means PLOAMu or OMCI). Fallback for a slave that hangs but
- * keeps sending: once it has answered OMCI in this O5, FTTR_KEEPALIVE_OMCI_SEC
- * without an answer ends it. One that never answered OMCI (its OMCC does not
- * reach this daemon) is held for as long as it sends bursts.
+ * keeps sending: once this SN has answered OMCI (in any registration since it
+ * took the slot), FTTR_KEEPALIVE_OMCI_SEC without an answer in the current O5
+ * ends it. One that never answered OMCI (its OMCC does not reach this daemon)
+ * is held for as long as it sends bursts.
  */
 static bool zx201_burst_keepalive(struct fttr_ctx *ctx, struct fttr_onu *o,
 				  int64_t mono_now)

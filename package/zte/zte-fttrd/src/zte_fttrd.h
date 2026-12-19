@@ -47,9 +47,10 @@
  */
 #define FTTR_O5_NOBURST_WARN_SEC	5LL
 #define FTTR_O5_NOBURST_DEACT_SEC	10LL
-/* uci keepalive_by_burst: a slave that answered OMCI in this O5 (telemetry asks
- * every poll) and then stops answering for this long is no longer kept online
- * by its bursts alone, so one that hangs but keeps sending still goes offline.
+/* uci keepalive_by_burst: a slave that has answered OMCI (telemetry asks every
+ * poll) and then gives no answer for this long in an O5 is no longer kept
+ * online by its bursts alone, so one that hangs but keeps sending still goes
+ * offline, also after it registers again.
  */
 #define FTTR_KEEPALIVE_OMCI_SEC	120LL
 #define FTTR_DEBUG_GARBLED_MAX	16U	/* garbled PLOAMu logged per drain in debug mode */
@@ -391,7 +392,7 @@ struct fttr_onu {
 	uint32_t burst_lost_delta;
 	uint32_t burst_det_o5;	/* since O5 */
 	int64_t burst_seen_mono;	/* last poll with a burst, or O5 entry */
-	int64_t omci_rx_mono;	/* last OMCI frame from it in this O5, 0 = none */
+	int64_t omci_rx_mono;	/* last OMCI frame (or O5 entry after one), 0 = none yet for this SN */
 	bool burst_kept;	/* silent, held online by keepalive_by_burst */
 	uint32_t burst_deacts;	/* deactivated for no bursts in O5 (native) */
 	uint32_t burst_deact_streak;	/* of those, since the last counted burst */

@@ -246,6 +246,15 @@ msgstr "OMCI 发送 / IK 模式"
 msgid "OMCC Version"
 msgstr "OMCC 协议版本"
 
+msgid "Management VLAN"
+msgstr "管理 VLAN"
+
+msgid "Not provisioned"
+msgstr "未下发"
+
+msgid "No address"
+msgstr "无地址"
+
 msgid "Protocol & Reliability Counters"
 msgstr "协议帧统计与可靠性计数"
 
@@ -722,6 +731,21 @@ msgstr "开启（始终放行）"
 
 msgid "Off (Never Admit)"
 msgstr "关闭（始终不放行）"
+
+msgid "FTTR Management VLAN"
+msgstr "FTTR 管理 VLAN"
+
+msgid "Management VLAN provisioned by the FTTR master over OMCI. When accepted, interface pon_mgmt comes up on pon.VID for SSH and LuCI, separate from the user LAN. Any OLT also accepts an operator OLT's management VLAN and starts a DHCP client on it."
+msgstr "FTTR 主光猫通过 OMCI 下发的管理 VLAN。接受后在 pon.VID 上启用接口 pon_mgmt，用于 SSH 和 LuCI 访问，与用户 LAN 隔离。选「任意 OLT」时也会接受运营商 OLT 下发的管理 VLAN，并在其上运行 DHCP 客户端。"
+
+msgid "Auto (ZWRT FTTR Master Only)"
+msgstr "自动（仅 ZWRT FTTR 主光猫）"
+
+msgid "Off (Ignore)"
+msgstr "关闭（忽略）"
+
+msgid "Any OLT"
+msgstr "任意 OLT"
 
 msgid "PON parameters saved and applied live."
 msgstr "PON 参数已保存并实时生效。"

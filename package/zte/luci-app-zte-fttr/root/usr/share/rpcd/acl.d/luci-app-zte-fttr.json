@@ -9,7 +9,8 @@
 			],
 			"ubus": {
 				"luci.zte_fttr": [
-					"get_dashboard"
+					"get_dashboard",
+					"get_mgmt_leases"
 				]
 			}
 		},
@@ -23,6 +24,7 @@
 					"set_global",
 					"set_loid",
 					"set_receiver",
+					"set_mgmt",
 					"save_onu",
 					"delete_onu",
 					"olt_action"

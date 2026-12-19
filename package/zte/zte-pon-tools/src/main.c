@@ -4,6 +4,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -20,6 +22,15 @@
 #include <unistd.h>
 
 #define ZTE_PEERS_SYNC_MS	60000ULL
+#ifndef ZTE_MGMT_HELPER
+#define ZTE_MGMT_HELPER		"/usr/libexec/zte-pon-mgmt"
+#endif
+/* A MIB reset or a short loss of signal is followed by the same provisioning */
+#define ZTE_MGMT_DOWN_HOLD_MS	60000ULL
+#define ZTE_MGMT_RETRY_MS	300000ULL
+/* "up" again unchanged, to put back what others changed in its sections */
+#define ZTE_MGMT_REASSERT_MS	600000ULL
+#define ZTE_MGMT_ADDR_POLL_MS	5000ULL
 
 static volatile sig_atomic_t g_stop_flag = 0;
 static volatile sig_atomic_t g_reload_flag = 0;
@@ -100,6 +111,10 @@ void zte_pond_log_event(struct zte_pond_ctx *ctx, const char *type,
 #include <net/if_arp.h>
 #endif
 
+#ifndef ZTE_SYSFS_NET
+#define ZTE_SYSFS_NET		"/sys/class/net"
+#endif
+
 static bool read_live_netdev_mac(const char *ifname, uint8_t mac_out[6])
 {
 	char path[128], line[64];
@@ -107,7 +122,7 @@ static bool read_live_netdev_mac(const char *ifname, uint8_t mac_out[6])
 
 	if (!ifname || !*ifname || !mac_out)
 		return false;
-	snprintf(path, sizeof(path), "/sys/class/net/%s/address", ifname);
+	snprintf(path, sizeof(path), ZTE_SYSFS_NET "/%s/address", ifname);
 	fp = fopen(path, "r");
 	if (!fp)
 		return false;
@@ -127,7 +142,8 @@ static void load_local_mac(struct zte_pond_ctx *ctx)
 	 * or zte-ponctl) so OMCI ME 134/46/47 and EPON OAM c7/0001 reflect the
 	 * actual on-wire MAC address.
 	 */
-	if (read_live_netdev_mac(ctx->cfg.netdev, ctx->local_mac))
+	ctx->local_mac_live = read_live_netdev_mac(ctx->cfg.netdev, ctx->local_mac);
+	if (ctx->local_mac_live)
 		return;
 	if (ctx->cfg.pon_mac_set) {
 		memcpy(ctx->local_mac, ctx->cfg.pon_mac_bytes, 6U);
@@ -389,6 +405,205 @@ static void sync_pon_fttr_event(struct zte_pond_ctx *ctx, bool ready)
 	}
 }
 
+static bool mgmt_state_equal(const struct zte_mgmt_state *a,
+			     const struct zte_mgmt_state *b)
+{
+	if (a->mode != b->mode)
+		return false;
+	if (a->mode == ZTE_MGMT_NONE)
+		return true;
+	return a->vid == b->vid && a->iphost_eid == b->iphost_eid &&
+	       a->trusted == b->trusted &&
+	       memcmp(a->ip, b->ip, 4) == 0 &&
+	       memcmp(a->mask, b->mask, 4) == 0 &&
+	       memcmp(a->gw, b->gw, 4) == 0;
+}
+
+static void fmt_ipv4(const uint8_t a[4], char *buf, size_t sz)
+{
+	snprintf(buf, sz, "%u.%u.%u.%u", (unsigned int)a[0], (unsigned int)a[1],
+		 (unsigned int)a[2], (unsigned int)a[3]);
+}
+
+/*
+ * Run the helper for @st without waiting for it. One run at a time:
+ * the next one starts after this one was reaped, so runs keep their order.
+ */
+static bool mgmt_spawn_helper(struct zte_pond_ctx *ctx,
+			      const struct zte_mgmt_state *st)
+{
+	static const uint8_t zero4[4];
+	char vid[8], ip[16], mask[16], gw[16];
+	pid_t pid;
+
+	snprintf(vid, sizeof(vid), "%u", (unsigned int)st->vid);
+	fmt_ipv4(st->ip, ip, sizeof(ip));
+	fmt_ipv4(st->mask, mask, sizeof(mask));
+	fmt_ipv4(st->gw, gw, sizeof(gw));
+
+	pid = fork();
+	if (pid < 0)
+		return false;
+	if (pid == 0) {
+		int fd;
+
+		for (fd = 3; fd < 1024; fd++)
+			close(fd);
+		signal(SIGPIPE, SIG_DFL);
+		setenv("PON_IFNAME", ctx->cfg.netdev[0] ? ctx->cfg.netdev : "pon", 1);
+		setenv("MGMT_TRUST", st->trusted ? "trusted" : "untrusted", 1);
+		if (st->mode == ZTE_MGMT_DHCP)
+			execl(ZTE_MGMT_HELPER, "zte-pon-mgmt", "up", vid, "dhcp",
+			      (char *)NULL);
+		else if (st->mode == ZTE_MGMT_STATIC &&
+			 memcmp(st->gw, zero4, 4) != 0)
+			execl(ZTE_MGMT_HELPER, "zte-pon-mgmt", "up", vid, "static",
+			      ip, mask, gw, (char *)NULL);
+		else if (st->mode == ZTE_MGMT_STATIC)
+			execl(ZTE_MGMT_HELPER, "zte-pon-mgmt", "up", vid, "static",
+			      ip, mask, (char *)NULL);
+		else
+			execl(ZTE_MGMT_HELPER, "zte-pon-mgmt", "down", (char *)NULL);
+		_exit(127);
+	}
+	ctx->mgmt_pid = pid;
+	return true;
+}
+
+/* ME 134 attrs 9..11 from the live IPv4 address of <pon>.<vid> */
+static void mgmt_report_address(struct zte_pond_ctx *ctx)
+{
+	static const uint8_t zero4[4];
+	const struct zte_mgmt_state *st = &ctx->mgmt_applied;
+	uint8_t ip[4] = { 0 }, mask[4] = { 0 }, gw[4] = { 0 };
+	char ifname[24];
+	struct ifaddrs *ifa, *cur;
+
+	if (!ctx->mgmt_applied_valid || st->mode == ZTE_MGMT_NONE) {
+		if (ctx->mgmt_report_eid) {
+			zte_omci_set_iphost_current(ctx, ctx->mgmt_report_eid,
+						    zero4, zero4, zero4);
+			ctx->mgmt_report_eid = 0;
+		}
+		return;
+	}
+	snprintf(ifname, sizeof(ifname), "%s.%u",
+		 ctx->cfg.netdev[0] ? ctx->cfg.netdev : "pon",
+		 (unsigned int)st->vid);
+	if (getifaddrs(&ifa) == 0) {
+		for (cur = ifa; cur; cur = cur->ifa_next) {
+			if (!cur->ifa_addr || !cur->ifa_name ||
+			    cur->ifa_addr->sa_family != AF_INET ||
+			    strcmp(cur->ifa_name, ifname) != 0)
+				continue;
+			memcpy(ip, &((const struct sockaddr_in *)cur->ifa_addr)->sin_addr, 4);
+			if (cur->ifa_netmask)
+				memcpy(mask, &((const struct sockaddr_in *)cur->ifa_netmask)->sin_addr, 4);
+			break;
+		}
+		freeifaddrs(ifa);
+	}
+	/* The DHCP gateway is not installed (defaultroute 0), so only static has one */
+	if (st->mode == ZTE_MGMT_STATIC && memcmp(ip, zero4, 4) != 0)
+		memcpy(gw, st->gw, 4);
+	if (ctx->mgmt_report_eid && ctx->mgmt_report_eid != st->iphost_eid)
+		zte_omci_set_iphost_current(ctx, ctx->mgmt_report_eid,
+					    zero4, zero4, zero4);
+	zte_omci_set_iphost_current(ctx, st->iphost_eid, ip, mask, gw);
+	ctx->mgmt_report_eid = st->iphost_eid;
+}
+
+/*
+ * Bring the management host in line with what the OLT provisioned. Changes
+ * and the first run start the helper at once; going down waits
+ * ZTE_MGMT_DOWN_HOLD_MS (not with mgmt_vlan off), so a re-registration does
+ * not tear it down. On start the applied state is unknown, so a "down" runs
+ * once after the hold (the helper does nothing when none of its sections
+ * exist). An unchanged "up" is repeated every ZTE_MGMT_REASSERT_MS: zte-meshd
+ * onboarding sets auto 0 on pon.* interfaces, and the helper puts it back
+ * (no commit or reload when nothing changed).
+ */
+static void sync_mgmt_host(struct zte_pond_ctx *ctx, uint64_t now_ms)
+{
+	struct zte_mgmt_state want;
+	bool reassert = false;
+
+	if (ctx->mgmt_pid > 0) {
+		int status = 0;
+		pid_t r = waitpid(ctx->mgmt_pid, &status, WNOHANG);
+
+		if (r == 0)
+			return;
+		ctx->mgmt_pid = 0;
+		if (r < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+			ctx->mgmt_applied_valid = false;
+			ctx->mgmt_retry_ms = now_ms + ZTE_MGMT_RETRY_MS;
+			zte_pond_log_event_prio(ctx, LOG_WARNING, "mgmt",
+						"%s failed (status %d), retry in %u s",
+						ZTE_MGMT_HELPER,
+						r < 0 ? -1 : (WIFEXITED(status) ?
+							      WEXITSTATUS(status) : 128),
+						(unsigned int)(ZTE_MGMT_RETRY_MS / 1000ULL));
+		}
+	}
+
+	zte_omci_resolve_mgmt(ctx, &want);
+	ctx->mgmt_want = want;
+	if (want.mode != ZTE_MGMT_NONE)
+		ctx->mgmt_none_since_ms = 0;
+	else if (!ctx->mgmt_none_since_ms)
+		ctx->mgmt_none_since_ms = now_ms;
+
+	if (now_ms >= ctx->next_mgmt_addr_ms) {
+		ctx->next_mgmt_addr_ms = now_ms + ZTE_MGMT_ADDR_POLL_MS;
+		mgmt_report_address(ctx);
+	}
+
+	if (mgmt_state_equal(&want, &ctx->mgmt_applied) &&
+	    (ctx->mgmt_applied_valid || now_ms < ctx->mgmt_retry_ms)) {
+		if (!ctx->mgmt_applied_valid || want.mode == ZTE_MGMT_NONE ||
+		    now_ms < ctx->mgmt_reassert_ms)
+			return;
+		reassert = true;
+	}
+	if (want.mode == ZTE_MGMT_NONE && ctx->cfg.mgmt_vlan != ZTE_MGMT_VLAN_OFF &&
+	    now_ms - ctx->mgmt_none_since_ms < ZTE_MGMT_DOWN_HOLD_MS)
+		return;
+	ctx->mgmt_reassert_ms = now_ms + ZTE_MGMT_REASSERT_MS;
+	if (access(ZTE_MGMT_HELPER, X_OK) != 0) {
+		if (want.mode != ZTE_MGMT_NONE && !reassert)
+			zte_pond_log_event_prio(ctx, LOG_WARNING, "mgmt",
+						"%s missing: management VLAN %u not set up",
+						ZTE_MGMT_HELPER, (unsigned int)want.vid);
+		ctx->mgmt_applied = want;
+		ctx->mgmt_applied_valid = true;
+		return;
+	}
+	/* The last state handed to the helper; a failed run retries it later */
+	ctx->mgmt_applied = want;
+	if (!mgmt_spawn_helper(ctx, &want)) {
+		ctx->mgmt_applied_valid = false;
+		ctx->mgmt_retry_ms = now_ms + ZTE_MGMT_RETRY_MS;
+		zte_pond_log_event_prio(ctx, LOG_WARNING, "mgmt",
+					"Cannot start %s: %s", ZTE_MGMT_HELPER,
+					strerror(errno));
+		return;
+	}
+	ctx->mgmt_applied_valid = true;
+	if (reassert)
+		return;
+	if (want.mode == ZTE_MGMT_NONE)
+		zte_pond_log_event_prio(ctx, LOG_NOTICE, "mgmt",
+					"Management VLAN host: down");
+	else
+		zte_pond_log_event_prio(ctx, LOG_NOTICE, "mgmt",
+					"Management VLAN host: up on VLAN %u (%s, %s, ME 134 inst %u)",
+					(unsigned int)want.vid,
+					zte_mgmt_mode_to_str(want.mode),
+					want.trusted ? "trusted" : "untrusted",
+					(unsigned int)want.iphost_eid);
+}
+
 static void push_datapath_to_kernel(struct zte_pond_ctx *ctx)
 {
 	struct zte_pon_datapath dp;
@@ -439,6 +654,7 @@ static void push_datapath_to_kernel(struct zte_pond_ctx *ctx)
 					strerror(errno));
 	}
 	ctx->datapath_dirty = false;
+	ctx->mgmt_dirty = true;
 }
 
 static void pon_leds_update_net(struct zte_pond_ctx *ctx);
@@ -1196,6 +1412,7 @@ static void reload_runtime_cfg(struct zte_pond_ctx *ctx, const char *pon_cfg_pat
 		ctx->mib_count = 0;
 	}
 
+	ctx->mgmt_dirty = true;
 	zte_pond_log_event(ctx, "reload",
 			   "Reloaded config (mode=%s, sn=%s, mac=%02x:%02x:%02x:%02x:%02x:%02x, auth_mode=%s, loid=%s)",
 			   ctx->cfg.mode_str,
@@ -1212,6 +1429,7 @@ static void poll_uci_and_live_mac(struct zte_pond_ctx *ctx,
 {
 	struct zte_cfg_file_stat cur_pon_st, cur_net_st;
 	uint8_t live_mac[6];
+	bool live_ok;
 
 	if (now_ms < ctx->next_mac_poll_ms)
 		return;
@@ -1266,9 +1484,13 @@ static void poll_uci_and_live_mac(struct zte_pond_ctx *ctx,
 		zte_secure_zero(&new_cfg, sizeof(new_cfg));
 	}
 
-	if (read_live_netdev_mac(ctx->cfg.netdev, live_mac) &&
-	    memcmp(live_mac, ctx->local_mac, 6U) != 0) {
+	live_ok = read_live_netdev_mac(ctx->cfg.netdev, live_mac);
+	/* A fallback MAC that equals the netdev's is the netdev's */
+	if (live_ok && memcmp(live_mac, ctx->local_mac, 6U) == 0)
+		ctx->local_mac_live = true;
+	if (live_ok && memcmp(live_mac, ctx->local_mac, 6U) != 0) {
 		memcpy(ctx->local_mac, live_mac, 6U);
+		ctx->local_mac_live = true;
 		zte_pond_log_event(ctx, "config",
 				   "Synced live PON MAC %02x:%02x:%02x:%02x:%02x:%02x",
 				   live_mac[0], live_mac[1], live_mac[2],
@@ -1668,6 +1890,12 @@ int main(int argc, char **argv)
 				if (rem < timeout_ms)
 					timeout_ms = rem;
 			}
+		}
+
+		if (ctx->mgmt_dirty || now_ms >= ctx->next_mgmt_sync_ms) {
+			ctx->mgmt_dirty = false;
+			ctx->next_mgmt_sync_ms = now_ms + 1000ULL;
+			sync_mgmt_host(ctx, now_ms);
 		}
 
 		/* Poll for dynamic pon.<V> netifd VLAN subinterface creation (PUSH_ANI <-> PASS) */

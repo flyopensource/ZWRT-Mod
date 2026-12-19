@@ -25,7 +25,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	u8 policy_watch[32][ETH_ALEN];
  	/* All allocation and hardware operations hold supplier datapath_lock. */
  	DECLARE_BITMAP(zcam_used, ZX279133_ZCAM_SLOTS);
-@@ -111,6 +114,49 @@ static inline u32 zx279133_host_mac_hash(const u8 *mac)
+@@ -117,6 +120,49 @@ static inline u32 zx279133_host_mac_hash(const u8 *mac)
  	return get_unaligned_be32(mac + 2);
  }
  
@@ -75,7 +75,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static unsigned int zx279133_zcam_slot(const struct zx279133_host_manager *manager,
  				       u8 zblock, u8 zcell, u8 zaddr)
  {
-@@ -690,9 +736,8 @@ void zx279133_hosts_observe_l2br_mac(struct zx279133_host_manager *manager,
+@@ -705,9 +751,8 @@ void zx279133_hosts_observe_l2br_mac(struct zx279133_host_manager *manager,
  				changed = true;
  		}
  	} else {
@@ -87,9 +87,9 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		struct zx279133_l2_fdb_rec *r = &manager->l2_fdb_cache[idx];
  
  		r->last_seen = now;
-@@ -1103,6 +1148,9 @@ void zx279133_hosts_show(struct zx279133_host_manager *manager, struct seq_file
- 		   bitmap_weight(manager->zcam_used, manager->zcam_slots),
- 		   manager->zcam_slots);
+@@ -1123,6 +1168,9 @@ void zx279133_hosts_show(struct zx279133_host_manager *manager, struct seq_file
+ 		   atomic_read(&manager->carrier_fallback),
+ 		   (unsigned long long)atomic64_read(&manager->carrier_pending));
  	spin_lock_bh(&manager->event_lock);
 +	seq_printf(s, "l2_fdb_cache max %u evict_aged %u evict_lru %u evict_static %u\n",
 +		   ZX279133_L2_FDB_CACHE_MAX, manager->l2_fdb_evict_aged,
@@ -97,7 +97,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	list_for_each_entry(host, &manager->hosts, node)
  		seq_printf(s, "host %pM port %u l2_mask %#x wifi %u aged %u zcam %u/%u/%u flows %u\n",
  			   host->mac, host->port, host->l2_br_mask,
-@@ -1476,12 +1524,9 @@ static int zx279133_hosts_fdb_event(struct notifier_block *nb,
+@@ -1540,12 +1588,9 @@ static int zx279133_hosts_fdb_event(struct notifier_block *nb,
  					if (l2_changed)
  						r->last_retry = now;
  				} else {

@@ -281,6 +281,29 @@ enum zte_mcast_gem {
 	ZTE_MCAST_GEM_OFF	= 2, /* never apply it */
 };
 
+enum zte_mgmt_vlan {
+	ZTE_MGMT_VLAN_AUTO	= 0, /* only behind a ZWRT FTTR master */
+	ZTE_MGMT_VLAN_OFF	= 1, /* never */
+	ZTE_MGMT_VLAN_ANY	= 2, /* any OLT's IP host provisioning */
+};
+
+enum zte_mgmt_mode {
+	ZTE_MGMT_NONE		= 0,
+	ZTE_MGMT_DHCP		= 1,
+	ZTE_MGMT_STATIC		= 2,
+};
+
+/* Management host the OLT provisioned: ME 134 + ME 47 tp_type 4 + ME 84 */
+struct zte_mgmt_state {
+	uint8_t mode; /* enum zte_mgmt_mode */
+	bool trusted; /* the OLT is a ZWRT FTTR master: input open on the host */
+	uint16_t vid;
+	uint16_t iphost_eid;
+	uint8_t ip[4];
+	uint8_t mask[4];
+	uint8_t gw[4];
+};
+
 /* Unified UCI configuration (/etc/config/pon + legacy fallback) */
 struct zte_uci_cfg {
 	bool enabled;
@@ -329,6 +352,7 @@ struct zte_uci_cfg {
 	uint8_t mcast_gem; /* enum zte_mcast_gem */
 	bool olt_time; /* set the clock from the OLT */
 	bool olt_time_utc; /* interpret OLT Synchronize Time as UTC */
+	uint8_t mgmt_vlan; /* enum zte_mgmt_vlan, pon.main.mgmt_vlan */
 	/* The LOID reported to a ZWRT FTTR master instead of the carrier one
 	 * (pon.main.fttr_loid / fttr_loid_password)
 	 */
@@ -469,6 +493,7 @@ struct zte_pond_ctx {
 	bool epon_reg_mac_valid;
 	uint8_t epon_reg_mac[6];
 	uint8_t local_mac[6];
+	bool local_mac_live; /* local_mac read from the PON netdev */
 
 	uint32_t last_state_seq;
 	uint8_t last_onu_state;
@@ -550,6 +575,19 @@ struct zte_pond_ctx {
 	uint8_t mcast_vid_cnt;
 	uint16_t igmp_vids[16];
 	uint8_t igmp_vid_cnt;
+
+	/* Management VLAN host, run through /usr/libexec/zte-pon-mgmt */
+	struct zte_mgmt_state mgmt_want;
+	struct zte_mgmt_state mgmt_applied;
+	bool mgmt_applied_valid;
+	bool mgmt_dirty;
+	pid_t mgmt_pid;
+	uint64_t mgmt_none_since_ms;
+	uint64_t mgmt_retry_ms;
+	uint64_t next_mgmt_sync_ms;
+	uint64_t next_mgmt_addr_ms;
+	uint64_t mgmt_reassert_ms; /* next repeat of an unchanged "up" */
+	uint16_t mgmt_report_eid; /* ME 134 whose attrs 9..11 we filled, 0 = none */
 
 	/* EPON OAM state */
 	bool oam_remote_seen;
@@ -649,6 +687,9 @@ size_t zte_omci_pop_avc_pdu(struct zte_pond_ctx *ctx, uint8_t dev_id,
 size_t zte_omci_pop_test_result_pdu(struct zte_pond_ctx *ctx,
 				    uint8_t *tx, size_t tx_cap);
 const char *zte_omci_me_name(uint16_t class_id);
+void zte_omci_set_iphost_current(struct zte_pond_ctx *ctx, uint16_t eid,
+				 const uint8_t ip[4], const uint8_t mask[4],
+				 const uint8_t gw[4]);
 const char *zte_omci_action_name(uint8_t action);
 
 /* OMCI flow graph & JSON status (omci_flow.c) */
@@ -657,6 +698,10 @@ uint32_t zte_pon_scan_subif_hash(const char *netdev);
 bool zte_pon_mc_flow_in_use(const struct zte_pond_ctx *ctx,
 			    const struct zte_pon_flow *f);
 void zte_omci_resolve_flows(struct zte_pond_ctx *ctx);
+void zte_omci_resolve_mgmt(const struct zte_pond_ctx *ctx,
+			   struct zte_mgmt_state *out);
+const char *zte_mgmt_vlan_to_str(uint8_t val);
+const char *zte_mgmt_mode_to_str(uint8_t mode);
 void zte_pond_format_status_json(const struct zte_pond_ctx *ctx,
 				 struct zte_strbuf *sb);
 void zte_pond_format_datapath_json(const struct zte_pond_ctx *ctx,

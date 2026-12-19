@@ -2317,6 +2317,17 @@ static void apply_common_pon_opt(struct zte_uci_cfg *cfg, const char *key,
 			fprintf(stderr,
 				"[uci] invalid pon.main.mcast_gem='%s' (expected auto|on|off); keeping current mode\n",
 				val);
+	} else if (!strcmp(key, "mgmt_vlan") && *val && !only_if_empty) {
+		if (!strcasecmp(val, "auto"))
+			cfg->mgmt_vlan = ZTE_MGMT_VLAN_AUTO;
+		else if (!strcasecmp(val, "off") || !strcmp(val, "0"))
+			cfg->mgmt_vlan = ZTE_MGMT_VLAN_OFF;
+		else if (!strcasecmp(val, "any"))
+			cfg->mgmt_vlan = ZTE_MGMT_VLAN_ANY;
+		else
+			fprintf(stderr,
+				"[uci] invalid pon.main.mgmt_vlan='%s' (expected auto|off|any); keeping current mode\n",
+				val);
 	}
 }
 
@@ -2636,6 +2647,7 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 	out->ctc_oui[2] = 0x11;
 	out->ge_ports = 4;
 	out->mcast_gem = ZTE_MCAST_GEM_AUTO;
+	out->mgmt_vlan = ZTE_MGMT_VLAN_AUTO;
 	out->olt_time = true;
 	out->olt_time_utc = false;
 	/* What a CT FTTR master expects of its slaves (ZWRT ct_fttr profile) */

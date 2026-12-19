@@ -1018,7 +1018,9 @@ return view.extend({
 			]),
 			tableNode,
 			E('div', { 'class': 'zpon-hint' },
-				_('Tip: In Network → Interfaces, you can bind WAN (PPPoE/DHCP) to %s.<VLAN_ID> with any VLAN ID (1–4094), or swap WAN/LAN freely across Ethernet and PON ports with hardware flow offloading enabled.').format(baseName))
+				_('Tip: In Network → Interfaces, you can bind WAN (PPPoE/DHCP) to %s.<VLAN_ID> with any VLAN ID (1–4094), or swap WAN/LAN freely across Ethernet and PON ports with hardware flow offloading enabled.').format(baseName)),
+			E('div', { 'class': 'zpon-hint' },
+				_('PPPoE on an Ethernet port: remove the port from br-lan first. A PPPoE interface makes its port a WAN port in the NPU, whatever its firewall zone, so the session stays hardware offloaded; PPPoE over a br-lan port stays on the CPU.'))
 		]);
 	},
 
@@ -3066,7 +3068,8 @@ return view.extend({
 				]),
 				E('div', { 'class': 'zpon-stat-tile' }, [
 					E('div', { 'class': 'zpon-stat-label' }, _('Hardware Forwarding')),
-					E('div', { 'class': 'zpon-stat-val' }, slave.hw_bridge ? _('NPU Active') : _('Pending / Software'))
+					E('div', { 'class': 'zpon-stat-val' }, slave.hw_bridge ? _('NPU Active') : _('Pending / Software')),
+					slave.hw_bridge_state ? E('div', { 'class': 'zpon-card-sub' }, slave.hw_bridge_state) : ''
 				]),
 				E('div', { 'class': 'zpon-stat-tile' }, [
 					E('div', { 'class': 'zpon-stat-label' }, _('Emergency Link-Local IP')),

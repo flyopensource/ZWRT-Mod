@@ -1,0 +1,399 @@
+From: ZWRT Engineering <dev@zwrt.local>
+Subject: [PATCH] net: ethernet: zte: zfp-l2b 7th untagged ingress port and ut_slots_full diag
+
+zfp-l2b matches untagged LAN ingress with one in_port CBR per port in the
+Ext block, PC 5486..5491, and falls through at 5492. Ports 1..6 plus the
+FTTR UNI 56 can need 7; the 7th was dropped without a trace and stayed on
+the CPU.
+
+Add zfp-l2b-ut-ovf at PC 11576..11579, the start of the wired/WAN lane
+of Zone E2A (11576..11607): when 7 ports are needed,
+5492 jumps there, it holds the 7th CBR and the fall-through (OEM 607 or
+D-21). It is written while PC 607 is unhooked, compared like the other
+blocks, scrubbed when unused, and never written over foreign code.
+
+The L2BR debugfs gains a ut_match line: need, armed, ovf state and the
+ut_slots_full / tag_slots_full counters.
+
+Signed-off-by: ZWRT Engineering <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -2130,6 +2130,13 @@ static int zx279133_l2br_debug_show(struct seq_file *s, void *unused)
+ 		   (unsigned int)READ_ONCE(eth->l2br_active_count),
+ 		   (unsigned int)READ_ONCE(eth->l2br_pon_active_count),
+ 		   (unsigned int)cache_used, (unsigned int)hw_prog);
++	seq_printf(s, "ut_match need=%u armed=%u ext_slots=%u ovf=%u ovf_pc=%u ovf_busy=%u ut_slots_full=%u tag_slots_full=%u\n",
++		   (unsigned int)eth->l2br_ut_need,
++		   (unsigned int)eth->l2br_ut_armed,
++		   ZX279133_L2BR_UT_EXT_SLOTS,
++		   eth->ppu_l2br_ovf_active ? 1U : 0U, ZFP_L2B_UT_OVF_PC,
++		   eth->l2br_ut_ovf_busy ? 1U : 0U,
++		   eth->l2br_ut_slots_full, eth->l2br_tag_slots_full);
+ 	rcu_read_lock();
+ 	for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
+ 		const struct zx279133_l2br_slot *sl = &eth->l2br_slots[k];
+@@ -5274,6 +5281,17 @@ static_assert(ZFP_DISP_1936_PC + ZFP_DISP_1936_WORDS == ZFP_X2G5_CORE_PC);
+ static_assert(ZFP_X2G5_CORE_PC + ZFP_X2G5_CORE_WORDS == ZFP_X2G5_STUB_C_PC);
+ static_assert(ZFP_X2G5_STUB_C_PC + ZFP_X2G5_STUB_C_WORDS == ZFP_L2B_PC);
+ static_assert(ZFP_L2B_PC + ZFP_L2B_WORDS == ZFP_L2B_EXT_PC);
++static_assert((ZFP_WIRED_WAN_START % 4U) == 0U &&
++	      (ZFP_WIRED_WAN_END % 4U) == 0U &&
++	      ZFP_WIRED_WAN_START >= ZFP_FTTR_GEM_TAIL_PC + ZFP_FTTR_GEM_TAIL_WORDS &&
++	      ZFP_WIRED_WAN_START < ZFP_WIRED_WAN_END &&
++	      ZFP_WIRED_WAN_END <= ZFP_ZONE_E2A_END);
++static_assert((ZFP_L2B_UT_OVF_PC % 4U) == 0U &&
++	      ZFP_L2B_UT_OVF_WORDS == 4U &&
++	      ZFP_L2B_UT_OVF_PC >= ZFP_WIRED_WAN_START &&
++	      ZFP_L2B_UT_OVF_PC + ZFP_L2B_UT_OVF_WORDS <= ZFP_WIRED_WAN_END &&
++	      ZX279133_L2BR_FTTR_SLOT_BIT - ZX279133_L2BR_UT_EXT_SLOTS <
++	      ZFP_L2B_UT_OVF_WORDS);
+ static_assert(ZFP_L2B_EXT_PC + ZFP_L2B_EXT_WORDS == ZFP_L2B_EPON_IN_PC);
+ static_assert(ZFP_L2B_EPON_IN_PC + ZFP_L2B_EPON_IN_WORDS == ZFP_WOE_LOW_OVERLAY_PC);
+ static_assert(ZFP_WOE_MTK_TX_LOW_PC == ZFP_WOE_LOW_OVERLAY_PC &&
+@@ -8595,10 +8613,19 @@ static void zx279133_ppu_l2br_build_d13u(u64 d13u[ZX279133_PPU_L2BR_D13U_WORDS],
+ 	eg[7] = zx279133_ppu_jmp_raw(363U, eg_b + 7U); /* -> PC 363 (TM USCH) */
+ }
+ 
++struct zx279133_l2br_ut_plan {
++	u64 ovf[ZFP_L2B_UT_OVF_WORDS];
++	u16 fall_target;
++	u8 need;
++	u8 armed;
++	bool tag_full;
++};
++
+ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+ 					 u64 *prog,
+ 					 u64 d21_prog[ZX279133_PPU_L2BR_D21_WORDS],
+-					 u64 d13u_prog[ZX279133_PPU_L2BR_D13U_WORDS])
++					 u64 d13u_prog[ZX279133_PPU_L2BR_D13U_WORDS],
++					 struct zx279133_l2br_ut_plan *ut)
+ {
+ 	static const u8 br_da_cbr_off[ZX279133_MAX_L2_PON_BRIDGES] = {
+ 		69U, 76U, 83U, 62U
+@@ -8640,7 +8667,10 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+ 	bool pon_ok = eth->has_pon_port &&
+ 		      READ_ONCE(eth->active_global_wan_port) ==
+ 			      zx279133_pon_hw_port(eth);
+-	unsigned int k, p, ut_idx = 0;
++	u64 ut_ins[ZX279133_L2BR_FTTR_SLOT_BIT];
++	unsigned int k, p, i, ut_idx = 0;
++	u64 *ut_fall;
++	u16 ut_fall_pc;
+ 
+ 	memcpy(prog, zx279133_l2br_d13_tmpl, sizeof(zx279133_l2br_d13_tmpl));
+ 	memcpy(ext_prog, zx279133_l2br_d13_ext_tmpl, sizeof(zx279133_l2br_d13_ext_tmpl));
+@@ -8676,20 +8706,50 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+ 			if (!s->active || (s->has_pon && !pon_ok) ||
+ 			    !(s->lan_untag_mask & BIT(p)))
+ 				continue;
+-			if (ut_idx < 6U) {
++			if (ut_idx < ARRAY_SIZE(ut_ins)) {
+ 				u16 lp = (p == ZX279133_L2BR_FTTR_SLOT_BIT) ?
+ 					 ZX279133_ZX201_FTTR_UNI_PORT :
+ 					 ((eth->zx201_tagging &&
+ 					   p == eth->primary_hw_port) ?
+ 					  ZX279133_ZX201_UNI_PORT : (u16)p);
+ 
+-				ext_prog[2U + ut_idx] = zx279133_ppu_cbr_raw(
++				ut_ins[ut_idx] = zx279133_ppu_cbr_raw(
+ 					ut_hit_pcs[k], 14U, 0U, 6U, lp, false);
+ 				ut_idx++;
+ 			}
+ 			break;
+ 		}
+ 	}
++	/*
++	 * The Ext block has 6 in_port CBRs (PC 5486..5491) and the fall-through
++	 * at 5492. A 7th untagged port (all six hw ports + FTTR UNI 56) goes to
++	 * zfp-l2b-ut-ovf: 5492 jumps there, it holds the remaining CBRs and the
++	 * fall-through. Without it the 7th port would silently stay on the CPU.
++	 */
++	memset(ut, 0, sizeof(*ut));
++	ut->need = (u8)ut_idx;
++	if (ut_idx > ZX279133_L2BR_UT_EXT_SLOTS && !eth->l2br_ut_ovf_busy) {
++		for (i = 0; i < ZX279133_L2BR_UT_EXT_SLOTS; i++)
++			ext_prog[2U + i] = ut_ins[i];
++		ext_prog[2U + ZX279133_L2BR_UT_EXT_SLOTS] = zx279133_ppu_jmp_raw(
++			ZFP_L2B_UT_OVF_PC,
++			(u16)(ZX279133_PPU_L2BR_D13_EXT_PC + 2U +
++			      ZX279133_L2BR_UT_EXT_SLOTS));
++		for (i = ZX279133_L2BR_UT_EXT_SLOTS; i < ut_idx; i++)
++			ut->ovf[i - ZX279133_L2BR_UT_EXT_SLOTS] = ut_ins[i];
++		ut_fall = &ut->ovf[ut_idx - ZX279133_L2BR_UT_EXT_SLOTS];
++		ut_fall_pc = (u16)(ZFP_L2B_UT_OVF_PC + ut_idx -
++				   ZX279133_L2BR_UT_EXT_SLOTS);
++		ut->armed = (u8)ut_idx;
++	} else {
++		ut_idx = min_t(unsigned int, ut_idx,
++			       ZX279133_L2BR_UT_EXT_SLOTS);
++		for (i = 0; i < ut_idx; i++)
++			ext_prog[2U + i] = ut_ins[i];
++		ut_fall = &ext_prog[2U + ut_idx];
++		ut_fall_pc = (u16)(ZX279133_PPU_L2BR_D13_EXT_PC + 2U + ut_idx);
++		ut->armed = (u8)ut_idx;
++	}
+ 	{
+ 		bool want_d21 = false;
+ 
+@@ -8740,17 +8800,17 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+ 			d21_prog[11] = zx279133_ppu_jmp_raw(
+ 				4842U, ZX279133_PPU_L2BR_D21_PC + 11U);
+ 
+-			ext_prog[2U + ut_idx] = zx279133_ppu_jmp_raw(
+-				ZX279133_PPU_L2BR_D21_PC,
+-				(u16)(ZX279133_PPU_L2BR_D13_EXT_PC + 2U + ut_idx));
++			ut->fall_target = ZX279133_PPU_L2BR_D21_PC;
++			*ut_fall = zx279133_ppu_jmp_raw(ut->fall_target,
++							ut_fall_pc);
+ 			prog[ZX279133_D13_EG_UNTAG_OUT_PC - ZX279133_PPU_L2BR_D13_PC] =
+ 				zx279133_ppu_jmp_raw(
+ 					ZX279133_PPU_L2BR_D21_PC + 8U,
+ 					ZX279133_D13_EG_UNTAG_OUT_PC);
+ 		} else {
+-			ext_prog[2U + ut_idx] = zx279133_ppu_jmp_raw(
+-				ZX279133_D13_OEM_607_PC,
+-				(u16)(ZX279133_PPU_L2BR_D13_EXT_PC + 2U + ut_idx));
++			ut->fall_target = ZX279133_D13_OEM_607_PC;
++			*ut_fall = zx279133_ppu_jmp_raw(ut->fall_target,
++							ut_fall_pc);
+ 			if (eth->zx201_tagging)
+ 				prog[ZX279133_D13_EG_UNTAG_OUT_PC -
+ 				     ZX279133_PPU_L2BR_D13_PC] =
+@@ -8830,8 +8890,12 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+ 					   p == eth->primary_hw_port) ?
+ 					  ZX279133_ZX201_UNI_PORT : (u16)p);
+ 
+-				if (!(s->lan_tag_mask & BIT(p)) || idx > 6U)
++				if (!(s->lan_tag_mask & BIT(p)))
++					continue;
++				if (idx > 6U) {
++					ut->tag_full = true;
+ 					continue;
++				}
+ 				ext_prog[tcoff + idx] = zx279133_ppu_cbr_raw(
+ 					tg_hit_pcs[k], 14U, 0U, 6U, lp, false);
+ 				idx++;
+@@ -8869,16 +8933,64 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+ 	return d21_prog[0] != 0ULL;
+ }
+ 
++static void zx279133_l2br_ut_account(struct zx279133_eth *eth,
++				     const struct zx279133_l2br_ut_plan *ut)
++{
++	if (ut->armed < ut->need &&
++	    (eth->l2br_ut_need != ut->need || eth->l2br_ut_armed != ut->armed)) {
++		eth->l2br_ut_slots_full++;
++		dev_warn_ratelimited(eth->dev,
++				     "zfp-l2b: %u untagged LAN ports need in_port slots, %u armed (ut_slots_full)\n",
++				     ut->need, ut->armed);
++	}
++	if (ut->tag_full)
++		eth->l2br_tag_slots_full++;
++	eth->l2br_ut_need = ut->need;
++	eth->l2br_ut_armed = ut->armed;
++}
++
++/*
++ * zfp-l2b-ut-ovf may be written when its PCs hold IDLE, nothing, or our own
++ * last program. Anything else belongs to another module: mark the block
++ * busy for good and fall back to 6 untagged ports.
++ */
++static bool zx279133_l2br_ovf_claim(struct zx279133_eth *eth)
++{
++	u64 blk[ZFP_L2B_UT_OVF_WORDS];
++	unsigned int i;
++
++	if (eth->l2br_ut_ovf_busy)
++		return false;
++	if (zx279133_ppu_instruction_read(eth, ZFP_L2B_UT_OVF_PC, blk))
++		return false;
++	if (eth->ppu_l2br_ovf_active &&
++	    !memcmp(blk, eth->ppu_l2br_ovf_prog, sizeof(blk)))
++		return true;
++	for (i = 0; i < ARRAY_SIZE(blk); i++) {
++		if (blk[i] && blk[i] != ZX279133_PPU_IDLE_INSN) {
++			eth->l2br_ut_ovf_busy = true;
++			dev_warn(eth->dev,
++				 "zfp-l2b-ut-ovf PC %u..%u not idle (%#llx); 7th untagged port stays on the CPU\n",
++				 ZFP_L2B_UT_OVF_PC,
++				 ZFP_L2B_UT_OVF_PC + ZFP_L2B_UT_OVF_WORDS - 1U,
++				 blk[i]);
++			return false;
++		}
++	}
++	return true;
++}
++
+ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
+ {
+ 	u64 blk[4];
+ 	u64 d21_prog[ZX279133_PPU_L2BR_D21_WORDS] = {};
+ 	u64 d13u_prog[ZX279133_PPU_L2BR_D13U_WORDS] = {};
++	struct zx279133_l2br_ut_plan ut = {};
+ 	u64 *prog = NULL;
+ 	const size_t total_words = ZX279133_PPU_L2BR_D13_WORDS +
+ 				   ZX279133_PPU_L2BR_D13_EXT_WORDS;
+ 	u32 gate;
+-	bool arm, arm_d21 = false, arm_d13u = false;
++	bool arm, arm_d21 = false, arm_d13u = false, arm_ovf = false;
+ 	unsigned int i;
+ 	int ret = 0;
+ 
+@@ -8919,11 +9031,16 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
+ 		if (!prog)
+ 			return -ENOMEM;
+ 		arm_d21 = zx279133_ppu_l2br_build_prog(eth, prog, d21_prog,
+-						       d13u_prog);
++						       d13u_prog, &ut);
+ 		arm_d13u = d13u_prog[0] != 0ULL;
++		arm_ovf = ut.ovf[0] != 0ULL;
++		zx279133_l2br_ut_account(eth, &ut);
+ 		if (READ_ONCE(eth->ppu_l2br_ext_active) &&
+ 		    READ_ONCE(eth->ppu_l2br_d21_active) == arm_d21 &&
+ 		    READ_ONCE(eth->ppu_l2br_d13u_active) == arm_d13u &&
++		    eth->ppu_l2br_ovf_active == arm_ovf &&
++		    (!arm_ovf || !memcmp(ut.ovf, eth->ppu_l2br_ovf_prog,
++					 sizeof(ut.ovf))) &&
+ 		    !memcmp(prog, eth->ppu_l2br_d13_prog,
+ 			    sizeof(eth->ppu_l2br_d13_prog)) &&
+ 		    (!arm_d21 || !memcmp(d21_prog, eth->ppu_l2br_d21_prog,
+@@ -8942,6 +9059,9 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
+ 	if (arm && READ_ONCE(eth->ppu_l2br_ext_active) &&
+ 	    READ_ONCE(eth->ppu_l2br_d21_active) == arm_d21 &&
+ 	    READ_ONCE(eth->ppu_l2br_d13u_active) == arm_d13u &&
++	    eth->ppu_l2br_ovf_active == arm_ovf &&
++	    (!arm_ovf || !memcmp(ut.ovf, eth->ppu_l2br_ovf_prog,
++				 sizeof(ut.ovf))) &&
+ 	    !memcmp(prog, eth->ppu_l2br_d13_prog,
+ 		    sizeof(eth->ppu_l2br_d13_prog)) &&
+ 	    (!arm_d21 || !memcmp(d21_prog, eth->ppu_l2br_d21_prog,
+@@ -9021,6 +9141,34 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
+ 					goto out_gate;
+ 			}
+ 		}
++		/* zfp-l2b-ut-ovf before Ext, whose PC 5492 jumps into it */
++		if (arm_ovf && !zx279133_l2br_ovf_claim(eth)) {
++			/* Foreign code there: 6 ports, the 7th stays on the CPU */
++			prog[ZX279133_PPU_L2BR_D13_WORDS + 2U +
++			     ZX279133_L2BR_UT_EXT_SLOTS] =
++				zx279133_ppu_jmp_raw(
++					ut.fall_target,
++					(u16)(ZX279133_PPU_L2BR_D13_EXT_PC + 2U +
++					      ZX279133_L2BR_UT_EXT_SLOTS));
++			memset(ut.ovf, 0, sizeof(ut.ovf));
++			arm_ovf = false;
++			eth->l2br_ut_armed = ZX279133_L2BR_UT_EXT_SLOTS;
++			eth->l2br_ut_slots_full++;
++		}
++		if (arm_ovf) {
++			ret = zx279133_ppu_hash_write(eth, ZFP_L2B_UT_OVF_PC,
++						      ut.ovf);
++			if (ret)
++				goto out_gate;
++		} else if (eth->ppu_l2br_ovf_active) {
++			ret = zx279133_ppu_scrub_idle_range(
++				eth, ZFP_L2B_UT_OVF_PC, ZFP_L2B_UT_OVF_WORDS);
++			if (ret)
++				goto out_gate;
++			eth->ppu_l2br_ovf_active = false;
++			memset(eth->ppu_l2br_ovf_prog, 0,
++			       sizeof(eth->ppu_l2br_ovf_prog));
++		}
+ 		/* Contiguous zfp-l2b Base + Ext @ PC 5356..5627 (Ext first, then Base). */
+ 		for (i = ZX279133_PPU_L2BR_D13_WORDS; i < total_words; i += 4) {
+ 			ret = zx279133_ppu_hash_write(
+@@ -9047,6 +9195,10 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
+ 		if (arm_d13u)
+ 			memcpy(eth->ppu_l2br_d13u_prog, d13u_prog,
+ 			       sizeof(eth->ppu_l2br_d13u_prog));
++		if (arm_ovf)
++			memcpy(eth->ppu_l2br_ovf_prog, ut.ovf,
++			       sizeof(eth->ppu_l2br_ovf_prog));
++		eth->ppu_l2br_ovf_active = arm_ovf;
+ 		WRITE_ONCE(eth->ppu_l2br_d21_active, arm_d21);
+ 		WRITE_ONCE(eth->ppu_l2br_d13u_active, arm_d13u);
+ 		WRITE_ONCE(eth->ppu_l2br_ext_active, true);
+@@ -9059,6 +9211,15 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
+ 			eth, ZFP_L2B_EPON_EG_PC, ZFP_L2B_EPON_EG_WORDS);
+ 		(void)zx279133_ppu_scrub_idle_range(
+ 			eth, ZFP_L2B_WIFI_PC, ZFP_L2B_WIFI_WORDS);
++		if (eth->ppu_l2br_ovf_active &&
++		    !zx279133_ppu_scrub_idle_range(eth, ZFP_L2B_UT_OVF_PC,
++						   ZFP_L2B_UT_OVF_WORDS)) {
++			eth->ppu_l2br_ovf_active = false;
++			memset(eth->ppu_l2br_ovf_prog, 0,
++			       sizeof(eth->ppu_l2br_ovf_prog));
++		}
++		eth->l2br_ut_need = 0;
++		eth->l2br_ut_armed = 0;
+ 	}
+ 
+ out_gate:
+@@ -9981,6 +10142,10 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ 	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
+ 	WRITE_ONCE(eth->ppu_tun_classify_active, false);
+ 	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
++	/* a microcode load scrubs zfp-l2b-ut-ovf to IDLE: free to claim again */
++	eth->ppu_l2br_ovf_active = false;
++	memset(eth->ppu_l2br_ovf_prog, 0, sizeof(eth->ppu_l2br_ovf_prog));
++	eth->l2br_ut_ovf_busy = false;
+ 	memset(eth->ppu_l2br_d13_prog, 0, sizeof(eth->ppu_l2br_d13_prog));
+ 	WRITE_ONCE(eth->ppu_l2br_d13u_active, false);
+ 	memset(eth->ppu_l2br_d13u_prog, 0, sizeof(eth->ppu_l2br_d13u_prog));
+@@ -10404,6 +10569,10 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+ 	WRITE_ONCE(eth->ppu_tun_classify_active, false);
+ 	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
+ 	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
++	/* a microcode load scrubs zfp-l2b-ut-ovf to IDLE: free to claim again */
++	eth->ppu_l2br_ovf_active = false;
++	memset(eth->ppu_l2br_ovf_prog, 0, sizeof(eth->ppu_l2br_ovf_prog));
++	eth->l2br_ut_ovf_busy = false;
+ 	memset(eth->ppu_l2br_d13_prog, 0, sizeof(eth->ppu_l2br_d13_prog));
+ 	WRITE_ONCE(eth->ppu_l2br_d13u_active, false);
+ 	memset(eth->ppu_l2br_d13u_prog, 0, sizeof(eth->ppu_l2br_d13u_prog));
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -42,6 +42,7 @@
+  *      zfp-mesh/zfp-tnl-ret/zfp-tnl-rss-body @ 11100..11315, zfp-fttr @
+  *      11316..11327, FTTR GEM CPU tail @ 11328..11335 (JMP from the
+  *      zfp-rss RX hash exits at PC 8891/8903 while armed),
++ *      wired/WAN lane @ 11576..11607 (zfp-l2b-ut-ovf @ 11576..11579),
+  *      zfp-tun/zfp-frag @ 11800..11867, zfp-tun-class @ 11868..11879)
+  *      before OEM tail (12208 / 16304)
+  */
+@@ -158,6 +159,18 @@
+ /* FTTR GEM CPU tail, entered from the zfp-rss RX hash exits at PC 8891/8903 */
+ #define ZFP_FTTR_GEM_TAIL_PC			11328U
+ #define ZFP_FTTR_GEM_TAIL_WORDS			8U
++/* Wired/WAN lane of Zone E2A: everything of that lane stays in here. */
++#define ZFP_WIRED_WAN_START			11576U
++#define ZFP_WIRED_WAN_END			11608U
++/*
++ * zfp-l2b-ut-ovf (wired/WAN lane, PC 11576..11579): the 7th untagged-ingress
++ * in_port CBR of zfp-l2b (ports 1..6 + FTTR UNI 56 need 7, the Ext block
++ * holds 6) and its fall-through JMP, entered by a JMP from Ext PC 5492.
++ * Written only while a bridge has 7 untagged LAN ports, IDLE otherwise.
++ */
++#define ZFP_L2B_UT_OVF_PC			ZFP_WIRED_WAN_START
++#define ZFP_L2B_UT_OVF_WORDS			4U
++#define ZX279133_L2BR_UT_EXT_SLOTS		6U
+ #define ZFP_TUN_PC				11800U
+ #define ZFP_TUN_WORDS				56U
+ #define ZFP_FRAG_PC				11856U
+@@ -1285,6 +1298,14 @@ struct zx279133_eth {
+ 			      ZX279133_PPU_L2BR_D13_EXT_WORDS];
+ 	u64 ppu_l2br_d21_prog[ZX279133_PPU_L2BR_D21_WORDS];
+ 	u64 ppu_l2br_d13u_prog[ZX279133_PPU_L2BR_D13U_WORDS];
++	u64 ppu_l2br_ovf_prog[ZFP_L2B_UT_OVF_WORDS];
++	bool ppu_l2br_ovf_active;
++	/* zfp-l2b-ut-ovf PCs found holding foreign code: never use them */
++	bool l2br_ut_ovf_busy;
++	u8 l2br_ut_need;
++	u8 l2br_ut_armed;
++	u32 l2br_ut_slots_full;
++	u32 l2br_tag_slots_full;
+ 	struct zx279133_l2br_slot l2br_slots[ZX279133_MAX_L2_PON_BRIDGES];
+ 	struct zx279133_l2br_diag l2br_diags[ZX279133_MAX_L2BR_DIAGS];
+ 	struct zx279133_l2br_obs_ent l2br_obs_cache[ZX279133_L2BR_OBS_CACHE_SZ];

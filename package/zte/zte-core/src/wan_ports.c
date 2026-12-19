@@ -271,9 +271,15 @@ static bool dt_uses_smac0(void)
 	return false;
 }
 
+/*
+ * USB WAN offload no longer needs a free SMAC0: where a GE port owns it
+ * (G100P lan5) the kernel sends USB egress straight to vport 47
+ * (npu.usb_wan_egress=auto|direct). The kernel still skips a USB device it
+ * cannot offload, so listing one here is harmless.
+ */
 static bool usb_wan_npu_supported(bool is_dsa)
 {
-	return !is_dsa && !soc_is_zx279132() && !dt_uses_smac0();
+	return !is_dsa && !soc_is_zx279132();
 }
 
 static bool has_usb_bus_ancestor_rel(const char *ifname)
@@ -828,6 +834,30 @@ static bool is_reserved_non_wan_net_name(const char *name)
 	return false;
 }
 
+/*
+ * A PPPoE client interface is an uplink whatever its firewall zone, name or
+ * defaultroute say. Its Ethernet port must be in the WAN role: the NPU adds
+ * the PPPoE header only on WAN egress, and a LAN-to-LAN routed flow with a
+ * PPPoE session is refused ("PPPoE LAN route is unsupported") and stays on
+ * the CPU. A port that is still a bridge member is left alone by
+ * resolve_phys_ports_recursive(), so br-lan never loses a port here.
+ */
+static void collect_pppoe_nets(const struct zc_uci_doc *net_doc,
+			       struct str_set *wan_nets)
+{
+	if (!net_doc)
+		return;
+	for (const struct zc_uci_sec *s = net_doc->secs; s; s = s->next) {
+		if (!s->type || strcmp(s->type, "interface") != 0 ||
+		    !s->name || !*s->name)
+			continue;
+		if (strcmp(zc_uci_get(s, "proto", ""), "pppoe") != 0 ||
+		    zc_uci_get_bool(s, "disabled", false))
+			continue;
+		set_add(wan_nets, s->name);
+	}
+}
+
 static void collect_unzoned_l3_wan_nets(const struct zc_uci_doc *net_doc,
 					const struct str_set *zoned_non_wan_nets,
 					struct str_set *wan_nets)
@@ -910,6 +940,7 @@ void zc_collect_wan_phys_ports(struct zte_npu_wan_ports_req *req_out)
 		collect_uci_bridge_ports(&net_doc, &uci_br_ports);
 		collect_unzoned_l3_wan_nets(&net_doc, &zoned_non_wan_nets,
 					    &wan_nets);
+		collect_pppoe_nets(&net_doc, &wan_nets);
 		for (size_t i = 0; i < wan_nets.count; i++)
 			collect_uci_network_devs(&net_doc, wan_nets.items[i], &cand_devs);
 	}

@@ -1,0 +1,115 @@
+From: ZWRT Engineering <dev@zwrt.local>
+Subject: [PATCH] net: ethernet: zte: evict the least recently seen l2_fdb_cache record
+
+When l2_fdb_cache is full and no record has aged in software, a new MAC
+took the record the rover pointed at, an active or a user-added one alike,
+and that MAC fell back to the CPU until relearned.
+
+Take the least recently seen dynamic record instead; a static record goes
+only when every record is static. Count the evictions (aged, lru, static)
+and show them in the hosts section of the flows debugfs.
+
+Signed-off-by: ZWRT Engineering <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-host.c
++++ b/drivers/net/ethernet/zte/zx279133-host.c
+@@ -80,7 +80,10 @@ struct zx279133_host_manager {
+ 	struct list_head hosts;
+ 	DECLARE_HASHTABLE(host_by_mac, 8);
+ 	struct zx279133_l2_fdb_rec *l2_fdb_cache;
+-	unsigned int l2_fdb_rover;
++	/* l2_fdb_cache full: evictions by kind (event_lock) */
++	u32 l2_fdb_evict_aged;
++	u32 l2_fdb_evict_lru;
++	u32 l2_fdb_evict_static;
+ 	u8 policy_watch[32][ETH_ALEN];
+ 	/* All allocation and hardware operations hold supplier datapath_lock. */
+ 	DECLARE_BITMAP(zcam_used, ZX279133_ZCAM_SLOTS);
+@@ -111,6 +114,49 @@ static inline u32 zx279133_host_mac_hash(const u8 *mac)
+ 	return get_unaligned_be32(mac + 2);
+ }
+ 
++/*
++ * Record for a new l2_fdb_cache entry, with event_lock held and no record
++ * of that MAC: a free one, else the oldest aged_in_sw one, else the least
++ * recently seen dynamic one. A static (user-added) record goes only when
++ * every record is static. The old rover took records in turn, active and
++ * static ones included, and sent a busy MAC back to the CPU.
++ */
++static unsigned int zx279133_l2_fdb_victim(struct zx279133_host_manager *manager,
++					   int free_idx, int aged_lru_idx)
++{
++	unsigned long dyn_seen = 0, st_seen = 0;
++	int dyn_idx = -1, st_idx = -1;
++	unsigned int i;
++
++	if (free_idx >= 0)
++		return (unsigned int)free_idx;
++	if (aged_lru_idx >= 0) {
++		manager->l2_fdb_evict_aged++;
++		return (unsigned int)aged_lru_idx;
++	}
++	for (i = 0; i < ZX279133_L2_FDB_CACHE_MAX; i++) {
++		const struct zx279133_l2_fdb_rec *r = &manager->l2_fdb_cache[i];
++
++		if (!r->used)
++			return i;
++		if (!r->is_static) {
++			if (dyn_idx < 0 || time_before(r->last_seen, dyn_seen)) {
++				dyn_idx = (int)i;
++				dyn_seen = r->last_seen;
++			}
++		} else if (st_idx < 0 || time_before(r->last_seen, st_seen)) {
++			st_idx = (int)i;
++			st_seen = r->last_seen;
++		}
++	}
++	if (dyn_idx >= 0) {
++		manager->l2_fdb_evict_lru++;
++		return (unsigned int)dyn_idx;
++	}
++	manager->l2_fdb_evict_static++;
++	return st_idx >= 0 ? (unsigned int)st_idx : 0U;
++}
++
+ static unsigned int zx279133_zcam_slot(const struct zx279133_host_manager *manager,
+ 				       u8 zblock, u8 zcell, u8 zaddr)
+ {
+@@ -647,9 +693,8 @@ void zx279133_hosts_observe_l2br_mac(struct zx279133_host_manager *manager,
+ 				changed = true;
+ 		}
+ 	} else {
+-		unsigned int idx = free_idx >= 0 ? (unsigned int)free_idx :
+-			(aged_lru_idx >= 0 ? (unsigned int)aged_lru_idx :
+-			 (manager->l2_fdb_rover++ % ZX279133_L2_FDB_CACHE_MAX));
++		unsigned int idx = zx279133_l2_fdb_victim(manager, free_idx,
++							  aged_lru_idx);
+ 		struct zx279133_l2_fdb_rec *r = &manager->l2_fdb_cache[idx];
+ 
+ 		r->last_seen = now;
+@@ -1060,6 +1105,9 @@ void zx279133_hosts_show(struct zx279133_host_manager *manager, struct seq_file
+ 		   bitmap_weight(manager->zcam_used, manager->zcam_slots),
+ 		   manager->zcam_slots);
+ 	spin_lock_bh(&manager->event_lock);
++	seq_printf(s, "l2_fdb_cache max %u evict_aged %u evict_lru %u evict_static %u\n",
++		   ZX279133_L2_FDB_CACHE_MAX, manager->l2_fdb_evict_aged,
++		   manager->l2_fdb_evict_lru, manager->l2_fdb_evict_static);
+ 	list_for_each_entry(host, &manager->hosts, node)
+ 		seq_printf(s, "host %pM port %u l2_mask %#x wifi %u aged %u zcam %u/%u/%u flows %u\n",
+ 			   host->mac, host->port, host->l2_br_mask,
+@@ -1433,12 +1481,9 @@ static int zx279133_hosts_fdb_event(struct notifier_block *nb,
+ 					if (l2_changed)
+ 						r->last_retry = now;
+ 				} else {
+-					unsigned int idx = free_idx >= 0 ?
+-						(unsigned int)free_idx :
+-						(aged_lru_idx >= 0 ?
+-						 (unsigned int)aged_lru_idx :
+-						 (manager->l2_fdb_rover++ %
+-						  ZX279133_L2_FDB_CACHE_MAX));
++					unsigned int idx = zx279133_l2_fdb_victim(
++						manager, free_idx,
++						aged_lru_idx);
+ 					struct zx279133_l2_fdb_rec *r =
+ 						&manager->l2_fdb_cache[idx];
+ 

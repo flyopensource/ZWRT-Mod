@@ -1,0 +1,485 @@
+From: ZWRT Engineering <dev@zwrt.local>
+Subject: [PATCH] net: ethernet: zte: offload USB WAN without SMAC0 through vport 47
+
+USB WAN egress (LAN -> USB) left on SMAC0 into internal GE PHY 10 in
+loopback, so the port-0 SSCH shaper could pace it; the loop caps it at
+about 940 Mbit/s. On boards where a GE port owns SMAC0 (the G100P lan5)
+the whole USB offload was skipped, and USB WAN ran on the CPU.
+
+USB ingress never needed SMAC0: it enters the PPU through vport 47. Egress
+can leave the same way, as a Wi-Fi WAN vport does: the flow targets vport
+47, zfp-wifi-tx stamps it 'WF' and the IDM hands it to the USB netdev.
+While WOE owns PC 4842 the PPU traps it as a Wi-Fi TX miss (0x64) instead,
+which is caught the same way.
+
+usb_wan_egress = auto (loop when SMAC0 is free, else direct), loop, direct
+or off. Direct egress has no loop and no 940 Mbit/s cap; the software qdisc
+of the USB netdev replaces the port-0 shaper. "Offload possible" is split
+from "SMAC0 free", the D22 program also loads on SMAC0-less boards (only its
+ingress half runs there), and the USB debugfs reports the egress mode and
+direct_wf_pkts / direct_trap_pkts.
+
+Signed-off-by: ZWRT Engineering <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1756,8 +1756,12 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+ 				if ((meta3_wifi & ZX279133_PPU_META3_WIFI_MASK) ==
+ 				    ZX279133_PPU_META3_WIFI_MAGIC &&
+ 				    (meta3_wifi & 0x3fU) == source_port) {
+-					zx279133_wifi_idm_egress_xmit(
+-						eth, skb, source_port);
++					if (source_port == ZX279133_USB_WAN_VPORT)
++						zx279133_usb_direct_egress_xmit(
++							eth, skb, false);
++					else
++						zx279133_wifi_idm_egress_xmit(
++							eth, skb, source_port);
+ 					goto release_desc;
+ 				}
+ 
+@@ -1778,8 +1782,13 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+ 					    dst_port > ZX279133_WIFI_VPORT_MAX)
+ 						dst_port = source_port;
+ 					atomic64_inc(&eth->wifi_trap64_tx_packets);
+-					zx279133_wifi_idm_egress_xmit(
+-						eth, skb, dst_port);
++					if (dst_port == ZX279133_USB_WAN_VPORT &&
++					    READ_ONCE(eth->usb.direct_active))
++						zx279133_usb_direct_egress_xmit(
++							eth, skb, true);
++					else
++						zx279133_wifi_idm_egress_xmit(
++							eth, skb, dst_port);
+ 					goto release_desc;
+ 				}
+ 
+@@ -1869,7 +1878,7 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+ 
+ 				rx_ndev = rcu_dereference_bh(eth->usb.usb_ndev);
+ 				if (!rx_ndev || !netif_running(rx_ndev) ||
+-				    !READ_ONCE(eth->usb.smac0_active)) {
++				    !zx279133_usb_hw_active(eth)) {
+ 					dev_kfree_skb_any(skb);
+ 					goto release_desc;
+ 				}
+@@ -3517,7 +3526,7 @@ int zx279133_idm_wifi_xmit_ppu(struct zx279133_eth *eth, struct sk_buff *skb,
+ 	desc->metadata[1] = cpu_to_le32(ZX279133_IDM_TX_META1_WIFI_UP |
+ 					((u32)(vport & 0x3fU) << 16));
+ 	if (vport == ZX279133_USB_WAN_VPORT &&
+-	    READ_ONCE(eth->usb.smac0_active))
++	    zx279133_usb_hw_active(eth))
+ 		desc->metadata[4] = cpu_to_le32(ZX279133_IDM_TX_META4_USB_DN |
+ 						((u32)vport << 16));
+ 	else
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1134,7 +1134,7 @@ void zx279133_program_spa_uc_macs(struct zx279133_eth *eth)
+ 		 * by unused slave random MACs on 5-port + multi-VLAN setups.
+ 		 * Tier 3: Remaining spare slots for enslaved port MACs.
+ 		 */
+-		if (READ_ONCE(eth->usb.smac0_active)) {
++		if (zx279133_usb_hw_active(eth)) {
+ 			struct net_device *usb = rcu_access_pointer(eth->usb.usb_ndev);
+ 
+ 			zx279133_spa_add_dev_macs(usb, addrs, &n, max_slots,
+@@ -9910,7 +9910,11 @@ static int zx279133_ppu_usb_d22_prepare(struct zx279133_eth *eth,
+ 	unsigned int slot;
+ 	int ret;
+ 
+-	if (!zx279133_usb_smac0_available(eth) || !eth->ppu_wifi_d15_loaded)
++	/*
++	 * Boards without a free SMAC0 load it too: only the ingress half
++	 * (11148..11163) runs there, flows egress to vport 47 directly.
++	 */
++	if (!zx279133_usb_board_ok(eth) || !eth->ppu_wifi_d15_loaded)
+ 		return 0;
+ 	if (get_unaligned_be64(fw->data + 16 + 1936 * 8) !=
+ 	    ZX279133_PPU_PC1936_ORIG ||
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -682,7 +682,7 @@ bool zte_nppt_is_vport_dev(struct zte_nppt *np, struct net_device *dev)
+ 		zx279133_usb_dev_owned(eth, dev) ||
+ 		(zx279133_usb_is_candidate_dev(dev) &&
+ 		 !netif_is_bridge_port(dev) &&
+-		 zx279133_usb_smac0_available(eth)));
++		 zx279133_usb_offload_available(eth)));
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_is_vport_dev);
+ 
+@@ -742,13 +742,15 @@ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
+ 		return ZX279133_FLOW_PORT_NONE;
+ 	if (zx279133_usb_dev_owned(eth, dev)) {
+ 		struct net_device *usb_dev;
++		bool direct = READ_ONCE(eth->usb.direct_active);
+ 		u16 usb_port;
+ 		bool ready;
+ 
+ 		rcu_read_lock();
+ 		usb_dev = rcu_dereference(eth->usb.usb_ndev);
+-		usb_port = egress ? 1U : READ_ONCE(eth->usb.vport);
+-		ready = READ_ONCE(eth->usb.smac0_active) && usb_dev &&
++		/* SMAC0 loop egress on hw port 1, direct egress on vport 47 */
++		usb_port = (egress && !direct) ? 1U : READ_ONCE(eth->usb.vport);
++		ready = (direct || READ_ONCE(eth->usb.smac0_active)) && usb_dev &&
+ 			usb_port != 0U && netif_running(usb_dev) &&
+ 			!netif_is_bridge_port(usb_dev) &&
+ 			!netif_is_bridge_port(dev);
+@@ -4208,7 +4210,7 @@ static int zx279133_wan_set_single_dev(struct zx279133_eth *eth,
+ 		if (ndev) {
+ 			bool is_usb = zx279133_usb_dev_owned(eth, ndev) ||
+ 				      (zx279133_usb_is_candidate_dev(ndev) &&
+-				       zx279133_usb_smac0_available(eth));
++				       zx279133_usb_offload_available(eth));
+ 			bool bridged = netif_is_bridge_port(ndev);
+ 
+ 			dev_put(ndev);
+@@ -4291,7 +4293,7 @@ int zte_nppt_sync_wan_ports(struct zte_nppt *np,
+ 				if (ndev) {
+ 					bool usb = zx279133_usb_dev_owned(eth, ndev) ||
+ 						   (zx279133_usb_is_candidate_dev(ndev) &&
+-						    zx279133_usb_smac0_available(eth));
++						    zx279133_usb_offload_available(eth));
+ 					bool bridged = netif_is_bridge_port(ndev);
+ 
+ 					dev_put(ndev);
+@@ -4723,7 +4725,7 @@ static ssize_t wan_ports_store(struct device *dev,
+ 
+ 		if (zx279133_usb_dev_owned(eth, ndev) ||
+ 		    (zx279133_usb_is_candidate_dev(ndev) &&
+-		     zx279133_usb_smac0_available(eth))) {
++		     zx279133_usb_offload_available(eth))) {
+ 			bool bridged = netif_is_bridge_port(ndev);
+ 
+ 			dev_put(ndev);
+--- a/drivers/net/ethernet/zte/zx279133-qos.c
++++ b/drivers/net/ethernet/zte/zx279133-qos.c
+@@ -1426,7 +1426,7 @@ int zx279133_qos_sample_telemetry(struct zx279133_eth *eth,
+ 		if (eth->has_pon_port && pon)
+ 			ul_bytes += zx279133_qos_dev_tx_bytes(pon);
+ 	}
+-	if (READ_ONCE(eth->usb.smac0_active)) {
++	if (zx279133_usb_hw_active(eth)) {
+ 		struct net_device *usb_dev;
+ 
+ 		rcu_read_lock();
+--- a/drivers/net/ethernet/zte/zx279133-usb.c
++++ b/drivers/net/ethernet/zte/zx279133-usb.c
+@@ -31,6 +31,76 @@
+ 
+ static struct zx279133_eth __rcu *zx279133_usb_primary_eth;
+ static DEFINE_MUTEX(zx279133_usb_hook_lock);
++/* The eth whose USB work the usb_wan_egress parameter kicks */
++static struct zx279133_eth *zx279133_usb_param_eth;
++
++/*
++ * LAN -> USB WAN egress. "loop" sends flows out of SMAC0 into internal GE
++ * PHY 10 in loopback (hardware port-0 shaper, 1G PHY: about 940 Mbit/s).
++ * "direct" sends them to vport 47, the USB slot, like a Wi-Fi WAN vport: no
++ * loop, no 940 Mbit/s cap, software qdisc on the USB netdev instead of the
++ * port-0 shaper. "auto" takes the loop when SMAC0 is free, else direct
++ * (boards where a GE port owns SMAC0, such as the G100P lan5). "off" keeps
++ * USB WAN on the CPU path.
++ */
++enum {
++	ZX279133_USB_EGRESS_AUTO = 0,
++	ZX279133_USB_EGRESS_LOOP,
++	ZX279133_USB_EGRESS_DIRECT,
++	ZX279133_USB_EGRESS_OFF,
++};
++
++static const char * const zx279133_usb_egress_names[] = {
++	[ZX279133_USB_EGRESS_AUTO] = "auto",
++	[ZX279133_USB_EGRESS_LOOP] = "loop",
++	[ZX279133_USB_EGRESS_DIRECT] = "direct",
++	[ZX279133_USB_EGRESS_OFF] = "off",
++};
++
++static int usb_wan_egress = ZX279133_USB_EGRESS_AUTO;
++
++static int zx279133_usb_egress_set(const char *val,
++				   const struct kernel_param *kp)
++{
++	int mode = sysfs_match_string(zx279133_usb_egress_names, val);
++	struct zx279133_eth *eth;
++
++	if (mode < 0) {
++		int num;
++
++		if (kstrtoint(val, 0, &num) || num < 0 ||
++		    num >= (int)ARRAY_SIZE(zx279133_usb_egress_names))
++			return -EINVAL;
++		mode = num;
++	}
++	mutex_lock(&zx279133_usb_hook_lock);
++	if (READ_ONCE(usb_wan_egress) != mode) {
++		WRITE_ONCE(usb_wan_egress, mode);
++		eth = zx279133_usb_param_eth;
++		if (eth && eth->usb.initialized)
++			queue_work(system_long_wq, &eth->usb.work);
++	}
++	mutex_unlock(&zx279133_usb_hook_lock);
++	return 0;
++}
++
++static int zx279133_usb_egress_get(char *buffer, const struct kernel_param *kp)
++{
++	int mode = READ_ONCE(usb_wan_egress);
++
++	return scnprintf(buffer, PAGE_SIZE, "%s\n",
++			 (mode >= 0 &&
++			  mode < (int)ARRAY_SIZE(zx279133_usb_egress_names)) ?
++			 zx279133_usb_egress_names[mode] : "?");
++}
++
++static const struct kernel_param_ops zx279133_usb_egress_ops = {
++	.set = zx279133_usb_egress_set,
++	.get = zx279133_usb_egress_get,
++};
++module_param_cb(usb_wan_egress, &zx279133_usb_egress_ops, NULL, 0644);
++MODULE_PARM_DESC(usb_wan_egress,
++		 "USB WAN hardware egress: auto (SMAC0/PHY10 loop when SMAC0 is free, else vport 47 direct), loop, direct, off (CPU path)");
+ 
+ static const char *zx279133_usb_driver(const struct net_device *dev)
+ {
+@@ -153,6 +223,39 @@ static bool zx279133_usb_dt_uses_smac0(const struct zx279133_eth *eth)
+ 	return used;
+ }
+ 
++/* The board can run zfp-usb at all: multi-port ZX279133 with an xHCI */
++bool zx279133_usb_board_ok(const struct zx279133_eth *eth)
++{
++	return eth && eth->multi_port_mode && !eth->is_zx279132 &&
++	       zx279133_usb_dt_has_host();
++}
++
++/* Loop when wanted and possible; otherwise direct. */
++static bool zx279133_usb_want_loop(const struct zx279133_eth *eth)
++{
++	return READ_ONCE(usb_wan_egress) != ZX279133_USB_EGRESS_DIRECT &&
++	       zx279133_usb_smac0_available(eth);
++}
++
++/* A USB netdev may be bound and offloaded with the current egress mode */
++bool zx279133_usb_offload_available(const struct zx279133_eth *eth)
++{
++	int mode = READ_ONCE(usb_wan_egress);
++
++	if (!zx279133_usb_board_ok(eth) || mode == ZX279133_USB_EGRESS_OFF)
++		return false;
++	if (mode == ZX279133_USB_EGRESS_LOOP)
++		return zx279133_usb_smac0_available(eth);
++	return true;
++}
++
++/* The USB hardware path is up, by the SMAC0 loop or by direct egress */
++bool zx279133_usb_hw_active(const struct zx279133_eth *eth)
++{
++	return eth && (READ_ONCE(eth->usb.smac0_active) ||
++		       READ_ONCE(eth->usb.direct_active));
++}
++
+ bool zx279133_usb_smac0_available(const struct zx279133_eth *eth)
+ {
+ 	unsigned int port;
+@@ -306,6 +409,19 @@ void zx279133_usb_smac0_loopback_disable_locked(struct zx279133_eth *eth)
+ 	usb->phy_bus = NULL;
+ }
+ 
++void zx279133_usb_direct_egress_xmit(struct zx279133_eth *eth,
++				     struct sk_buff *skb, bool trapped)
++{
++	if (!READ_ONCE(eth->usb.direct_active)) {
++		atomic64_inc(&eth->usb.dn_drop);
++		dev_kfree_skb_any(skb);
++		return;
++	}
++	atomic64_inc(trapped ? &eth->usb.direct_trap_packets :
++		     &eth->usb.direct_wf_packets);
++	zx279133_usb_idm_egress_xmit(eth, skb);
++}
++
+ void zx279133_usb_idm_egress_xmit(struct zx279133_eth *eth,
+ 				  struct sk_buff *skb)
+ {
+@@ -455,6 +571,14 @@ int zx279133_usb_start_locked(struct zx279133_eth *eth)
+ 		goto unlock;
+ 	usb->vport_hw_active = true;
+ 
++	if (!zx279133_usb_want_loop(eth)) {
++		/* No CPU TX hook: CPU frames go straight to the USB netdev */
++		WRITE_ONCE(usb->direct_active, true);
++		usb->hook_enabled = true;
++		zx279133_wifi_set_usb_slot_up(eth, true);
++		goto unlock;
++	}
++
+ 	ret = zx279133_usb_smac0_loopback_enable_locked(eth);
+ 	if (ret) {
+ 		(void)zx279133_np_usb_port_teardown(eth, usb->vport);
+@@ -487,7 +611,11 @@ void zx279133_usb_stop_locked(struct zx279133_eth *eth)
+ 	lockdep_assert_held(&eth->datapath_lock);
+ 	mutex_lock(&zx279133_usb_hook_lock);
+ 	zx279133_wifi_set_usb_slot_up(eth, false);
+-	if (usb->hook_enabled) {
++	if (usb->hook_enabled && usb->direct_active) {
++		WRITE_ONCE(usb->direct_active, false);
++		synchronize_net();
++		usb->hook_enabled = false;
++	} else if (usb->hook_enabled) {
+ 		static_branch_disable(&zte_usb_offload_needed_key);
+ 		zte_usb_offload_clear_tx_hook(zx279133_usb_offload_tx_cb);
+ 		if (rcu_access_pointer(zx279133_usb_primary_eth) == eth) {
+@@ -527,7 +655,7 @@ static bool zx279133_usb_bind_eligible(struct zx279133_eth *eth,
+ 	return ndev && ndev->reg_state == NETREG_REGISTERED &&
+ 	       zx279133_usb_is_candidate_dev(ndev) &&
+ 	       !netif_is_bridge_port(ndev) &&
+-	       zx279133_usb_smac0_available(eth);
++	       zx279133_usb_offload_available(eth);
+ }
+ 
+ /*
+@@ -647,7 +775,7 @@ static void zx279133_usb_work(struct work_struct *work)
+ 		mutex_lock(&eth->datapath_lock);
+ 		ndev = NULL;
+ 	}
+-	if (!ndev && !usb->blocked && zx279133_usb_smac0_available(eth)) {
++	if (!ndev && !usb->blocked && zx279133_usb_offload_available(eth)) {
+ 		struct net_device *iter;
+ 
+ 		/* Prefer a running carrier-ready candidate if multiple exist */
+@@ -701,9 +829,14 @@ static void zx279133_usb_work(struct work_struct *work)
+ 	if (ndev) {
+ 		zx279133_wifi_sync_usb_ifname(eth, ndev);
+ 		if (eth->hardware_prepared) {
+-			bool prev_active = READ_ONCE(usb->smac0_active);
++			bool prev_active = zx279133_usb_hw_active(eth);
++			bool prev_direct = READ_ONCE(usb->direct_active);
+ 
+ 			if (netif_running(ndev) && !netif_is_bridge_port(ndev)) {
++				/* usb_wan_egress changed: restart in the new mode */
++				if (usb->hook_enabled &&
++				    prev_direct == zx279133_usb_want_loop(eth))
++					zx279133_usb_stop_locked(eth);
+ 				ret = zx279133_usb_start_locked(eth);
+ 				if (ret)
+ 					dev_warn(eth->dev,
+@@ -712,7 +845,8 @@ static void zx279133_usb_work(struct work_struct *work)
+ 			} else {
+ 				zx279133_usb_stop_locked(eth);
+ 			}
+-			if (READ_ONCE(usb->smac0_active) != prev_active)
++			if (zx279133_usb_hw_active(eth) != prev_active ||
++			    READ_ONCE(usb->direct_active) != prev_direct)
+ 				changed = true;
+ 			zx279133_program_spa_uc_macs(eth);
+ 		}
+@@ -785,12 +919,24 @@ static int zx279133_usb_debugfs_show(struct seq_file *seq, void *unused)
+ 			put_device(&bus->dev);
+ 	}
+ 	seq_printf(seq,
+-		   "ifname=%s driver=%s vport=%u d22_pc=%u..%u smac0_active=%u shaped=%u blocked=%u max_loop_mbps=940\n",
++		   "ifname=%s driver=%s vport=%u d22_pc=%u..%u smac0_active=%u shaped=%u blocked=%u max_loop_mbps=%s\n",
+ 		   ndev ? ndev->name : "none", zx279133_usb_driver(ndev),
+ 		   usb->vport, ZX279133_PPU_USB_D22_PC,
+ 		   ZX279133_PPU_USB_D22_PC + ZX279133_PPU_USB_D22_WORDS - 1U, usb->smac0_active ? 1U : 0U,
+ 		   zx279133_qos_port_shaped(eth, 0) ? 1U : 0U,
+-		   usb->blocked ? 1U : 0U);
++		   usb->blocked ? 1U : 0U,
++		   usb->smac0_active ? "940" : "none");
++	seq_printf(seq,
++		   "egress=%s mode=%s direct_active=%u smac0_free=%u d22_loaded=%u direct_wf_pkts=%lld direct_trap_pkts=%lld\n",
++		   usb->smac0_active ? "loop" :
++		   usb->direct_active ? "direct" : "cpu",
++		   zx279133_usb_egress_names[READ_ONCE(usb_wan_egress) &
++					     3],
++		   usb->direct_active ? 1U : 0U,
++		   zx279133_usb_smac0_available(eth) ? 1U : 0U,
++		   eth->ppu_usb_d22_loaded ? 1U : 0U,
++		   (long long)atomic64_read(&usb->direct_wf_packets),
++		   (long long)atomic64_read(&usb->direct_trap_packets));
+ 	seq_printf(seq, "rx_ppu_pkts=%lld rx_ppu_bytes=%lld rx_punt_pkts=%lld\n",
+ 		   slot ? (long long)atomic64_read(&slot->up_ppu_packets) : 0LL,
+ 		   slot ? (long long)atomic64_read(&slot->up_ppu_bytes) : 0LL,
+@@ -819,6 +965,10 @@ void zx279133_usb_exit(struct zx279133_eth *eth)
+ {
+ 	if (!eth->usb.initialized)
+ 		return;
++	mutex_lock(&zx279133_usb_hook_lock);
++	if (zx279133_usb_param_eth == eth)
++		zx279133_usb_param_eth = NULL;
++	mutex_unlock(&zx279133_usb_hook_lock);
+ 	debugfs_remove(eth->usb.debugfs);
+ 	eth->usb.debugfs = NULL;
+ 	if (eth->usb.nb_registered) {
+@@ -842,10 +992,11 @@ int zx279133_usb_init(struct zx279133_eth *eth)
+ 	int ret;
+ 
+ 	/*
+-	 * Zero-overhead bypass on DSA boards (SR1010), ZX279132 (G7615), or
+-	 * any board where SMAC0 / HW Port 1 is wired to a physical GE port.
++	 * Zero-overhead bypass on DSA boards (SR1010), ZX279132 (G7615) and
++	 * boards without an xHCI. A board where a GE port owns SMAC0 / HW Port
++	 * 1 still offloads USB WAN, with direct vport-47 egress.
+ 	 */
+-	if (!zx279133_usb_smac0_available(eth))
++	if (!zx279133_usb_board_ok(eth))
+ 		return 0;
+ 
+ 	INIT_WORK(&eth->usb.work, zx279133_usb_work);
+@@ -861,6 +1012,9 @@ int zx279133_usb_init(struct zx279133_eth *eth)
+ 		return ret;
+ 	}
+ 	eth->usb.nb_registered = true;
++	mutex_lock(&zx279133_usb_hook_lock);
++	zx279133_usb_param_eth = eth;
++	mutex_unlock(&zx279133_usb_hook_lock);
+ #ifdef CONFIG_DEBUG_FS
+ 	eth->usb.debugfs = debugfs_create_file("zx279133-usb", 0400, NULL, eth,
+ 					       &zx279133_usb_debugfs_fops);
+--- a/drivers/net/ethernet/zte/zx279133-usb.h
++++ b/drivers/net/ethernet/zte/zx279133-usb.h
+@@ -47,6 +47,12 @@ struct zx279133_usb_state {
+ 	bool blocked;
+ 	u8 vport;
+ 	bool smac0_active;
++	/*
++	 * Direct egress: flows leave on vport 47 like a Wi-Fi WAN vport and
++	 * the PPU hands them to the CPU (zfp-wifi-tx 'WF' stamp, or a Wi-Fi TX
++	 * trap 0x64 while WOE owns PC 4842), no SMAC0 / PHY10 loop.
++	 */
++	bool direct_active;
+ 	bool phy_saved;
+ 	bool np_saved;
+ 	bool vport_hw_active;
+@@ -62,12 +68,19 @@ struct zx279133_usb_state {
+ 	atomic64_t slow_tx_packets;
+ 	atomic64_t slow_tx_bytes;
+ 	atomic64_t slow_tx_drop;
++	atomic64_t direct_wf_packets;
++	atomic64_t direct_trap_packets;
+ };
+ 
+ bool zx279133_usb_is_candidate_dev(const struct net_device *dev);
+ bool zx279133_usb_dev_owned(const struct zx279133_eth *eth,
+ 			    const struct net_device *dev);
+ bool zx279133_usb_smac0_available(const struct zx279133_eth *eth);
++bool zx279133_usb_board_ok(const struct zx279133_eth *eth);
++bool zx279133_usb_offload_available(const struct zx279133_eth *eth);
++bool zx279133_usb_hw_active(const struct zx279133_eth *eth);
++void zx279133_usb_direct_egress_xmit(struct zx279133_eth *eth,
++				     struct sk_buff *skb, bool trapped);
+ int zx279133_usb_smac0_loopback_enable_locked(struct zx279133_eth *eth);
+ void zx279133_usb_smac0_loopback_disable_locked(struct zx279133_eth *eth);
+ void zx279133_usb_idm_egress_xmit(struct zx279133_eth *eth,
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -522,7 +522,7 @@ static bool zx279133_wifi_offload_rx_cb(struct sk_buff *skb)
+ 	if (READ_ONCE(slot->is_usb)) {
+ 		if (!netif_running(skb->dev) ||
+ 		    netif_is_bridge_port(skb->dev) ||
+-		    !READ_ONCE(eth->usb.smac0_active))
++		    !zx279133_usb_hw_active(eth))
+ 			return false;
+ 	}
+ 	if (unlikely(skb_is_nonlinear(skb) && skb_headlen(skb) < 64U &&

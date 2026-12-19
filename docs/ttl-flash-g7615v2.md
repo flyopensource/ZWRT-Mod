@@ -1,6 +1,6 @@
-# ZTE ZXHN G7615V2（中国联通 FTTR 主网关）U-Boot / SecBoot 解析与 TTL 刷机教程【测试 / 未实机验证】
+# ZTE ZXHN G7615V2（中国联通 / 中国电信 FTTR 主网关）U-Boot / SecBoot 解析与 TTL 刷机教程
 
-- **适用机型**：ZTE ZXHN G7615V2（中国联通，HW V2.0，`vid=77` / `0x4d`，FTTR Wi-Fi 6 主网关，原厂固件 `V3.0.5P1N25`）— **测试 / 未实机验证**
+- **适用机型**：ZTE ZXHN G7615V2（HW V2.0，`vid=77` / `0x4d`，FTTR Wi-Fi 6 主网关；**中国电信版**原厂 `V3.0.0P1N7` 已实机完整五步刷机验证通过，**中国联通版**原厂 `V3.0.5P1N25` 分区与引导结构一致）
 - **Target Profile**：`zte_g7615v2`
 - **硬件规格**：`ZX279133`（`133s` 硬件安全启动，双核 Cortex-A53）、`512 MiB` DDR（统一 `32 MiB` PON NPU `se-ddr` @ `0x91000000` + `32 MiB` Wi-Fi WOE @ `0x93000000`）、`256 MiB` SPI-NAND（`128 KiB` 擦除块）、10G XG-PON / GPON / XGS-PON / 1G-EPON / 10G-EPON 多模自适应上行光口（本样本出厂 `GN28L97`，上行光管理总线为 **SoC `I2C0`** `gpio0.7`/`0.8`）+ 1× 2.5G（`RTL8226B` / `RTL8221B` @ MDIO0 PHY1）+ 3× 1G + 双 USB + `MT7916` Wi-Fi 6（下行 FTTR `mini-olt` 从光口与 POTS 语音口暂未适配）
 - **引导方案**：**开启 `133s` SecBoot 的 `nand-ubi` 方案**（`16 MiB kernel @ 0x01700000` 裸 FIT `config-1` + `216 MiB ubi @ 0x02700000` 动态共享 UBI），通过修改原厂明文 U-Boot 环境变量 `mtdparts`、`initrd_high` 与 `bootcmd` 绕过 `zxboot` 容器验签
@@ -24,6 +24,8 @@
 
 ### 2. 原厂默认 U-Boot 环境变量基线（提取自 `0x280000`）
 
+**联通版基线（原厂 `U-Boot V3.0.5P1N13`）：**
+
 ```text
 baudrate=115200
 bootdelay=1
@@ -39,6 +41,12 @@ mtdids=nand0=spi-nand0
 mtdparts=mtdparts=spi-nand0:256m@0x0(whole flash),3m@0x0(u-boot),2m@0x300000(others),2m@0x500000(parameter tags),2m@0x700000(wlan),8m@0x900000(usercfg),6m@0x1100000(preplugin),48m@0x1700000(kernel1),48m@0x4700000(kernel2),16m@0x7700000(framework),16m@0x8700000(framework1),104m@0x9700000(plugin_data),48m@0x1700000(rootfs1),48m@0x4700000(rootfs2),
 versioninfo=U-Boot V3.0.5P1N13 20240827162208 0x1700000 0x00 0x83 0x83 0x560000
 ```
+
+> [!NOTE]
+> **中国电信版（HW V2.0，`vid=77`，原厂 `V3.0.0P1N7`）实测三处差异与兼容性确认**：
+> 1. **`0x01100000 (6 MiB)` 分区命名与排序不同**：电信版该位置名为 `dbus`（替代联通版 `preplugin`），且 `mtdparts` 中 `16m@0x7700000(framework)` 与 `16m@0x8700000(framework1)` 排在 `dbus` 之前（`root=/dev/mtdblock13`，`rootfs1=36m`、`rootfs2=40m`），因此原厂 `mtd list` 序号与联通版不同。
+> 2. **U-Boot 版本较旧但 `bootm` 行为一致**：电信版实测为 `U-Boot V3.0.0P1N7 20240105181950 0x4700000 0x01 0x83 0x83 0x5a0000`，修改 `mtdparts` / `initrd_high` / `bootcmd` 绕过 `zxboot` 引导 ZWRT 行为完全一致。
+> 3. **与现行 DTS / 五步刷机完全兼容**：前 `23 MiB`（`0x00000000..0x01700000`，含 `dbus`/`preplugin`）与尾部 `1 MiB`（`bbt_reserved @ 0x0ff00000`）只读保护红线完全一致；`kernel1`、`kernel2`、`framework`、`framework1` 与 `plugin_data` 均落入 ZWRT 重划的 `0x01700000..0x0ff00000`（`kernel 16 MiB` + `ubi 216 MiB`）可写区。操作前请务必以本机 `printenv` 与 `mtd list` 实测结果为准并做好原厂备份。
 
 ### 3. SecBoot 边界、引导机制与 `512 MiB` 内存防撞规则
 
@@ -169,15 +177,18 @@ reset
 | `mtd2` | `parameter tags` | `0x00500000` | `2 MiB` | **RO，严禁擦写**（含出厂 MAC/SN `TAGH0201` 与 `1,028 B` `bob_GN28L96_gpon.bin` BOSA 光校准） |
 | `mtd3` | `wlan` | `0x00700000` | `2 MiB` | **RO，严禁擦写**（含 `192 KiB` `0x7916` MT7916 无线校准与备份 `paramtag`） |
 | `mtd4` | `usercfg` | `0x00900000` | `8 MiB` | **RO，严禁擦写**（含备份 `bob_GN28L96_gpon.bin` 与原厂用户配置） |
-| `mtd5` | `preplugin` | `0x01100000` | `6 MiB` | **RO，严禁擦写**（原厂预置插件分区） |
+| `mtd5` | `preplugin` | `0x01100000` | `6 MiB` | **RO，严禁擦写**（原厂预置插件分区；电信版原厂对应 `dbus`） |
 | `mtd6` | `kernel` | `0x01700000` | `16 MiB` | 可写，原厂 `kernel1` 起点（存放裸 FIT `config-1`） |
 | `mtd7` | `ubi` | `0x02700000` | `216 MiB` | 可写，合并原厂 `kernel1` 尾部 + `kernel2` + `framework` + `framework1` + `plugin_data`（动态 `ubi0:rootfs` + `ubi0:rootfs_data`） |
 | `mtd8` | `bbt_reserved` | `0x0ff00000` | `1 MiB` | **RO，严禁擦写**（SPI-NAND 尾部硬件坏块表保留区） |
 
 > [!WARNING]
-> **回退原厂联通系统方法**：本方案将 `0x01700000..0x0ff00000`（`232 MiB`）重划为 `kernel + ubi`（覆盖了原厂 `kernel1`、`kernel2`、`framework`、`framework1` 与 `plugin_data`）。如需回退原厂系统，须将事先备份的原厂 `mtd07_kernel1.bin`（`@ 0x01700000`）及相关原厂分区写回对应偏移，然后在 U-Boot 中恢复原厂环境变量：
+> **回退原厂系统方法**：本方案将 `0x01700000..0x0ff00000`（`232 MiB`）重划为 `kernel + ubi`（覆盖了原厂 `kernel1`、`kernel2`、`framework`、`framework1` 与 `plugin_data`）。如需回退原厂系统，须将事先备份的原厂 `kernel1`（`@ 0x01700000`）及相关原厂分区写回对应偏移，然后在 U-Boot 中恢复本机原先记录的 `mtdparts` 与 `bootcmd=zxboot`：
 > ```text
+> # 联通版参考 mtdparts：
 > setenv mtdparts 'mtdparts=spi-nand0:256m@0x0(whole flash),3m@0x0(u-boot),2m@0x300000(others),2m@0x500000(parameter tags),2m@0x700000(wlan),8m@0x900000(usercfg),6m@0x1100000(preplugin),48m@0x1700000(kernel1),48m@0x4700000(kernel2),16m@0x7700000(framework),16m@0x8700000(framework1),104m@0x9700000(plugin_data),48m@0x1700000(rootfs1),48m@0x4700000(rootfs2),'
+> # 电信版参考 mtdparts（以本机 printenv 备份为准）：
+> # setenv mtdparts 'mtdparts=spi-nand0:256m@0x0(whole flash),3m@0x0(u-boot),2m@0x300000(others),2m@0x500000(parameter tags),2m@0x700000(wlan),8m@0x900000(usercfg),16m@0x7700000(framework),16m@0x8700000(framework1),6m@0x1100000(dbus),48m@0x1700000(kernel1),48m@0x4700000(kernel2),104m@0x9700000(plugin_data),36m@0x1700000(rootfs1),40m@0x4700000(rootfs2),'
 > setenv bootcmd zxboot
 > saveenv
 > reset

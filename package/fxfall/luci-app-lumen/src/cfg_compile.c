@@ -240,7 +240,8 @@ void lumen_split_fqdn(struct uci_package *pkg, const char *fqdn_in,
 	static const char * const builtin_sfx[] = {
 		"com.cn", "net.cn", "org.cn", "gov.cn", "ac.cn",
 		"co.uk", "org.uk", "co.jp", "or.jp", "com.hk", "com.tw",
-		"eu.org", "dpdns.org", "us.kg", "nyc.mn", "pp.ua", NULL
+		"eu.org", "dpdns.org", "us.kg", "nyc.mn", "pp.ua",
+		"dynv6.net", "v6.army", "v6.navy", "v6.rocks", "dns.army", "dns.navy", NULL
 	};
 
 	const char *matched_sfx = NULL;

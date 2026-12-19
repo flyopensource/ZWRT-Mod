@@ -456,13 +456,24 @@ static int dns_dynv6(bool is_del, const char *id, const char *ukey,
                      const char *root, const char *rr, const char *fqdn, const char *rtype,
                      const char *val, char *err, size_t err_sz)
 {
+	(void)root;
+	(void)rr;
 	const char *tok = (ukey && ukey[0]) ? ukey : id;
-	if (!is_del && strcmp(rr, "@") == 0 && (strcmp(rtype, "A") == 0 || strcmp(rtype, "AAAA") == 0)) {
-		char etok[192], eval[128], pq[384], url[512];
+
+	/* Normalize fqdn (strip trailing dot) so hosted zones like foo.dynv6.net match verbatim. */
+	char norm[256];
+	snprintf(norm, sizeof(norm), "%s", (fqdn && fqdn[0]) ? fqdn : "");
+	size_t flen = strlen(norm);
+	while (flen > 0 && norm[flen - 1] == '.')
+		norm[--flen] = '\0';
+
+	if (!is_del && flen > 0 && (strcmp(rtype, "A") == 0 || strcmp(rtype, "AAAA") == 0)) {
+		char ez[256], etok[192], eval[128], pq[512], url[640];
+		lumen_url_encode(norm, ez, sizeof(ez));
 		lumen_url_encode(tok ? tok : "", etok, sizeof(etok));
 		lumen_url_encode(val, eval, sizeof(eval));
 		snprintf(pq, sizeof(pq), "/api/update?zone=%s&token=%s&%s=%s",
-			fqdn, etok, strcmp(rtype, "AAAA") == 0 ? "ipv6" : "ipv4", eval);
+			ez, etok, strcmp(rtype, "AAAA") == 0 ? "ipv6" : "ipv4", eval);
 		tls_ep(url, sizeof(url), "dynv6", "com", pq);
 		lumen_http_req_t ureq = { .method = "GET", .url = url };
 		lumen_http_resp_t uresp;
@@ -479,24 +490,68 @@ static int dns_dynv6(bool is_del, const char *id, const char *ukey,
 	lumen_http_req_t zreq = { .method = "GET", .url = url, .headers = hdrs, .header_count = 2 };
 	lumen_http_resp_t zresp;
 	lumen_http_perform(&zreq, &zresp);
+	if (!zresp.ok) {
+		snprintf(err, err_sz, "Dynv6 HTTP %ld: %.160s",
+			zresp.status, zresp.body ? zresp.body : zresp.err);
+		lumen_http_resp_free(&zresp);
+		return -1;
+	}
 	int64_t zid = 0;
+	size_t best_len = 0;
 	if (zresp.json && json_object_is_type(zresp.json, json_type_array)) {
 		for (size_t i = 0; i < json_object_array_length(zresp.json); i++) {
 			struct json_object *it = json_object_array_get_idx(zresp.json, i), *iv = NULL;
 			const char *nm = jstr_r(it, "name");
-			if (nm && strcasecmp(nm, root) == 0 && json_object_object_get_ex(it, "id", &iv)) {
+			if (!nm || !nm[0] || !json_object_object_get_ex(it, "id", &iv))
+				continue;
+			size_t nlen = strlen(nm);
+			while (nlen > 0 && nm[nlen - 1] == '.')
+				nlen--;
+			if (nlen == 0 || nlen > flen || nlen <= best_len)
+				continue;
+			bool match = (nlen == flen && strncasecmp(norm, nm, nlen) == 0) ||
+			             (flen > nlen && norm[flen - nlen - 1] == '.' &&
+			              strncasecmp(norm + flen - nlen, nm, nlen) == 0);
+			if (match) {
 				zid = json_object_get_int64(iv);
-				break;
+				best_len = nlen;
 			}
 		}
 	}
 	lumen_http_resp_free(&zresp);
 	if (!zid) {
-		snprintf(err, err_sz, "Dynv6 zone not found: %s", root);
+		snprintf(err, err_sz, "Dynv6 zone not found: %s", norm);
 		return -1;
 	}
 
-	const char *sub = strcmp(rr, "@") == 0 ? "" : rr;
+	char sub[256] = "";
+	if (flen > best_len + 1) {
+		size_t slen = flen - best_len - 1;
+		if (slen >= sizeof(sub)) slen = sizeof(sub) - 1;
+		memcpy(sub, norm, slen);
+		sub[slen] = '\0';
+	}
+
+	if (!is_del && sub[0] == '\0' && strcmp(rtype, "A") == 0) {
+		char zpq[64], zurl[320];
+		snprintf(zpq, sizeof(zpq), "/api/v2/zones/%lld", (long long)zid);
+		tls_ep(zurl, sizeof(zurl), "dynv6", "com", zpq);
+		struct json_object *zb = json_object_new_object();
+		json_object_object_add(zb, "ipv4address", json_object_new_string(val));
+		lumen_http_req_t zpreq = {
+			.method = "PATCH", .url = zurl, .headers = hdrs, .header_count = 2,
+			.body = json_object_to_json_string_ext(zb, JSON_C_TO_STRING_PLAIN)
+		};
+		lumen_http_resp_t zpresp;
+		lumen_http_perform(&zpreq, &zpresp);
+		json_object_put(zb);
+		bool zok = zpresp.ok;
+		if (!zok)
+			snprintf(err, err_sz, "Dynv6 HTTP %ld: %.160s",
+				zpresp.status, zpresp.body ? zpresp.body : zpresp.err);
+		lumen_http_resp_free(&zpresp);
+		return zok ? 0 : -1;
+	}
 	char rpq[128];
 	snprintf(rpq, sizeof(rpq), "/api/v2/zones/%lld/records", (long long)zid);
 	tls_ep(url, sizeof(url), "dynv6", "com", rpq);

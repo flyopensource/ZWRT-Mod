@@ -82,9 +82,7 @@ DEFAULT_PACKAGES += \
 	libopenssl-devcrypto \
 	openssl-util \
 	autocore \
-	cpufreq \
-	luci-app-cpufreq \
-	luci-i18n-cpufreq-zh-cn
+	cpufreq
 
 define Target/Description
 	Build squashfs firmware and initramfs FIT images for the ZTE ZX279133 SoC family

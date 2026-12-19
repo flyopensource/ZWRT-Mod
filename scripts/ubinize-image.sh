@@ -55,14 +55,25 @@ ubilayout() {
 		voltype=dynamic
 		[ "$prev" = "$part" ] && part=
 
-		image="${part%%=*}"
+		if [ -f "${part#:}" ]; then
+			image="$part"
+			part=
+		else
+			cand="${part%=*}"
+			if [ "$cand" != "$part" ] && [ -f "${cand#:}" ]; then
+				image="$cand"
+				part="${part##*=}"
+			else
+				image="${part%%=*}"
+				prev="$part"
+				part="${part#*=}"
+				[ "$prev" = "$part" ] && part=
+			fi
+		fi
 		if [ "${image#:}" != "$image" ]; then
 			voltype=static
 			image="${image#:}"
 		fi
-		prev="$part"
-		part="${part#*=}"
-		[ "$prev" = "$part" ] && part=
 
 		size="$part"
 		if [ -z "$size" ]; then

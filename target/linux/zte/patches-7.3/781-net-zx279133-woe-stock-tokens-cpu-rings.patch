@@ -166,7 +166,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  #define ZTE_WOE_IRQ_STORM_LIMIT		512U
  #define ZTE_WOE_IRQ_HEAL_MS		50U
  
-@@ -146,6 +249,7 @@ struct zte_woe_port_ctx {
+@@ -149,6 +252,7 @@ struct zte_woe_port_ctx {
  	bool enabled;
  	bool hw_tx_doorbell;
  	u32 chip_id;
@@ -174,7 +174,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	u32 bus_type;
  
  	/* Ring geometry & token ranges */
-@@ -526,6 +630,36 @@ static void zte_woe_133_program_mt7916_fmt(struct zte_woe_dev *w)
+@@ -533,6 +637,36 @@ static void zte_woe_133_program_mt7916_fmt(struct zte_woe_dev *w)
  	w->fmt_133_programmed = true;
  }
  
@@ -211,7 +211,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  /*
   * Drain 133 global TKPLA ring (8B non-PAO) into per-port token->PA dictionary
   * with OEM-verified 4-gate hardware integrity checks (f7005mv3/np.ko @ 0x1818c):
-@@ -572,7 +706,8 @@ static u32 zte_woe_133_drain_tkpla(struct zte_woe_dev *w)
+@@ -579,7 +713,8 @@ static u32 zte_woe_133_drain_tkpla(struct zte_woe_dev *w)
  			goto next_entry;
  		}
  
@@ -221,7 +221,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		if (unlikely(port_idx >= w->soc->num_ports)) {
  			atomic64_inc(&w->tkpla_err_count);
  			goto next_entry;
-@@ -586,7 +721,7 @@ static u32 zte_woe_133_drain_tkpla(struct zte_woe_dev *w)
+@@ -593,7 +728,7 @@ static u32 zte_woe_133_drain_tkpla(struct zte_woe_dev *w)
  		}
  
  		pool_pa = lower_32_bits(p->ddr_phys + ZTE_WOE_TX_BUF_POOL_OFFSET);
@@ -230,7 +230,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		if (unlikely(pa < pool_pa || (pa - pool_pa) >= pool_bytes ||
  			     ((pa - pool_pa) & (ZTE_WOE_TX_BUF_SIZE - 1U)))) {
  			atomic64_inc(&w->tkpla_err_count);
-@@ -748,11 +883,14 @@ static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
+@@ -755,11 +890,14 @@ static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
  					      ZTE_WOE_TX_BUFRING_OFFSET);
  		__be16 *tok_ring = (__be16 *)((u8 *)p->ddr_virt +
  					      ZTE_WOE_TX_TOKRING_OFFSET);
@@ -248,7 +248,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  		for (i = 0; i < p->tok_ring_depth; i++) {
  			u16 tok = (u16)(p->token_start + i);
-@@ -1030,7 +1168,7 @@ static irqreturn_t zx132_woe_tx_irq(int irq, void *dev_id)
+@@ -1062,7 +1200,7 @@ static irqreturn_t zx132_woe_tx_irq(int irq, void *dev_id)
  	}
  
  	cpu_rd = zte_woe_readl(p, ZX132_WOE_TX_CPU_DMAD_RD);
@@ -257,7 +257,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	    ((status & ZX132_WOE_TX_INT_CPU_DMAD) || cpu_rd != p->cpu_dmad_rd)) {
  		p->cpu_dmad_rd = cpu_rd;
  		zte_woe_writel(p, ZX132_WOE_TX_CPU_DMAD_RD_UPD, cpu_rd);
-@@ -1203,7 +1341,7 @@ static irqreturn_t zx133_woe_tx_irq(int irq, void *dev_id)
+@@ -1235,7 +1373,7 @@ static irqreturn_t zx133_woe_tx_irq(int irq, void *dev_id)
  		priv = p->wifi_priv;
  
  		rd = readl(w->base + ZX133_WOE_TX_CPU_DMAD_RD(band));
@@ -266,7 +266,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		    ((status & BIT(6U + band)) || rd != p->cpu_dmad_rd)) {
  			atomic64_inc(&p->tx_irq_count);
  			p->cpu_dmad_rd = rd;
-@@ -1463,9 +1601,9 @@ int zte_woe_get_ring_info(u32 woe_id, struct zte_woe_ring_info *info)
+@@ -1495,9 +1633,9 @@ int zte_woe_get_ring_info(u32 woe_id, struct zte_woe_ring_info *info)
  			(p->ddr_phys + ZTE_WOE_RX_FALLBACK_OFFSET);
  		info->rx_dmad_ring_va = p->ddr_virt ?
  			((u8 *)p->ddr_virt + ZTE_WOE_RX_FALLBACK_OFFSET) : NULL;
@@ -278,7 +278,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	}
  	info->tx_irq = p->tx_irq;
  	info->rx_irq = p->rx_irq;
-@@ -1475,7 +1613,7 @@ int zte_woe_get_ring_info(u32 woe_id, struct zte_woe_ring_info *info)
+@@ -1507,7 +1645,7 @@ int zte_woe_get_ring_info(u32 woe_id, struct zte_woe_ring_info *info)
  	info->hw_tx_doorbell = READ_ONCE(p->hw_tx_doorbell);
  	info->tx_ring_depth = p->tx_ring_depth;
  	info->rx_ring_depth = p->rx_ring_depth;
@@ -287,7 +287,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	info->token_start = p->token_start;
  	info->token_count = p->token_count;
  	info->tx_buf_size = ZTE_WOE_TX_BUF_SIZE;
-@@ -1722,13 +1860,13 @@ static void zte_woe_advance_tx_done_locked(struct zte_woe_port_ctx *p,
+@@ -1754,13 +1892,13 @@ static void zte_woe_advance_tx_done_locked(struct zte_woe_port_ctx *p,
  		cpu_base = lower_32_bits(p->ddr_phys +
  					 ZTE_WOE_CPU_TXDRING_OFFSET);
  		cpu_end = cpu_base +
@@ -303,7 +303,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  					p->cpu_txd_rd = 0;
  			} else {
  				if (++p->woe_txd_rd >= depth)
-@@ -2039,7 +2177,7 @@ int zte_woe_submit_cpu_dmad(u32 woe_id, u32 wr_idx)
+@@ -2071,7 +2209,7 @@ int zte_woe_submit_cpu_dmad(u32 woe_id, u32 wr_idx)
  	if (!p->initialized)
  		return -EINVAL;
  
@@ -312,7 +312,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	spin_lock_irqsave(&p->tx_lock, flags);
  	p->cpu_dmad_ready_wr = next_wr;
  	if (zte_woe_is_132(w)) {
-@@ -2100,12 +2238,15 @@ static int zte_woe_ensure_port_dma_locked(struct zte_woe_dev *w,
+@@ -2132,12 +2270,15 @@ static int zte_woe_ensure_port_dma_locked(struct zte_woe_dev *w,
  			memset(w->ddr_virt, 0, w->ddr_size);
  			w->ports[0].ddr_virt = w->ddr_virt;
  			if (w->soc->num_ports > 1 &&
@@ -331,7 +331,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		       0 : -ENOMEM;
  	}
  
-@@ -2154,6 +2295,7 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
+@@ -2186,6 +2327,7 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
  
  	p->chip_id = chip_id;
  	p->bus_type = bus_type;
@@ -339,7 +339,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	tx_depth = ZTE_WOE_WFDMA_MAX_SAFE_DEPTH;
  	rx_depth = ZTE_WOE_WFDMA_MAX_SAFE_DEPTH; /* 2048: MT7916 WFDMA safe max 2^n */
  	p->token_start = (woe_id == 0U) ? ZTE_WOE_BAND0_TOKEN_START :
-@@ -2163,6 +2305,8 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
+@@ -2195,6 +2337,8 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
  	if (zte_woe_is_132(w)) {
  		buf_depth = (woe_id == 0U) ? 2048U : 4096U;
  	} else {
@@ -348,7 +348,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		/* ZX279133 IDM BP depth MUST be >= 4096 and requires shared TKPLA */
  		if (!w->has_reserved_ddr) {
  			dev_err(w->dev,
-@@ -2171,9 +2315,27 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
+@@ -2203,9 +2347,27 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
  			mutex_unlock(&w->lock);
  			return NULL;
  		}
@@ -378,7 +378,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			  (size_t)buf_depth * ZTE_WOE_TX_BUF_SIZE) {
  		size_t avail = p->ddr_size > ZTE_WOE_TX_BUF_POOL_OFFSET ?
  			       (p->ddr_size - ZTE_WOE_TX_BUF_POOL_OFFSET) /
-@@ -2269,16 +2431,17 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
+@@ -2301,16 +2463,17 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
  		zte_woe_133_program_mt7916_fmt(w);
  		zte_woe_seed_tx_rings_locked(p);
  
@@ -399,7 +399,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		       w->base + ZX133_WOE_TX_CPU_DMAD_DEPTH(band));
  		writel(1U, w->base + ZX133_WOE_TX_CPU_DMAD_INT_THD(band));
  		writel(0x00002710U, w->base + ZX133_WOE_TX_CPU_DMAD_INT_TO(band));
-@@ -3079,7 +3242,7 @@ u32 woe_get_num_of_ept_cpu_txd(u32 woe_id)
+@@ -3111,7 +3274,7 @@ u32 woe_get_num_of_ept_cpu_txd(u32 woe_id)
  
  	spin_lock_irqsave(&p->tx_lock, flags);
  	empty = zte_woe_ring_empty(p->cpu_txd_wr, p->cpu_txd_rd,
@@ -408,7 +408,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	spin_unlock_irqrestore(&p->tx_lock, flags);
  	return empty;
  }
-@@ -3100,7 +3263,7 @@ void *zte_woe_alloc_cpu_txd(u32 woe_id, u32 *idx, dma_addr_t *pa)
+@@ -3132,7 +3295,7 @@ void *zte_woe_alloc_cpu_txd(u32 woe_id, u32 *idx, dma_addr_t *pa)
  
  	spin_lock_irqsave(&p->tx_lock, flags);
  	cur = p->cpu_txd_wr;
@@ -417,7 +417,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	if (next == p->cpu_txd_rd) {
  		spin_unlock_irqrestore(&p->tx_lock, flags);
  		return NULL;
-@@ -3125,13 +3288,13 @@ void zte_woe_rollback_cpu_txd(u32 woe_id, u32 idx)
+@@ -3157,13 +3320,13 @@ void zte_woe_rollback_cpu_txd(u32 woe_id, u32 idx)
  	unsigned long flags;
  	u32 expect_wr;
  
@@ -434,7 +434,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	spin_lock_irqsave(&p->tx_lock, flags);
  	if (p->cpu_txd_wr == expect_wr && p->cpu_txd_wr != p->cpu_txd_rd)
  		p->cpu_txd_wr = idx;
-@@ -3162,10 +3325,10 @@ u32 woe_get_num_of_ept_cpu_dmad(u32 woe_id)
+@@ -3194,10 +3357,10 @@ u32 woe_get_num_of_ept_cpu_dmad(u32 woe_id)
  	rd = zte_woe_is_132(w) ?
  	     zte_woe_readl(p, ZX132_WOE_TX_CPU_DMAD_RD) :
  	     readl(w->base + ZX133_WOE_TX_CPU_DMAD_RD(zte_woe_133_band(woe_id)));
@@ -447,7 +447,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	spin_unlock_irqrestore(&p->tx_lock, flags);
  	return empty;
  }
-@@ -3188,10 +3351,10 @@ void *zte_woe_alloc_cpu_dmad(u32 woe_id, u32 *idx, dma_addr_t *pa)
+@@ -3220,10 +3383,10 @@ void *zte_woe_alloc_cpu_dmad(u32 woe_id, u32 *idx, dma_addr_t *pa)
  	rd = zte_woe_is_132(w) ?
  	     zte_woe_readl(p, ZX132_WOE_TX_CPU_DMAD_RD) :
  	     readl(w->base + ZX133_WOE_TX_CPU_DMAD_RD(zte_woe_133_band(woe_id)));
@@ -460,7 +460,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	if (next == p->cpu_dmad_rd) {
  		spin_unlock_irqrestore(&p->tx_lock, flags);
  		return NULL;
-@@ -3202,9 +3365,9 @@ void *zte_woe_alloc_cpu_dmad(u32 woe_id, u32 *idx, dma_addr_t *pa)
+@@ -3234,9 +3397,9 @@ void *zte_woe_alloc_cpu_dmad(u32 woe_id, u32 *idx, dma_addr_t *pa)
  	if (idx)
  		*idx = next; /* Ready to pass straight to zte_woe_submit_cpu_dmad() */
  	if (pa)
@@ -472,7 +472,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  }
  EXPORT_SYMBOL_GPL(zte_woe_alloc_cpu_dmad);
  
-@@ -3931,6 +4094,12 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
+@@ -3966,6 +4129,12 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
  			   (long long)atomic64_read(&p->irq_storm_heals),
  			   (long long)atomic64_read(&p->tx_dup_free),
  			   (long long)atomic64_read(&p->tx_bad_didx));
@@ -485,7 +485,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		if (smp_load_acquire(&p->rx_slab.active)) {
  			seq_printf(s,
  				   "  rx_slab: chunks=%u slots=%u avail=%u pa=%#x..%#x pop=%lld rec=%lld dup=%lld unk=%lld empty=%lld\n",
-@@ -4057,11 +4226,12 @@ static int zx279133_woe_probe(struct platform_device *pdev)
+@@ -4108,11 +4277,12 @@ static int zx279133_woe_probe(struct platform_device *pdev)
  
  		if (w->has_reserved_ddr) {
  			resource_size_t off =

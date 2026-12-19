@@ -1,5 +1,5 @@
 From: ZWRT Engineering <dev@zwrt.local>
-Subject: [PATCH] net: ethernet: zte: Wi-Fi same-VAP hairpin and tagged D-21 in hardware
+Subject: [PATCH] net: ethernet: zte: Wi-Fi same-VAP hairpin in hardware, opt-in tagged D-21
 
 zx279133-wifi.c / zx279133-qca-woe.c:
 - New npu parameter wifi_hairpin_cpu (default N). netifd sets
@@ -9,7 +9,10 @@ zx279133-wifi.c / zx279133-qca-woe.c:
   (PC 4766 -> 4842) and D-17a only sees unicast, so the flag is now only
   applied when asked for. Isolation (r36.24) is unchanged. debugfs shows
   'H' (CPU punt) or 'h' (bridge hairpin, hardware forward).
-- New npu parameter wifi_d21_tagged (default Y), read by np.c.
+- New npu parameter wifi_d21_tagged (default N: own design, no stock
+  counterpart, so tagged ingress stays on the CPU unless asked for),
+  read by np.c. Setting either parameter also schedules the l2br sync,
+  which builds D-21.
 - debugfs "policy:" line with both parameters and wmm_tid=dscp-prec
   (D-17 replays 4886 without SQM, so 4887..4897 pick the TID from the
   IP precedence for every WOE TX).
@@ -28,8 +31,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 ---
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -8479,7 +8479,7 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
- 		}
+@@ -8751,7 +8751,7 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+ 		ut->armed = (u8)ut_idx;
  	}
  	{
 -		bool want_d21 = false;
@@ -37,7 +40,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  		memset(d21_prog, 0,
  		       sizeof(u64) * ZX279133_PPU_L2BR_D21_WORDS);
-@@ -8523,8 +8523,35 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+@@ -8795,8 +8795,35 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
  				eth->zx201_tagging ?
  				ZX279133_PPU_COMP_D20_STUB_C_PC : 921U,
  				15U, 4U, 2U, 3U, false);
@@ -88,7 +91,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	       FIELD_PREP(GENMASK(21, 20), peer->pdev_id) |
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
-@@ -109,6 +109,69 @@ module_param_cb(wifi_wmm_qos, &zx279133_wifi_wmm_qos_ops, &wifi_wmm_qos, 0644);
+@@ -111,6 +111,73 @@ module_param_cb(wifi_wmm_qos, &zx279133_wifi_wmm_qos_ops, &wifi_wmm_qos, 0644);
  MODULE_PARM_DESC(wifi_wmm_qos,
  		 "Map NPU-SQM v5 / OAF 3.0 queues to MT7916 WMM AC via PPU zfp-wmm (default: Y)");
  
@@ -102,9 +105,10 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +/*
 + * D-21: a frame that entered tagged (LAN tagged member or VLAN subif) has its
 + * tag stripped by D-13 v2 EG_UNTAG, which also fixes r20 length/offset, before
-+ * the Wi-Fi egress at PC 4842; keep it in hardware unless switched off.
++ * the Wi-Fi egress at PC 4842. Own design with no stock counterpart, so it is
++ * off by default (tagged ingress -> CPU, as before); Y keeps it in hardware.
 + */
-+static bool wifi_d21_tagged = true;
++static bool wifi_d21_tagged;
 +
 +static int zx279133_wifi_policy_param_set(const char *val,
 +					  const struct kernel_param *kp)
@@ -119,8 +123,11 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +
 +	rcu_read_lock();
 +	eth = rcu_dereference(zx279133_wifi_primary_eth);
-+	if (eth)
++	if (eth) {
 +		queue_work(system_percpu_wq, &eth->wifi_sync_work);
++		/* D-21 word 10 is built by the l2br sync */
++		zx279133_wan_port_schedule_sync(eth);
++	}
 +	rcu_read_unlock();
 +	return 0;
 +}
@@ -137,7 +144,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +module_param_cb(wifi_d21_tagged, &zx279133_wifi_policy_param_ops,
 +		&wifi_d21_tagged, 0644);
 +MODULE_PARM_DESC(wifi_d21_tagged,
-+		 "D-21: forward tagged-ingress L2 frames to untagged Wi-Fi ports in hardware (default: Y)");
++		 "D-21: forward tagged-ingress L2 frames to untagged Wi-Fi ports in hardware (default: N, own design)");
 +
 +bool zx279133_wifi_hairpin_cpu_enabled(void)
 +{
@@ -158,7 +165,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static inline u32
  zx279133_wifi_slot_policy_flags(const struct zx279133_wifi_slot *s)
  {
-@@ -116,7 +179,7 @@ zx279133_wifi_slot_policy_flags(const struct zx279133_wifi_slot *s)
+@@ -118,7 +185,7 @@ zx279133_wifi_slot_policy_flags(const struct zx279133_wifi_slot *s)
  
  	if (READ_ONCE(s->isolate) && !READ_ONCE(s->is_mesh_backhaul))
  		flags |= ZX279133_WIFI_VPORT_F_ISOLATE;
@@ -167,7 +174,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		flags |= ZX279133_WIFI_VPORT_F_HAIRPIN_CPU;
  	if (READ_ONCE(s->mc2uc))
  		flags |= ZX279133_WIFI_VPORT_F_MC2UC;
-@@ -3175,6 +3238,9 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
+@@ -3399,6 +3466,9 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
  			   eth->is_zx279132 ? "q378" : "q393",
  			   enq1, prob1, pass1, tail1);
  	}
@@ -177,7 +184,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	seq_puts(s, "vport\tifname\tband\trole\tup\tflags\tbssid\tup_ppu_pkts\tup_ppu_bytes\tup_punt_pkts\tdn_xmit_pkts\tdn_xmit_bytes\tdn_drops\n");
  
  	mutex_lock(&zx279133_wifi_reg_lock);
-@@ -3189,7 +3255,8 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
+@@ -3413,7 +3483,8 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
  			   sl->is_wan ? "WAN" : "LAN",
  			   sl->up ? 1U : 0U,
  			   READ_ONCE(sl->isolate) ? 'I' : '-',

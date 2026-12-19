@@ -1,0 +1,31 @@
+From: ZWRT Engineering <dev@zwrt.local>
+Subject: [PATCH] net: ethernet: zte: resync l2br when a Wi-Fi port's isolate flag changes
+
+A BR_ISOLATED change raises no netdev event; it only reaches the driver
+as a switchdev port attribute (zte_wifi_vport_set_isolate), which queued
+the Wi-Fi slot sync but not the l2br sync. A Wi-Fi port that turned
+isolated therefore stayed a member of the hardware L2 bridge (D-21 and
+zfp-l2b) until some unrelated resync, so isolated <-> isolated could be
+forwarded in hardware. Schedule the l2br sync too, so the port leaves the
+hardware bridge and its traffic takes the CPU path, as stock does (stock
+mcode traps isolated Wi-Fi ingress, PC 4745 -> 4774 -> trap 0x21).
+
+Signed-off-by: ZWRT Engineering <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -1841,6 +1841,14 @@ static int zx279133_wifi_vport_set_flag(struct net_device *dev, u32 flag_bit,
+ 		}
+ 		if (changed) {
+ 			queue_work(system_percpu_wq, &eth->wifi_sync_work);
++			/*
++			 * A bridge flag change raises no netdev event: resync the
++			 * l2br slots too, so a VAP that turns isolated leaves the
++			 * hardware L2 bridge (CPU path, as stock traps isolated
++			 * Wi-Fi ingress) instead of waiting for another resync.
++			 */
++			if (flag_bit == ZX279133_WIFI_VPORT_F_ISOLATE)
++				zx279133_wan_port_schedule_sync(eth);
+ 			if (flag_bit == ZX279133_WIFI_VPORT_F_MC2UC) {
+ 				unsigned long flags;
+ 				bool any_sta = false;

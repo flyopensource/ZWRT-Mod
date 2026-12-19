@@ -1,0 +1,174 @@
+From: ZWRT Engineering <dev@zwrt.local>
+Subject: [PATCH] net: ethernet: zte: decide the untagged GPON L2 bridge from the OMCI flows
+
+A FTTR slave bridges its bare `pon` into br-lan. The untagged zfp-l2b-epon
+offload of that bridge was gated on l2br_gpon_untagged, which userspace set
+only when OLT-G named a ZWRT FTTR master. Behind a stock master or any other
+OLT, and from O5 until the daemon ran, the bridge stayed on the CPU.
+
+zx279133_pon_resolve_l2br_info() already offloads it only when the hardware
+does what the CPU slowpath does: no ME171 rule pushes an ANI tag on untagged
+UNI traffic, and exactly one wild-VID unicast flow gives the GEM port and
+T-CONT for untagged frames. That is the OMCI model's answer, so let it
+decide: the new l2br_gpon_untagged_auto (default Y) arms the bridge whenever
+those checks pass. Flow apply and O5 already resync the bridge, so the
+decision lands with the OMCI flows. l2br_gpon_untagged stays as a force-on
+switch; a userspace "N" no longer disables the automatic path, auto=N does.
+
+The read-only l2br_gpon_untagged_state reports forced|auto|off, the last
+decision (armed, disabled, push-ani, no-flow, ambiguous, pending) and how
+many times the bridge was armed.
+
+Signed-off-by: ZWRT Engineering <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-pon.c
++++ b/drivers/net/ethernet/zte/zx279133-pon.c
+@@ -157,7 +157,99 @@ static const struct kernel_param_ops zx279133_pon_l2br_gpon_untagged_ops = {
+ module_param_cb(l2br_gpon_untagged, &zx279133_pon_l2br_gpon_untagged_ops,
+ 		&l2br_gpon_untagged, 0644);
+ MODULE_PARM_DESC(l2br_gpon_untagged,
+-		 "Offload an untagged GPON/XG(S)-PON bare-pon L2 bridge in hardware (zfp-l2b-epon, experimental, default false; auto-resyncs bridge on change)");
++		 "Force the untagged GPON/XG(S)-PON bare-pon L2 bridge offload (zfp-l2b-epon) on; l2br_gpon_untagged_auto decides it otherwise (default false; auto-resyncs bridge on change)");
++
++/*
++ * The OMCI model decides the untagged bare-pon bridge, not the OLT's name.
++ * zx279133_pon_resolve_l2br_info() offloads it only when the hardware does
++ * exactly what the CPU slowpath does: no ME171 rule pushes an ANI tag on
++ * untagged UNI traffic (that model takes the tagged L2B path) and exactly
++ * one wild-VID unicast flow (a transparent ME84/ME171 bridge, or none) gives
++ * the GEM port and T-CONT for untagged frames. Flow apply and O5 already
++ * resync the bridge, so the decision lands with the OMCI flows, well before
++ * any daemon runs. l2br_gpon_untagged stays a manual "force on" switch for
++ * old userspace; l2br_gpon_untagged_auto=N turns the automatic path off.
++ */
++static bool l2br_gpon_untagged_auto = true;
++
++static int zx279133_pon_l2br_gpon_untagged_auto_set(const char *val,
++						    const struct kernel_param *kp)
++{
++	bool old_v = READ_ONCE(l2br_gpon_untagged_auto);
++	struct zx279133_pon *pon;
++	int ret;
++
++	ret = param_set_bool(val, kp);
++	if (ret || old_v == READ_ONCE(l2br_gpon_untagged_auto))
++		return ret;
++
++	down_read(&g_zte_pon_rwsem);
++	pon = g_zx279133_pon;
++	if (pon && pon->eth)
++		zx279133_wan_port_schedule_sync(pon->eth);
++	up_read(&g_zte_pon_rwsem);
++
++	return 0;
++}
++
++static const struct kernel_param_ops zx279133_pon_l2br_gpon_untagged_auto_ops = {
++	.set = zx279133_pon_l2br_gpon_untagged_auto_set,
++	.get = param_get_bool,
++};
++module_param_cb(l2br_gpon_untagged_auto,
++		&zx279133_pon_l2br_gpon_untagged_auto_ops,
++		&l2br_gpon_untagged_auto, 0644);
++MODULE_PARM_DESC(l2br_gpon_untagged_auto,
++		 "Offload the untagged GPON/XG(S)-PON bare-pon L2 bridge whenever the OMCI flows make it identical to the CPU slowpath (default true; auto-resyncs bridge on change)");
++
++enum zx279133_pon_ut_reason {
++	ZX279133_PON_UT_PENDING = 0,
++	ZX279133_PON_UT_ARMED,
++	ZX279133_PON_UT_DISABLED,
++	ZX279133_PON_UT_PUSH_ANI,
++	ZX279133_PON_UT_NO_FLOW,
++	ZX279133_PON_UT_AMBIGUOUS,
++};
++
++static int l2br_gpon_ut_reason;
++static atomic_t l2br_gpon_ut_arms = ATOMIC_INIT(0);
++
++static void zx279133_pon_ut_note(int reason)
++{
++	if (reason == ZX279133_PON_UT_ARMED &&
++	    READ_ONCE(l2br_gpon_ut_reason) != ZX279133_PON_UT_ARMED)
++		atomic_inc(&l2br_gpon_ut_arms);
++	WRITE_ONCE(l2br_gpon_ut_reason, reason);
++}
++
++static int zx279133_pon_l2br_gpon_state_get(char *buffer,
++					    const struct kernel_param *kp)
++{
++	static const char * const reasons[] = {
++		[ZX279133_PON_UT_PENDING] = "pending",
++		[ZX279133_PON_UT_ARMED] = "armed",
++		[ZX279133_PON_UT_DISABLED] = "disabled",
++		[ZX279133_PON_UT_PUSH_ANI] = "push-ani",
++		[ZX279133_PON_UT_NO_FLOW] = "no-flow",
++		[ZX279133_PON_UT_AMBIGUOUS] = "ambiguous",
++	};
++	int r = READ_ONCE(l2br_gpon_ut_reason);
++
++	return scnprintf(buffer, PAGE_SIZE, "%s last=%s arms=%d\n",
++			 READ_ONCE(l2br_gpon_untagged) ? "forced" :
++			 READ_ONCE(l2br_gpon_untagged_auto) ? "auto" : "off",
++			 (r >= 0 && r < (int)ARRAY_SIZE(reasons)) ?
++			 reasons[r] : "?",
++			 atomic_read(&l2br_gpon_ut_arms));
++}
++
++static const struct kernel_param_ops zx279133_pon_l2br_gpon_state_ops = {
++	.get = zx279133_pon_l2br_gpon_state_get,
++};
++module_param_cb(l2br_gpon_untagged_state, &zx279133_pon_l2br_gpon_state_ops,
++		NULL, 0444);
++MODULE_PARM_DESC(l2br_gpon_untagged_state,
++		 "Untagged GPON bare-pon L2 bridge offload: forced|auto|off, last decision (armed, disabled, push-ani, no-flow, ambiguous, pending) and arm count");
+ 
+ static int initial_mode = -1;
+ module_param(initial_mode, int, 0444);
+@@ -4825,7 +4917,9 @@ static int zx279133_pon_untagged_flow(struct zx279133_pon *pon, u16 *gem_id,
+ 	}
+ 	spin_unlock_bh(&pon->path_lock);
+ 
+-	return (best_score > 0 && !ambiguous) ? 0 : -ENOENT;
++	if (best_score <= 0)
++		return -ENOENT;
++	return ambiguous ? -ENOTUNIQ : 0;
+ }
+ 
+ static int zx279133_pon_resolve_l2br_info(u16 subif_vid, u8 subif_pcp,
+@@ -4995,10 +5089,17 @@ static int zx279133_pon_resolve_l2br_info(u16 subif_vid, u8 subif_pcp,
+ 	}
+ 
+ 	if (!subif_vid) {
+-		if (best_score <= 0 && !push_conflict &&
+-		    READ_ONCE(l2br_gpon_untagged)) {
++		bool ut_want = READ_ONCE(l2br_gpon_untagged) ||
++			       READ_ONCE(l2br_gpon_untagged_auto);
++
++		if (best_score > 0 || push_conflict)
++			zx279133_pon_ut_note(ZX279133_PON_UT_PUSH_ANI);
++		else if (!ut_want)
++			zx279133_pon_ut_note(ZX279133_PON_UT_DISABLED);
++		if (best_score <= 0 && !push_conflict && ut_want) {
+ 			u16 ut_gem = 0;
+ 			u8 ut_tcont = 0;
++			int ut_ret;
+ 
+ 			/*
+ 			 * No PUSH_ANI rule for untagged UNI traffic: the CPU
+@@ -5006,8 +5107,15 @@ static int zx279133_pon_resolve_l2br_info(u16 subif_vid, u8 subif_pcp,
+ 			 * the wire, so offload the bridge with zfp-l2b-epon
+ 			 * using the GEM port and T-CONT the slowpath uses.
+ 			 */
+-			if (zx279133_pon_untagged_flow(pon, &ut_gem, &ut_tcont))
++			ut_ret = zx279133_pon_untagged_flow(pon, &ut_gem,
++							    &ut_tcont);
++			if (ut_ret) {
++				zx279133_pon_ut_note(ut_ret == -ENOTUNIQ ?
++						     ZX279133_PON_UT_AMBIGUOUS :
++						     ZX279133_PON_UT_NO_FLOW);
+ 				return -EOPNOTSUPP;
++			}
++			zx279133_pon_ut_note(ZX279133_PON_UT_ARMED);
+ 			out->uni_vid = 0;
+ 			out->wire_vid = 0;
+ 			out->gem_id = ut_gem;

@@ -11,10 +11,34 @@ const WOE_PARAMS = [
 	'/sys/module/mt7996e/parameters/zte_woe_en'
 ];
 
+/* zte_woe_en is read-only (0444) and only read when mt7915e probes, so a
+ * sysfs write never worked. The setting is kept as a module option in the
+ * kmod's modules.d file and takes effect on the next boot. */
+const WOE_MODCONF = '/etc/modules.d/mt7915e';
+
 function woe_param() {
 	for (let p in WOE_PARAMS)
 		if (access(p))
 			return p;
+	return null;
+}
+
+/* null: no modules.d entry; true/false: zte_woe_en on the next load */
+function woe_configured() {
+	const cur = readfile(WOE_MODCONF);
+	if (cur == null)
+		return null;
+	for (let l in split(cur, '\n')) {
+		const t = split(trim(l), /[ \t]+/);
+		if (t[0] != 'mt7915e')
+			continue;
+		for (let i = 1; i < length(t); i++) {
+			const m = match(t[i], /^zte_woe_en=(.*)$/);
+			if (m)
+				return !(m[1] in [ '0', 'N', 'n' ]);
+		}
+		return true;
+	}
 	return null;
 }
 
@@ -23,7 +47,14 @@ function detect_woe() {
 	if (!p)
 		return { supported: false, active: false };
 	const v = trim(readfile(p) || '');
-	return { supported: true, active: (v == 'Y' || v == '1') };
+	const active = (v == 'Y' || v == '1');
+	const conf = woe_configured();
+	return {
+		supported: true,
+		active: active,
+		configured: (conf == null) ? active : conf,
+		reboot_required: (conf != null && conf != active)
+	};
 }
 
 /* Wi-Fi 7 (mt7996e: MT7990/MT7992/MT7993/MT7996) radios take EHT modes. */
@@ -146,8 +177,28 @@ export default {
 	},
 
 	set_woe: function(enable) {
-		const p = woe_param();
-		if (p)
-			writefile(p, enable ? 'Y\n' : 'N\n');
+		if (!access('/sys/module/mt7915e/parameters/zte_woe_en'))
+			return;
+		const cur = readfile(WOE_MODCONF);
+		if (cur == null)
+			return;
+		const out = [];
+		let found = false;
+		for (let l in split(cur, '\n')) {
+			const t = split(trim(l), /[ \t]+/);
+			if (t[0] != 'mt7915e') {
+				push(out, l);
+				continue;
+			}
+			found = true;
+			/* Keep other options; the driver default is WOE on */
+			const keep = filter(t, (x) => length(x) && !match(x, /^zte_woe_en=/));
+			if (!enable)
+				push(keep, 'zte_woe_en=0');
+			push(out, join(' ', keep));
+		}
+		const next = join('\n', out);
+		if (found && next != cur)
+			writefile(WOE_MODCONF, next);
 	}
 };

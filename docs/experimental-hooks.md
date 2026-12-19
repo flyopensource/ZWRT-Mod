@@ -12,7 +12,7 @@
 
 下文的开关都是内核模块参数，没有 uci 选项，也没有 LuCI 界面。用 `echo` 写 sysfs 只在本次开机有效，重启后回到默认值。
 
-本轮（2026-12-20）有三项从口子转成了默认开启的正式功能：FTTR 硬件 DBA、有线同口路由回环、带标签 LAN/PON 转 Wi-Fi（D-21 tagged）。它们不再属于"关闭 = 无影响"的口子，说明见文末[《已转为正式功能（本轮）》](#已转为正式功能本轮)。
+本轮有三项从口子转成了默认开启的正式功能：FTTR 硬件 DBA、有线同口路由回环、带标签 LAN/PON 转 Wi-Fi（D-21 tagged）。它们不再属于"关闭 = 无影响"的口子，说明见文末[《已转为正式功能（本轮）》](#已转为正式功能本轮)。
 
 ## 一览
 
@@ -127,7 +127,7 @@
 
 ## 已转为正式功能（本轮）
 
-下面三项以前列在本文的口子清单里（D-21 tagged、同口 LAN 回环默认关闭；DBA 只有设计方向），用户 2026-12-20 决定转为正式功能，**默认开启**。它们都**还没有上过台架**，要在统一验收里实测，验收项见各功能的"验收"一条。三项都保留了关闭开关，关掉后回到以前的行为。
+下面三项以前列在本文的口子清单里（D-21 tagged、同口 LAN 回环默认关闭；DBA 只有设计方向），用户决定转为正式功能，**默认开启**。它们都**还没有上过台架**，要在统一验收里实测，验收项见各功能的"验收"一条。三项都保留了关闭开关，关掉后回到以前的行为。
 
 | 功能 | 补丁 / 包 | 开关（默认值） | 原厂 | 验收 |
 |---|---|---|---|---|
@@ -140,7 +140,7 @@
 - **做什么**：主猫 mini-OLT 的上行带宽默认交给 ZX201 自带的硬件 SR-DBA 按需分配（工作守恒：空闲从猫的带宽借给忙的从猫）。启动流程照原厂 G7615AV5 `xpondrv` 的 `Sub_DbaManagerEnable`：寄存器只按读改写改需要的字段，清 T-CONT 动态表，执行 `BwMapInitToHW`，最后启动引擎。T-CONT 表由 `zx201_dba.c` 按原厂参数生成：OMCC 固定 44 B/map；数据 T-CONT fixed 100000 B/s、assured 200000 B/s、max 1230 Mb/s（1.244G 上行）或 2460 Mb/s（2.488G 上行）。发现和测距窗口改走 SN 内存，不再停 DBA 引擎。
 - **原厂**：照原厂。原厂 AV5 主猫就是用硬件 DBA；以前的静态平分（每帧按台数均分、空闲带宽不能借用）是自研的过渡做法。
 - **设置**：`guaranteed_mbps` / `max_mbps` 只在 `hw` 模式下生效，对每台从猫都一样（全局）；`0` 表示原厂值（保证约 1.6 Mb/s，最大 1230 / 2460 Mb/s）。旧版本留下的占位值（`guaranteed_mbps 100`、`max_mbps 2400` / `1244`）由 `97_zte-fttr-dba` 在升级后改成 `0`，只改一次（标记 `dba_migrated=1`）。`hw` 模式下 `t3_ranged` 上限是 117。
-- **自动回退**：出现下面任一情况就单向退回 `static`（以前的静态平分，代码没改），从猫保持在线，直到下次重启服务才再试 `hw`：`bwmap_not_ready`、`start_guard`（连续 2 次启动没走完）、`start_failed`、`no_grants`（新测距的从猫写表后 4 s 没有任何上行，同时也没有别的从猫能发；或两台以上已建立的从猫在 3 s 内一起静默）、`sn_window_stuck`、`table_write_timeout`、`engine_stalled`。单台从猫掉线或拔纤不会触发回退。当前状态看 `ubus call zte.fttr status` 的 `dba_mode`、`dba_mode_active`、`dba_fallback_reason` 和 `dba` 表，LuCI 的 FTTR 配置页也会显示"当前生效 / 回退原因"。
+- **自动回退**：出现下面任一情况就单向退回 `static`（以前的静态平分，代码没改），从猫保持在线：`bwmap_not_ready`、`start_guard`（连续 2 次启动没走完）、`start_failed`、`no_grants`（新测距的从猫写表后 4 s 没有任何上行，同时也没有别的从猫能发；或两台以上已建立的从猫在 3 s 内一起静默）、`sn_window_stuck`、`table_write_timeout`、`engine_stalled`。单台从猫掉线或拔纤不会触发回退。回退后，下次重启服务时再试 `hw`；`start_guard` 例外：启动守护文件 `/etc/zte_fttr.hw_dba.arming` 在重启后仍在，要先保存一次 FTTR 设置（或 `/etc/init.d/zte-fttrd reload`）清掉它，下次启动才再试 `hw`。当前状态看 `ubus call zte.fttr status` 的 `dba_mode`、`dba_mode_active`、`dba_fallback_reason` 和 `dba` 表，LuCI 的 FTTR 配置页也会显示"当前生效 / 回退原因"。
 - **关闭**：
   - 长期：`uci set zte_fttr.global.dba_mode='static'; uci commit zte_fttr; /etc/init.d/zte-fttrd restart`，或在 LuCI FTTR 配置页把"DBA 模式"改成静态平分（保存时自动重启服务）。改模式需要重启服务，LuCI 会自动做。
   - 临时（到下次重启服务为止）：`ubus call zte.fttr action '{"cmd":"dba_static"}'`。

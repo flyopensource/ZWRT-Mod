@@ -125,7 +125,7 @@ index 5ec81d6..449a978 100644
  
  #include <linux/kref.h>
  #include <linux/module.h>
-@@ -647,8 +648,38 @@ struct zx279133_flow_block {
+@@ -655,8 +656,38 @@ struct zx279133_flow_block {
  	/* The flowtable's block; it is shared by all its devices. */
  	struct flow_block *fblock;
  	bool flowtable;
@@ -164,7 +164,7 @@ index 5ec81d6..449a978 100644
  static int zx279133_fast_index_alloc(unsigned long *used,
  				      unsigned int depth, u16 *index)
  {
-@@ -3673,7 +3704,8 @@ static int zx279133_flow_block_cb(enum t
+@@ -3727,7 +3758,8 @@ static int zx279133_flow_block_cb(enum t
  	struct flow_cls_offload *f = type_data;
  	int ret;
  
@@ -174,7 +174,7 @@ index 5ec81d6..449a978 100644
  		return -EOPNOTSUPP;
  	if (f->command == FLOW_CLS_STATS_AGGREGATE) {
  		if (!block->flowtable)
-@@ -3760,7 +3792,8 @@ static bool zx279133_flow_block_bound(st
+@@ -3814,7 +3846,8 @@ static bool zx279133_flow_block_bound(st
  	list_for_each_entry(block_cb, &offload->block_cb_list, driver_list) {
  		struct zx279133_flow_block *block = block_cb->cb_priv;
  
@@ -184,7 +184,7 @@ index 5ec81d6..449a978 100644
  			return true;
  	}
  	return false;
-@@ -3772,13 +3805,15 @@ static int zx279133_flow_setup_block_ext
+@@ -3826,13 +3859,15 @@ static int zx279133_flow_setup_block_ext
  					 struct net_device *ndev,
  					 struct flow_block_offload *f,
  					 bool flowtable, void *indr_data,
@@ -202,7 +202,7 @@ index 5ec81d6..449a978 100644
  	     !zte_nppt_is_vport_dev(offload->np, ndev)) ||
  	    f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
  		return -EOPNOTSUPP;
-@@ -3798,6 +3833,7 @@ static int zx279133_flow_setup_block_ext
+@@ -3852,6 +3887,7 @@ static int zx279133_flow_setup_block_ext
  		block->ndev = ndev;
  		block->fblock = f->block;
  		block->flowtable = flowtable;
@@ -210,7 +210,7 @@ index 5ec81d6..449a978 100644
  		if (indr_cleanup)
  			block_cb = flow_indr_block_cb_alloc(
  				cb, ndev, block, zx279133_flow_block_release,
-@@ -3858,7 +3894,7 @@ static int zx279133_flow_setup_block(str
+@@ -3912,7 +3948,7 @@ static int zx279133_flow_setup_block(str
  				     bool flowtable)
  {
  	return zx279133_flow_setup_block_ext(offload, ndev, f, flowtable,
@@ -219,7 +219,7 @@ index 5ec81d6..449a978 100644
  }
  
  static int zx279133_offload_indr_setup_cb(
-@@ -3869,7 +3905,7 @@ static int zx279133_offload_indr_setup_c
+@@ -3923,7 +3959,7 @@ static int zx279133_offload_indr_setup_c
  	struct zx279133_flow_offload *offload, *target = NULL;
  	struct flow_block_offload *block_offload = type_data;
  	struct flow_block_cb *block_cb;
@@ -228,7 +228,7 @@ index 5ec81d6..449a978 100644
  	int ret;
  
  	(void)sch;
-@@ -3880,6 +3916,12 @@ static int zx279133_offload_indr_setup_c
+@@ -3934,6 +3970,12 @@ static int zx279133_offload_indr_setup_c
  
  	mutex_lock(&zx279133_offload_instances_lock);
  	list_for_each_entry(offload, &zx279133_offload_instances, instance_node) {
@@ -241,7 +241,7 @@ index 5ec81d6..449a978 100644
  		bound = false;
  		if (block_offload->command == FLOW_BLOCK_UNBIND) {
  			mutex_lock(&offload->lock);
-@@ -3896,7 +3938,7 @@ static int zx279133_offload_indr_setup_c
+@@ -3950,7 +3992,7 @@ static int zx279133_offload_indr_setup_c
  			mutex_unlock(&offload->lock);
  		}
  		if (!READ_ONCE(offload->detached) &&
@@ -250,7 +250,7 @@ index 5ec81d6..449a978 100644
  			kref_get(&offload->ref);
  			target = offload;
  			break;
-@@ -3911,11 +3953,12 @@ static int zx279133_offload_indr_setup_c
+@@ -3965,11 +4007,12 @@ static int zx279133_offload_indr_setup_c
  
  		down_write(&ft->flow_block_lock);
  		ret = zx279133_flow_setup_block_ext(target, ndev, type_data,

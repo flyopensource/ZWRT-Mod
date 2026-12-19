@@ -775,7 +775,7 @@ index 449a978..4257e92 100644
  static bool tun_4in6_preserve_flowlabel;
  module_param(tun_4in6_preserve_flowlabel, bool, 0644);
  MODULE_PARM_DESC(tun_4in6_preserve_flowlabel, "Preserve per-flow IPv6 flowlabel in 4in6 WANID profiles instead of normalizing to 0");
-@@ -119,6 +130,12 @@ static bool zx279133_tun_4in6_enabled(st
+@@ -127,6 +138,12 @@ static bool zx279133_tun_4in6_enabled(st
  		(info.capabilities & ZTE_NPPT_CAP_TUN_4IN6);
  }
  
@@ -788,7 +788,7 @@ index 449a978..4257e92 100644
  static bool zx279133_multi_port_enabled(struct zte_nppt *np)
  {
  	struct zte_nppt_info info;
-@@ -333,6 +350,16 @@ struct zx279133_flow_spec {
+@@ -341,6 +358,16 @@ struct zx279133_flow_spec {
  			u32 tun_hl[2];
  		};
  	};
@@ -805,7 +805,7 @@ index 449a978..4257e92 100644
  	enum zx279133_flow_port ingress;
  	enum zx279133_flow_port egress;
  	u16 egress_mtu;
-@@ -396,6 +423,7 @@ struct zx279133_flow_entry {
+@@ -404,6 +431,7 @@ struct zx279133_flow_entry {
  	u8 wanid;
  	u8 nat_users;
  	u8 tun_4in6;
@@ -813,7 +813,7 @@ index 449a978..4257e92 100644
  	u8 ddr_way:2;
  	u8 rx_counted:1;
  	u8 retired:1;
-@@ -1197,7 +1225,8 @@ static void zx279133_fast_response_build
+@@ -1205,7 +1233,8 @@ static void zx279133_fast_response_build
  	}
  	{
  		u32 half_delta = (pppoe ? 4U : 0U) +
@@ -823,7 +823,7 @@ index 449a978..4257e92 100644
  
  		put_unaligned(half_delta, (u32 *)(fast + 16));
  	}
-@@ -1519,6 +1548,57 @@ static inline void zx279133_encode_ipv6_
+@@ -1527,6 +1556,57 @@ static inline void zx279133_encode_ipv6_
  	words[0] = get_unaligned_be32(&addr->s6_addr[12]);
  }
  
@@ -881,7 +881,7 @@ index 449a978..4257e92 100644
  static inline void zx279133_decode_ipv6_words(const u32 words[4],
  					      struct in6_addr *addr)
  {
-@@ -1649,7 +1729,9 @@ zx279133_flow_parse(struct zx279133_flow
+@@ -1658,7 +1738,9 @@ zx279133_flow_parse(struct zx279133_flow
  		BIT_ULL(FLOW_DISSECTOR_KEY_PORTS) |
  		BIT_ULL(FLOW_DISSECTOR_KEY_TCP) |
  		BIT_ULL(FLOW_DISSECTOR_KEY_META) |
@@ -892,7 +892,7 @@ index 449a978..4257e92 100644
  
  	/* Normalize exact VID policy first; do not equate SDT0 with a VID key. */
  	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN)) {
-@@ -1704,6 +1786,22 @@ zx279133_flow_parse(struct zx279133_flow
+@@ -1713,6 +1795,22 @@ zx279133_flow_parse(struct zx279133_flow
  		}
  	}
  
@@ -915,7 +915,7 @@ index 449a978..4257e92 100644
  	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL) ||
  	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC) ||
  	    (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS) &&
-@@ -1829,6 +1927,14 @@ zx279133_flow_parse(struct zx279133_flow
+@@ -1842,6 +1940,14 @@ zx279133_flow_parse(struct zx279133_flow
  			*pppoe_sid = act->pppoe.sid;
  			break;
  		case FLOW_ACTION_TUNNEL_ENCAP:
@@ -930,7 +930,7 @@ index 449a978..4257e92 100644
  			if (*ipv6 || spec->tun_4in6 || !act->tunnel ||
  			    !(act->tunnel->mode & IP_TUNNEL_INFO_TX) ||
  			    ip_tunnel_info_af(act->tunnel) != AF_INET6 ||
-@@ -1855,6 +1961,18 @@ zx279133_flow_parse(struct zx279133_flow
+@@ -1868,6 +1974,18 @@ zx279133_flow_parse(struct zx279133_flow
  			spec->nat_users |= ZX279133_WANID_USER_4IN6;
  			break;
  		case FLOW_ACTION_TUNNEL_DECAP:
@@ -949,7 +949,7 @@ index 449a978..4257e92 100644
  			if (*ipv6 || spec->tun_4in6 ||
  			    !zx279133_tun_4in6_enabled(offload->np)) {
  				NL_SET_ERR_MSG_MOD(f->common.extack,
-@@ -2021,7 +2139,9 @@ zx279133_flow_parse(struct zx279133_flow
+@@ -2034,7 +2152,9 @@ zx279133_flow_parse(struct zx279133_flow
  		u32 dev_mtu = READ_ONCE(odev->mtu);
  		u32 encap_hlen = (*pppoe_sid ? PPPOE_SES_HLEN : 0U) +
  				 (spec->tun_4in6 == ZX279133_WANID_4IN6_ENCAP ?
@@ -960,7 +960,7 @@ index 449a978..4257e92 100644
  		u32 l3_mtu = dev_mtu > encap_hlen ? dev_mtu - encap_hlen : ETH_MIN_MTU;
  		spec->egress_mtu = clamp_t(u32, l3_mtu, 576U, 1996U);
  	}
-@@ -2134,6 +2254,24 @@ zx279133_flow_parse(struct zx279133_flow
+@@ -2188,6 +2308,24 @@ zx279133_flow_parse(struct zx279133_flow
  				   "NPPT 4in6 decap requires WAN-to-LAN path");
  		return -EOPNOTSUPP;
  	}
@@ -985,7 +985,7 @@ index 449a978..4257e92 100644
  	if (data->vlan.tagged &&
  	    ((*ipv6 && !v6_vlan_ok) ||
  	     (*ingress == *egress &&
-@@ -2324,6 +2462,13 @@ static bool zx279133_flow_spec_equal(con
+@@ -2378,6 +2516,13 @@ static bool zx279133_flow_spec_equal(con
  	       !memcmp(a->tun_sipv6, b->tun_sipv6, sizeof(a->tun_sipv6)) &&
  	       !memcmp(a->tun_dipv6, b->tun_dipv6, sizeof(a->tun_dipv6)) &&
  	       !memcmp(a->tun_hl, b->tun_hl, sizeof(a->tun_hl)) &&
@@ -999,7 +999,7 @@ index 449a978..4257e92 100644
  	       a->egress_mtu == b->egress_mtu &&
  	       a->tun_4in6 == b->tun_4in6 &&
  	       a->nat_users == b->nat_users &&
-@@ -2350,7 +2495,9 @@ static u64 zx279133_flow_ip_bytes(const
+@@ -2404,7 +2549,9 @@ static u64 zx279133_flow_ip_bytes(const
  
  	if (entry->pppoe)
  		frame += PPPOE_SES_HLEN;
@@ -1010,7 +1010,7 @@ index 449a978..4257e92 100644
  		frame += sizeof(struct ipv6hdr);
  	if (entry->wan_vlan)
  		frame += VLAN_HLEN;
-@@ -2430,6 +2577,13 @@ static bool zx279133_flow_spec_same_forw
+@@ -2484,6 +2631,13 @@ static bool zx279133_flow_spec_same_forw
  	       !memcmp(a->tun_sipv6, b->tun_sipv6, sizeof(a->tun_sipv6)) &&
  	       !memcmp(a->tun_dipv6, b->tun_dipv6, sizeof(a->tun_dipv6)) &&
  	       !memcmp(a->tun_hl, b->tun_hl, sizeof(a->tun_hl)) &&
@@ -1024,7 +1024,7 @@ index 449a978..4257e92 100644
  	       a->egress_mtu == b->egress_mtu &&
  	       a->tun_4in6 == b->tun_4in6 &&
  	       a->nat_users == b->nat_users &&
-@@ -2613,6 +2767,10 @@ static_assert(offsetofend(struct zx27913
+@@ -2667,6 +2821,10 @@ static_assert(offsetofend(struct zx27913
  
  static bool zx279133_flow_union_clash(const struct zx279133_flow_spec *spec)
  {
@@ -1035,7 +1035,7 @@ index 449a978..4257e92 100644
  	return spec->tun_4in6 &&
  	       (spec->ipv6 ||
  		(spec->nat_users & (ZX279133_WANID_USER_SNAT6 |
-@@ -3044,6 +3202,13 @@ static int zx279133_flow_replace(struct
+@@ -3098,6 +3256,13 @@ static int zx279133_flow_replace(struct
  	}
  	if (entry->upstream) {
  		pppoe = spec.pppoe_sid;
@@ -1049,7 +1049,7 @@ index 449a978..4257e92 100644
  		/*
  		 * The LAN entry program does not take a PPPoE header off
  		 * either: the frames of a PPPoE session on a LAN port miss the
-@@ -3097,6 +3262,13 @@ static int zx279133_flow_replace(struct
+@@ -3151,6 +3316,13 @@ static int zx279133_flow_replace(struct
  			goto out_free;
  		}
  		pppoe = peer->pppoe;
@@ -1063,7 +1063,7 @@ index 449a978..4257e92 100644
  		if (pppoe && spec.tun_4in6 &&
  		    !READ_ONCE(tun_4in6_pppoe)) {
  			NL_SET_ERR_MSG_MOD(f->common.extack,
-@@ -3206,7 +3378,24 @@ static int zx279133_flow_replace(struct
+@@ -3260,7 +3432,24 @@ static int zx279133_flow_replace(struct
  		memcpy(profile.snat6, spec.nat66_words, sizeof(profile.snat6));
  	if (spec.nat_users & ZX279133_WANID_USER_DNAT6)
  		memcpy(profile.dnat6, spec.nat66_words, sizeof(profile.dnat6));
@@ -1089,7 +1089,7 @@ index 449a978..4257e92 100644
  		profile.tun_4in6 = spec.tun_4in6;
  		if (spec.tun_4in6 == ZX279133_WANID_4IN6_ENCAP) {
  			memcpy(profile.sipv6, spec.tun_sipv6,
-@@ -3360,6 +3549,10 @@ out_put_wanid:
+@@ -3414,6 +3603,10 @@ out_put_wanid:
  	}
  	zte_nppt_wanid_put(offload->np, entry->wanid, entry->nat_users);
  out_release_stat:
@@ -1100,7 +1100,7 @@ index 449a978..4257e92 100644
  	zx279133_stat_put(offload, entry);
  out_release_age:
  	zx279133_fast_age_release(offload, entry->age);
-@@ -3498,6 +3691,10 @@ static int zx279133_flow_entry_remove(st
+@@ -3552,6 +3745,10 @@ static int zx279133_flow_entry_remove(st
  		memset(&entry->final_stats, 0, sizeof(entry->final_stats));
  	}
  	zte_nppt_wanid_put(offload->np, entry->wanid, entry->nat_users);
@@ -1111,7 +1111,7 @@ index 449a978..4257e92 100644
  	if (zte_nppt_host_put(offload->np, entry->host))
  		dev_warn(offload->dev, "Host deletion failed; npu retained the slot\n");
  	if (entry->rx_counted) {
-@@ -4149,7 +4346,9 @@ static void zx279133_offload_addr_work(s
+@@ -4203,7 +4400,9 @@ static void zx279133_offload_addr_work(s
  			continue;
  
  		if (!entry->spec.pppoe_sid) {
@@ -1122,7 +1122,7 @@ index 449a978..4257e92 100644
  				  entry->spec.tun_4in6 == ZX279133_WANID_4IN6_ENCAP) ?
  				 ZX279133_DEAD_MAC_V6 : ZX279133_DEAD_MAC_V4;
  
-@@ -4196,6 +4395,22 @@ static void zx279133_offload_addr_work(s
+@@ -4250,6 +4449,22 @@ static void zx279133_offload_addr_work(s
  						match = true;
  				}
  			}

@@ -417,7 +417,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			if (snap.has_pon &&
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
-@@ -172,6 +172,54 @@ bool zx279133_wifi_d21_tagged_enabled(void)
+@@ -173,6 +173,54 @@ bool zx279133_wifi_d21_tagged_enabled(void)
  	return READ_ONCE(wifi_d21_tagged);
  }
  
@@ -472,7 +472,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static inline bool
  zx279133_wifi_slot_hairpin_punt(const struct zx279133_wifi_slot *s)
  {
-@@ -468,6 +516,33 @@ bool zx279133_wifi_dev_tun_lan_vport(const struct zx279133_eth *eth,
+@@ -469,6 +517,33 @@ bool zx279133_wifi_dev_tun_lan_vport(const struct zx279133_eth *eth,
  	return true;
  }
  
@@ -506,7 +506,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static struct net_device *
  zx279133_mtk_woe_vport_ndev_rcu(const struct zx279133_eth *eth, u8 vport)
  {
-@@ -1845,7 +1920,9 @@ static int zx279133_wifi_vport_set_flag(struct net_device *dev, u32 flag_bit,
+@@ -1846,7 +1921,9 @@ static int zx279133_wifi_vport_set_flag(struct net_device *dev, u32 flag_bit,
  			 * A bridge flag change raises no netdev event: resync the
  			 * l2br slots too, so a VAP that turns isolated leaves the
  			 * hardware L2 bridge (CPU path, as stock traps isolated
@@ -517,7 +517,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			 */
  			if (flag_bit == ZX279133_WIFI_VPORT_F_ISOLATE)
  				zx279133_wan_port_schedule_sync(eth);
-@@ -3474,9 +3551,11 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
+@@ -3475,9 +3552,11 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
  			   eth->is_zx279132 ? "q378" : "q393",
  			   enq1, prob1, pass1, tail1);
  	}

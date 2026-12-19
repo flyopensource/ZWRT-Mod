@@ -9,8 +9,9 @@ zx279133-wifi.c / zx279133-qca-woe.c:
   (PC 4766 -> 4842) and D-17a only sees unicast, so the flag is now only
   applied when asked for. Isolation (r36.24) is unchanged. debugfs shows
   'H' (CPU punt) or 'h' (bridge hairpin, hardware forward).
-- New npu parameter wifi_d21_tagged (default N: own design, no stock
-  counterpart, so tagged ingress stays on the CPU unless asked for),
+- New npu parameter wifi_d21_tagged (default N; experimental, not
+  bench-verified: own design, no stock counterpart found, so tagged
+  ingress stays on the CPU unless asked for),
   read by np.c. Setting either parameter also schedules the l2br sync,
   which builds D-21.
 - debugfs "policy:" line with both parameters and wmm_tid=dscp-prec
@@ -91,7 +92,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	       FIELD_PREP(GENMASK(21, 20), peer->pdev_id) |
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
-@@ -111,6 +111,73 @@ module_param_cb(wifi_wmm_qos, &zx279133_wifi_wmm_qos_ops, &wifi_wmm_qos, 0644);
+@@ -111,6 +111,74 @@ module_param_cb(wifi_wmm_qos, &zx279133_wifi_wmm_qos_ops, &wifi_wmm_qos, 0644);
  MODULE_PARM_DESC(wifi_wmm_qos,
  		 "Map NPU-SQM v5 / OAF 3.0 queues to MT7916 WMM AC via PPU zfp-wmm (default: Y)");
  
@@ -105,8 +106,9 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +/*
 + * D-21: a frame that entered tagged (LAN tagged member or VLAN subif) has its
 + * tag stripped by D-13 v2 EG_UNTAG, which also fixes r20 length/offset, before
-+ * the Wi-Fi egress at PC 4842. Own design with no stock counterpart, so it is
-+ * off by default (tagged ingress -> CPU, as before); Y keeps it in hardware.
++ * the Wi-Fi egress at PC 4842. Experimental; not bench-verified. Own design,
++ * no stock counterpart found, so it is off by default (tagged ingress -> CPU,
++ * as before); Y keeps it in hardware.
 + */
 +static bool wifi_d21_tagged;
 +
@@ -144,7 +146,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +module_param_cb(wifi_d21_tagged, &zx279133_wifi_policy_param_ops,
 +		&wifi_d21_tagged, 0644);
 +MODULE_PARM_DESC(wifi_d21_tagged,
-+		 "D-21: forward tagged-ingress L2 frames to untagged Wi-Fi ports in hardware (default: N, own design)");
++		 "D-21: forward tagged-ingress L2 frames to untagged Wi-Fi ports in hardware (experimental, not bench-verified; default: N)");
 +
 +bool zx279133_wifi_hairpin_cpu_enabled(void)
 +{
@@ -165,7 +167,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static inline u32
  zx279133_wifi_slot_policy_flags(const struct zx279133_wifi_slot *s)
  {
-@@ -118,7 +185,7 @@ zx279133_wifi_slot_policy_flags(const struct zx279133_wifi_slot *s)
+@@ -118,7 +186,7 @@ zx279133_wifi_slot_policy_flags(const struct zx279133_wifi_slot *s)
  
  	if (READ_ONCE(s->isolate) && !READ_ONCE(s->is_mesh_backhaul))
  		flags |= ZX279133_WIFI_VPORT_F_ISOLATE;
@@ -174,7 +176,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		flags |= ZX279133_WIFI_VPORT_F_HAIRPIN_CPU;
  	if (READ_ONCE(s->mc2uc))
  		flags |= ZX279133_WIFI_VPORT_F_MC2UC;
-@@ -3399,6 +3466,9 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
+@@ -3399,6 +3467,9 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
  			   eth->is_zx279132 ? "q378" : "q393",
  			   enq1, prob1, pass1, tail1);
  	}
@@ -184,7 +186,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	seq_puts(s, "vport\tifname\tband\trole\tup\tflags\tbssid\tup_ppu_pkts\tup_ppu_bytes\tup_punt_pkts\tdn_xmit_pkts\tdn_xmit_bytes\tdn_drops\n");
  
  	mutex_lock(&zx279133_wifi_reg_lock);
-@@ -3413,7 +3483,8 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
+@@ -3413,7 +3484,8 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
  			   sl->is_wan ? "WAN" : "LAN",
  			   sl->up ? 1U : 0U,
  			   READ_ONCE(sl->isolate) ? 'I' : '-',

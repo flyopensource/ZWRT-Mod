@@ -1,0 +1,266 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# zwrt-g100-restore - Phase C of the zttl (Zero-TTL) kit for the ZTE
+# G100P/G100S-17N3 (512 MiB NAND): write a full physical stock backup back,
+# from the ZWRT RAM transit system. NOT TESTED ON HARDWARE YET.
+#
+#   zwrt-g100-restore -s 192.168.1.100:8000
+#
+# The PC prepares restore/ with "zttl.sh restore-prep <backup dir>": thirty
+# 16 MiB slices of flash 0x1c00000..0x1fc00000 (stock kernel1, kernel2,
+# framework, framework1, plugin_data, in physical PEB order with 0xFF where the
+# backup had a bad block) plus restore.manifest and env_stock.bin.
+#
+# Checks before anything is written: RAM root, layout, no UBI attached, the
+# same unit as the backup (hashes of "parameter tags", the U-Boot body and the
+# env ethaddr; values are never shown), every current bad block is a 0xFF
+# placeholder in the backup.
+# Writes, in this order:
+#   1. slices 1..29 (ubi area), each PEB to its own physical place (bad blocks
+#      skipped, never shifted), each slice read back; a slice that already
+#      matches is skipped, so a rerun resumes;
+#   2. slices 1..29 all read back once more (still outside the window);
+#   3. slice 0 (kernel area), read back twice;
+#   4. right after that the stock env (zwrt-nandblk env-write: expect-cur,
+#      read-back, the old PEB put back on failure).
+# U-Boot body, others, parameter tags, wlan, usercfg, dbus and the BBT are
+# never written.
+# A power cut during 1 or 2: the transit still boots, rerun.
+# From the erase of slice 0 until the stock env is written (one 16 MiB write
+# with read-back, one more 16 MiB read and the env write; the length of this
+# window on this SPI-NAND has not been measured): only a serial console can help.
+# A failure inside that window: do NOT reboot, rerun from the same shell. The
+# marker /tmp/zttl/restore.started (tmpfs, holds the manifest SHA-256) lets the
+# rerun go on although the kernel partition no longer holds the transit.
+# Run again after RESTORE_OK (before rebooting), it only checks.
+. /usr/lib/zwrt-g100/lib.sh
+
+usage() {
+	sed -n '8p' "$0" | sed 's/^# //'
+	exit 2
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-s) [ $# -ge 2 ] || usage; ZT_SRC="$2"; shift 2 ;;
+	-h | --help) usage ;;
+	*) usage ;;
+	esac
+done
+[ -n "$ZT_SRC" ] || usage
+zt_check_src
+cd "$ZT_WORK" || exit 2
+SLICE=$((0x1000000))
+NSLICES=30
+MARK=$ZT_WORK/restore.started
+WINDOW_HINT="The kernel area (flash 0x1c00000) may already hold stock data while the U-Boot env still boots the transit from there: do NOT reboot or power off. Fix the cause and run 'zwrt-g100-restore -s $ZT_SRC' again from this shell; it resumes and checks every slice again."
+
+# ------------------------------------------------------------------ checks
+zt_log "C2: read-only checks"
+zt_check_ram_root
+zt_check_no_ubi
+zt_check_layout
+zt_fwenv_cfg
+
+MAN=$ZT_WORK/restore.manifest
+zt_fetch_url restore/restore.manifest "$MAN"
+head -n 1 "$MAN" | grep -qx 'zttl-restore 1' || zt_die "restore.manifest has an unknown format"
+mval() { awk -v k="$1" '$1 == k { print $2; exit }' "$MAN"; }
+[ "$(mval base)" = 0x1c00000 ] && [ "$(mval slices)" = "$NSLICES" ] ||
+	zt_die "restore.manifest is not for 0x1c00000 + 30 x 16 MiB"
+MAN_SHA=$(zt_sha "$MAN")
+zt_log "manifest sha256 $MAN_SHA"
+
+ENVF=$ZT_WORK/env_stock.bin
+zt_fetch_url restore/env_stock.bin "$ENVF"
+[ "$(zt_sha "$ENVF")" = "$(mval env_stock_sha256)" ] || zt_die "env_stock.bin does not match the manifest"
+"$ZT_HELPER" env-check "$ENVF" >/dev/null || zt_die "env_stock.bin has a bad CRC"
+[ "$("$ZT_HELPER" env-get "$ENVF" bootcmd)" = zxboot ] || zt_die "env_stock.bin bootcmd is not zxboot"
+
+# State: fresh (env boots the transit from the kernel partition, which holds
+# it), resume (slice 0 was started in this boot: marker in tmpfs), or done
+# (the env on flash is already env_stock.bin).
+if [ -f "$MARK" ]; then
+	ZT_DIE_HINT=$WINDOW_HINT
+	[ "$(cat "$MARK")" = "$MAN_SHA" ] ||
+		zt_die "$MARK was written for another restore.manifest; serve the same restore/ files as in the first run"
+	STATE=resume
+	zt_warn "resuming: slice 0 (kernel area) was already started in this boot"
+elif [ "$("$ZT_HELPER" read "mtd$ZT_ENV" 0 0x20000 --padbad --sha256 2>/dev/null)" = "$(mval env_stock_sha256)" ]; then
+	STATE=done
+	zt_log "the env on flash is already env_stock.bin: checking only, nothing will be written"
+else
+	STATE=fresh
+	zt_env_crc
+	zt_env zwrt_perm >/dev/null && zt_die "zwrt_perm is set (Heroicus two-try env); not supported"
+	# Until slice 0 is written, every boot must load this transit from the
+	# kernel partition, so that a power cut while the ubi area is written can
+	# be resumed.
+	[ "$(zt_env bootcmd)" = "$ZT_BOOTCMD_FINAL" ] && [ "$(zt_env zwrt_load_k)" = "$ZT_LOAD_KERNEL" ] &&
+		[ "$(zt_env zwrt_boot)" = "$ZT_BOOT" ] ||
+		zt_die "the env does not boot the kernel partition (bootcmd=run zwrt_load_k zwrt_boot, zwrt_load_k at 0x1c00000). Use zwrt-g100-to-transit.sh from ZWRT first, or finish zwrt-g100-install"
+	"$ZT_HELPER" read "mtd$ZT_KERN" 0 0xf00000 --skipbad > "$ZT_WORK/kernel.itb" ||
+		zt_die "cannot read the kernel partition"
+	"$ZT_HELPER" fit-check "$ZT_WORK/kernel.itb" --max 0xf00000 --need initrd-1 --compat zte,g100s-17n3 --forbid linux,ubi >/dev/null ||
+		zt_die "the kernel partition does not hold a RAM transit image; a power cut during the restore could not be resumed. Use zwrt-g100-to-transit.sh first"
+	rm -f "$ZT_WORK/kernel.itb"
+fi
+
+zt_log "checking that the backup belongs to this unit (hashes only)"
+PT=$(zt_mtd "parameter tags") || zt_die "no parameter tags partition"
+UB=$(zt_mtd u-boot) || zt_die "no u-boot partition"
+[ "$("$ZT_HELPER" read "mtd$PT" 0 0x400000 --padbad --sha256)" = "$(mval id_param_tags_sha256)" ] ||
+	zt_die "parameter tags differ from the backup: this backup is from another unit (or the read failed)"
+[ "$("$ZT_HELPER" read "mtd$UB" 0 0x300000 --padbad --sha256)" = "$(mval id_uboot_body_sha256)" ] ||
+	zt_die "the U-Boot body differs from the backup: this backup is from another unit (or the read failed)"
+if "$ZT_HELPER" env-check "mtd$ZT_ENV" 0 >/dev/null 2>&1; then
+	e=$(zt_env ethaddr | sha256sum | cut -d' ' -f1)
+	[ "$e" = "$(mval id_ethaddr_sha256)" ] || zt_die "env ethaddr differs from the backup's: another unit"
+elif [ "$STATE" = resume ]; then
+	zt_warn "the env on flash has a bad CRC: ethaddr not compared (parameter tags and U-Boot body match)"
+else
+	zt_die "U-Boot env CRC is bad or unreadable"
+fi
+zt_log "same unit: OK"
+
+# mtd + relative offset of slice N
+slice_loc() {
+	if [ "$1" -eq 0 ]; then
+		L_MTD=$ZT_KERN L_REL=0
+	else
+		L_MTD=$ZT_UBI L_REL=$((($1 - 1) * SLICE))
+	fi
+}
+slice_line() { awk -v n="$(printf '%02d' "$1")" '$1 == "slice" && $2 == n' "$MAN"; }
+
+# every current bad block must be an all-0xFF PEB in the backup
+for m in "$ZT_KERN" "$ZT_UBI"; do
+	for a in $("$ZT_HELPER" info "mtd$m" | awk '$1 == "bad" { print $2 }'); do
+		rel=$(($a - 0x1c00000))
+		n=$((rel / SLICE))
+		peb=$(((rel % SLICE) / 0x40000))
+		ff=$(slice_line "$n" | awk '{ print $6 }')
+		[ ${#ff} -eq 64 ] || zt_die "manifest has no FF map for slice $n"
+		c=$(printf '%s' "$ff" | cut -c $((peb + 1)))
+		[ "$c" = 1 ] || zt_die "flash $(zt_hex "$a") is a bad block but the backup has data there; flash untouched"
+	done
+done
+n=0
+while [ "$n" -lt "$NSLICES" ]; do
+	l=$(slice_line "$n")
+	set -- $l
+	[ $# -eq 6 ] && [ "$3" = "$(zt_hex $((0x1c00000 + n * SLICE)))" ] && [ "$4" = 0x1000000 ] &&
+		[ ${#5} -eq 64 ] && [ ${#6} -eq 64 ] ||
+		zt_die "manifest line for slice $n is broken"
+	n=$((n + 1))
+done
+
+slice_done() {
+	# $1 = slice: flash (bad blocks as 0xFF) already equals the backup?
+	slice_loc "$1"
+	set -- $(slice_line "$1")
+	[ "$("$ZT_HELPER" read "mtd$L_MTD" "$L_REL" 0x1000000 --padbad --sha256 2>/dev/null)" = "$5" ]
+}
+
+if [ "$STATE" = done ]; then
+	n=0
+	while [ "$n" -lt "$NSLICES" ]; do
+		slice_done "$n" ||
+			zt_die "the env is already the stock one, but slice $n differs from the backup. A reboot starts the stock firmware from this flash: do not reboot yet, ask for help"
+		n=$((n + 1))
+	done
+	rm -f "$MARK"
+	zt_log "RESTORE_OK: flash 0x1c00000..0x1fc00000 and the env are the stock backup"
+	zt_confirm REBOOT
+	sync
+	reboot
+	exit 0
+fi
+
+free=$(zt_tmp_free_kb)
+[ "${free:-0}" -ge $((20 * 1024)) ] || zt_die "/tmp has only ${free:-?} KiB free, need 20 MiB"
+
+if [ "$STATE" = resume ]; then
+	cat <<EOF
+[zttl] Resuming the restore in this boot. Slices that already match are skipped,
+       every slice is checked again (464 MiB of reads before the env is written, so the
+       window is longer than in a first run), then the stock U-Boot env is written.
+       The kernel area may already hold stock data: do not reboot or power off until RESTORE_OK.
+EOF
+else
+	cat <<EOF
+[zttl] All checks passed. This writes flash 0x1c00000..0x1fc00000 back to the stock
+       backup (ubi area first and checked twice, kernel area last) and right after
+       that the stock U-Boot env. Afterwards the unit boots the stock ZTE firmware. ZWRT is gone.
+       A power cut from the start of slice 0 until the env is written (one 16 MiB write with
+       read-back, one more read, the env write; not measured) needs a serial console.
+EOF
+fi
+zt_confirm RESTORE
+trap '' HUP INT TERM
+
+fetch_slice() {
+	# $1 = slice -> $ZT_WORK/blk.bin, checked against the manifest
+	set -- $(slice_line "$1")
+	zt_fetch_url "restore/blk-$2.bin" "$ZT_WORK/blk.bin"
+	[ "$(zt_sha "$ZT_WORK/blk.bin")" = "$5" ] || zt_die "restore/blk-$2.bin does not match the manifest"
+}
+
+put_slice() {
+	# $1 = slice: $ZT_WORK/blk.bin to its physical place, read back
+	slice_loc "$1"
+	"$ZT_HELPER" write-phys "mtd$L_MTD" "$L_REL" "$ZT_WORK/blk.bin" || zt_die "write-phys of slice $1 failed"
+	"$ZT_HELPER" verify-phys "mtd$L_MTD" "$L_REL" "$ZT_WORK/blk.bin" >/dev/null || zt_die "verify-phys of slice $1 failed"
+	rm -f "$ZT_WORK/blk.bin"
+	zt_log "slice $1 written and verified"
+}
+
+# 1. the ubi area
+n=1
+while [ "$n" -lt "$NSLICES" ]; do
+	if slice_done "$n"; then
+		zt_log "slice $n: already matches, skipped"
+	else
+		fetch_slice "$n"
+		put_slice "$n"
+	fi
+	n=$((n + 1))
+done
+
+# 2. all of it once more, before the kernel area is touched
+zt_log "checking slices 1..29 again"
+n=1
+while [ "$n" -lt "$NSLICES" ]; do
+	slice_done "$n" || zt_die "slice $n does not match the manifest after writing; rerun"
+	n=$((n + 1))
+done
+
+# 3. the kernel area; from here until the env is written a reboot needs serial
+if slice_done 0; then
+	zt_log "slice 0: already matches, skipped"
+	ZT_DIE_HINT=$WINDOW_HINT
+else
+	fetch_slice 0
+	printf '%s\n' "$MAN_SHA" > "$MARK" || zt_die "cannot write $MARK; nothing in the kernel area was touched"
+	ZT_DIE_HINT=$WINDOW_HINT
+	zt_log "slice 0 (kernel area): do not power off until RESTORE_OK"
+	put_slice 0
+fi
+slice_done 0 || zt_die "slice 0 does not match the manifest after writing"
+
+# 4. the stock env, right away
+zt_log "writing the stock U-Boot env"
+zt_env_dump "$ZT_WORK/env_cur.bin"
+zt_env_put restore "$ENVF" "$ZT_WORK/env_cur.bin"
+[ "$("$ZT_HELPER" read "mtd$ZT_ENV" 0 0x20000 --padbad --sha256)" = "$(mval env_stock_sha256)" ] ||
+	zt_die "env read-back differs from env_stock.bin"
+[ "$(zt_env bootcmd)" = zxboot ] || zt_die "env bootcmd read-back is not zxboot"
+ZT_DIE_HINT=
+rm -f "$MARK"
+
+zt_log "RESTORE_OK: flash 0x1c00000..0x1fc00000 and the env are the stock backup"
+zt_log "first stock boot can take longer (JFFS2 cleans up erased blocks)"
+zt_confirm REBOOT
+sync
+reboot

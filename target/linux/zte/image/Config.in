@@ -19,6 +19,11 @@ config KERNEL_DEVTMPFS
 config KERNEL_DEVTMPFS_MOUNT
 	default y
 
+# The RAM transit profile (zte_g100s-17n3-migrate) must stay <= 15 MiB, so the
+# userland packages its DEVICE_PACKAGES remove are not forced back in for it.
+# Kernel options, kmod-zte-npu, zte-core and the iptables/nft compat modules
+# stay selected so its kernel config matches the tested firmware. (zte-core
+# depends on kmod-zte-fnoffload, so that one is still built in the transit.)
 config ZTE_ZX279133_PLATFORM_COMMON
 	bool
 	depends on TARGET_zte_zx279133
@@ -28,43 +33,43 @@ config ZTE_ZX279133_PLATFORM_COMMON
 	select KERNEL_NF_FLOW_TABLE_CLIENT_STATS
 	select ZTE_NPU_VLAN_OFFLOAD
 	select PACKAGE_kmod-zte-npu
-	select PACKAGE_kmod-zte-fnoffload
+	select PACKAGE_kmod-zte-fnoffload if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
 	select PACKAGE_zte-core
-	select PACKAGE_kmod-nf-flow
-	select PACKAGE_kmod-nft-offload
+	select PACKAGE_kmod-nf-flow if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_kmod-nft-offload if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
 	select PACKAGE_kmod-nft-compat
 	select PACKAGE_kmod-ipt-core
 	select PACKAGE_kmod-ipt-conntrack
 	select PACKAGE_kmod-ipt-conntrack-extra
 	select PACKAGE_kmod-ipt-ipopt
 	select PACKAGE_kmod-ipt-ipset
-	select PACKAGE_kmod-nf-nat6
-	select PACKAGE_kmod-ipip
-	select PACKAGE_kmod-ip6-tunnel
-	select PACKAGE_kmod-sit
-	select PACKAGE_kmod-gre
-	select PACKAGE_kmod-gre6
-	select PACKAGE_kmod-vxlan
-	select PACKAGE_kmod-wireguard
-	select PACKAGE_kmod-ipsec
-	select PACKAGE_kmod-ipsec4
-	select PACKAGE_kmod-ipsec6
-	select PACKAGE_kmod-xfrm-interface
-	select PACKAGE_kmod-nft-xfrm
+	select PACKAGE_kmod-nf-nat6 if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_kmod-ipip if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_kmod-ip6-tunnel if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_kmod-sit if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_kmod-gre if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_kmod-gre6 if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_kmod-vxlan if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_kmod-wireguard if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_kmod-ipsec if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_kmod-ipsec4 if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_kmod-ipsec6 if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_kmod-xfrm-interface if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_kmod-nft-xfrm if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
 	select PACKAGE_nftables-json
-	select PACKAGE_ds-lite
-	select PACKAGE_6in4
-	select PACKAGE_6rd
-	select PACKAGE_gre
-	select PACKAGE_xfrm
-	select PACKAGE_wireguard-tools
-	select PACKAGE_zx-sec-ctl
-	select PACKAGE_kmod-tls
-	select PACKAGE_libopenssl-devcrypto if PACKAGE_libopenssl && !OPENSSL_ENGINE_BUILTIN
-	select PACKAGE_luci-proto-ipv6 if PACKAGE_luci-mod-admin-full
-	select PACKAGE_luci-proto-gre if PACKAGE_luci-mod-admin-full
-	select PACKAGE_luci-proto-wireguard if PACKAGE_luci-mod-admin-full
-	select PACKAGE_luci-proto-xfrm if PACKAGE_luci-mod-admin-full
+	select PACKAGE_ds-lite if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_6in4 if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_6rd if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_gre if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_xfrm if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_wireguard-tools if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_zx-sec-ctl if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_kmod-tls if !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_libopenssl-devcrypto if (PACKAGE_libopenssl && !OPENSSL_ENGINE_BUILTIN) && !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_luci-proto-ipv6 if (PACKAGE_luci-mod-admin-full) && !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_luci-proto-gre if (PACKAGE_luci-mod-admin-full) && !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_luci-proto-wireguard if (PACKAGE_luci-mod-admin-full) && !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
+	select PACKAGE_luci-proto-xfrm if (PACKAGE_luci-mod-admin-full) && !TARGET_zte_zx279133_DEVICE_zte_g100s-17n3-migrate
 
 config ZTE_ZX279133_ROUTER_DSA_DEPS
 	bool

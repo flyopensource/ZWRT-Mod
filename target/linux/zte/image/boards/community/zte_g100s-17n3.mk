@@ -44,7 +44,18 @@ TARGET_DEVICES += zte_g100s-17n3
 # RAM transit / recovery initramfs (no flash image). Same board and layout,
 # but the migrate DTS drops the "linux,ubi" compatible so a stock or damaged
 # ubi area is never attached automatically. Small package set: no PON, laser,
-# Wi-Fi or tunnel/crypto packages. Needs CONFIG_TARGET_ROOTFS_INITRAMFS.
+# Wi-Fi, LuCI or tunnel/crypto packages. Needs CONFIG_TARGET_ROOTFS_INITRAMFS
+# (separate xz initrd FIT, see image/Config.in).
+#  - HARD LIMIT: the initramfs .itb must be <= 0xf00000 bytes. U-Boot loads it
+#    with "nand read 0x88000000 <slot> 0xf00000" (zttl stage-1 env and the
+#    final env alike); the build scripts fail above that.
+#  - zte-g100-migrate carries the installer (zwrt-g100-install), the stock
+#    restore (zwrt-g100-restore) and the static helper zwrt-nandblk that the
+#    stock firmware runs too. The PLATFORM_COMMON selects named below are
+#    switched off for this profile in image/Config.in (kmod-zte-fnoffload
+#    still comes in as a dependency of zte-core); -luci etc. drop
+#    DEFAULT_PACKAGES.tweak.
+#  - No kmod-zte-zx279201: only the 1G ports lan2..lan5 work in the transit.
 define Device/zte_g100s-17n3-migrate
   $(Device/zte-xgpon-onu-nand-ubi)
   DEVICE_VENDOR := ZTE
@@ -56,7 +67,8 @@ define Device/zte_g100s-17n3-migrate
   DEVICE_PACKAGES := \
 	kmod-zte-npu kmod-zte-direct-ge \
 	dropbear openssh-sftp-server dnsmasq \
-	mtd ubi-utils nand-utils uboot-envtools \
+	mtd ubi-utils nand-utils uboot-envtools zte-g100-migrate \
+	-luci -default-settings-chn -block-mount -kmod-nf-nathelper \
 	-kmod-npu-tun -kmod-zte-fnoffload -kmod-nf-flow -kmod-nft-offload -kmod-nf-nat6 \
 	-kmod-ip6-tunnel -kmod-sit -kmod-ipip -kmod-gre -kmod-gre6 -kmod-wireguard -kmod-vxlan \
 	-ds-lite -6in4 -6rd -gre -wireguard-tools -luci-proto-ipv6 -luci-proto-wireguard -luci-proto-gre \

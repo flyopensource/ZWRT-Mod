@@ -1,0 +1,277 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# zwrt-g100-install - Phase B of the zttl (Zero-TTL) kit for the ZTE
+# G100P/G100S-17N3 (512 MiB NAND): from the ZWRT RAM transit system to ZWRT
+# on flash (16 MiB kernel @ 0x1c00000 + 464 MiB UBI @ 0x2c00000).
+#
+#   zwrt-g100-install -s 192.168.1.100:8000 [-i <sysupgrade.bin>]
+#   zwrt-g100-install --dir /tmp [-i <sysupgrade.bin>]   (files + SHA256SUMS copied with scp -O)
+#   zwrt-g100-install --check -s ...                       (read-only checks only)
+#   zwrt-g100-install --abort                              (back to stock, only before ubiformat)
+#
+# Order, so that a power cut outside two short windows boots the transit again:
+#   B0 read-only checks           nothing written
+#   B1 env: bootcmd=run zwrt_load_k zwrt_boot (U-Boot now always boots the transit)
+#   B2 transit ITB -> kernel partition, then zwrt_load_k -> 0x1c00000 (if not there yet)
+#   B3 ubiformat the ubi partition (stock kernel/rootfs/framework/plugin_data are gone)
+#   B4 sysupgrade -n: UBI volumes first, the kernel partition last (platform.sh)
+# Idempotent: after a power cut, boot the transit again and rerun the same command.
+# Not resumable:
+#   - the env writes of B1 and B2 (the only env copy, one PEB at 0x300000, is
+#     erased and programmed; milliseconds): a power cut leaves a bad CRC, U-Boot
+#     uses its built-in env and does not start the transit. In B1 the stock
+#     firmware is still complete; in B2 (only when the transit was in the
+#     0x5c00000 slot) the stock kernel1 is already overwritten: serial console.
+#   - the few seconds while sysupgrade rewrites the kernel partition.
+# The env is never written with plain fw_setenv: fw_setenv edits a copy in
+# /tmp/zttl, zwrt-nandblk env-write puts it on flash (expect-cur, read-back,
+# two tries, the old PEB put back on failure).
+#
+# Ideas from Heroicus/ZWRT-G100S-17N3 g100s-migrate-464m.sh --stage2 (GPL-2.0-only).
+. /usr/lib/zwrt-g100/lib.sh
+
+usage() {
+	sed -n '8,11p' "$0" | sed 's/^# //'
+	exit 2
+}
+
+MODE=install
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-s) [ $# -ge 2 ] || usage; ZT_SRC="$2"; shift 2 ;;
+	--dir) [ $# -ge 2 ] || usage; ZT_DIR="$2"; shift 2 ;;
+	-i) [ $# -ge 2 ] || usage; ZT_IMG="$2"; shift 2 ;;
+	--check) MODE=check; shift ;;
+	--abort) MODE=abort; shift ;;
+	-h | --help) usage ;;
+	*) usage ;;
+	esac
+done
+case "$ZT_IMG" in */* | '') zt_die "-i takes a file name from SHA256SUMS, not a path" ;; esac
+
+[ "$MODE" = abort ] || zt_check_src
+mkdir -p "$ZT_WORK"
+cd "$ZT_WORK" || exit 2
+
+# ------------------------------------------------------------------ B0
+zt_log "B0: read-only checks"
+zt_check_ram_root
+zt_check_no_ubi
+zt_check_layout
+zt_fwenv_cfg
+zt_env_crc
+
+BC=$(zt_env bootcmd) || BC=
+ZL=$(zt_env zwrt_load_k) || ZL=
+ZB=$(zt_env zwrt_boot) || ZB=
+zt_env zwrt_perm >/dev/null && zt_die "zwrt_perm is set (Heroicus two-try env); not supported by this installer"
+[ "$ZB" = "$ZT_BOOT" ] || zt_die "zwrt_boot is '${ZB}', expected '$ZT_BOOT'"
+case "$ZL" in
+"$ZT_LOAD_KERNEL") SLOT=0x1c00000 ;;
+"$ZT_LOAD_KERNEL2") SLOT=0x5c00000 ;;
+*) zt_die "zwrt_load_k is '${ZL}', expected '$ZT_LOAD_KERNEL' or '$ZT_LOAD_KERNEL2'" ;;
+esac
+case "$BC" in
+zxboot | "$ZT_BOOTCMD_ONESHOT" | "$ZT_BOOTCMD_FINAL") ;;
+*) zt_die "bootcmd is '${BC}', not a state this installer knows" ;;
+esac
+zt_log "env: bootcmd='$BC', transit slot $SLOT"
+
+# The other stock slot: --abort is allowed while its header and the stock
+# rootfs/framework are intact.
+stock_intact() {
+	local magic="$ZT_WORK/zte.magic" got="$ZT_WORK/hdr.bin" o
+	printf '\231\231\231\231DDDDUUUU\252\252\252\252' > "$magic"
+	if [ "$SLOT" = 0x5c00000 ]; then
+		"$ZT_HELPER" read "mtd$ZT_KERN" 0 16 --padbad > "$got" 2>/dev/null || return 1
+	else
+		"$ZT_HELPER" read "mtd$ZT_UBI" 0x3000000 16 --padbad > "$got" 2>/dev/null || return 1
+	fi
+	cmp -s "$magic" "$got" || return 1
+	# ubiformat writes "UBI#" at the start of every PEB of the ubi partition
+	for o in 0 0x7000000; do
+		"$ZT_HELPER" read "mtd$ZT_UBI" "$o" 4 --padbad > "$got" 2>/dev/null || return 1
+		[ "$(cat "$got")" = "UBI#" ] && return 1
+	done
+	return 0
+}
+
+# set_env TAG SCRIPT: change the U-Boot env. SCRIPT uses fw_setenv -s syntax
+# ("key value" sets, a bare "key" deletes). fw_setenv only edits a copy in
+# $ZT_WORK through a file config, never the NAND. The copy must differ from the
+# env on flash in exactly the scripted keys (fw_setenv falls back to its
+# built-in default env on a bad CRC; that must never reach the flash); then
+# zt_env_put writes it with zwrt-nandblk env-write and reads it back.
+set_env() {
+	local tag="$1" cur="$ZT_WORK/env_cur_$1.bin" new="$ZT_WORK/env_new_$1.bin"
+	local cfg="$ZT_WORK/fw_env_$1.config" scr="$ZT_WORK/env_$1.script" k line a b
+	printf '%s\n' "$2" > "$scr"
+	zt_env_dump "$cur"
+	"$ZT_HELPER" env-check "$cur" >/dev/null || zt_die "$tag: the env on flash has a bad CRC; nothing was written"
+	cp "$cur" "$new" || zt_die "$tag: cannot copy the env; nothing was written"
+	printf '%s 0x0 0x20000\n' "$new" > "$cfg"
+	fw_setenv -c "$cfg" -s "$scr" || zt_die "$tag: fw_setenv on the copy in $ZT_WORK failed; flash untouched"
+	[ "$(zt_size "$new")" = $((0x20000)) ] && "$ZT_HELPER" env-check "$new" >/dev/null ||
+		zt_die "$tag: the edited copy is not a valid 0x20000-byte env; flash untouched"
+	# names: the old ones minus every scripted key, plus the keys the script sets
+	awk '{ print $1 }' "$scr" | sort -u > "$ZT_WORK/env_$tag.keys"
+	"$ZT_HELPER" env-check "$cur" --names | grep -v ' ' | sort -u |
+		grep -vxF -f "$ZT_WORK/env_$tag.keys" > "$ZT_WORK/env_$tag.keep"
+	{ cat "$ZT_WORK/env_$tag.keep"; awk 'NF >= 2 { print $1 }' "$scr"; } | sort -u > "$ZT_WORK/env_$tag.want"
+	"$ZT_HELPER" env-check "$new" --names | grep -v ' ' | sort -u > "$ZT_WORK/env_$tag.got"
+	[ -s "$ZT_WORK/env_$tag.keep" ] && cmp -s "$ZT_WORK/env_$tag.want" "$ZT_WORK/env_$tag.got" ||
+		zt_die "$tag: the edited copy does not have exactly the expected variable names; flash untouched"
+	# every other variable keeps its value (compared here, never printed)
+	while IFS= read -r k; do
+		a=$("$ZT_HELPER" env-get "$cur" "$k" 2>/dev/null)
+		b=$("$ZT_HELPER" env-get "$new" "$k" 2>/dev/null)
+		[ "$a" = "$b" ] || zt_die "$tag: the edited copy changed variable $k; flash untouched"
+	done < "$ZT_WORK/env_$tag.keep"
+	while IFS= read -r line; do
+		k=${line%% *}
+		if [ "$k" = "$line" ]; then
+			"$ZT_HELPER" env-get "$new" "$k" >/dev/null 2>&1 &&
+				zt_die "$tag: $k is still set in the edited copy; flash untouched"
+		else
+			[ "$("$ZT_HELPER" env-get "$new" "$k" 2>/dev/null)" = "${line#* }" ] ||
+				zt_die "$tag: $k has the wrong value in the edited copy; flash untouched"
+		fi
+	done < "$scr"
+	zt_env_put "$tag" "$new" "$cur"
+	zt_env_crc
+}
+
+if [ "$MODE" = abort ]; then
+	[ "$BC" = zxboot ] && { zt_log "bootcmd is already zxboot; the next boot starts the stock firmware"; exit 0; }
+	stock_intact || zt_die "the stock system is no longer intact (kernel slot or ubiformat done); --abort is not possible. Run the install to the end, or use zwrt-g100-restore"
+	zt_confirm ABORT
+	set_env abort "bootcmd zxboot"
+	[ "$(fw_printenv -c "$ZT_CFG" -n bootcmd 2>/dev/null)" = zxboot ] || zt_die "bootcmd read-back is not zxboot"
+	zt_env_crc
+	zt_log "bootcmd=zxboot written and verified; reboot to start the stock firmware"
+	exit 0
+fi
+
+ITB=$(zt_get "$ZT_ITB") || exit 2
+IMG=$(zt_get "$ZT_IMG") || exit 2
+ITB_SZ=$(zt_size "$ITB")
+ITB_SHA=$(zt_sha "$ITB")
+"$ZT_HELPER" fit-check "$ITB" --max 0xf00000 --need initrd-1 --compat zte,g100s-17n3 --forbid linux,ubi ||
+	zt_die "$ZT_ITB failed fit-check"
+
+# B0.8: the slot U-Boot loads must hold exactly this ITB
+if [ "$SLOT" = 0x5c00000 ]; then
+	S_MTD=$ZT_UBI S_REL=0x3000000
+else
+	S_MTD=$ZT_KERN S_REL=0
+fi
+got=$("$ZT_HELPER" read "mtd$S_MTD" "$S_REL" "$ITB_SZ" --skipbad --sha256) || zt_die "cannot read the transit slot $SLOT"
+[ "$got" = "$ITB_SHA" ] ||
+	zt_die "the slot $SLOT does not hold this $ZT_ITB (different kit version?). Use the kit you started with"
+zt_log "slot $SLOT holds this transit ITB ($ITB_SZ bytes)"
+
+# B0.9: the firmware image
+sysupgrade -T -n "$IMG" || zt_die "sysupgrade -T rejected $ZT_IMG"
+tar xOf "$IMG" sysupgrade-zte_g100s-17n3/kernel > "$ZT_WORK/kernel.itb" 2>/dev/null
+"$ZT_HELPER" fit-check "$ZT_WORK/kernel.itb" --max 0xf00000 --compat zte,g100s-17n3 ||
+	zt_die "the kernel in $ZT_IMG failed fit-check"
+K_SZ=$(zt_size "$ZT_WORK/kernel.itb")
+rm -f "$ZT_WORK/kernel.itb"
+
+# B0.10: enough good blocks in the 16 MiB kernel partition
+nbad=$(zt_bad_count "$ZT_KERN")
+[ -n "$nbad" ] || zt_die "cannot count bad blocks of the kernel partition"
+need=$ITB_SZ
+[ "$K_SZ" -gt "$need" ] && need=$K_SZ
+[ $(((64 - nbad) * 0x40000)) -ge "$need" ] ||
+	zt_die "kernel partition has $nbad bad blocks; $need bytes do not fit"
+
+# B0.11: keep the env as it is now
+"$ZT_HELPER" read "mtd$ZT_ENV" 0 0x20000 --padbad > "$ZT_WORK/env_before_install.bin" ||
+	zt_die "cannot save the current env"
+zt_log "current env saved to $ZT_WORK/env_before_install.bin (scp -O it to the PC if you like)"
+
+if [ "$MODE" = check ]; then
+	zt_log "CHECK OK: nothing was written"
+	exit 0
+fi
+
+cat <<EOF
+[zttl] All checks passed. What happens now:
+  1. U-Boot env: bootcmd=run zwrt_load_k zwrt_boot (from now on every boot starts the transit)
+  2. if needed: the transit is copied to the kernel partition (0x1c00000), zwrt_load_k follows it
+  3. ubiformat of the ubi partition: the stock firmware is erased from here on
+  4. sysupgrade -n $ZT_IMG (reboots by itself into ZWRT at 192.168.1.1)
+  A power cut in steps 1-3 or during the UBI part of step 4: boot again (transit) and rerun,
+  except in two short windows that cannot be resumed:
+  - the env writes of steps 1 and 2 (milliseconds each): a bad env CRC makes U-Boot use its
+    built-in env; after step 1 that may still start the stock firmware, after the env write
+    of step 2 (transit moved from 0x5c00000) only a serial console helps;
+  - the few seconds while sysupgrade rewrites the kernel partition.
+EOF
+zt_confirm YES
+trap '' HUP INT TERM
+
+# ------------------------------------------------------------------ B1
+need_b1=0
+[ "$BC" = "$ZT_BOOTCMD_FINAL" ] || need_b1=1
+for v in zwrt_disarm zwrt_save zwrt_perm zwrt_arm1 zwrt_arm2 zwrt_try1 zwrt_try2 zwrt_load zwrt_mig_disarm zwrt_rescue; do
+	zt_env "$v" >/dev/null && need_b1=1
+done
+if [ "$need_b1" = 1 ]; then
+	zt_log "B1: bootcmd=run zwrt_load_k zwrt_boot"
+	set_env B1 "bootcmd $ZT_BOOTCMD_FINAL
+zwrt_disarm
+zwrt_save
+zwrt_perm
+zwrt_arm1
+zwrt_arm2
+zwrt_try1
+zwrt_try2
+zwrt_load
+zwrt_mig_disarm
+zwrt_rescue"
+fi
+[ "$(fw_printenv -c "$ZT_CFG" -n bootcmd 2>/dev/null)" = "$ZT_BOOTCMD_FINAL" ] &&
+	[ "$(zt_env bootcmd)" = "$ZT_BOOTCMD_FINAL" ] &&
+	[ "$(zt_env zwrt_load_k)" = "$ZL" ] &&
+	[ "$(zt_env zwrt_boot)" = "$ZT_BOOT" ] ||
+	zt_die "B1 read-back failed; do not reboot, rerun the installer"
+for v in zwrt_disarm zwrt_save zwrt_perm; do
+	zt_env "$v" >/dev/null && zt_die "B1: $v still present"
+done
+zt_log "B1 OK"
+
+# ------------------------------------------------------------------ B2
+if [ "$SLOT" != 0x1c00000 ]; then
+	zt_log "B2: copying the transit into the kernel partition"
+	"$ZT_HELPER" write-seq "mtd$ZT_KERN" 0 "$ITB" || zt_die "write-seq to the kernel partition failed; the env still points to $SLOT, rerun"
+	got=$(nanddump -q --bb=skipbad -s 0 -l 0x1000000 "/dev/mtd$ZT_KERN" 2>/dev/null | head -c "$ITB_SZ" | sha256sum | cut -d' ' -f1)
+	[ "$got" = "$ITB_SHA" ] || zt_die "nanddump read-back of the kernel partition differs; the env still points to $SLOT, rerun"
+	set_env B2 "zwrt_load_k $ZT_LOAD_KERNEL"
+	[ "$(zt_env zwrt_load_k)" = "$ZT_LOAD_KERNEL" ] &&
+		[ "$(fw_printenv -c "$ZT_CFG" -n zwrt_load_k 2>/dev/null)" = "$ZT_LOAD_KERNEL" ] ||
+		zt_die "B2: zwrt_load_k read-back failed; do not reboot, rerun"
+	SLOT=0x1c00000
+	zt_log "B2 OK: U-Boot now loads the transit from 0x1c00000"
+fi
+
+# ------------------------------------------------------------------ B3
+zt_log "B3: ubiformat /dev/mtd$ZT_UBI (the stock firmware is erased now)"
+ubiformat "/dev/mtd$ZT_UBI" -y || zt_die "ubiformat failed; the transit still boots, rerun"
+ubiattach -m "$ZT_UBI" >/dev/null || zt_die "ubiattach after ubiformat failed"
+ubidev=
+for d in /sys/class/ubi/ubi[0-9]*; do
+	case "${d##*/}" in *_*) continue ;; esac
+	[ "$(cat "$d/mtd_num" 2>/dev/null)" = "$ZT_UBI" ] && ubidev=${d##*/}
+done
+[ -n "$ubidev" ] || zt_die "no UBI device for mtd$ZT_UBI after ubiattach"
+[ "$(cat "/sys/class/ubi/$ubidev/volumes_count")" = 0 ] || zt_die "$ubidev is not empty after ubiformat"
+ubidetach -m "$ZT_UBI" >/dev/null || zt_die "ubidetach failed"
+zt_log "B3 OK: empty UBI"
+
+# ------------------------------------------------------------------ B4
+zt_log "B4: sysupgrade -n $ZT_IMG. The SSH session drops; ZWRT comes up at 192.168.1.1 in 2-3 minutes."
+zt_log "If sysupgrade stops with 'G100: ...' and does not reboot: do not power off; reboot (transit) and rerun."
+exec sysupgrade -n "$IMG"

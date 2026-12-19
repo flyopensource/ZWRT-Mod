@@ -1,0 +1,14 @@
+{
+	"admin/network/zte-fttr/roompon": {
+		"title": "原厂从光猫",
+		"order": 25,
+		"action": {
+			"type": "view",
+			"path": "zte-fttr/roompon"
+		},
+		"depends": {
+			"acl": [ "luci-app-zte-roompon" ],
+			"uci": { "zte_roompon": true }
+		}
+	}
+}

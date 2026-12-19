@@ -32,6 +32,24 @@ var callUpgrade = rpc.declare({ object: 'zte.roompon', method: 'upgrade',
 	params: [ 'mac', 'path', 'autoreboot' ], expect: { '': {} } });
 var callWanled = rpc.declare({ object: 'zte.roompon', method: 'wanled',
 	params: [ 'mac', 'state' ], expect: { '': {} } });
+var callMf = rpc.declare({ object: 'zte.roompon', method: 'mf',
+	params: [ 'mac', 'cmd', 'params' ], expect: { '': {} } });
+
+/* SET_FU_RADIO_INFO values, G1615 fttr sub_2298C / sub_225E8 */
+var WIDTHS = [ '20M', '40M', 'Auto20M40M', 'Auto20M40M80M', 'Auto20M40M80M160M' ];
+
+function findKey(o, key, depth) {
+	if (!o || typeof(o) !== 'object' || (depth || 0) > 5)
+		return null;
+	if (o[key] != null)
+		return o[key];
+	for (var k in o) {
+		var r = findKey(o[k], key, (depth || 0) + 1);
+		if (r != null)
+			return r;
+	}
+	return null;
+}
 
 var FW_PATH = '/tmp/zte_roompon_fw.bin';
 
@@ -166,8 +184,15 @@ return view.extend({
 					btn('设备信息', function() { self.showResult('设备信息', callSfuInfo(mac)); }), ' ',
 					btn('终端列表', function() { self.showResult('终端列表', callClients(mac)); }), ' ',
 					btn('Wi-Fi', function() { self.showResult('Wi-Fi', callWifi(mac)); }), ' ',
-					btn('射频', function() { self.showResult('射频', callRadio(mac)); })
+					btn('射频', function() { self.showResult('射频', callRadio(mac)); }), ' ',
+					btn('射频设置…', function() { self.editRadio(s); })
 				] : E('p', {}, '该从光猫未声明支持 MF 指令。')),
+				E('h4', {}, 'WAN 指示灯'),
+				E('p', {}, '默认跟随主光猫的 WAN 状态自动下发；这里可手动下发一次。'),
+				E('div', {}, [
+					btn('点亮', function() { self.doWanled(s, true); }), ' ',
+					btn('熄灭', function() { self.doWanled(s, false); })
+				]),
 				E('div', { 'class': 'right' }, [
 					E('button', { 'class': 'btn', 'click': ui.hideModal }, '关闭')
 				])
@@ -175,6 +200,97 @@ return view.extend({
 		}).catch(function(err) {
 			ui.addNotification(null, E('p', {}, '读取失败：' + errText(err)), 'danger');
 			ui.hideModal();
+		});
+	},
+
+	editRadio: function(s) {
+		var self = this;
+		var mac = s.mac;
+		ui.showModal('射频设置 ' + mac, [ E('p', { 'class': 'spinning' }, '正在向从光猫读取射频参数…') ]);
+		callRadio(mac).then(function(res) {
+			var radios = findKey(res, 'radioInfo');
+			if (res && res.ok === false)
+				throw new Error(res.error || '从光猫未应答');
+			if (!Array.isArray(radios) || !radios.length)
+				throw new Error('应答中没有 radioInfo');
+
+			var rows = radios.map(function(r) {
+				var cur = {
+					Enable: String(r.Enable != null ? r.Enable : ''),
+					Channel: String(r.Channel != null ? r.Channel : ''),
+					FrequencyWidth: String(r.FrequencyWidth || ''),
+					TransmitPower: String(r.TransmitPower != null ? r.TransmitPower : '')
+				};
+				var en = E('select', { 'class': 'cbi-input-select' }, [
+					E('option', { 'value': '1', 'selected': cur.Enable === '1' ? '' : null }, '开'),
+					E('option', { 'value': '0', 'selected': cur.Enable === '0' ? '' : null }, '关')
+				]);
+				var ch = E('input', { 'class': 'cbi-input-text', 'type': 'text', 'size': 5, 'value': cur.Channel });
+				var bw = E('select', { 'class': 'cbi-input-select' }, WIDTHS.concat(
+					WIDTHS.indexOf(cur.FrequencyWidth) < 0 && cur.FrequencyWidth ? [ cur.FrequencyWidth ] : []
+				).map(function(w) {
+					return E('option', { 'value': w, 'selected': w === cur.FrequencyWidth ? '' : null }, w);
+				}));
+				var tp = E('input', { 'class': 'cbi-input-text', 'type': 'text', 'size': 5, 'value': cur.TransmitPower });
+				return {
+					type: String(r.RadioType || ''),
+					cur: cur,
+					inputs: { Enable: en, Channel: ch, FrequencyWidth: bw, TransmitPower: tp },
+					row: E('tr', { 'class': 'tr' }, [
+						E('td', { 'class': 'td' }, [ E('strong', {}, r.RadioType || '-'), E('br'),
+							(r.Standard || '') + (r.AutoChannelEnable === '1' ? ' · 自动信道' : '') ]),
+						E('td', { 'class': 'td' }, en),
+						E('td', { 'class': 'td' }, ch),
+						E('td', { 'class': 'td' }, bw),
+						E('td', { 'class': 'td' }, tp)
+					])
+				};
+			});
+
+			var apply = function() {
+				var jobs = [];
+				rows.forEach(function(r) {
+					var params = { RadioType: r.type }, n = 0;
+					Object.keys(r.inputs).forEach(function(k) {
+						var v = String(r.inputs[k].value).trim();
+						if (v !== '' && v !== r.cur[k]) {
+							params[k] = v;
+							n++;
+						}
+					});
+					if (n && r.type)
+						jobs.push(callMf(mac, 'SET_FU_RADIO_INFO', params));
+				});
+				if (!jobs.length) {
+					ui.hideModal();
+					return;
+				}
+				self.showResult('射频设置', Promise.all(jobs));
+			};
+
+			ui.showModal('射频设置 ' + mac, [
+				E('p', {}, '只下发改动过的项（原厂 SET_FU_RADIO_INFO）。信道填从光猫读回的格式。'),
+				E('table', { 'class': 'table' }, [
+					E('tr', { 'class': 'tr table-titles' }, [
+						E('th', { 'class': 'th' }, '频段'),
+						E('th', { 'class': 'th' }, '开关'),
+						E('th', { 'class': 'th' }, '信道'),
+						E('th', { 'class': 'th' }, '频宽'),
+						E('th', { 'class': 'th' }, '发射功率')
+					])
+				].concat(rows.map(function(r) { return r.row; }))),
+				E('div', { 'class': 'right' }, [
+					E('button', { 'class': 'btn', 'click': ui.hideModal }, '取消'), ' ',
+					E('button', { 'class': 'btn cbi-button-action', 'click': apply }, '应用')
+				])
+			]);
+		}).catch(function(err) {
+			ui.showModal('射频设置 ' + mac, [
+				E('p', {}, '读取失败：' + errText(err)),
+				E('div', { 'class': 'right' }, [
+					E('button', { 'class': 'btn', 'click': ui.hideModal }, '关闭')
+				])
+			]);
 		});
 	},
 

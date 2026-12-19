@@ -17,16 +17,23 @@ Issue vhu231/ZWRT-G7615AV5#12: with WOE on, single RX TIDs stall for
   ADDBA) are counted but ignored: they belong to the old window. The
   switch marks the TID, clears its SDT 0x67 entry, unbinds the BAID and
   DELETEs it (FLUSH first when active), all in wifi_sta_work; stock op0
-  does the TID table clear, wlReorderBADelete and wlDelBaId. Our own
-  design, not stock (stock only prints the BA table SSN): the mt76 head
-  is seeded with the HW head when it lies inside the trapped frame's
-  window, else trap SN + 1, with started=false.
+  does the TID table clear, wlReorderBADelete and wlDelBaId. The mt76
+  window is not seeded: like stock it starts at the first frame that goes
+  through mt76 reorder after the switch (mt76_rx_tid.zte_lazy_start).
+  Stock sets the BA entry to state 3 without writing LastIndSeq (the BA
+  table SSN is only printed); ba_reorder in state 3 hands up what is
+  still buffered, sets LastIndSeq = SN - 1 and state 4, then reorders the
+  frame. mt76_rx_aggr_reorder() does the same; a BAR in between moves
+  the stale head forward but does not start the window (stock bar_process
+  does not look at the state either).
 - Return to HW (our design: stock returns only on low-power exit or a
   manual proc write): after zte_woe_sw_hold_s (30 s, doubling after
   repeated faults up to 16x) with an empty mt76 buffer, and only with a
   fresh SN seen through mt76 (a 0x63 trap of the TID in the last 500 ms).
   The SSN is the last trap SN + 1, or the mt76 head when that is less
-  than a window ahead. Two-phase handover: the TID stays in SW until
+  than a window ahead. No return while the window has not restarted
+  since the switch (stock SWreorder_To_HWreorder needs state 4): the
+  head is stale then and is not used. Two-phase handover: the TID stays in SW until
   wifi_sta_work has programmed the BAID and the HW valid bit is set (the
   NPU ignores a BAR SSN before that), then a BAR SSN pushes the HW window
   to the newest SN seen meanwhile; attempts, read-back successes and the
@@ -36,11 +43,10 @@ Issue vhu231/ZWRT-G7615AV5#12: with WOE on, single RX TIDs stall for
   (offload_np1_reorder_desc_process -> announce_or_forward_802_3_pkt, no
   ba_reorder, whether or not the TID is already in SW reorder). The trap
   callback marks the punted copy in skb->cb, mt7915_mac_fill_rx() turns
-  the mark into mt76_rx_status.zte_woe_direct and
-  mt76_zte_woe_sw_reorder() lets those frames pass; before, a late flag
-  11 frame of a TID already in SW could be dropped as old by mt76. The
-  flag filter itself (deliver 9/11, drop 0-8, 10, 12-15 and HW BAR) is
-  unchanged and matches stock flag by flag.
+  the mark into mt76_rx_status.zte_woe_direct and mt76_rx_aggr_reorder()
+  passes those frames on without starting or moving the window. The
+  flag filter itself (deliver 9/11, drop 0-8, 10, 12-15 and HW BAR)
+  matches stock flag by flag.
 - No BAID at ADDBA (-ENOSPC), no vport, or a BA session found without a
   BAID: SW reorder instead of no reorder at all.
 - Desync watchdog (zte_woe_desync_ms, 3000): a HW TID whose BAID head has
@@ -60,13 +66,17 @@ Issue vhu231/ZWRT-G7615AV5#12: with WOE on, single RX TIDs stall for
 - zte_woe_hw_reorder=0 (default 1): skip zte_woe_reorder_init(), every BA
   session is reordered by mt76; WOE TX/RX offload stays on.
 - debugfs zte_woe_reorder: per reorder flag trap counts, guarded flags,
-  HW BAR traps, 0x63 traps, per flag drop and deliver counts, a drop
+  HW BAR traps, 0x63 traps, and the verdict of each: per flag drop,
+  deliver and exit counts, HW BAR drops, 0x63 deliveries, and a drop
   counter for every other exit of the trap callback (short descriptor,
   port, no buffer, slab miss, band off, length, punt queue full, no
-  memory; origin and reorder descriptors apart), trap counts per TID
-  number (no-BA, HW BAR, each flag), frames that went through mt76
-  reorder, 802.3 frames of a marked station without TID info and flag
-  9/11 frames that bypassed mt76 reorder, heal/return/handover and
+  memory) per class (origin, undecoded, no flag, HW BAR, flag 9/11), so
+  every decoded trap has exactly one verdict; the residual of each
+  identity is printed. Trap counts per TID number (no-BA, HW BAR, each
+  flag), frames that went through mt76 reorder, 802.3 frames of a marked
+  station without TID info, flag 9/11 frames that bypassed mt76 reorder
+  and those of them not older than a started window's head, windows
+  restarted at their first frame after HW->SW, heal/return/handover and
   watchdog counters, SW and pending TIDs with reason, 0x63 frames and
   last SN age, every TID with a trap in the last 10 s (HW or SW, last SN),
   the last 64 reorder flag / HW BAR traps (wcid, tid, flag, SN, dw0 & 3),
@@ -95,32 +105,47 @@ Signed-off-by: ZWRT <zwrt@local>
  };
  
  struct mt76_txq {
-@@ -756,6 +760,10 @@
+@@ -484,6 +488,10 @@
+ 	u8 num;
+ 
+ 	u8 started:1, stopped:1, timer_pending:1;
++#ifdef CONFIG_MT7915_ZTE_WOE
++	/* ZTE WOE HW->SW switch: the window starts at the next frame */
++	u8 zte_lazy_start:1;
++#endif
+ 
+ 	struct sk_buff *reorder_buf[];
+ };
+@@ -756,6 +764,10 @@
  
  	u8 phy_idx:2;
  	u8 aggr:1;
 +#ifdef CONFIG_MT7915_ZTE_WOE
-+	/* NPU reorder flag 9/11 trap: goes to the stack, not mt76 reorder */
++	/* NPU reorder flag 9/11 trap: to the stack, mt76 window untouched */
 +	u8 zte_woe_direct:1;
 +#endif
  	u8 qos_ctl;
  	u16 seqno;
  
-@@ -976,6 +984,13 @@
+@@ -976,6 +988,17 @@
  #ifdef CONFIG_MT7915_ZTE_WOE
  	const struct mt76_zte_woe_ops *woe_ops;
  	void *woe;
 +	/*
 +	 * frames of mt76-reordered TIDs; 802.3 frames lacking TID info;
-+	 * flag 9/11 frames of such TIDs delivered without mt76 reorder
++	 * flag 9/11 frames of such TIDs delivered without mt76 reorder, and
++	 * of those the ones not older than a started window's head; windows
++	 * started at their first frame after a HW->SW switch
 +	 */
 +	atomic_long_t zte_sw_reo_rx;
 +	atomic_long_t zte_sw_reo_noaggr;
 +	atomic_long_t zte_sw_reo_direct;
++	atomic_long_t zte_sw_reo_direct_ahead;
++	atomic_long_t zte_sw_reo_lazy;
  #endif
  	const struct mt76_queue_ops *queue_ops;
  	int tx_dma_idx[4];
-@@ -2079,6 +2094,58 @@
+@@ -2079,6 +2102,59 @@
  #else
  	return false;
  #endif
@@ -161,17 +186,18 @@ Signed-off-by: ZWRT <zwrt@local>
 +	if (!test_bit(status->qos_ctl & IEEE80211_QOS_CTL_TID_MASK,
 +		      &wcid->zte_sw_reorder))
 +		return false;
-+	if (status->zte_woe_direct) {
-+		/*
-+		 * NPU reorder flag 9/11 trap: stock offload_np1_reorder_desc_process
-+		 * hands it to the stack (announce_or_forward_802_3_pkt) and never
-+		 * to ba_reorder, also when the TID is already in software reorder.
-+		 * mt76 reorder could drop it as old or hold it back.
-+		 */
++	/*
++	 * NPU reorder flag 9/11 trap (status->zte_woe_direct): stock
++	 * offload_np1_reorder_desc_process hands it to the stack
++	 * (announce_or_forward_802_3_pkt) and never to ba_reorder, also when
++	 * the TID is already in software reorder. mt76_rx_aggr_reorder()
++	 * passes it on without touching the window; it only goes there to be
++	 * counted against the window state.
++	 */
++	if (status->zte_woe_direct)
 +		atomic_long_inc(&dev->zte_sw_reo_direct);
-+		return false;
-+	}
-+	atomic_long_inc(&dev->zte_sw_reo_rx);
++	else
++		atomic_long_inc(&dev->zte_sw_reo_rx);
 +	return true;
 +#else
 +	return false;
@@ -179,6 +205,78 @@ Signed-off-by: ZWRT <zwrt@local>
  }
  
  static inline bool mt76_queue_is_zte_woe_tx(struct mt76_queue *q)
+--- a/agg-rx.c
++++ b/agg-rx.c
+@@ -145,6 +145,25 @@
+ 	spin_unlock_bh(&tid->lock);
+ }
+ 
++#ifdef CONFIG_MT7915_ZTE_WOE
++/*
++ * ZTE WOE NPU reorder flag 9/11 frame of a TID in mt76 reorder: it stays in
++ * frames and goes to the stack without touching the window, like stock
++ * (offload_np1_reorder_desc_process -> announce_or_forward_802_3_pkt, no
++ * ba_reorder). Counted when the window has started and the frame is not
++ * older than its head: the head then waits for an SN that already went up
++ * (released by the reorder timeout).
++ */
++static void mt76_rx_aggr_zte_direct(struct mt76_rx_tid *tid, u16 seqno)
++{
++	spin_lock_bh(&tid->lock);
++	if (!tid->stopped && tid->started &&
++	    !ieee80211_sn_less(seqno, tid->head))
++		atomic_long_inc(&tid->dev->zte_sw_reo_direct_ahead);
++	spin_unlock_bh(&tid->lock);
++}
++#endif
++
+ void mt76_rx_aggr_reorder(struct sk_buff *skb, struct sk_buff_head *frames)
+ {
+ 	struct mt76_rx_status *status = (struct mt76_rx_status *)skb->cb;
+@@ -179,6 +198,13 @@
+ 	if (!tid)
+ 		return;
+ 
++#ifdef CONFIG_MT7915_ZTE_WOE
++	if (status->zte_woe_direct) {
++		mt76_rx_aggr_zte_direct(tid, status->seqno);
++		return;
++	}
++#endif
++
+ 	status->flag |= RX_FLAG_DUP_VALIDATED;
+ 	spin_lock_bh(&tid->lock);
+ 
+@@ -190,6 +216,29 @@
+ 	size = tid->size;
+ 	sn_less = ieee80211_sn_less(seqno, head);
+ 
++#ifdef CONFIG_MT7915_ZTE_WOE
++	if (tid->zte_lazy_start) {
++		/*
++		 * The TID just left ZTE WOE HW reorder: the window starts at
++		 * this frame, whatever its SN, like stock ba_reorder in state 3
++		 * (set by ZTE_HWreorder_To_SWreorder): it hands up what is
++		 * still buffered (ba_refresh_reordering_mpdus), sets LastIndSeq
++		 * = SN - 1 and state 4, then reorders this frame as the next.
++		 */
++		tid->zte_lazy_start = 0;
++		if (tid->nframes) {
++			__skb_unlink(skb, frames);
++			mt76_rx_aggr_release_frames(tid, frames,
++						    ieee80211_sn_add(head, size));
++			__skb_queue_tail(frames, skb);
++		}
++		tid->head = head = seqno;
++		sn_less = false;
++		tid->started = true;
++		atomic_long_inc(&tid->dev->zte_sw_reo_lazy);
++	}
++#endif
++
+ 	if (!tid->started) {
+ 		if (sn_less)
+ 			goto out;
 --- a/mac80211.c
 +++ b/mac80211.c
 @@ -1571,7 +1571,8 @@
@@ -476,7 +574,7 @@ Signed-off-by: ZWRT <zwrt@local>
  #define MT7915_ZTE_WOE_CPU_TXD_MAX_LEN	128U
  #define MT7915_ZTE_WOE_BATCH_MAX	128U
  #define MT7915_ZTE_WOE_PUNT_Q_MAX	1024U
-@@ -63,6 +103,196 @@
+@@ -63,6 +103,222 @@
  #define MT7915_ZTE_DLY_TX_FREE		MT_WFDMA_PRI_DLY_ENTRY(8U, 10U)
  #define MT7915_ZTE_DLY_RX_DATA		MT_WFDMA_PRI_DLY_ENTRY(48U, 27U)
  
@@ -537,6 +635,28 @@ Signed-off-by: ZWRT <zwrt@local>
 +
 +static const char * const mt7915_woe_trap_exit_str[] = {
 +	"short", "port", "nobuf", "slab", "off", "len", "full", "nomem",
++};
++
++/*
++ * Trap class for the verdict counters. Every decoded reorder descriptor
++ * ends in exactly one counter of its class:
++ *   flag N (no BIT18):  flag_drop[N] (filter) or flag_deliver[N] or
++ *                       flag_exit[N] (exit after the filter)
++ *   HW BAR (flag + BIT18): bar_drop (filter) or exit_drop[BAR][]
++ *   no reorder flag:    noflag_deliver or exit_drop[NOFLAG][]
++ * A reorder descriptor too short to decode counts in exit_drop[REO][short].
++ */
++enum mt7915_woe_trap_class {
++	MT7915_WOE_TRAP_CLASS_ORIGIN,	/* origin descriptor (0x62, low power) */
++	MT7915_WOE_TRAP_CLASS_REO,	/* reorder descriptor, not decoded */
++	MT7915_WOE_TRAP_CLASS_NOFLAG,	/* reorder descriptor, no reorder flag */
++	MT7915_WOE_TRAP_CLASS_BAR,	/* reorder flag with BIT18 (HW BAR) */
++	MT7915_WOE_TRAP_CLASS_FLAG,	/* reorder flag 9/11 past the filter */
++	MT7915_WOE_TRAP_CLASS_MAX,
++};
++
++static const char * const mt7915_woe_trap_class_str[] = {
++	"origin", "reorder_desc", "noflag", "hw_bar", "flag",
 +};
 +
 +#define MT7915_WOE_TRAP_RING		64U
@@ -610,15 +730,19 @@ Signed-off-by: ZWRT <zwrt@local>
 +	u16 handover_gap_last;
 +	u16 handover_gap_max;
 +	/*
-+	 * Trap verdicts. The flag filter is stock's: flags 9/11 are queued
-+	 * to mt76 (and on to the stack without mt76 reorder), the others and
-+	 * HW BAR traps are dropped. flag_cnt[] above counts every trap, these
-+	 * count where it went; exit_drop[] are drops after the filter.
++	 * Trap verdicts (see enum mt7915_woe_trap_class). The flag filter is
++	 * stock's: flags 9/11 are queued to mt76 (and on to the stack without
++	 * mt76 reorder), the others and HW BAR traps are dropped. flag_cnt[],
++	 * bar_trap and trap63 above count every decoded trap, these count
++	 * where it went; exit_drop[] are drops after (or without) the filter.
 +	 */
 +	atomic_long_t flag_drop[16];
 +	atomic_long_t flag_deliver[16];
++	atomic_long_t flag_exit[16];	/* sum of exit_drop[FLAG][] per flag */
++	atomic_long_t bar_drop;
 +	atomic_long_t noflag_deliver;	/* 0x63 no-BA traps queued */
-+	atomic_long_t exit_drop[2][MT7915_WOE_TRAP_EXIT_MAX]; /* origin, reo */
++	atomic_long_t exit_drop[MT7915_WOE_TRAP_CLASS_MAX]
++			       [MT7915_WOE_TRAP_EXIT_MAX];
 +	/* per TID number, all stations summed */
 +	atomic_long_t tid_flag[8][16];
 +	atomic_long_t tid_bar[8];
@@ -673,7 +797,7 @@ Signed-off-by: ZWRT <zwrt@local>
  struct mt7915_zte_woe_free_batch {
  	u16 tokens[ZTE_WOE_MAX_PORTS][MT7915_ZTE_WOE_BATCH_MAX];
  	u16 count[ZTE_WOE_MAX_PORTS];
-@@ -116,6 +346,9 @@
+@@ -116,6 +372,9 @@
  	DECLARE_BITMAP(sta_valid, MT7916_WTBL_SIZE);
  	unsigned long sta_active_next[MT7916_WTBL_SIZE];
  	struct mt7915_woe_band bands[ZTE_WOE_MAX_PORTS];
@@ -683,16 +807,19 @@ Signed-off-by: ZWRT <zwrt@local>
  };
  
  static struct mt7915_woe_band *
-@@ -250,6 +483,105 @@
+@@ -250,6 +509,108 @@
  		dev_kfree_skb_any(old);
  }
  
 +static inline void mt7915_woe_trap_exit(struct mt7915_zte_woe_ctx *ctx,
-+					bool origin,
++					u8 cls, u8 flag,
 +					enum mt7915_woe_trap_exit why)
 +{
-+	if (ctx->reo)
-+		atomic_long_inc(&ctx->reo->exit_drop[origin ? 0 : 1][why]);
++	if (!ctx->reo)
++		return;
++	atomic_long_inc(&ctx->reo->exit_drop[cls][why]);
++	if (cls == MT7915_WOE_TRAP_CLASS_FLAG && flag < 16U)
++		atomic_long_inc(&ctx->reo->flag_exit[flag]);
 +}
 +
 +/*
@@ -789,15 +916,16 @@ Signed-off-by: ZWRT <zwrt@local>
  static void mt7915_woe_rx_trap_cb(void *priv,
  				  const struct zte_wifi_rx_trap_info *info,
  				  struct sk_buff *trap_skb)
-@@ -261,6 +593,7 @@
+@@ -261,6 +622,8 @@
  	u32 woe_id = 0, buf_pa = 0, slot_pa = 0, frame_len = 0;
  	bool is_origin_desc = false, ls0 = true;
  	bool drop_hw_reorder = false, skip_recycle = false;
 +	u8 trap_flag = 0xffU;		/* reorder flag of a non-BAR flag trap */
++	u8 cls = MT7915_WOE_TRAP_CLASS_ORIGIN;
  	void *va;
  
  	if (!ctx || !READ_ONCE(ctx->active) || !trap_skb) {
-@@ -269,6 +602,10 @@
+@@ -269,6 +632,10 @@
  		return;
  	}
  
@@ -808,38 +936,46 @@ Signed-off-by: ZWRT <zwrt@local>
  	if (!info->reorder_flag &&
  	    (info->low_power_flag || info->trap_type == 0x62U)) {
  		u32 dw0, dw1;
-@@ -277,6 +614,8 @@
+@@ -277,6 +644,8 @@
  			u8 lp_buf[12];
  
  			if (trap_skb->len < 13U) {
-+				mt7915_woe_trap_exit(ctx, true,
++				mt7915_woe_trap_exit(ctx, cls, trap_flag,
 +						     MT7915_WOE_TRAP_EXIT_SHORT);
  				dev_kfree_skb_any(trap_skb);
  				return;
  			}
-@@ -286,6 +625,8 @@
+@@ -286,6 +655,8 @@
  			dw1 = get_unaligned_be32(lp_buf + 5U);
  		} else {
  			if (trap_skb->len < 12U) {
-+				mt7915_woe_trap_exit(ctx, true,
++				mt7915_woe_trap_exit(ctx, cls, trap_flag,
 +						     MT7915_WOE_TRAP_EXIT_SHORT);
  				dev_kfree_skb_any(trap_skb);
  				return;
  			}
-@@ -303,6 +644,8 @@
+@@ -302,7 +673,10 @@
+ 	} else {
  		u32 dw0, dw1, dw2, dw3, dw4, pktoffset, pktlen;
  
++		cls = MT7915_WOE_TRAP_CLASS_REO;
  		if (trap_skb->len < 20U) {
-+			mt7915_woe_trap_exit(ctx, false,
++			mt7915_woe_trap_exit(ctx, cls, trap_flag,
 +					     MT7915_WOE_TRAP_EXIT_SHORT);
  			dev_kfree_skb_any(trap_skb);
  			return;
  		}
-@@ -317,8 +660,11 @@
+@@ -317,8 +691,17 @@
  		frame_len = (pktlen && pktoffset) ? (pktoffset + pktlen) : 0U;
  		woe_id = (info->source_port == 50U || info->source_port == 51U) ?
  			 1U : ((dw1 >> 13) & 1U);
 +		mt7915_woe_reo_note_trap(ctx, info->reorder_flag, dw0, dw4);
++		if (!info->reorder_flag)
++			cls = MT7915_WOE_TRAP_CLASS_NOFLAG;
++		else if (dw4 & BIT(18))
++			cls = MT7915_WOE_TRAP_CLASS_BAR;
++		else
++			cls = MT7915_WOE_TRAP_CLASS_FLAG;
  		if (info->reorder_flag) {
  			skip_recycle = ((dw0 & 0x3U) == 2U);
 +			if (!(dw4 & BIT(18)))
@@ -847,12 +983,24 @@ Signed-off-by: ZWRT <zwrt@local>
  			if (frame_len && (dw4 & BIT(18))) {
  				/*
  				 * Match OEM offload_np1_reorder_desc_process:
-@@ -338,15 +684,23 @@
+@@ -329,6 +712,8 @@
+ 				 */
+ 				drop_hw_reorder = true;
+ 				skip_recycle = false;
++				if (ctx->reo)
++					atomic_long_inc(&ctx->reo->bar_drop);
+ 			} else if (((dw4 >> 24) & 0xd0U) != 0x90U) {
+ 				/*
+ 				 * Match OEM HWReorderFlag filter: only flags
+@@ -338,15 +723,28 @@
  				 * the buffer (later released via RLS ring).
  				 */
  				drop_hw_reorder = true;
-+				if (trap_flag < 16U && ctx->reo)
++				/* BIT18 with frame_len 0 lands here too */
++				if (ctx->reo && trap_flag < 16U)
 +					atomic_long_inc(&ctx->reo->flag_drop[trap_flag]);
++				else if (ctx->reo)
++					atomic_long_inc(&ctx->reo->bar_drop);
  			}
  		}
  	}
@@ -860,34 +1008,36 @@ Signed-off-by: ZWRT <zwrt@local>
  
 -	if (woe_id >= ZTE_WOE_MAX_PORTS)
 +	if (woe_id >= ZTE_WOE_MAX_PORTS) {
-+		mt7915_woe_trap_exit(ctx, is_origin_desc,
-+				     MT7915_WOE_TRAP_EXIT_PORT);
++		/* a filtered trap already has its verdict */
++		if (!drop_hw_reorder)
++			mt7915_woe_trap_exit(ctx, cls, trap_flag,
++					     MT7915_WOE_TRAP_EXIT_PORT);
  		return;
 +	}
  	b = &ctx->bands[woe_id];
  	if (!buf_pa) {
 +		if (!drop_hw_reorder)
-+			mt7915_woe_trap_exit(ctx, is_origin_desc,
++			mt7915_woe_trap_exit(ctx, cls, trap_flag,
 +					     MT7915_WOE_TRAP_EXIT_NOBUF);
  		if (is_origin_desc)
  			mt7915_woe_band_sg_reset(b);
  		return;
-@@ -354,6 +708,9 @@
+@@ -354,6 +752,9 @@
  
  	va = zte_woe_rx_slab_pa_to_va(woe_id, buf_pa, &slot_pa);
  	if (!va) {
 +		if (!drop_hw_reorder)
-+			mt7915_woe_trap_exit(ctx, is_origin_desc,
++			mt7915_woe_trap_exit(ctx, cls, trap_flag,
 +					     MT7915_WOE_TRAP_EXIT_SLAB);
  		if (is_origin_desc)
  			mt7915_woe_band_sg_reset(b);
  		return;
-@@ -362,6 +719,14 @@
+@@ -362,6 +763,14 @@
  	if (drop_hw_reorder || !READ_ONCE(b->enabled) || !b->rx_q ||
  	    !frame_len || frame_len > ZTE_WOE_RX_SLAB_SLOT_SIZE ||
  	    skb_queue_len(&b->punt_q) >= MT7915_ZTE_WOE_PUNT_Q_MAX) {
 +		if (!drop_hw_reorder)
-+			mt7915_woe_trap_exit(ctx, is_origin_desc,
++			mt7915_woe_trap_exit(ctx, cls, trap_flag,
 +				(!READ_ONCE(b->enabled) || !b->rx_q) ?
 +				MT7915_WOE_TRAP_EXIT_OFF :
 +				(!frame_len ||
@@ -897,7 +1047,7 @@ Signed-off-by: ZWRT <zwrt@local>
  		if (!skip_recycle)
  			zte_woe_rx_slab_recycle_any(woe_id, slot_pa);
  		if (is_origin_desc)
-@@ -419,6 +784,15 @@
+@@ -419,6 +828,15 @@
  			skb_reserve(skb, 64U);
  			memcpy(skb_put(skb, frame_len), va, frame_len);
  			skb->zte_wifi_punted = 1;
@@ -913,22 +1063,22 @@ Signed-off-by: ZWRT <zwrt@local>
  		}
  	}
  
-@@ -426,6 +800,14 @@
+@@ -426,6 +844,14 @@
  	if (!skip_recycle)
  		zte_woe_rx_slab_recycle_any(woe_id, slot_pa);
  
 +	if (unlikely(!skb))
-+		mt7915_woe_trap_exit(ctx, is_origin_desc,
++		mt7915_woe_trap_exit(ctx, cls, trap_flag,
 +				     MT7915_WOE_TRAP_EXIT_NOMEM);
-+	else if (ctx->reo && trap_flag < 16U)
++	else if (ctx->reo && cls == MT7915_WOE_TRAP_CLASS_FLAG)
 +		atomic_long_inc(&ctx->reo->flag_deliver[trap_flag]);
-+	else if (ctx->reo && !is_origin_desc)
++	else if (ctx->reo && cls == MT7915_WOE_TRAP_CLASS_NOFLAG)
 +		atomic_long_inc(&ctx->reo->noflag_deliver);
 +
  	if (likely(skb)) {
  		skb_queue_tail(&b->punt_q, skb);
  		mdev = &ctx->dev->mt76;
-@@ -1053,12 +1435,24 @@
+@@ -1053,12 +1479,24 @@
  		return;
  	}
  
@@ -954,7 +1104,7 @@ Signed-off-by: ZWRT <zwrt@local>
  
  	/* Reserve CPU tokens [0..1023]; WOE owns Band0 [1024..3071] + Band1 [4096..8191] */
  	mdev->token_start = 0;
-@@ -1066,6 +1460,9 @@
+@@ -1066,6 +1504,9 @@
  	WRITE_ONCE(ctx->active, true);
  	mdev->woe = ctx;
  	mdev->woe_ops = &mt7915_mt76_woe_ops;
@@ -964,7 +1114,7 @@ Signed-off-by: ZWRT <zwrt@local>
  
  	dev_info(mdev->dev,
  		 "mt7915e ZTE WOE 0-CPU offload armed (bar0=%pa, hif2=%u, band0=%u[%u..%u], band1=%u[%u..%u], reorder=%u)\n",
-@@ -1168,6 +1565,10 @@
+@@ -1168,6 +1609,10 @@
  
  	WRITE_ONCE(ctx->active, false);
  	WRITE_ONCE(dev->mt76.woe, NULL);
@@ -975,7 +1125,7 @@ Signed-off-by: ZWRT <zwrt@local>
  	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
  		struct mt7915_woe_band *b = &ctx->bands[i];
  
-@@ -1182,6 +1583,12 @@
+@@ -1182,6 +1627,12 @@
  		zte_wifi_unregister_rx_trap_cb();
  		ctx->trap_cb_registered = false;
  	}
@@ -988,7 +1138,7 @@ Signed-off-by: ZWRT <zwrt@local>
  
  	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
  		struct mt7915_woe_band *b = &ctx->bands[i];
-@@ -1233,6 +1640,7 @@
+@@ -1233,6 +1684,7 @@
  	dev->mt76.woe_ops = NULL;
  	dev->mt76.woe = NULL;
  	free_percpu(ctx->pcpu_free);
@@ -996,7 +1146,7 @@ Signed-off-by: ZWRT <zwrt@local>
  	kfree(ctx);
  }
  
-@@ -1730,6 +2138,789 @@
+@@ -1730,6 +2182,816 @@
  	return hit;
  }
  
@@ -1083,34 +1233,18 @@ Signed-off-by: ZWRT <zwrt@local>
 +}
 +
 +/*
-+ * mt76 head for a TID that leaves HW reorder (our design; stock
-+ * ZTE_HWreorder_To_SWreorder only prints the BA table SSN and seeds
-+ * nothing). started=false lets mt76 pass frames older than the head and
-+ * start on the first newer one, so a head a little behind the station is
-+ * harmless, while a head ahead of it is the #12 failure again.
-+ *  - HW head (cur) inside the trapped frame's window: use it, the frames
-+ *    between cur and the trap SN are the ones still to be retransmitted.
-+ *  - HW head out of that window or unreadable: the trapped SN + 1, the
-+ *    station's next SN. (Stock names flag 9 "Submsdu out of resource" and
-+ *    flag 11 "rcv pkt after ba teardown"; neither says where the SN lies.)
-+ *  - no trap SN: the HW head, else the current mt76 head.
++ * HW -> SW. Caller holds dev->mt76.mutex, rcu_read_lock() and reo->lock.
++ *
++ * The mt76 window is not seeded: like stock, it starts at the first frame
++ * that goes through mt76 reorder afterwards. Stock ZTE_HWreorder_To_SWreorder
++ * clears hw_on[tid], runs ZTE_offload_Tid_tbl_cfg op0, reads the BA table
++ * only for a debug print and sets the BA entry to state 3 without writing
++ * LastIndSeq; ba_reorder in state 3 hands up what is still buffered, sets
++ * LastIndSeq = SN - 1 and state 4 on the first frame. mt76 does the same in
++ * mt76_rx_aggr_reorder() on zte_lazy_start. Until then rtid->head is stale
++ * and is not used (to_hw waits, like stock SWreorder_To_HWreorder needs
++ * state 4). Flag 9/11 frames never start or move the window.
 + */
-+static u16 mt7915_woe_reo_seed(bool have_sn, u16 sn, bool have_cur, u16 cur,
-+			       u16 size, u16 fallback)
-+{
-+	u16 next, lo;
-+
-+	if (!have_sn)
-+		return have_cur ? cur : fallback;
-+	next = ieee80211_sn_inc(sn);
-+	lo = ieee80211_sn_sub(next, size ? size : 64U);
-+	if (have_cur && !ieee80211_sn_less(cur, lo) &&
-+	    !ieee80211_sn_less(next, cur))
-+		return cur;
-+	return next;
-+}
-+
-+/* Caller holds dev->mt76.mutex, rcu_read_lock() and reo->lock */
 +static void mt7915_woe_reo_to_sw(struct mt7915_zte_woe_ctx *ctx,
 +				 struct mt76_wcid *wcid, int vport, u8 tid,
 +				 u8 reason)
@@ -1120,7 +1254,7 @@ Signed-off-by: ZWRT <zwrt@local>
 +	struct mt76_rx_tid *rtid = rcu_dereference(wcid->aggr[tid]);
 +	unsigned long now = mt7915_woe_reo_now();
 +	bool have_sn = st->req_have_sn;
-+	u16 cur = 0, seed, req_sn = st->req_sn;
++	u16 cur = 0, req_sn = st->req_sn;
 +	int baid = -1, ret;
 +
 +	st->req_have_sn = 0U;
@@ -1143,19 +1277,11 @@ Signed-off-by: ZWRT <zwrt@local>
 +			return;
 +		}
 +	}
-+	if (!have_sn && mt7915_woe_reo_sn_fresh(st, now)) {
-+		have_sn = true;
-+		req_sn = READ_ONCE(st->last_sn);
-+	}
 +
++	/* before the TID is marked, so its first mt76 frame sees the mark */
 +	spin_lock_bh(&rtid->lock);
-+	seed = rtid->head;
-+	if (!rtid->nframes) {
-+		seed = mt7915_woe_reo_seed(have_sn, req_sn, !ret, cur,
-+					   rtid->size, rtid->head);
-+		rtid->head = seed;
-+		rtid->started = false;
-+	}
++	rtid->started = false;
++	rtid->zte_lazy_start = 1;
 +	spin_unlock_bh(&rtid->lock);
 +
 +	set_bit(tid, &wcid->zte_sw_reorder);
@@ -1183,9 +1309,9 @@ Signed-off-by: ZWRT <zwrt@local>
 +	}
 +	atomic_long_inc(&reo->hw2sw);
 +	dev_info_ratelimited(ctx->dev->mt76.dev,
-+			     "mt7915-woe: wcid %u tid %u HW->SW reorder (%s, baid %d, hw_ssn %d, seed %u)\n",
++			     "mt7915-woe: wcid %u tid %u HW->SW reorder (%s, baid %d, hw_ssn %d, trap_sn %d)\n",
 +			     wcid->idx, tid, mt7915_woe_reo_reason_str[reason],
-+			     baid, ret ? -1 : (int)cur, seed);
++			     baid, ret ? -1 : (int)cur, have_sn ? (int)req_sn : -1);
 +}
 +
 +/*
@@ -1207,6 +1333,7 @@ Signed-off-by: ZWRT <zwrt@local>
 +	struct mt76_rx_tid *rtid = rcu_dereference(wcid->aggr[tid]);
 +	unsigned long now = mt7915_woe_reo_now(), since, hold, lf;
 +	u16 ssn, head, size;
++	bool lazy;
 +	int ret;
 +
 +	if (!rtid || !ctx->reorder_ready || !zte_woe_sw_hold_s ||
@@ -1237,9 +1364,22 @@ Signed-off-by: ZWRT <zwrt@local>
 +		spin_unlock_bh(&rtid->lock);
 +		return;
 +	}
++	lazy = rtid->zte_lazy_start;
 +	head = rtid->head;
 +	size = rtid->size;
 +	spin_unlock_bh(&rtid->lock);
++	/*
++	 * No frame has gone through mt76 reorder since the switch, so the
++	 * head is stale (stock returns only from state 4 too). rx63 is
++	 * counted at trap time and does not prove that.
++	 */
++	if (lazy) {
++		if (!st->stale_noted) {
++			st->stale_noted = 1U;
++			atomic_long_inc(&reo->sw2hw_stale);
++		}
++		return;
++	}
 +
 +	/*
 +	 * Next SN after the last trap; mt76's head (next expected SN) wins
@@ -1337,12 +1477,15 @@ Signed-off-by: ZWRT <zwrt@local>
 +
 +	fresh = st->pending_ssn;
 +	if (sw && rtid) {
++		bool lazy;
 +		u16 head;
 +
 +		spin_lock_bh(&rtid->lock);
++		lazy = rtid->zte_lazy_start;
 +		head = rtid->head;
 +		spin_unlock_bh(&rtid->lock);
-+		if (ieee80211_sn_less(fresh, head))
++		/* a head not yet restarted after HW->SW is stale */
++		if (!lazy && ieee80211_sn_less(fresh, head))
 +			fresh = head;
 +	}
 +	sn_at = READ_ONCE(st->last_sn_at);
@@ -1653,14 +1796,46 @@ Signed-off-by: ZWRT <zwrt@local>
 +	for (i = 0; i < 16U; i++)
 +		seq_printf(s, " f%u=%ld", i,
 +			   atomic_long_read(&reo->flag_deliver[i]));
-+	seq_printf(s, "\nnoflag_deliver=%ld\n",
-+		   atomic_long_read(&reo->noflag_deliver));
-+	for (n = 0; n < 2U; n++) {
-+		seq_printf(s, "exit_drop_%s:", n ? "reorder_desc" : "origin");
++	seq_puts(s, "\nreorder_flag_exit:");
++	for (i = 0; i < 16U; i++)
++		seq_printf(s, " f%u=%ld", i, atomic_long_read(&reo->flag_exit[i]));
++	seq_printf(s, "\nnoflag_deliver=%ld hw_bar_drop=%ld\n",
++		   atomic_long_read(&reo->noflag_deliver),
++		   atomic_long_read(&reo->bar_drop));
++	for (n = 0; n < MT7915_WOE_TRAP_CLASS_MAX; n++) {
++		seq_printf(s, "exit_drop_%s:", mt7915_woe_trap_class_str[n]);
 +		for (i = 0; i < MT7915_WOE_TRAP_EXIT_MAX; i++)
 +			seq_printf(s, " %s=%ld", mt7915_woe_trap_exit_str[i],
 +				   atomic_long_read(&reo->exit_drop[n][i]));
 +		seq_puts(s, "\n");
++	}
++	/*
++	 * Verdict residuals, 0 when every decoded trap has exactly one
++	 * verdict (read without a lock: traps in flight show up briefly):
++	 *   fN     = traps fN - drop fN - deliver fN - exit fN
++	 *   hw_bar = hw_bar_traps - hw_bar_drop - sum(exit_drop_hw_bar)
++	 *   noflag = trap63_noflag - noflag_deliver - sum(exit_drop_noflag)
++	 */
++	{
++		long bar = atomic_long_read(&reo->bar_trap) -
++			   atomic_long_read(&reo->bar_drop);
++		long nf = atomic_long_read(&reo->trap63) -
++			  atomic_long_read(&reo->noflag_deliver);
++
++		for (i = 0; i < MT7915_WOE_TRAP_EXIT_MAX; i++) {
++			bar -= atomic_long_read(&reo->exit_drop
++				[MT7915_WOE_TRAP_CLASS_BAR][i]);
++			nf -= atomic_long_read(&reo->exit_drop
++				[MT7915_WOE_TRAP_CLASS_NOFLAG][i]);
++		}
++		seq_puts(s, "verdict_residual:");
++		for (i = 0; i < 16U; i++)
++			seq_printf(s, " f%u=%ld", i,
++				   atomic_long_read(&reo->flag_cnt[i]) -
++				   atomic_long_read(&reo->flag_drop[i]) -
++				   atomic_long_read(&reo->flag_deliver[i]) -
++				   atomic_long_read(&reo->flag_exit[i]));
++		seq_printf(s, " hw_bar=%ld noflag=%ld\n", bar, nf);
 +	}
 +	seq_puts(s, "tid_traps: tid\tnoflag\tbar\tflags (nonzero)\n");
 +	for (i = 0; i < 8U; i++) {
@@ -1677,10 +1852,12 @@ Signed-off-by: ZWRT <zwrt@local>
 +		}
 +		seq_puts(s, "\n");
 +	}
-+	seq_printf(s, "mt76_sw_reorder: rx=%ld noaggr_8023=%ld direct_9_11=%ld\n",
++	seq_printf(s, "mt76_sw_reorder: rx=%ld noaggr_8023=%ld direct_9_11=%ld direct_ahead=%ld lazy_start=%ld\n",
 +		   atomic_long_read(&dev->mt76.zte_sw_reo_rx),
 +		   atomic_long_read(&dev->mt76.zte_sw_reo_noaggr),
-+		   atomic_long_read(&dev->mt76.zte_sw_reo_direct));
++		   atomic_long_read(&dev->mt76.zte_sw_reo_direct),
++		   atomic_long_read(&dev->mt76.zte_sw_reo_direct_ahead),
++		   atomic_long_read(&dev->mt76.zte_sw_reo_lazy));
 +	seq_printf(s, "heal: hw2sw=%ld hw2sw_skipped=%ld sw2hw=%ld sw2hw_fail=%ld sw2hw_stale=%ld sw2hw_bar=%ld sw2hw_bar_ok=%ld gap_last=%u gap_max=%u start_sw=%ld enospc=%ld orphan=%ld hw_lost=%ld\n",
 +		   atomic_long_read(&reo->hw2sw),
 +		   atomic_long_read(&reo->hw2sw_skip),
@@ -1786,7 +1963,7 @@ Signed-off-by: ZWRT <zwrt@local>
  /* mac80211 VIF / STA / BA control-plane hooks */
  static bool mt7915_woe_vif_supported(struct ieee80211_vif *vif,
  				     const struct wireless_dev *wdev)
-@@ -1802,6 +2993,7 @@
+@@ -1802,6 +3064,7 @@
  		WRITE_ONCE(ctx->rx_rate_next[wcid], 0UL);
  		WRITE_ONCE(ctx->sta_active_next[wcid], 0UL);
  		mt7915_woe_clear_sta_ba_tracking(ctx, wcid, true);
@@ -1794,7 +1971,7 @@ Signed-off-by: ZWRT <zwrt@local>
  	}
  	if (!ndev)
  		return;
-@@ -1812,6 +3004,9 @@
+@@ -1812,6 +3075,9 @@
  		WRITE_ONCE(ctx->rx_rate_next[wcid], 0UL);
  		WRITE_ONCE(ctx->sta_active_next[wcid], 0UL);
  		mt7915_woe_clear_sta_ba_tracking(ctx, wcid, !was_valid);
@@ -1804,7 +1981,7 @@ Signed-off-by: ZWRT <zwrt@local>
  	}
  	vport = zte_wifi_get_vport(ndev);
  	if (vport >= 16)
-@@ -1839,6 +3034,7 @@
+@@ -1839,6 +3105,7 @@
  			WRITE_ONCE(ctx->rx_rate_next[wcid], 0UL);
  			WRITE_ONCE(ctx->sta_active_next[wcid], 0UL);
  			mt7915_woe_clear_sta_ba_tracking(ctx, wcid, true);
@@ -1812,7 +1989,7 @@ Signed-off-by: ZWRT <zwrt@local>
  		}
  		if (ndev) {
  			vport = zte_wifi_get_vport(ndev);
-@@ -1866,34 +3062,88 @@
+@@ -1866,34 +3133,88 @@
  		WRITE_ONCE(ctx->rx_rate_next[wcid], 0UL);
  		WRITE_ONCE(ctx->sta_active_next[wcid], 0UL);
  		mt7915_woe_clear_sta_ba_tracking(ctx, wcid, !was_valid);
@@ -1907,7 +2084,7 @@ Signed-off-by: ZWRT <zwrt@local>
  		return;
  	vport = zte_wifi_get_vport(ndev);
  	if (vport >= 16)
-@@ -1964,8 +3214,11 @@
+@@ -1964,8 +3285,11 @@
  		bool full_reset = dev->recovery.hw_full_reset ||
  				  dev->recovery.restart;
  

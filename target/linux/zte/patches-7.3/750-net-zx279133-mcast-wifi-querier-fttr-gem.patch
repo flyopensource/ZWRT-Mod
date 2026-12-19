@@ -970,7 +970,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static bool rx_hash_ipv6 = true;
  module_param(rx_hash_ipv6, bool, 0444);
  MODULE_PARM_DESC(rx_hash_ipv6, "Enable IPv6 tuple hashing with the calibrated RX hash programs");
-@@ -5355,7 +5367,13 @@ static_assert(ZFP_WOE_HIGH_OVERLAY_PC + ZFP_WOE_HIGH_OVERLAY_WORDS == ZFP_L2B_WI
+@@ -5338,7 +5350,13 @@ static_assert(ZFP_WOE_HIGH_OVERLAY_PC + ZFP_WOE_HIGH_OVERLAY_WORDS == ZFP_L2B_WI
  	      ZFP_FTTR_TX_PC + ZFP_FTTR_TX_WORDS == ZFP_FTTR_GEM_TAIL_PC &&
  	      (ZFP_FTTR_GEM_TAIL_PC % 4U) == 0U &&
  	      (ZFP_FTTR_GEM_TAIL_WORDS % 4U) == 0U &&
@@ -985,7 +985,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static_assert(ZFP_ZONE_E2A_END == ZFP_ZONE_E2B_START &&
  	      ZFP_TUN_PC == ZFP_ZONE_E2B_START &&
  	      ZFP_TUN_PC + ZFP_TUN_WORDS == ZFP_FRAG_PC &&
-@@ -8296,6 +8314,39 @@ static const u64 zx279133_zfp_fttr_tx_prog[ZFP_FTTR_TX_WORDS] = {
+@@ -8279,6 +8297,39 @@ static const u64 zx279133_zfp_fttr_tx_prog[ZFP_FTTR_TX_WORDS] = {
  	0x0508000800000520ULL, /* 11327: ret */
  };
  
@@ -1025,7 +1025,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static const u64 zx279133_zfp_x2g5_core_fttr_prog[ZFP_X2G5_CORE_WORDS +
  						  ZFP_X2G5_STUB_C_WORDS] = {
  	/*  5324 */ ZFP_CBR_CMP_INSN(5339U, 20U, 0U, 14U, 60U, 5U),
-@@ -8351,6 +8402,32 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
+@@ -8334,6 +8385,32 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
  			if (ret)
  				return ret;
  		}
@@ -1058,7 +1058,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	}
  	for (i = 0; i < ZFP_X2G5_CORE_WORDS + ZFP_X2G5_STUB_C_WORDS; i += 4) {
  		ret = zx279133_ppu_hash_write(eth, ZFP_X2G5_CORE_PC + i,
-@@ -8530,6 +8607,71 @@ static int zx279133_fttr_up_hw_sync_locked(struct zx279133_eth *eth)
+@@ -8513,6 +8590,71 @@ static int zx279133_fttr_up_hw_sync_locked(struct zx279133_eth *eth)
  	return ret;
  }
  
@@ -1130,7 +1130,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  int zx279133_fttr_up_hw_sync(struct zx279133_eth *eth)
  {
  	int ret = 0;
-@@ -10352,6 +10494,12 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+@@ -10342,6 +10484,12 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
  			if (had_fttr)
  				(void)zx279133_ppu_scrub_idle_range(
  					eth, ZFP_FTTR_TX_PC, ZFP_FTTR_TX_WORDS);
@@ -1143,7 +1143,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		}
  		zx279133_pps_agclk_put(eth, fttr_gate);
  	}
-@@ -10858,6 +11006,7 @@ int zx279133_np_prepare(struct zx279133_eth *eth)
+@@ -10848,6 +10996,7 @@ int zx279133_np_prepare(struct zx279133_eth *eth)
  	    !READ_ONCE(eth->fttr_stopping))
  		schedule_work(&eth->fttr_zcam_work);
  	(void)zx279133_fttr_up_hw_sync_locked(eth);

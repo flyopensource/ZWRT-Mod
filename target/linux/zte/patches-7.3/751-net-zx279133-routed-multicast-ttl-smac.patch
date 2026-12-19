@@ -766,7 +766,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  				/* Wi-Fi station: <vport>w<wcid> */
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -5373,6 +5373,8 @@ static_assert(ZFP_WOE_HIGH_OVERLAY_PC + ZFP_WOE_HIGH_OVERLAY_WORDS == ZFP_L2B_WI
+@@ -5356,6 +5356,8 @@ static_assert(ZFP_WOE_HIGH_OVERLAY_PC + ZFP_WOE_HIGH_OVERLAY_WORDS == ZFP_L2B_WI
  	      (ZFP_FTTR_MCGEM_WORDS % 4U) == 0U &&
  	      ZFP_FTTR_MCGEM_PC >= ZFP_MCAST_BLOCK_PC &&
  	      ZFP_FTTR_MCGEM_PC + ZFP_FTTR_MCGEM_WORDS <= ZFP_MCAST_BLOCK_END &&
@@ -775,7 +775,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	      ZFP_MCAST_BLOCK_END <= ZFP_ZONE_E2A_END);
  static_assert(ZFP_ZONE_E2A_END == ZFP_ZONE_E2B_START &&
  	      ZFP_TUN_PC == ZFP_ZONE_E2B_START &&
-@@ -8672,6 +8674,226 @@ int zx279133_fttr_mc_gem_sync(struct zx279133_eth *eth)
+@@ -8655,6 +8657,226 @@ int zx279133_fttr_mc_gem_sync(struct zx279133_eth *eth)
  	return ret;
  }
  
@@ -1002,7 +1002,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  int zx279133_fttr_up_hw_sync(struct zx279133_eth *eth)
  {
  	int ret = 0;
-@@ -10503,6 +10725,20 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+@@ -10493,6 +10715,20 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
  		}
  		zx279133_pps_agclk_put(eth, fttr_gate);
  	}

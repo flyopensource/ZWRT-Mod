@@ -844,6 +844,7 @@ struct fttr_ctx {
 	bool dba_test_block;	/* ubus dba_test_block: grants held off (T7) */
 	bool dba_dark;		/* the laser went off since the watchdog last ran */
 	int64_t dba_lit_mono;
+	int64_t dba_wd_unj_hi;	/* last silence a slave not judged was heard after */
 	uint32_t dba_fallbacks;
 	uint32_t dba_tbl_writes;	/* table windows written */
 	uint32_t dba_tbl_timeouts;
@@ -973,6 +974,8 @@ const char *zx201_dba_reg_name(unsigned int i);
 uint32_t zx201_dba_reg_addr(unsigned int i);
 void zx201_dba_guard_reset(void);
 void zx201_dba_cfg_changed(struct fttr_ctx *ctx);
+/* ubus dba.confirm_left: seconds of the confirmation window still to run */
+int64_t zx201_dba_confirm_left(const struct fttr_ctx *ctx, int64_t now);
 int zx201_dba_manual_static(struct fttr_ctx *ctx);
 int zx201_dba_test_block(struct fttr_ctx *ctx);
 

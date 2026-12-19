@@ -757,20 +757,12 @@ static void fttr_status_dba(struct blob_buf *b)
 	blobmsg_add_u8(b, "test_block", g_ctx.dba_test_block);
 	/* hw starts again after a no_grants_provisional fallback; while one
 	 * waits, the seconds until it may (0: due, waiting for the slaves to
-	 * be offline)
+	 * be offline or registered; the whole window while the laser is off)
 	 */
 	blobmsg_add_u32(b, "rearms", g_ctx.dba_rearms);
 	blobmsg_add_u8(b, "provisional", g_ctx.dba_provisional);
-	{
-		int64_t left = 0;
-
-		if (g_ctx.dba_provisional) {
-			left = FTTR_DBA_CONFIRM_SEC - (fttr_mono_sec() - g_ctx.dba_prov_mono);
-			if (left < 0)
-				left = 0;
-		}
-		blobmsg_add_u32(b, "confirm_left", (uint32_t)left);
-	}
+	blobmsg_add_u32(b, "confirm_left",
+			(uint32_t)zx201_dba_confirm_left(&g_ctx, fttr_mono_sec()));
 	if (g_ctx.dba_hw) {
 		/* Registrations in a row never heard, no other slave heard (watchdog) */
 		blobmsg_add_u32(b, "fresh_strikes", g_ctx.dba_fresh_strikes);

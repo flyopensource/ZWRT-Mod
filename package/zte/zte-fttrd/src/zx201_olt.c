@@ -2143,6 +2143,10 @@ stuck:
  *    pulled, so this fallback is provisional (no_grants_provisional, see
  *    zx201_dba_provisional): fast, as an engine that stopped granting must
  *    not cost a long outage, but undone if no slave is heard under static.
+ *    Not if a slave that is not judged was heard after them: a slave whose
+ *    silence proves nothing (bursts not counted and not asked over OMCI
+ *    every poll: 2.488G or no URX counts, LOID pending or rejected) still
+ *    shows grants when it is heard, so the others were unplugged.
  * Life is a counted burst (the poll's burst_det_delta, which needs the URX
  * indirect read) or a PLOAMu or OMCI frame (last_seen_mono, which needs
  * neither). Each slave is judged over FTTR_DBA_WD_SEC only when its bursts
@@ -2156,7 +2160,7 @@ static void zx201_dba_watchdog(struct fttr_ctx *ctx, int64_t now)
 	struct fttr_onu *fresh = NULL;
 	struct fttr_onu *due[FTTR_MAX_ONUS];
 	unsigned int n_est = 0, n_alive = 0, n_due = 0;
-	int64_t lo = INT64_MAX, hi = 0;
+	int64_t lo = INT64_MAX, hi = 0, unj = 0;
 
 	if (!ctx->dba_hw || ctx->relight_pending || !ctx->laser_on)
 		return;
@@ -2207,8 +2211,12 @@ static void zx201_dba_watchdog(struct fttr_ctx *ctx, int64_t now)
 			}
 			continue;
 		}
-		if (!counted && !fttr_onu_service_open(ctx, o))
+		if (!counted && !fttr_onu_service_open(ctx, o)) {
+			/* Not judged: silent proves nothing, heard is heard */
+			if (o->dba_alive_mono > unj)
+				unj = o->dba_alive_mono;
 			continue;
+		}
 		wd = counted ? FTTR_DBA_WD_SEC : FTTR_DBA_WD_NOBURST_SEC;
 		n_est++;
 		if (now - o->dba_alive_mono < wd)
@@ -2252,6 +2260,15 @@ static void zx201_dba_watchdog(struct fttr_ctx *ctx, int64_t now)
 			ctx->dba_fresh_strikes, FTTR_DBA_FRESH_STRIKES);
 	}
 	if (n_est >= 2U && hi - lo <= FTTR_DBA_WD_SPREAD_SEC) {
+		if (unj > hi) {
+			/* Grants went on after they fell silent */
+			if (ctx->dba_wd_unj_hi != hi) {
+				ctx->dba_wd_unj_hi = hi;
+				fprintf(stderr, "zte-fttrd: hardware DBA watchdog: all %u judged slaves fell silent together, but a slave not judged was heard %llds after them: unplugged, not the DBA\n",
+					n_est, (long long)(unj - hi));
+			}
+			return;
+		}
 		if (ctx->dba_rearms >= FTTR_DBA_REARM_MAX) {
 			fprintf(stderr, "zte-fttrd: hardware DBA watchdog: all %u slaves fell silent together, %u re-arms used: static until restart\n",
 				n_est, ctx->dba_rearms);
@@ -2274,8 +2291,12 @@ static void zx201_dba_watchdog(struct fttr_ctx *ctx, int64_t now)
  * the register copy is taken anew (teardown removed the last one). Only
  * when no slave is online or registering: the caller checks it, at the end
  * of a poll, so no discovery or ranging window is open either. If the start
- * does not get hw DBA going, the static start follows, as at the daemon
- * start, and static stays (for good: the start says why).
+ * does not get hw DBA going, the static start follows and static stays (for
+ * good: the start says why). Returning 1 (engine not ready, table, guard)
+ * that is what the daemon start does too; returning < 0 (a checked write
+ * did not stick) the daemon start gives up with the laser off, the re-arm
+ * goes on static instead (start_failed), the start guard left counted
+ * until a reload or the next start.
  */
 static void zx201_dba_rearm(struct fttr_ctx *ctx, int64_t now)
 {
@@ -2365,6 +2386,24 @@ static void zx201_dba_provisional(struct fttr_ctx *ctx, int64_t now)
 		return;
 	}
 	zx201_dba_rearm(ctx, now);
+}
+
+/*
+ * Seconds left of the confirmation window after a no_grants_provisional
+ * fallback (0 when none is open, or it ran out and the re-arm waits). With
+ * the laser off the window does not run: the first poll with it on again
+ * starts it over (zx201_dba_provisional), so the whole window is left.
+ */
+int64_t zx201_dba_confirm_left(const struct fttr_ctx *ctx, int64_t now)
+{
+	int64_t left;
+
+	if (!ctx->dba_provisional)
+		return 0;
+	if (ctx->dba_dark || !ctx->laser_on || !ctx->cfg.enabled)
+		return FTTR_DBA_CONFIRM_SEC;
+	left = FTTR_DBA_CONFIRM_SEC - (now - ctx->dba_prov_mono);
+	return left > 0 ? left : 0;
 }
 
 /* Poll, hw mode: table retry, global registers, per-T-CONT counters, the

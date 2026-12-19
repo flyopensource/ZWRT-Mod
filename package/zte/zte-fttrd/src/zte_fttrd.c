@@ -221,6 +221,36 @@ static const char *onu_state_name(enum fttr_onu_state s)
 	}
 }
 
+/* "0x..." or decimal, the whole string; false leaves *out alone */
+static bool parse_u32(const char *v, uint32_t *out)
+{
+	char *end = NULL;
+	unsigned long n;
+
+	if (!v || !v[0])
+		return false;
+	errno = 0;
+	n = strtoul(v, &end, 0);
+	if (errno || !end || *end || n > 0xffffffffUL || v[0] == '-')
+		return false;
+	*out = (uint32_t)n;
+	return true;
+}
+
+/* Type 3 preamble override: 1..max bytes, anything else is the default */
+static uint8_t parse_t3(const char *name, const char *v, uint32_t max)
+{
+	uint32_t n = 0;
+
+	if (!v || !v[0])
+		return 0;
+	if (!parse_u32(v, &n) || n < 1U || n > max) {
+		fprintf(stderr, "zte-fttrd: uci %s '%s' ignored (1..%u)\n", name, v, max);
+		return 0;
+	}
+	return (uint8_t)n;
+}
+
 static void load_uci_config(struct fttr_ctx *ctx)
 {
 	struct uci_context *u = uci_alloc_context();
@@ -242,6 +272,17 @@ static void load_uci_config(struct fttr_ctx *ctx)
 	ctx->cfg.guaranteed_mbps = 100;
 	ctx->cfg.max_mbps = 2400;
 	ctx->cfg.iptv_vlan = 0;
+	ctx->cfg.debug = false;
+	ctx->cfg.urx_native = FTTR_URX_NATIVE_LEGACY;
+	ctx->cfg.urx_native_wincfg_set = false;
+	ctx->cfg.urx_native_ponrst_set = false;
+	ctx->cfg.urx_native_wincfg = 0;
+	ctx->cfg.urx_native_ponrst = 0;
+	ctx->cfg.t3_preranged = 0;
+	ctx->cfg.t3_ranged = 0;
+	ctx->cfg.keepalive_by_burst = false;
+	ctx->cfg.request_password = false;
+	ctx->cfg.o5_burst_watchdog = true;
 
 	if (!u)
 		return;
@@ -284,6 +325,42 @@ static void load_uci_config(struct fttr_ctx *ctx)
 							       FTTR_URX_AUTO;
 				if ((v = uci_lookup_option_string(u, s, "sym_tcont_ff")))
 					ctx->cfg.sym_tcont_ff = atoi(v) != 0;
+				/* Plain GPON ONUs (#323). The urx_native_* options
+				 * shape the receiver setup: read at start only, and
+				 * only with a 1.244G native SerDes.
+				 */
+				if ((v = uci_lookup_option_string(u, s, "debug")))
+					ctx->cfg.debug = atoi(v) != 0;
+				if ((v = uci_lookup_option_string(u, s, "urx_native_profile"))) {
+					if (strcmp(v, "stock") == 0)
+						ctx->cfg.urx_native = FTTR_URX_NATIVE_STOCK;
+					else if (strcmp(v, "stock_full") == 0)
+						ctx->cfg.urx_native = FTTR_URX_NATIVE_STOCK_FULL;
+					else if (strcmp(v, "legacy") != 0)
+						fprintf(stderr, "zte-fttrd: uci urx_native_profile '%s' unknown, legacy\n", v);
+				}
+				if ((v = uci_lookup_option_string(u, s, "urx_native_wincfg")) && v[0]) {
+					ctx->cfg.urx_native_wincfg_set = parse_u32(v, &ctx->cfg.urx_native_wincfg);
+					if (!ctx->cfg.urx_native_wincfg_set)
+						fprintf(stderr, "zte-fttrd: uci urx_native_wincfg '%s' ignored\n", v);
+				}
+				if ((v = uci_lookup_option_string(u, s, "urx_native_ponrst")) && v[0]) {
+					ctx->cfg.urx_native_ponrst_set = parse_u32(v, &ctx->cfg.urx_native_ponrst);
+					if (!ctx->cfg.urx_native_ponrst_set)
+						fprintf(stderr, "zte-fttrd: uci urx_native_ponrst '%s' ignored\n", v);
+				}
+				if ((v = uci_lookup_option_string(u, s, "t3_preranged")))
+					ctx->cfg.t3_preranged = parse_t3("t3_preranged", v,
+										FTTR_T3_PRERANGED_MAX);
+				if ((v = uci_lookup_option_string(u, s, "t3_ranged")))
+					ctx->cfg.t3_ranged = parse_t3("t3_ranged", v,
+								     FTTR_T3_RANGED_MAX);
+				if ((v = uci_lookup_option_string(u, s, "keepalive_by_burst")))
+					ctx->cfg.keepalive_by_burst = atoi(v) != 0;
+				if ((v = uci_lookup_option_string(u, s, "request_password")))
+					ctx->cfg.request_password = atoi(v) != 0;
+				if ((v = uci_lookup_option_string(u, s, "o5_burst_watchdog")))
+					ctx->cfg.o5_burst_watchdog = atoi(v) != 0;
 				if ((v = uci_lookup_option_string(u, s, "drift_control_interval"))) {
 					int n = atoi(v);
 
@@ -376,6 +453,63 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 			   g_ctx.urx_prof == FTTR_URX_STOCK ? "stock" : "legacy");
 	blobmsg_add_u32(&b, "sym_windows", g_ctx.sym_windows);
 	blobmsg_add_u32(&b, "sym_sn", g_ctx.sym_sn);
+	/* Plain GPON ONUs (#323): receiver setup in effect and URX counters */
+	blobmsg_add_u8(&b, "debug", g_ctx.cfg.debug);
+	if (g_ctx.hw_ready) {
+		blobmsg_add_string(&b, "urx_rx_mode", g_ctx.urx_2x ? "2x" : "native");
+		if (!g_ctx.urx_2x) {
+			char hex[12];
+
+			blobmsg_add_string(&b, "urx_native_profile",
+					   zx201_urx_native_name(g_ctx.urx_native_prof));
+			snprintf(hex, sizeof(hex), "0x%08x", g_ctx.urx_native_wincfg);
+			blobmsg_add_string(&b, "urx_native_wincfg", hex);
+			snprintf(hex, sizeof(hex), "0x%08x", g_ctx.urx_native_ponrst);
+			blobmsg_add_string(&b, "urx_native_ponrst", hex);
+		}
+		blobmsg_add_u32(&b, "t3_preranged", zx201_t3_preranged(&g_ctx));
+		blobmsg_add_u32(&b, "t3_ranged", zx201_t3_ranged(&g_ctx));
+	}
+	blobmsg_add_u8(&b, "keepalive_by_burst", g_ctx.cfg.keepalive_by_burst);
+	blobmsg_add_u8(&b, "request_password", g_ctx.cfg.request_password);
+	blobmsg_add_u8(&b, "o5_burst_watchdog", g_ctx.cfg.o5_burst_watchdog);
+	{
+		void *t = blobmsg_open_table(&b, "urx");
+		const int64_t age = g_ctx.urx_ctr_have ?
+				    fttr_mono_ms() - g_ctx.urx_ctr_read_ms : 0;
+		/* Only read while the poll runs (laser on): with the laser off,
+		 * or past the longest idle poll interval (10 s) times three,
+		 * the last difference is history, not live
+		 */
+		const bool live = g_ctx.urx_ctr_valid && g_ctx.hw_ready &&
+				  g_ctx.cfg.enabled && g_ctx.laser_on &&
+				  age >= 0 && age <= 30000;
+
+		/* Differences over the last poll; raw values beside them, in
+		 * case a register turns out to clear on read after all
+		 */
+		blobmsg_add_u8(&b, "valid", live);
+		blobmsg_add_u32(&b, "interval_ms", g_ctx.urx_ctr_ms);
+		if (g_ctx.urx_ctr_have)
+			blobmsg_add_u32(&b, "age_ms", age > 0 && age < UINT32_MAX ?
+					(uint32_t)age : 0U);
+		if (live) {
+			for (unsigned int i = 0; i < ZX201_URX_CTR_FIELDS; i++)
+				blobmsg_add_u32(&b, zx201_urx_ctr_name(i), g_ctx.urx_ctr_delta[i]);
+		}
+		if (g_ctx.urx_ctr_have) {
+			void *r = blobmsg_open_table(&b, "raw");
+
+			for (unsigned int i = 0; i < ZX201_URX_CTR_REGS; i++) {
+				char key[12];
+
+				snprintf(key, sizeof(key), "0x%06x", zx201_urx_ctr_reg(i));
+				blobmsg_add_u32(&b, key, g_ctx.urx_ctr_raw[i]);
+			}
+			blobmsg_close_table(&b, r);
+		}
+		blobmsg_close_table(&b, t);
+	}
 	blobmsg_add_u8(&b, "laser_on", g_ctx.laser_on);
 	blobmsg_add_string(&b, "laser_guard", zx201_laser_lease_name(&g_ctx));
 	blobmsg_add_u32(&b, "laser_lease_ms",
@@ -453,6 +587,20 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 				 o->auth_retry_mono > mono_now) ?
 				(uint32_t)(o->auth_retry_mono - mono_now) : 0U);
 		blobmsg_add_u8(&b, "service_open", fttr_onu_service_open(&g_ctx, o));
+		blobmsg_add_u32(&b, "omci_gem", o->omci_gem);
+		if (o->online && o->burst_valid) {
+			blobmsg_add_u32(&b, "burst_detect_delta", o->burst_det_delta);
+			blobmsg_add_u32(&b, "burst_lost_delta", o->burst_lost_delta);
+			blobmsg_add_u32(&b, "burst_detect_o5", o->burst_det_o5);
+			blobmsg_add_u32(&b, "burst_idle_s",
+					mono_now > o->burst_seen_mono ?
+					(uint32_t)(mono_now - o->burst_seen_mono) : 0U);
+		}
+		blobmsg_add_u32(&b, "burst_deacts", o->burst_deacts);
+		if (g_ctx.cfg.keepalive_by_burst && o->online)
+			blobmsg_add_u8(&b, "kept_by_burst", o->burst_kept);
+		if (g_ctx.cfg.request_password || o->pw_replies)
+			blobmsg_add_u32(&b, "password_replies", o->pw_replies);
 		void *uarr = blobmsg_open_array(&b, "unis");
 		for (int p = 0; p < o->uni_count && p < FTTR_MAX_UNIS; p++) {
 			void *ut = blobmsg_open_table(&b, NULL);

@@ -885,12 +885,23 @@ void omci_olt_handle_rx(struct fttr_ctx *ctx)
 		    (f.msg_type & 0x60U) != 0x20U)
 			continue;
 
+		/* The ONU whose OMCC this is (Configure_Port-ID), not the slot
+		 * the GEM number happens to index. Today omci_gem = onu_id, so
+		 * a ZTE slave is found exactly as before.
+		 */
 		uint16_t gem = ntohs(f.gem_be);
-		if (gem >= FTTR_MAX_ONUS || !ctx->onus[gem].present)
-			continue;
+		struct fttr_onu *o = NULL;
 
-		struct fttr_onu *o = &ctx->onus[gem];
+		for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+			if (ctx->onus[i].present && ctx->onus[i].omci_gem == gem) {
+				o = &ctx->onus[i];
+				break;
+			}
+		}
+		if (!o)
+			continue;
 		o->last_seen_mono = mono_now;
+		o->omci_rx_mono = mono_now;
 		ctx->idle_ticks = 0;
 		uint16_t me_class = ntohs(f.me_class_be);
 		uint8_t action = f.msg_type & 0x1fU;

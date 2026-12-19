@@ -261,6 +261,137 @@ int zx201_olt_diag(void)
 }
 
 /*
+ * Global URX counters for diagnosing a slave the receiver does not hear
+ * (fxfall/ZWRT#323). Fields as in g_ponmac_gpon_urx_*_reg / gpon_urx_tab:
+ * all RO and free running (the daemon reads 0x030234 every poll and it keeps
+ * counting), so only differences mean something. The 8-bit fields can wrap
+ * within one poll: there only "moved or not" is safe to read.
+ */
+static const uint32_t zx201_urx_ctr_regs[ZX201_URX_CTR_REGS] = {
+	0x0302a0U,	/* 0 ugtc_bstseop_cnt */
+	0x0302a1U,	/* 1 ugtc_alloc_cnt */
+	0x0302a2U,	/* 2 ugtc_ploam_cnt */
+	0x030233U,	/* 3 plm_crc_err_cnt (+ plm_full_drop_cnt) */
+	0x030234U,	/* 4 plm_crc_ok_cnt */
+	0x030235U,	/* 5 no_message_cnt */
+	0x030280U,	/* 6 dbg_urc_reg1 */
+	0x030282U,	/* 7 urc_sync */
+	0x030283U,	/* 8 urc_ed */
+	0x030284U,	/* 9 urc_sync_fail */
+	0x030285U,	/* 10 urc_ed_fail */
+	0x030261U,	/* 11 dbg_delim_reg1 */
+	0x0302a7U,	/* 12 ugtc_aiferr_cnt */
+	0x030270U,	/* 13 bip_err_cnt */
+};
+
+static const struct {
+	const char *name;
+	uint8_t reg, shift, bits;
+} zx201_urx_ctr_fields[ZX201_URX_CTR_FIELDS] = {
+	{ "burst_sop", 0, 16, 16 },
+	{ "burst_eop", 0, 0, 16 },
+	{ "alloc", 1, 0, 16 },
+	{ "ploam", 2, 0, 16 },
+	{ "plm_full_drop", 3, 16, 16 },
+	{ "plm_crc_err", 3, 0, 16 },
+	{ "plm_crc_ok", 4, 0, 16 },
+	{ "no_message", 5, 0, 16 },
+	{ "urc_sync_miss", 6, 16, 16 },
+	{ "urc_req_num", 6, 0, 16 },
+	{ "urc_sync", 7, 0, 16 },
+	{ "urc_ed", 8, 0, 16 },
+	{ "urc_sync_fail_sn", 9, 24, 8 },
+	{ "urc_sync_fail", 9, 0, 8 },
+	{ "urc_ed_fail_sn", 10, 24, 8 },
+	{ "urc_ed_fail", 10, 0, 8 },
+	{ "delim_sync", 11, 24, 8 },
+	{ "delim_err", 11, 16, 8 },
+	{ "delim_sop", 11, 8, 8 },
+	{ "delim_eop", 11, 0, 8 },
+	{ "onuid_nomatch", 12, 24, 8 },
+	{ "eop_after", 12, 16, 8 },
+	{ "eop_before", 12, 8, 8 },
+	{ "sop_before", 12, 0, 8 },
+	{ "bip_err", 13, 0, 24 },
+};
+
+/* Field indexes used below */
+enum {
+	URXC_SOP = 0, URXC_ALLOC = 2, URXC_PLOAM = 3, URXC_CRC_ERR = 5,
+	URXC_CRC_OK = 6, URXC_NO_MSG = 7, URXC_SYNC = 10, URXC_ED = 11,
+	URXC_SYNC_FAIL = 13, URXC_ED_FAIL = 15,
+};
+
+uint32_t zx201_urx_ctr_reg(unsigned int i)
+{
+	return i < ZX201_URX_CTR_REGS ? zx201_urx_ctr_regs[i] : 0U;
+}
+
+const char *zx201_urx_ctr_name(unsigned int i)
+{
+	return i < ZX201_URX_CTR_FIELDS ? zx201_urx_ctr_fields[i].name : "";
+}
+
+/* Reads only; -EIO if any register could not be read */
+int zx201_urx_counters_read(struct fttr_ctx *ctx, uint32_t raw[ZX201_URX_CTR_REGS])
+{
+	int rc = 0;
+
+	for (unsigned int i = 0; i < ZX201_URX_CTR_REGS; i++) {
+		raw[i] = 0;
+		if (zx201_reg_read(ctx, zx201_urx_ctr_regs[i], &raw[i]) < 0)
+			rc = -EIO;
+	}
+	return rc;
+}
+
+/* Once per poll: the difference to the previous poll, per field */
+static void zx201_urx_counters_update(struct fttr_ctx *ctx)
+{
+	uint32_t raw[ZX201_URX_CTR_REGS];
+	int64_t now = fttr_mono_ms();
+
+	if (zx201_urx_counters_read(ctx, raw) < 0) {
+		ctx->urx_ctr_have = false;
+		ctx->urx_ctr_valid = false;
+		return;
+	}
+	/* After the laser was off, or a long stall, start over: the 16-bit
+	 * fields may have wrapped
+	 */
+	ctx->urx_ctr_valid = false;
+	if (ctx->urx_ctr_have && now - ctx->urx_ctr_read_ms <= 30000) {
+		for (unsigned int i = 0; i < ZX201_URX_CTR_FIELDS; i++) {
+			const unsigned int r = zx201_urx_ctr_fields[i].reg;
+			const unsigned int sh = zx201_urx_ctr_fields[i].shift;
+			const uint32_t m = (1U << zx201_urx_ctr_fields[i].bits) - 1U;
+
+			ctx->urx_ctr_delta[i] = ((raw[r] >> sh) - (ctx->urx_ctr_raw[r] >> sh)) & m;
+		}
+		ctx->urx_ctr_ms = (uint32_t)(now - ctx->urx_ctr_read_ms);
+		ctx->urx_ctr_valid = true;
+	}
+	memcpy(ctx->urx_ctr_raw, raw, sizeof(raw));
+	ctx->urx_ctr_read_ms = now;
+	ctx->urx_ctr_have = true;
+}
+
+/* The counters that tell "no light" from "light but no delimiter" */
+static void zx201_urx_counters_summary(const struct fttr_ctx *ctx, char *buf, size_t len)
+{
+	const uint32_t *d = ctx->urx_ctr_delta;
+
+	if (!ctx->urx_ctr_valid) {
+		snprintf(buf, len, "urx counters not read yet");
+		return;
+	}
+	snprintf(buf, len, "urx last %ums: sop=%u alloc=%u ploam=%u crc_ok=%u crc_err=%u no_msg=%u urc_ed=%u urc_sync=%u sync_fail=%u ed_fail=%u",
+		 ctx->urx_ctr_ms, d[URXC_SOP], d[URXC_ALLOC], d[URXC_PLOAM],
+		 d[URXC_CRC_OK], d[URXC_CRC_ERR], d[URXC_NO_MSG], d[URXC_ED],
+		 d[URXC_SYNC], d[URXC_SYNC_FAIL], d[URXC_ED_FAIL]);
+}
+
+/*
  * Some ZX279201 companion revisions (non-A G7615V2 batch) return a stable
  * 0xffffffff from the chip-ID register even though the SPI/read path is fine.
  * The kernel 433-mfd-zx279201 patch accepts these after zx201_verify_read_path()
@@ -317,6 +448,172 @@ static void zx201_urx_set_lead(struct fttr_ctx *ctx, uint32_t lead)
 	if (ctx->urx_2x)
 		(void)zx201_reg_write(ctx, ZX201_REG_URX_PONRST,
 				      ZX201_PONRST_2X(lead));
+}
+
+/*
+ * 1.244G native receiver (non-A G7615V2), uci urx_native_profile.
+ *
+ * legacy: the two writes it always had. stock: what the stock xpondrv writes
+ * on its chip != 0x201d path, taken from an emulated run of the G100P binary
+ * (set_gurx_win_cfg, set_gurx_ponrst_cfg, set_gurx_urxr2urc_hunt_time,
+ * set_gurx_bcdr_prerst), not read off a V2. stock_full also takes its bit
+ * order pair (xgpon_sel bit_order_en with rxcfg 0x10c, one without the other
+ * reverses the bits twice) and plo_byte1_g. Stock sets bit_order_en alone
+ * (set_greg_xgpon_bit_order_en reads xgpon_sel first), so here it goes on top
+ * of the value from before the first stock run, not over the whole register.
+ *
+ * The daemon never wrote the extra registers on this chip. So that a restart
+ * with legacy puts them back, their values from before the first stock run
+ * are kept in a tmpfs file (gone after a reboot, when the chip is reset too)
+ * and written back from there.
+ */
+#define ZX201_URX_NATIVE_SAVE	"/var/run/zte-fttrd.urx-native.orig"
+#define ZX201_XGPON_BIT_ORDER_EN	(1U << 8)	/* xgpon_sel bit_order_en */
+
+static const uint32_t zx201_native_saved_regs[4] = {
+	ZX201_REG_URX_HUNT_TIME, ZX201_REG_URX_NBCDR,
+	ZX201_REG_GREG_XGPON_SEL, ZX201_REG_DBA_PLO_BYTE_G,
+};
+
+const char *zx201_urx_native_name(uint8_t prof)
+{
+	switch (prof) {
+	case FTTR_URX_NATIVE_STOCK: return "stock";
+	case FTTR_URX_NATIVE_STOCK_FULL: return "stock_full";
+	default: return "legacy";
+	}
+}
+
+static bool zx201_native_load_saved(uint32_t val[4])
+{
+	unsigned int v[4];
+	FILE *f = fopen(ZX201_URX_NATIVE_SAVE, "r");
+	int n;
+
+	if (!f)
+		return false;
+	n = fscanf(f, "%x %x %x %x", &v[0], &v[1], &v[2], &v[3]);
+	fclose(f);
+	if (n != 4)
+		return false;
+	for (int i = 0; i < 4; i++)
+		val[i] = v[i];
+	return true;
+}
+
+/* Before the first stock write; false if they could not be kept */
+static bool zx201_native_save(struct fttr_ctx *ctx, uint32_t val[4])
+{
+	static const char tmp[] = ZX201_URX_NATIVE_SAVE ".tmp";
+	FILE *f;
+	bool ok;
+
+	if (zx201_native_load_saved(val))
+		return true;
+	for (int i = 0; i < 4; i++) {
+		if (zx201_reg_read(ctx, zx201_native_saved_regs[i], &val[i]) < 0)
+			return false;
+	}
+	f = fopen(tmp, "w");
+	if (!f)
+		return false;
+	ok = fprintf(f, "%08x %08x %08x %08x\n", val[0], val[1], val[2], val[3]) > 0;
+	ok = fclose(f) == 0 && ok;
+	if (!ok || rename(tmp, ZX201_URX_NATIVE_SAVE) != 0) {
+		unlink(tmp);
+		return false;
+	}
+	return true;
+}
+
+/* Put back a value kept from before a stock run; untouched if it is there */
+static int zx201_native_restore(struct fttr_ctx *ctx, uint32_t reg, uint32_t val,
+				uint32_t id)
+{
+	uint32_t cur = 0;
+
+	if (zx201_reg_read(ctx, reg, &cur) == 0 && cur == val)
+		return 0;
+	return zx201_write_checked(ctx, reg, val, id, "native restore");
+}
+
+static int zx201_urx_apply_native(struct fttr_ctx *ctx, uint32_t id, uint32_t rate)
+{
+	uint8_t prof = ctx->cfg.urx_native;
+	uint32_t wincfg, ponrst, saved[4];
+	bool have_saved;
+
+	have_saved = zx201_native_load_saved(saved);
+	/* Without a copy of the old values a restart could not undo it */
+	if (prof != FTTR_URX_NATIVE_LEGACY && !zx201_native_save(ctx, saved)) {
+		fprintf(stderr, "zte-fttrd: cannot keep the receiver registers in %s, urx_native_profile %s not applied\n",
+			ZX201_URX_NATIVE_SAVE, zx201_urx_native_name(prof));
+		prof = FTTR_URX_NATIVE_LEGACY;
+	} else if (prof != FTTR_URX_NATIVE_LEGACY) {
+		have_saved = true;
+	}
+
+	if (prof == FTTR_URX_NATIVE_LEGACY) {
+		wincfg = 0x2f29ffffU;
+		ponrst = 0x90228300U;
+	} else {
+		wincfg = 0x00041f1bU;
+		ponrst = 0xa62c9937U;
+	}
+	if (ctx->cfg.urx_native_wincfg_set)
+		wincfg = ctx->cfg.urx_native_wincfg;
+	if (ctx->cfg.urx_native_ponrst_set)
+		ponrst = ctx->cfg.urx_native_ponrst;
+
+	if (zx201_write_checked(ctx, ZX201_REG_URX_WIN_CFG, wincfg, id, "wincfg") < 0 ||
+	    zx201_write_checked(ctx, ZX201_REG_URX_PONRST, ponrst, id, "ponrst") < 0)
+		return -EIO;
+
+	switch (prof) {
+	case FTTR_URX_NATIVE_STOCK_FULL:
+		/* bit_order_en with rx_bit_order_cfg 0, as stock pairs them. Stock
+		 * sets the one bit (read-modify-write); from the kept value, so a
+		 * restart writes the same and legacy can put it back.
+		 */
+		if (zx201_write_checked(ctx, ZX201_REG_GREG_XGPON_SEL,
+					saved[2] | ZX201_XGPON_BIT_ORDER_EN, id, "xgpon_sel") < 0 ||
+		    zx201_write_checked(ctx, ZX201_REG_URX_RXCFG, 0x0000010cU, id, "rxcfg") < 0 ||
+		    zx201_write_checked(ctx, ZX201_REG_DBA_PLO_BYTE_G, 0x31013100U, id, "plo_byte_g") < 0)
+			return -EIO;
+		/* fall through */
+	case FTTR_URX_NATIVE_STOCK:
+		if (zx201_write_checked(ctx, ZX201_REG_URX_HUNT_TIME, 0x00007f80U, id, "hunt_time") < 0 ||
+		    zx201_write_checked(ctx, ZX201_REG_URX_NBCDR, 0x00010400U, id, "nbcdr") < 0)
+			return -EIO;
+		/* stock after a stock_full run: rxcfg is legacy again (hw_init),
+		 * so xgpon_sel and plo_byte_g must be too
+		 */
+		if (prof == FTTR_URX_NATIVE_STOCK &&
+		    (zx201_native_restore(ctx, ZX201_REG_GREG_XGPON_SEL, saved[2], id) < 0 ||
+		     zx201_native_restore(ctx, ZX201_REG_DBA_PLO_BYTE_G, saved[3], id) < 0))
+			return -EIO;
+		break;
+	default:
+		/* A stock run before this one: put back what it changed */
+		if (have_saved) {
+			for (int i = 0; i < 4; i++) {
+				if (zx201_native_restore(ctx, zx201_native_saved_regs[i],
+							 saved[i], id) < 0)
+					return -EIO;
+			}
+			unlink(ZX201_URX_NATIVE_SAVE);
+			fprintf(stderr, "zte-fttrd: receiver registers of the earlier stock profile run restored\n");
+		}
+		break;
+	}
+
+	ctx->urx_native_prof = prof;
+	ctx->urx_native_wincfg = wincfg;
+	ctx->urx_native_ponrst = ponrst;
+	fprintf(stderr, "zte-fttrd: upstream RX 1.244G native (serdes=0x%08x), receiver profile %s wincfg=0x%08x ponrst=0x%08x%s\n",
+		rate, zx201_urx_native_name(prof), wincfg, ponrst,
+		ctx->cfg.urx_native_wincfg_set || ctx->cfg.urx_native_ponrst_set ? " (uci override)" : "");
+	return 0;
 }
 
 /*
@@ -378,14 +675,8 @@ static int zx201_urx_apply_rate(struct fttr_ctx *ctx, uint32_t id)
 	ctx->urx_prof = ctx->cfg.urx_profile != FTTR_URX_AUTO ? ctx->cfg.urx_profile :
 			ctx->sym_mode != FTTR_SYM_OFF ? FTTR_URX_STOCK : FTTR_URX_LEGACY;
 
-	if (!ctx->urx_2x) {
-		fprintf(stderr, "zte-fttrd: upstream RX 1.244G native (serdes=0x%08x)\n",
-			rate);
-		if (zx201_write_checked(ctx, ZX201_REG_URX_WIN_CFG, 0x2f29ffffU, id, "wincfg") < 0 ||
-		    zx201_write_checked(ctx, ZX201_REG_URX_PONRST, 0x90228300U, id, "ponrst") < 0)
-			return -EIO;
-		return 0;
-	}
+	if (!ctx->urx_2x)
+		return zx201_urx_apply_native(ctx, id, rate);
 
 	/* Bit order: legacy reverses it in the URX (rxcfg rx_bit_order with
 	 * pon_width, hecrtl 3), stock in the greg: fpp_dev_init writes
@@ -585,7 +876,7 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 	static const uint8_t overhead[10] = {
 		0x20, 0x00, 0x00, 0xaa, 0xab, 0x59, 0x83, 0x00, 0x00, 0x00
 	};
-	const uint8_t ext_burst[10] = { FTTR_T3_PRERANGED, FTTR_T3_RANGED };
+	const uint8_t ext_burst[10] = { zx201_t3_preranged(ctx), zx201_t3_ranged(ctx) };
 
 	if (zx201_send_ploamd_checked(ctx, 0xffU, 0x01U, overhead, id) < 0 ||
 	    zx201_send_ploamd_checked(ctx, 0xffU, 0x14U, ext_burst, id) < 0)
@@ -1212,11 +1503,27 @@ static void zx201_send_ranging_time(struct fttr_ctx *ctx, const struct fttr_onu 
 	zx201_send_ploamd_repeat(ctx, o->onu_id, 0x04U, pl, 3);
 }
 
+/*
+ * Type 3 preamble lengths in use. The uci overrides apply to a 1.244G native
+ * receiver only: with 2x oversampling zx201_tune_onu() sweeps the preamble
+ * from FTTR_T3_RANGED, and its table must stay as it is.
+ */
+uint8_t zx201_t3_preranged(const struct fttr_ctx *ctx)
+{
+	return !ctx->urx_2x && ctx->cfg.t3_preranged ? ctx->cfg.t3_preranged :
+	       FTTR_T3_PRERANGED;
+}
+
+uint8_t zx201_t3_ranged(const struct fttr_ctx *ctx)
+{
+	return !ctx->urx_2x && ctx->cfg.t3_ranged ? ctx->cfg.t3_ranged : FTTR_T3_RANGED;
+}
+
 static void zx201_send_burst_length(struct fttr_ctx *ctx, uint8_t onu_id,
 				    uint8_t rate, uint8_t t3)
 {
 	const uint8_t pl[10] = {
-		rate == FTTR_RATE_SYM ? FTTR_SYM_T3_PRERANGED : FTTR_T3_PRERANGED, t3
+		rate == FTTR_RATE_SYM ? FTTR_SYM_T3_PRERANGED : zx201_t3_preranged(ctx), t3
 	};
 
 	zx201_send_ploamd_repeat(ctx, onu_id, 0x14U, pl, 3);
@@ -1405,15 +1712,37 @@ static bool zx201_relock(struct fttr_ctx *ctx, struct fttr_onu *o,
 	return true;
 }
 
+/*
+ * URX onu_info word 0x0c, [31:16]=burst_detect [15:0]=burst_lost. Type 4 in
+ * g_ponmac_gpon_gurx_indir_urx_onu_info_burst_reg, the class of the drift
+ * counters, which clear on read. Every reader goes through here and leaves
+ * what it read for the poll, so none takes counts from another. Only with a
+ * proven indirect read path: a read that did not run returns stale data0.
+ */
+static int zx201_onu_burst_read(struct fttr_ctx *ctx, struct fttr_onu *o, uint32_t *raw)
+{
+	uint32_t base = (uint32_t)o->onu_id * ZX201_URX_ONU_INFO_WORDS;
+	uint32_t v = 0;
+
+	if (!ctx->drift_ind_ok ||
+	    zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_BURST, &v) < 0)
+		return -EIO;
+	o->burst_det_pend += v >> 16;
+	o->burst_lost_pend += v & 0xffffU;
+	if (raw)
+		*raw = v;
+	return 0;
+}
+
 /* Monitor mode: everything raw, for the live tests */
-static void zx201_drift_dump(struct fttr_ctx *ctx, const struct fttr_onu *o,
+static void zx201_drift_dump(struct fttr_ctx *ctx, struct fttr_onu *o,
 			     uint32_t pos, uint32_t neg)
 {
 	uint32_t base = (uint32_t)o->onu_id * ZX201_URX_ONU_INFO_WORDS;
 	uint32_t dow = 0, burst = 0, bip = 0, alm = 0;
 
 	(void)zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_DRIFT_DOW, &dow);
-	(void)zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_BURST, &burst);
+	(void)zx201_onu_burst_read(ctx, o, &burst);
 	(void)zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_BIP, &bip);
 	(void)zx201_urx_read(ctx, ZX201_URX_MEM_ONU_ALARM, o->onu_id, &alm);
 	fprintf(stderr, "zte-fttrd: drift onu=%u t=%lld pos=0x%08x neg=0x%08x dow=0x%08x burst=0x%08x bip=%u alm=0x%02x eqd=%u\n",
@@ -1768,7 +2097,11 @@ static int zx201_pop_ploamu(struct fttr_ctx *ctx, uint8_t *onu_id,
 	/* Pop FIFO entry (set_gurx_ploamu_state: write 1 to 0x03022c) */
 	(void)zx201_reg_write(ctx, ZX201_REG_UPPPFDTS, 1U);
 
-	/* Skip if hardware CRC error bit (upppfdt3 BIT9) is set */
+	/* Skip if hardware CRC error bit (upppfdt3 BIT9) is set; info3/info4
+	 * are still handed out for the debug log (never the data words)
+	 */
+	*info3 = i3;
+	*info4 = i4;
 	if (i3 & (1U << 9))
 		return -1;
 
@@ -1784,9 +2117,37 @@ static int zx201_pop_ploamu(struct fttr_ctx *ctx, uint8_t *onu_id,
 	data[7] = (uint8_t)((d2 >> 16) & 0xffU);
 	data[8] = (uint8_t)((d2 >> 8) & 0xffU);
 	data[9] = (uint8_t)(d2 & 0xffU);
-	*info3 = i3;
-	*info4 = i4;
 	return 1;
+}
+
+/* debug: the receiver's view of a PLOAMu that failed its CRC */
+static void zx201_log_garbled(uint32_t i3, uint32_t i4)
+{
+	fprintf(stderr, "zte-fttrd: PLOAMu garbled info3=0x%08x info4=0x%08x (onu=%u bit_shift=%u sn=%u rg=%u frm exp=%u act=%u, start exp=%u act=%u)\n",
+		i3, i4, (i3 >> 16) & 0xffU, (i3 >> 13) & 0x7U, (i3 >> 10) & 1U,
+		(i3 >> 8) & 1U, i3 & 0xfU, (i3 >> 4) & 0xfU, i4 >> 16, i4 & 0xffffU);
+}
+
+/*
+ * Password PLOAMu (G.984.3 9.2.4.2) after uci request_password: logged once
+ * per request as arrived, how long and how much of it is printable. The value
+ * itself is never logged, stored or reported.
+ */
+static void zx201_password_reply(struct fttr_onu *o, const uint8_t data[10])
+{
+	unsigned int printable = 0, zero = 0;
+
+	if (o->pw_replies < UINT32_MAX)
+		o->pw_replies++;
+	if (!o->pw_req_mono || o->pw_logged)
+		return;
+	for (int i = 0; i < 10; i++) {
+		printable += data[i] >= 0x20 && data[i] <= 0x7e;
+		zero += data[i] == 0;
+	}
+	o->pw_logged = true;
+	fprintf(stderr, "zte-fttrd: onu=%u Password reply %llds after Request_Password: ********** (10 bytes, %u printable, %u zero; value not shown)\n",
+		o->onu_id, (long long)(fttr_mono_sec() - o->pw_req_mono), printable, zero);
 }
 
 /* *garbled: number of messages that arrived with a CRC error */
@@ -1795,6 +2156,7 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 {
 	uint8_t onu_id = 0, msg_id = 0, data[10];
 	uint32_t info3 = 0, info4 = 0;
+	unsigned int bad = 0;
 	bool got_any = false;
 	int64_t mono_now = fttr_mono_sec();
 
@@ -1805,6 +2167,8 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			break;
 		if (prc < 0) {
 			(*garbled)++;
+			if (ctx->cfg.debug && bad++ < FTTR_DEBUG_GARBLED_MAX)
+				zx201_log_garbled(info3, info4);
 			continue;
 		}
 		got_any = true;
@@ -1907,13 +2271,33 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			o->eqd_adj = (ctx->urx_2x && o->rate == FTTR_RATE_GPON) ?
 				     FTTR_EQD_ADJ_2X : 0U;
 			o->t3_ranged = o->rate == FTTR_RATE_SYM ?
-				       FTTR_SYM_T3_RANGED : FTTR_T3_RANGED;
+				       FTTR_SYM_T3_RANGED : zx201_t3_ranged(ctx);
 			o->drift_net = 0;
 			o->drift_steps = 0;
 			o->drift_no_dowi = 0;
 			o->drift_both = 0;
 			o->drift_read_ms = 0;
 			o->drift_capped = false;
+			/* Bursts are counted from here on: drop what ranging left */
+			o->burst_valid = false;
+			o->burst_warned = false;
+			o->burst_det_delta = 0;
+			o->burst_lost_delta = 0;
+			o->burst_det_o5 = 0;
+			o->burst_seen_mono = mono_now;
+			/* Kept across registrations of the same SN: one that
+			 * answered OMCI before gets FTTR_KEEPALIVE_OMCI_SEC from
+			 * here, so a hung slave that ranges again after being
+			 * dropped is not held by its bursts for good
+			 */
+			if (o->omci_rx_mono > 0)
+				o->omci_rx_mono = mono_now;
+			o->burst_kept = false;
+			(void)zx201_onu_burst_read(ctx, o, NULL);
+			o->burst_det_pend = 0;
+			o->burst_lost_pend = 0;
+			o->pw_req_mono = 0;
+			o->pw_logged = false;
 			zx201_send_burst_length(ctx, o->onu_id, o->rate, o->t3_ranged);
 			zx201_send_ranging_time(ctx, o);
 
@@ -1954,6 +2338,15 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 					return true;
 				}
 			}
+			/* Optional for the OLT (G.984.3 9.2.1); stock sends it
+			 * after ranging. The reply is only logged.
+			 */
+			if (ctx->cfg.request_password) {
+				static const uint8_t none[10];
+
+				zx201_send_ploamd_repeat(ctx, o->onu_id, 0x09U, none, 1);
+				o->pw_req_mono = mono_now;
+			}
 			ctx->bip_watch_valid = false;
 			ctx->bip_clean_since_mono = mono_now;
 			o->prov_tries = 0;
@@ -1968,11 +2361,19 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			if (o->rate == FTTR_RATE_SYM)
 				fprintf(stderr, "zte-fttrd: onu=%u ranging info3=0x%08x info4=0x%08x\n",
 					o->onu_id, info3, info4);
+		} else if (msg_id == 0x02U && onu_id < FTTR_MAX_ONUS && ctx->onus[onu_id].present) {
+			/* Password, the answer to Request_Password */
+			ctx->onus[onu_id].last_seen_mono = mono_now;
+			zx201_password_reply(&ctx->onus[onu_id], data);
 		} else if (onu_id < FTTR_MAX_ONUS && ctx->onus[onu_id].present) {
 			/* Keepalive PLOAMu from active ONU (e.g. Acknowledge 0x09, REI 0x08) */
 			ctx->onus[onu_id].last_seen_mono = mono_now;
 		}
 	}
+	fttr_secure_zero(data, sizeof(data));
+	if (bad > FTTR_DEBUG_GARBLED_MAX)
+		fprintf(stderr, "zte-fttrd: PLOAMu garbled: %u more not shown\n",
+			bad - FTTR_DEBUG_GARBLED_MAX);
 	return got_any;
 }
 
@@ -2017,7 +2418,7 @@ static uint8_t zx201_discovery_t3(const struct fttr_ctx *ctx, bool *mixed)
 			*mixed = true;
 		t3 = o->t3_ranged;
 	}
-	return t3 ? t3 : FTTR_T3_RANGED;
+	return t3 ? t3 : zx201_t3_ranged(ctx);
 }
 
 /* Worktype 0: G.984 ONUs (UO/EBL to 0xff, SN grant Alloc-ID 0xfe) */
@@ -2091,6 +2492,120 @@ static void zx201_discover_sym(struct fttr_ctx *ctx, bool *mask_changed,
 			*has_ranging |= ctx->onus[i].present &&
 					ctx->onus[i].state == ONU_STATE_O4_RANGING;
 	}
+}
+
+/*
+ * Bursts counted for an ONU in O5 since the last poll. Warns once when a
+ * 1.244G ONU has none for FTTR_O5_NOBURST_WARN_SEC. On a native 1.244G receiver it then
+ * deactivates the ONU after FTTR_O5_NOBURST_DEACT_SEC, so it registers again
+ * sooner, but only if nothing else came from it either (no PLOAMu, no OMCI):
+ * a counter that does not work on some chip cannot drop a working slave.
+ * Returns true if the ONU was taken offline.
+ */
+static bool zx201_onu_burst_tick(struct fttr_ctx *ctx, struct fttr_onu *o,
+				 int64_t mono_now)
+{
+	const int64_t idle = mono_now - o->burst_seen_mono;
+	/* A slave that never gets through cycles every ~15 s: the long lines
+	 * for the first rounds of such a streak, then every 20th (all of them
+	 * in debug mode). A counted burst ends the streak.
+	 */
+	const bool quiet = !ctx->cfg.debug && o->burst_deact_streak >= 5U &&
+			   o->burst_deact_streak % 20U != 0U;
+	char sum[256];
+
+	o->burst_valid = zx201_onu_burst_read(ctx, o, NULL) == 0;
+	if (!o->burst_valid)
+		return false;
+	o->burst_det_delta = o->burst_det_pend;
+	o->burst_lost_delta = o->burst_lost_pend;
+	o->burst_det_pend = 0;
+	o->burst_lost_pend = 0;
+	o->burst_det_o5 += o->burst_det_delta;
+
+	if (o->burst_det_delta) {
+		if (o->burst_warned)
+			fprintf(stderr, "zte-fttrd: onu=%u bursts counted again after %llds (%u)\n",
+				o->onu_id, (long long)idle, o->burst_det_delta);
+		o->burst_warned = false;
+		o->burst_deact_streak = 0;
+		o->burst_seen_mono = mono_now;
+		return false;
+	}
+
+	/* Counting was only checked for 1.244G bursts: at 2.488G (sym) a
+	 * counter that never moves would warn on every O5
+	 */
+	if (idle < FTTR_O5_NOBURST_WARN_SEC || o->rate != FTTR_RATE_GPON)
+		return false;
+	if (!o->burst_warned) {
+		o->burst_warned = true;
+		if (quiet)
+			goto warned;
+		zx201_urx_counters_summary(ctx, sum, sizeof(sum));
+		fprintf(stderr, "zte-fttrd: WARNING onu=%u in O5 for %llds but the receiver counted %s burst from it (burst_detect did not grow, %u lost; %s receiver). %s\n",
+			o->onu_id, (long long)idle, o->burst_det_o5 ? "no further" : "no",
+			o->burst_lost_delta, ctx->urx_2x ? "2x" : "native 1.244G", sum);
+	}
+warned:
+	if (ctx->urx_2x || !ctx->cfg.o5_burst_watchdog || o->rate != FTTR_RATE_GPON ||
+	    idle < FTTR_O5_NOBURST_DEACT_SEC ||
+	    mono_now - o->last_seen_mono < FTTR_O5_NOBURST_DEACT_SEC)
+		return false;
+
+	if (o->burst_deacts < UINT32_MAX)
+		o->burst_deacts++;
+	if (o->burst_deact_streak < UINT32_MAX)
+		o->burst_deact_streak++;
+	if (quiet) {
+		fprintf(stderr, "zte-fttrd: onu=%u silent for %llds in O5, deactivated early (%u in a row)\n",
+			o->onu_id, (long long)idle, o->burst_deact_streak);
+		zx201_onu_offline(ctx, o);
+		return true;
+	}
+	/* Hints only: the counters cover every burst, quiet windows included */
+	zx201_urx_counters_summary(ctx, sum, sizeof(sum));
+	fprintf(stderr, "zte-fttrd: onu=%u no burst, PLOAMu or OMCI for %llds in O5, deactivating it early (%s). %s\n",
+		o->onu_id, (long long)idle,
+		!ctx->urx_ctr_valid ? "no counter reading" :
+		ctx->urx_ctr_delta[URXC_ED] && !ctx->urx_ctr_delta[URXC_SYNC] ?
+		"energy detected without delimiter sync: receiver setup or optical level" :
+		!ctx->urx_ctr_delta[URXC_ED] ?
+		"no energy detected: the ONU may not be in O5 or not sending" :
+		"delimiters found, none for this ONU-ID: check EqD",
+		sum);
+	zx201_onu_offline(ctx, o);
+	return true;
+}
+
+/*
+ * uci keepalive_by_burst: an ONU with no PLOAMu or OMCI for FTTR_ONU_STALE_SEC
+ * stays online while the receiver still counts its bursts (last_seen_mono
+ * itself only ever means PLOAMu or OMCI). Fallback for a slave that hangs but
+ * keeps sending: once this SN has answered OMCI (in any registration since it
+ * took the slot), FTTR_KEEPALIVE_OMCI_SEC without an answer in the current O5
+ * ends it. One that never answered OMCI (its OMCC does not reach this daemon)
+ * is held for as long as it sends bursts.
+ */
+static bool zx201_burst_keepalive(struct fttr_ctx *ctx, struct fttr_onu *o,
+				  int64_t mono_now)
+{
+	if (!ctx->cfg.keepalive_by_burst || !o->burst_valid ||
+	    mono_now - o->burst_seen_mono > FTTR_ONU_STALE_SEC)
+		return false;
+	if (o->omci_rx_mono > 0 &&
+	    mono_now - o->omci_rx_mono > FTTR_KEEPALIVE_OMCI_SEC) {
+		fprintf(stderr, "zte-fttrd: onu=%u still sends bursts but has not answered OMCI for %llds, keepalive_by_burst no longer holds it\n",
+			o->onu_id, (long long)(mono_now - o->omci_rx_mono));
+		return false;
+	}
+	if (!o->burst_kept) {
+		o->burst_kept = true;
+		fprintf(stderr, "zte-fttrd: onu=%u no PLOAMu or OMCI for %llds, held online by its bursts (keepalive_by_burst%s)\n",
+			o->onu_id, (long long)(mono_now - o->last_seen_mono),
+			o->omci_rx_mono ? "" : ", never answered OMCI");
+	}
+	return true;
 }
 
 bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
@@ -2177,13 +2692,30 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 	    (ploam_cnt & 0xffffU) > 0)
 		active = true;
 
-	/* 6. Age out silent ONUs using monotonic clock & sample live burst RSSI */
+	/* 6. Global URX counters (read only), for ubus status and the logs */
+	zx201_urx_counters_update(ctx);
+	if (ctx->cfg.debug && ctx->urx_ctr_valid && zx201_online_count(ctx)) {
+		char sum[256];
+
+		zx201_urx_counters_summary(ctx, sum, sizeof(sum));
+		fprintf(stderr, "zte-fttrd: %s\n", sum);
+	}
+
+	/* 7. Age out silent ONUs using monotonic clock & sample live burst RSSI */
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
 		struct fttr_onu *o = &ctx->onus[i];
 		if (!o->present || !o->online)
 			continue;
+		/* Bursts counted for it: warning, watchdog (keepalive_by_burst below) */
+		if (zx201_onu_burst_tick(ctx, o, mono_now)) {
+			mask_changed = true;
+			continue;
+		}
+		if (mono_now - o->last_seen_mono <= FTTR_ONU_STALE_SEC)
+			o->burst_kept = false;
 		if (o->last_seen_mono > 0 &&
-		    (mono_now - o->last_seen_mono) > FTTR_ONU_STALE_SEC) {
+		    (mono_now - o->last_seen_mono) > FTTR_ONU_STALE_SEC &&
+		    !zx201_burst_keepalive(ctx, o, mono_now)) {
 			fprintf(stderr, "zte-fttrd: onu=%u SN=%s silent for %llds, offline\n",
 				o->onu_id, o->sn, (long long)FTTR_ONU_STALE_SEC);
 			zx201_onu_offline(ctx, o);

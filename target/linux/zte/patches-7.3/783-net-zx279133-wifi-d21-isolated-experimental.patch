@@ -1,0 +1,592 @@
+From: ZWRT Engineering <dev@zwrt.local>
+Subject: [PATCH] net: ethernet: zte: experimental D-21 hook for isolated Wi-Fi VAPs (default off)
+
+Experimental; stock punts isolated Wi-Fi (trap 0x21); not bench-verified.
+Stock mcode traps isolated-station Wi-Fi ingress to the CPU (PC 4745 ->
+4774 -> trap 0x21 unless WorkMode 3), so this is own design and off by
+default. With the npu parameter wifi_d21_isolated=N (default) the driver
+and the PPU image are as without this patch: BR_ISOLATED ports stay out
+of the hardware L2 bridge and PC 11608..11627 is never written.
+
+With wifi_d21_isolated=Y:
+- l2br discovery, zx279133_nppt_l2br_resolve_port and the l2br learn path
+  keep a BR_ISOLATED MT7916 WOE VAP (dynamic vport 16..46, not mesh
+  backhaul) in the hardware L2 bridge; other isolated ports stay out.
+  Each slot counts its isolated VAPs.
+- zfp-l2b-wifi-iso (Zone E2A 11608..11627; 11608..11671 reserved for it):
+  zfp-l2b-wifi word 11 jumps there instead of 4842 while a bridge has two
+  or more isolated VAPs. It looks up the SA and DA VAPs in SDT 0x65 with
+  the stock idiom of PC 4737..4741 / 4864..4868 and drops (4256) when both
+  carry the isolate bit r36[24]; a lookup miss goes to the CPU, everything
+  else to 4842 (which reads none of r3/r36/c9 before reloading them at
+  4864/4868). Same-VAP traffic is still punted by the zfp-l2b same-port
+  check and floods / unknown DA still go to the CPU, so isolated <->
+  isolated never forwards in hardware.
+- Disarm: every reprogram restores PC 607 first, so word 11 goes back to
+  JMP 4842 before the block is scrubbed; the block is only scrubbed if it
+  was written, and a microcode load clears its state.
+- debugfs zx279133_wifi policy line: d21_isolated and iso_drop_hw.
+
+Signed-off-by: ZWRT Engineering <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -8621,11 +8621,69 @@ struct zx279133_l2br_ut_plan {
+ 	bool tag_full;
+ };
+ 
++/*
++ * Experimental; stock punts isolated Wi-Fi (trap 0x21); not bench-verified.
++ * Built only with npu param wifi_d21_isolated=Y (default N); otherwise word 11
++ * stays JMP 4842 and 11608..11627 is never written.
++ * zfp-l2b-wifi-iso @ ZFP_L2B_WIFI_ISO_PC: entered from zfp-l2b-wifi word 11
++ * (instead of JMP 4842) with r14[0+:6] = in-port and r15[0+:6] = DA port.
++ * The two SDT 0x65 (bssid) lookups are the stock idiom of PC 4737..4741
++ * (key r14) and 4864..4868 (key r15); r36[24] is the VAP isolate bit
++ * (zx279133_wifi_slot_policy_flags). The block leaves r3 / r36..r39 as the
++ * stock lookup does, and 4842 redoes the DA lookup at 4868 anyway.
++ *   in-port not Wi-Fi (0..15, 48..63)        -> 4842
++ *   SA bssid miss / DA bssid miss            -> 1591 (CPU, bridge decides)
++ *   SA VAP not isolated                      -> 4842
++ *   SA and DA VAP isolated                   -> 4256 (drop)
++ *   otherwise                                -> 4842
++ * Same-VAP traffic never gets here: zfp-l2b punts in-port == DA port first.
++ */
++static_assert(ZFP_L2B_WIFI_ISO_PC % 4U == 0U &&
++	      ZFP_L2B_WIFI_ISO_WORDS % 4U == 0U);
++static_assert(ZFP_L2B_WIFI_ISO_PC >= ZFP_AV5_WIFI_RANGE_START &&
++	      ZFP_L2B_WIFI_ISO_PC + ZFP_L2B_WIFI_ISO_WORDS <=
++	      ZFP_AV5_WIFI_RANGE_END);
++static_assert(ZFP_AV5_WIFI_RANGE_START >= ZFP_ZONE_E2A_START &&
++	      ZFP_AV5_WIFI_RANGE_END <= ZFP_ZONE_E2A_END);
++static_assert(ZFP_FTTR_GEM_TAIL_PC + ZFP_FTTR_GEM_TAIL_WORDS <=
++	      ZFP_AV5_WIFI_RANGE_START);
++static_assert(ZFP_WIRED_WAN_END <= ZFP_AV5_WIFI_RANGE_START);
++
++#define ZX279133_PPU_SDT65_KEY_SA	0x0500c07000008525ULL /* r3[0+:6]=r14 (4737) */
++#define ZX279133_PPU_SDT65_KEY_DA	0x0500c07800008525ULL /* r3[0+:6]=r15 (4864) */
++#define ZX279133_PPU_SDT65_KEY_FIX	0x0210c018000403ffULL /* 4739 / 4866 */
++#define ZX279133_PPU_SDT65_LOOKUP	0x0018061806520533ULL /* 4741 / 4868 */
++#define ZX279133_PPU_COND_SDT_MISS	0x4fe0U		      /* !c9.31 (4742) */
++
++static void zx279133_ppu_l2br_build_iso(u64 iso[ZFP_L2B_WIFI_ISO_WORDS])
++{
++	const u16 b = ZFP_L2B_WIFI_ISO_PC;
++	unsigned int i;
++
++	for (i = 0; i < ZFP_L2B_WIFI_ISO_WORDS; i++)
++		iso[i] = 0ULL;			/* NOP / load-use guard */
++	iso[0] = zx279133_ppu_cbr_raw(4842U, 14U, 4U, 2U, 0U, false);
++	iso[1] = zx279133_ppu_cbr_raw(4842U, 14U, 4U, 2U, 3U, false);
++	iso[2] = ZX279133_PPU_SDT65_KEY_SA;
++	iso[4] = ZX279133_PPU_SDT65_KEY_FIX;
++	iso[6] = ZX279133_PPU_SDT65_LOOKUP;
++	iso[7] = ZX279133_PPU_BR_INSN(1591U, b + 8U, ZX279133_PPU_COND_SDT_MISS);
++	iso[9] = zx279133_ppu_cbr_raw(4842U, 36U, 24U, 1U, 0U, false);
++	iso[10] = ZX279133_PPU_SDT65_KEY_DA;
++	iso[12] = ZX279133_PPU_SDT65_KEY_FIX;
++	iso[14] = ZX279133_PPU_SDT65_LOOKUP;
++	iso[15] = ZX279133_PPU_BR_INSN(1591U, b + 16U, ZX279133_PPU_COND_SDT_MISS);
++	iso[17] = zx279133_ppu_cbr_raw(4256U, 36U, 24U, 1U, 1U, false);
++	iso[18] = zx279133_ppu_jmp_raw(4842U, b + 18U);
++	iso[19] = ZX279133_PPU_IDLE_INSN;
++}
++
+ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+ 					 u64 *prog,
+ 					 u64 d21_prog[ZX279133_PPU_L2BR_D21_WORDS],
+ 					 u64 d13u_prog[ZX279133_PPU_L2BR_D13U_WORDS],
+-					 struct zx279133_l2br_ut_plan *ut)
++					 struct zx279133_l2br_ut_plan *ut,
++					 u64 iso_prog[ZFP_L2B_WIFI_ISO_WORDS])
+ {
+ 	static const u8 br_da_cbr_off[ZX279133_MAX_L2_PON_BRIDGES] = {
+ 		69U, 76U, 83U, 62U
+@@ -8751,10 +8809,11 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+ 		ut->armed = (u8)ut_idx;
+ 	}
+ 	{
+-		bool want_d21 = false, want_d21_tagged;
++		bool want_d21 = false, want_d21_tagged, want_iso;
+ 
+ 		memset(d21_prog, 0,
+ 		       sizeof(u64) * ZX279133_PPU_L2BR_D21_WORDS);
++		memset(iso_prog, 0, sizeof(u64) * ZFP_L2B_WIFI_ISO_WORDS);
+ 		if (READ_ONCE(eth->wifi_woe_hw_active)) {
+ 			for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
+ 				const struct zx279133_l2br_slot *s =
+@@ -8826,6 +8885,32 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+ 								    0U, true);
+ 			d21_prog[11] = zx279133_ppu_jmp_raw(
+ 				4842U, ZX279133_PPU_L2BR_D21_PC + 11U);
++			/*
++			 * Two or more isolated VAPs in one hardware bridge:
++			 * route Wi-Fi egress through zfp-l2b-wifi-iso. With none
++			 * or one (same VAP is punted by zfp-l2b) word 11 stays
++			 * JMP 4842 and the PPU image is unchanged.
++			 */
++			want_iso = false;
++			if (zx279133_wifi_d21_isolated_enabled()) {
++				for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
++					const struct zx279133_l2br_slot *s =
++						&eth->l2br_slots[k];
++
++					if (s->active && s->has_wifi &&
++					    (!s->has_pon || pon_ok) &&
++					    s->wifi_iso_count >= 2U) {
++						want_iso = true;
++						break;
++					}
++				}
++			}
++			if (want_iso) {
++				zx279133_ppu_l2br_build_iso(iso_prog);
++				d21_prog[11] = zx279133_ppu_jmp_raw(
++					ZFP_L2B_WIFI_ISO_PC,
++					ZX279133_PPU_L2BR_D21_PC + 11U);
++			}
+ 
+ 			ut->fall_target = ZX279133_PPU_L2BR_D21_PC;
+ 			*ut_fall = zx279133_ppu_jmp_raw(ut->fall_target,
+@@ -9013,11 +9098,13 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
+ 	u64 d21_prog[ZX279133_PPU_L2BR_D21_WORDS] = {};
+ 	u64 d13u_prog[ZX279133_PPU_L2BR_D13U_WORDS] = {};
+ 	struct zx279133_l2br_ut_plan ut = {};
++	u64 iso_prog[ZFP_L2B_WIFI_ISO_WORDS] = {};
+ 	u64 *prog = NULL;
+ 	const size_t total_words = ZX279133_PPU_L2BR_D13_WORDS +
+ 				   ZX279133_PPU_L2BR_D13_EXT_WORDS;
+ 	u32 gate;
+ 	bool arm, arm_d21 = false, arm_d13u = false, arm_ovf = false;
++	bool arm_iso = false, was_iso;
+ 	unsigned int i;
+ 	int ret = 0;
+ 
+@@ -9027,10 +9114,13 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
+ 		WRITE_ONCE(eth->ppu_l2br_ext_active, false);
+ 		WRITE_ONCE(eth->ppu_l2br_d21_active, false);
+ 		WRITE_ONCE(eth->ppu_l2br_d13u_active, false);
++		WRITE_ONCE(eth->ppu_l2br_iso_active, false);
+ 		memset(eth->ppu_l2br_d13_prog, 0,
+ 		       sizeof(eth->ppu_l2br_d13_prog));
+ 		memset(eth->ppu_l2br_d21_prog, 0,
+ 		       sizeof(eth->ppu_l2br_d21_prog));
++		memset(eth->ppu_l2br_iso_prog, 0,
++		       sizeof(eth->ppu_l2br_iso_prog));
+ 		memset(eth->ppu_l2br_d13u_prog, 0,
+ 		       sizeof(eth->ppu_l2br_d13u_prog));
+ 		return 0;
+@@ -9058,9 +9148,10 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
+ 		if (!prog)
+ 			return -ENOMEM;
+ 		arm_d21 = zx279133_ppu_l2br_build_prog(eth, prog, d21_prog,
+-						       d13u_prog, &ut);
++						       d13u_prog, &ut, iso_prog);
+ 		arm_d13u = d13u_prog[0] != 0ULL;
+ 		arm_ovf = ut.ovf[0] != 0ULL;
++		arm_iso = arm_d21 && iso_prog[0] != 0ULL;
+ 		zx279133_l2br_ut_account(eth, &ut);
+ 		if (READ_ONCE(eth->ppu_l2br_ext_active) &&
+ 		    READ_ONCE(eth->ppu_l2br_d21_active) == arm_d21 &&
+@@ -9073,7 +9164,10 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
+ 		    (!arm_d21 || !memcmp(d21_prog, eth->ppu_l2br_d21_prog,
+ 					 sizeof(eth->ppu_l2br_d21_prog))) &&
+ 		    (!arm_d13u || !memcmp(d13u_prog, eth->ppu_l2br_d13u_prog,
+-					  sizeof(eth->ppu_l2br_d13u_prog)))) {
++					  sizeof(eth->ppu_l2br_d13u_prog))) &&
++		    READ_ONCE(eth->ppu_l2br_iso_active) == arm_iso &&
++		    (!arm_iso || !memcmp(iso_prog, eth->ppu_l2br_iso_prog,
++					 sizeof(eth->ppu_l2br_iso_prog)))) {
+ 			memzero_explicit(prog, total_words * sizeof(*prog));
+ 			kfree(prog);
+ 			return 0;
+@@ -9094,7 +9188,10 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
+ 	    (!arm_d21 || !memcmp(d21_prog, eth->ppu_l2br_d21_prog,
+ 				 sizeof(eth->ppu_l2br_d21_prog))) &&
+ 	    (!arm_d13u || !memcmp(d13u_prog, eth->ppu_l2br_d13u_prog,
+-				  sizeof(eth->ppu_l2br_d13u_prog))))
++				  sizeof(eth->ppu_l2br_d13u_prog))) &&
++	    READ_ONCE(eth->ppu_l2br_iso_active) == arm_iso &&
++	    (!arm_iso || !memcmp(iso_prog, eth->ppu_l2br_iso_prog,
++				 sizeof(eth->ppu_l2br_iso_prog))))
+ 		goto out_gate;
+ 
+ 	ret = zx279133_ppu_instruction_read(eth, ZX279133_PPU_PC607_BLK_PC,
+@@ -9115,11 +9212,15 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
+ 			goto out_gate;
+ 		usleep_range(10, 20);
+ 	}
++	/* zfp-l2b-wifi-iso is only scrubbed if it was written: off = no PPU write */
++	was_iso = READ_ONCE(eth->ppu_l2br_iso_active);
+ 	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
+ 	WRITE_ONCE(eth->ppu_l2br_d21_active, false);
+ 	WRITE_ONCE(eth->ppu_l2br_d13u_active, false);
++	WRITE_ONCE(eth->ppu_l2br_iso_active, false);
+ 	memset(eth->ppu_l2br_d13_prog, 0, sizeof(eth->ppu_l2br_d13_prog));
+ 	memset(eth->ppu_l2br_d21_prog, 0, sizeof(eth->ppu_l2br_d21_prog));
++	memset(eth->ppu_l2br_iso_prog, 0, sizeof(eth->ppu_l2br_iso_prog));
+ 	memset(eth->ppu_l2br_d13u_prog, 0, sizeof(eth->ppu_l2br_d13u_prog));
+ 
+ 	if (arm) {
+@@ -9139,6 +9240,12 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
+ 			if (ret)
+ 				goto out_gate;
+ 		}
++		if (!arm_iso && was_iso) {
++			ret = zx279133_ppu_scrub_idle_range(
++				eth, ZFP_L2B_WIFI_ISO_PC, ZFP_L2B_WIFI_ISO_WORDS);
++			if (ret)
++				goto out_gate;
++		}
+ 		if (arm_d13u) {
+ 			const u64 *d13u_eg =
+ 				&d13u_prog[ZX279133_PPU_L2BR_D13U_IN_WORDS];
+@@ -9159,6 +9266,16 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
+ 					goto out_gate;
+ 			}
+ 		}
++		if (arm_iso) {
++			/* before zfp-l2b-wifi, whose word 11 jumps here */
++			for (i = 0; i < ZFP_L2B_WIFI_ISO_WORDS; i += 4) {
++				ret = zx279133_ppu_hash_write(
++					eth, ZFP_L2B_WIFI_ISO_PC + i,
++					&iso_prog[i]);
++				if (ret)
++					goto out_gate;
++			}
++		}
+ 		if (arm_d21) {
+ 			for (i = 0; i < ZX279133_PPU_L2BR_D21_WORDS; i += 4) {
+ 				ret = zx279133_ppu_hash_write(
+@@ -9226,6 +9343,10 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
+ 			memcpy(eth->ppu_l2br_ovf_prog, ut.ovf,
+ 			       sizeof(eth->ppu_l2br_ovf_prog));
+ 		eth->ppu_l2br_ovf_active = arm_ovf;
++		if (arm_iso)
++			memcpy(eth->ppu_l2br_iso_prog, iso_prog,
++			       sizeof(eth->ppu_l2br_iso_prog));
++		WRITE_ONCE(eth->ppu_l2br_iso_active, arm_iso);
+ 		WRITE_ONCE(eth->ppu_l2br_d21_active, arm_d21);
+ 		WRITE_ONCE(eth->ppu_l2br_d13u_active, arm_d13u);
+ 		WRITE_ONCE(eth->ppu_l2br_ext_active, true);
+@@ -9247,6 +9368,10 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
+ 		}
+ 		eth->l2br_ut_need = 0;
+ 		eth->l2br_ut_armed = 0;
++		if (was_iso)
++			(void)zx279133_ppu_scrub_idle_range(
++				eth, ZFP_L2B_WIFI_ISO_PC,
++				ZFP_L2B_WIFI_ISO_WORDS);
+ 	}
+ 
+ out_gate:
+@@ -10173,6 +10298,9 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ 	eth->ppu_l2br_ovf_active = false;
+ 	memset(eth->ppu_l2br_ovf_prog, 0, sizeof(eth->ppu_l2br_ovf_prog));
+ 	eth->l2br_ut_ovf_busy = false;
++	/* and zfp-l2b-wifi-iso (experimental, 783) */
++	WRITE_ONCE(eth->ppu_l2br_iso_active, false);
++	memset(eth->ppu_l2br_iso_prog, 0, sizeof(eth->ppu_l2br_iso_prog));
+ 	memset(eth->ppu_l2br_d13_prog, 0, sizeof(eth->ppu_l2br_d13_prog));
+ 	WRITE_ONCE(eth->ppu_l2br_d13u_active, false);
+ 	memset(eth->ppu_l2br_d13u_prog, 0, sizeof(eth->ppu_l2br_d13u_prog));
+@@ -10600,6 +10728,9 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+ 	eth->ppu_l2br_ovf_active = false;
+ 	memset(eth->ppu_l2br_ovf_prog, 0, sizeof(eth->ppu_l2br_ovf_prog));
+ 	eth->l2br_ut_ovf_busy = false;
++	/* and zfp-l2b-wifi-iso (experimental, 783) */
++	WRITE_ONCE(eth->ppu_l2br_iso_active, false);
++	memset(eth->ppu_l2br_iso_prog, 0, sizeof(eth->ppu_l2br_iso_prog));
+ 	memset(eth->ppu_l2br_d13_prog, 0, sizeof(eth->ppu_l2br_d13_prog));
+ 	WRITE_ONCE(eth->ppu_l2br_d13u_active, false);
+ 	memset(eth->ppu_l2br_d13u_prog, 0, sizeof(eth->ppu_l2br_d13u_prog));
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -2091,6 +2091,18 @@ static bool zx279133_l2br_slot_conflicts(
+ 	return false;
+ }
+ 
++/*
++ * A BR_ISOLATED bridge port is left out of the hardware L2 bridge, except a
++ * Wi-Fi VAP whose isolation the PPU enforces (780/782: SDT 0x65 isolate bit +
++ * zfp-l2b-wifi-iso), so isolated <-> non-isolated L2 stays in hardware.
++ */
++static bool zx279133_l2br_port_isolated(const struct zx279133_eth *eth,
++					const struct net_device *dev)
++{
++	return br_port_flag_is_set(dev, BR_ISOLATED) &&
++	       !zx279133_wifi_dev_l2_hw_isolated(eth, dev);
++}
++
+ static void zx279133_l2br_discover_unfiltered(
+ 	struct zx279133_eth *eth, struct net_device *br,
+ 	struct net_device *pon_ndev, unsigned long wan_mask,
+@@ -2189,7 +2201,7 @@ static void zx279133_l2br_discover_unfiltered(
+ 			uc_info = pinfo;
+ 			continue;
+ 		}
+-		if (br_port_flag_is_set(sl, BR_ISOLATED) ||
++		if (zx279133_l2br_port_isolated(eth, sl) ||
+ 		    br_port_get_stp_state_rcu(sl) != BR_STATE_FORWARDING)
+ 			continue;
+ 		if (!is_vlan_dev(sl)) {
+@@ -2222,6 +2234,9 @@ static void zx279133_l2br_discover_unfiltered(
+ 				cand.has_wifi = true;
+ 				if (cand.wifi_port_count < U8_MAX)
+ 					cand.wifi_port_count++;
++				if (br_port_flag_is_set(sl, BR_ISOLATED) &&
++				    cand.wifi_iso_count < U8_MAX)
++					cand.wifi_iso_count++;
+ 			}
+ 			continue;
+ 		}
+@@ -2500,7 +2515,7 @@ static void zx279133_l2br_discover_vlan_filtered(
+ 				uc_info = pinfo;
+ 				continue;
+ 			}
+-			if (br_port_flag_is_set(sl, BR_ISOLATED) ||
++			if (zx279133_l2br_port_isolated(eth, sl) ||
+ 			    br_port_get_stp_state_rcu(sl) != BR_STATE_FORWARDING)
+ 				continue;
+ 			if (!is_vlan_dev(sl) && netif_running(sl) &&
+@@ -2559,6 +2574,9 @@ static void zx279133_l2br_discover_vlan_filtered(
+ 					cand.has_wifi = true;
+ 					if (cand.wifi_port_count < U8_MAX)
+ 						cand.wifi_port_count++;
++					if (br_port_flag_is_set(sl, BR_ISOLATED) &&
++					    cand.wifi_iso_count < U8_MAX)
++						cand.wifi_iso_count++;
+ 					continue;
+ 				}
+ 			}
+@@ -2660,7 +2678,7 @@ static void zx279133_l2br_discover_local_unfiltered(
+ 		    (sl == pon_ndev ||
+ 		     (is_vlan_dev(sl) && vlan_dev_real_dev(sl) == pon_ndev)))
+ 			continue;
+-		if (br_port_flag_is_set(sl, BR_ISOLATED))
++		if (zx279133_l2br_port_isolated(eth, sl))
+ 			continue;
+ 		if (!is_vlan_dev(sl)) {
+ 			u8 wifi_vp = 0;
+@@ -2689,6 +2707,9 @@ static void zx279133_l2br_discover_local_unfiltered(
+ 				cand.has_wifi = true;
+ 				if (cand.wifi_port_count < U8_MAX)
+ 					cand.wifi_port_count++;
++				if (br_port_flag_is_set(sl, BR_ISOLATED) &&
++				    cand.wifi_iso_count < U8_MAX)
++					cand.wifi_iso_count++;
+ 			}
+ 			continue;
+ 		}
+@@ -2822,7 +2843,7 @@ static void zx279133_l2br_discover_local_vlan_filtered(
+ 			     (is_vlan_dev(sl) &&
+ 			      vlan_dev_real_dev(sl) == pon_ndev)))
+ 				continue;
+-			if (br_port_flag_is_set(sl, BR_ISOLATED) ||
++			if (zx279133_l2br_port_isolated(eth, sl) ||
+ 			    br_port_get_stp_state_rcu(sl) != BR_STATE_FORWARDING)
+ 				continue;
+ 
+@@ -2884,6 +2905,9 @@ static void zx279133_l2br_discover_local_vlan_filtered(
+ 					cand.has_wifi = true;
+ 					if (cand.wifi_port_count < U8_MAX)
+ 						cand.wifi_port_count++;
++					if (br_port_flag_is_set(sl, BR_ISOLATED) &&
++					    cand.wifi_iso_count < U8_MAX)
++						cand.wifi_iso_count++;
+ 					continue;
+ 				}
+ 			}
+@@ -3268,7 +3292,7 @@ bool zx279133_nppt_l2br_resolve_port(struct zte_nppt *np, int br_ifindex,
+ 	dev = dev_get_by_index_rcu(&init_net, port_ifindex);
+ 	if (!dev || !netif_running(dev) || !netif_carrier_ok(dev) ||
+ 	    (!(snap.has_pon && port_ifindex == snap.pon_ifindex) &&
+-	     br_port_flag_is_set(dev, BR_ISOLATED)) ||
++	     zx279133_l2br_port_isolated(eth, dev)) ||
+ 	    br_port_get_stp_state_rcu(dev) != BR_STATE_FORWARDING ||
+ 	    (!allow_nolearn && !br_port_flag_is_set(dev, BR_LEARNING)))
+ 		goto out_rcu;
+@@ -3672,7 +3696,7 @@ static void zx279133_nppt_l2br_observe(struct zx279133_eth *eth,
+ 			    !netif_carrier_ok(port_dev) ||
+ 			    (!(snap.has_pon &&
+ 			       port_dev->ifindex == snap.pon_ifindex) &&
+-			     br_port_flag_is_set(port_dev, BR_ISOLATED)) ||
++			     zx279133_l2br_port_isolated(eth, port_dev)) ||
+ 			    !br_port_flag_is_set(port_dev, BR_LEARNING))
+ 				continue;
+ 			if (snap.has_pon &&
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -172,6 +172,54 @@ bool zx279133_wifi_d21_tagged_enabled(void)
+ 	return READ_ONCE(wifi_d21_tagged);
+ }
+ 
++/*
++ * Experimental; stock punts isolated Wi-Fi (trap 0x21); not bench-verified.
++ * Own design with no stock counterpart, so it is off by default: with N the
++ * driver and the PPU image are exactly as without it (BR_ISOLATED ports stay
++ * out of the hardware L2 bridge, 11608..11627 is never written).
++ * With Y: D-21 for BR_ISOLATED (isolate 1, e.g. guest) VAPs, isolated <->
++ * non-isolated L2 stays in hardware; isolated <-> isolated is dropped in the
++ * PPU by zfp-l2b-wifi-iso (different VAPs) or punted by the zfp-l2b same-port
++ * check (same VAP), and floods / unknown DA go to the CPU as before.
++ */
++static bool wifi_d21_isolated;
++
++static int zx279133_wifi_d21_isolated_set(const char *val,
++					  const struct kernel_param *kp)
++{
++	struct zx279133_eth *eth;
++	bool old_v = READ_ONCE(wifi_d21_isolated);
++	int ret = param_set_bool(val, kp);
++
++	if (ret || old_v == READ_ONCE(wifi_d21_isolated))
++		return ret;
++
++	rcu_read_lock();
++	eth = rcu_dereference(zx279133_wifi_primary_eth);
++	if (eth) {
++		queue_work(system_percpu_wq, &eth->wifi_sync_work);
++		/* bridge membership changes: rediscover the l2br slots */
++		zx279133_wan_port_schedule_sync(eth);
++	}
++	rcu_read_unlock();
++	return 0;
++}
++
++static const struct kernel_param_ops zx279133_wifi_d21_isolated_ops = {
++	.set = zx279133_wifi_d21_isolated_set,
++	.get = param_get_bool,
++};
++
++module_param_cb(wifi_d21_isolated, &zx279133_wifi_d21_isolated_ops,
++		&wifi_d21_isolated, 0644);
++MODULE_PARM_DESC(wifi_d21_isolated,
++		 "D-21: keep BR_ISOLATED Wi-Fi VAPs in the hardware L2 bridge, isolated<->isolated dropped in the PPU (experimental, not bench-verified; default: N)");
++
++bool zx279133_wifi_d21_isolated_enabled(void)
++{
++	return READ_ONCE(wifi_d21_isolated);
++}
++
+ static inline bool
+ zx279133_wifi_slot_hairpin_punt(const struct zx279133_wifi_slot *s)
+ {
+@@ -468,6 +516,33 @@ bool zx279133_wifi_dev_tun_lan_vport(const struct zx279133_eth *eth,
+ 	return true;
+ }
+ 
++/*
++ * True when @dev is a BR_ISOLATED MT7916 WOE VAP whose isolation the PPU
++ * enforces (SDT 0x65 r36[24] from zx279133_wifi_slot_policy_flags() plus
++ * zfp-l2b-wifi-iso), so l2br discovery may keep it in the hardware bridge.
++ * Mesh backhaul VAPs get no PPU isolate bit and stay excluded. RCU held.
++ */
++bool zx279133_wifi_dev_l2_hw_isolated(const struct zx279133_eth *eth,
++				      const struct net_device *dev)
++{
++	const struct zx279133_wifi_slot *sl;
++	bool is_wan = true;
++	u8 vp = 0;
++
++	if (!READ_ONCE(wifi_d21_isolated) || !eth || !dev ||
++	    READ_ONCE(eth->woe_ops) != &zx279133_mtk_woe_ops ||
++	    !netif_is_bridge_port(dev) ||
++	    !br_port_flag_is_set(dev, BR_ISOLATED))
++		return false;
++	if (zx279133_mtk_woe_dev_vport(eth, dev, &vp, &is_wan) || is_wan ||
++	    vp < ZX279133_WIFI_VPORT_BASE ||
++	    vp > ZX279133_WIFI_DYN_VPORT_MAX)	/* 47: USB WAN (771) */
++		return false;
++	sl = &eth->wifi_slots[vp - ZX279133_WIFI_VPORT_BASE];
++	return READ_ONCE(sl->used) && READ_ONCE(sl->isolate) &&
++	       !READ_ONCE(sl->is_mesh_backhaul);
++}
++
+ static struct net_device *
+ zx279133_mtk_woe_vport_ndev_rcu(const struct zx279133_eth *eth, u8 vport)
+ {
+@@ -1845,7 +1920,9 @@ static int zx279133_wifi_vport_set_flag(struct net_device *dev, u32 flag_bit,
+ 			 * A bridge flag change raises no netdev event: resync the
+ 			 * l2br slots too, so a VAP that turns isolated leaves the
+ 			 * hardware L2 bridge (CPU path, as stock traps isolated
+-			 * Wi-Fi ingress) instead of waiting for another resync.
++			 * Wi-Fi ingress) instead of waiting for another resync. With
++			 * the experimental wifi_d21_isolated hook (783) on, this
++			 * also re-counts isolated VAPs for zfp-l2b-wifi-iso.
+ 			 */
+ 			if (flag_bit == ZX279133_WIFI_VPORT_F_ISOLATE)
+ 				zx279133_wan_port_schedule_sync(eth);
+@@ -3474,9 +3551,11 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
+ 			   eth->is_zx279132 ? "q378" : "q393",
+ 			   enq1, prob1, pass1, tail1);
+ 	}
+-	seq_printf(s, "policy: hairpin_cpu=%u d21_tagged=%u wmm_tid=dscp-prec\n",
++	seq_printf(s, "policy: hairpin_cpu=%u d21_tagged=%u d21_isolated=%u iso_drop_hw=%u wmm_tid=dscp-prec\n",
+ 		   READ_ONCE(wifi_hairpin_cpu) ? 1U : 0U,
+-		   READ_ONCE(wifi_d21_tagged) ? 1U : 0U);
++		   READ_ONCE(wifi_d21_tagged) ? 1U : 0U,
++		   READ_ONCE(wifi_d21_isolated) ? 1U : 0U,
++		   READ_ONCE(eth->ppu_l2br_iso_active) ? 1U : 0U);
+ 	seq_puts(s, "vport\tifname\tband\trole\tup\tflags\tbssid\tup_ppu_pkts\tup_ppu_bytes\tup_punt_pkts\tdn_xmit_pkts\tdn_xmit_bytes\tdn_drops\n");
+ 
+ 	mutex_lock(&zx279133_wifi_reg_lock);
+--- a/drivers/net/ethernet/zte/zx279133-wifi.h
++++ b/drivers/net/ethernet/zte/zx279133-wifi.h
+@@ -236,6 +236,9 @@ struct zte_woe_ops {
+ bool zx279133_wifi_wmm_qos_enabled(void);
+ bool zx279133_wifi_hairpin_cpu_enabled(void);
+ bool zx279133_wifi_d21_tagged_enabled(void);
++bool zx279133_wifi_d21_isolated_enabled(void);
++bool zx279133_wifi_dev_l2_hw_isolated(const struct zx279133_eth *eth,
++				      const struct net_device *dev);
+ bool zx279133_wifi_compute_is_wan(struct net_device *dev);
+ void zx279133_wifi_hw_quiesce_locked(struct zx279133_eth *eth);
+ bool zx279133_wifi_sta_present(const struct zx279133_eth *eth,
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -43,6 +43,8 @@
+  *      11316..11327, FTTR GEM CPU tail @ 11328..11335 (JMP from the
+  *      zfp-rss RX hash exits at PC 8891/8903 while armed),
+  *      wired/WAN lane @ 11576..11607 (zfp-l2b-ut-ovf @ 11576..11579),
++ *      zfp-l2b-wifi-iso @ 11608..11627 (experimental, default off; range
++ *      11608..11671 reserved for it),
+  *      zfp-tun/zfp-frag @ 11800..11867, zfp-tun-class @ 11868..11879)
+  *      before OEM tail (12208 / 16304)
+  */
+@@ -171,6 +173,18 @@
+ #define ZFP_L2B_UT_OVF_PC			ZFP_WIRED_WAN_START
+ #define ZFP_L2B_UT_OVF_WORDS			4U
+ #define ZX279133_L2BR_UT_EXT_SLOTS		6U
++/*
++ * zfp-l2b-wifi-iso (experimental; stock punts isolated Wi-Fi (trap 0x21); not
++ * bench-verified; written only with npu param wifi_d21_isolated=Y, default N):
++ * isolated Wi-Fi VAP -> isolated Wi-Fi VAP drop for D-21
++ * (JMP from zfp-l2b-wifi word 11 while two or more isolated VAPs share a
++ * bridge). Zone E2A allocation 11608..11671 (av5-wifi-mesh); 11628..11671
++ * stay free inside it.
++ */
++#define ZFP_L2B_WIFI_ISO_PC			11608U
++#define ZFP_L2B_WIFI_ISO_WORDS			20U
++#define ZFP_AV5_WIFI_RANGE_START		11608U
++#define ZFP_AV5_WIFI_RANGE_END			11672U
+ #define ZFP_TUN_PC				11800U
+ #define ZFP_TUN_WORDS				56U
+ #define ZFP_FRAG_PC				11856U
+@@ -1215,6 +1229,7 @@ struct zx279133_l2br_slot {
+ 	u8 lan_pcp;
+ 	u8 vlan_act;
+ 	u8 wifi_port_count;
++	u8 wifi_iso_count;	/* BR_ISOLATED Wi-Fi VAPs kept in hardware */
+ 	bool vlan_filtered;
+ 	bool has_pon;
+ 	bool pon_untagged;
+@@ -1297,6 +1312,8 @@ struct zx279133_eth {
+ 	u64 ppu_l2br_d13_prog[ZX279133_PPU_L2BR_D13_WORDS +
+ 			      ZX279133_PPU_L2BR_D13_EXT_WORDS];
+ 	u64 ppu_l2br_d21_prog[ZX279133_PPU_L2BR_D21_WORDS];
++	bool ppu_l2br_iso_active;
++	u64 ppu_l2br_iso_prog[ZFP_L2B_WIFI_ISO_WORDS];
+ 	u64 ppu_l2br_d13u_prog[ZX279133_PPU_L2BR_D13U_WORDS];
+ 	u64 ppu_l2br_ovf_prog[ZFP_L2B_UT_OVF_WORDS];
+ 	bool ppu_l2br_ovf_active;

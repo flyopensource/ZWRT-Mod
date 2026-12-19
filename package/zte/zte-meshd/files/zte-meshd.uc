@@ -1633,6 +1633,8 @@ function sync_transport_config(extra) {
 		wifi5_compat: !!state.cfg.wifi5_compat,
 		local_led_on: !!state.panel_led_enabled,
 		acl_policy: (state.cfg.acl_mode == 'allow') ? 1 : ((state.cfg.acl_mode == 'deny') ? 2 : 0),
+		acl_macs: is_ctrl ? (state.cfg.acl_macs || []) : [],
+		ieee80211r: !!state.cfg.ieee80211r,
 		enrolled_macs: is_ctrl ? build_enrolled_mac_list() : [],
 		tp_enrolled_macs: is_ctrl ? build_tp_enrolled_mac_list() : [],
 		beacon_int: +(state.cfg.beacon_interval || 100),

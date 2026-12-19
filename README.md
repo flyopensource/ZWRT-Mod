@@ -57,6 +57,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 - **Zone G（`PC 5272..8191`，2,920 槽）**：`< 8192` 13-bit 条件分支黄金核心区（已用 `5272..5747`；**`PC 5748..8191` 共 `2,444+` 槽黄金预留池严格冻结**，仅限 `<= 16` 槽 `13-bit CBR/BREG` 直接跳转极小桩申请）。
 - **Zone E1（`PC 8192..10799`，2,608 槽）**：通用 `>= 8192` 扩展主池（已用 `8192..9063` 承载 RSS、ONU/PPPoE、OMCI 及 `ZX279132` 序言，另有 `9324..9355` 为 4-Bulk DDR Miss-Chain；**`PC 9064..9323` 与 `9356..10799` 共 `1,704` 槽开放申请**）。
 - **Zone E2A（`PC 10800..11799`，1,000 槽）**：流控/无线/伴侣/隧道扩展池（已用 `10800..11335`，其中 `zfp-fttr` 下行占 `11316..11327`、上行 GEM CPU 尾占 `11328..11335`；**`PC 11336..11799` 共 `464` 槽开放申请**）。
+  - 有线/WAN 分段 `11576..11607`（`ZFP_WIRED_WAN_START..END`，`static_assert` 守界）：`zfp-l2b-ut-ovf` 占 `11576..11579`，其余 `11580..11607` 留给本分段。
 - **Zone E2B（`PC 11800..12207`，408 槽）**：代理/TUN/分片/加密扩展池（已用 `11800..11879`；**`PC 11880..12207` 共 `328` 槽开放申请**，`12208+` 为原厂静态尾表禁区）。
 
 | ZFP 模块 | 所在区域 / PC 范围 | 核心功能说明 | 加载与硬件门控策略 |
@@ -76,6 +77,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 | **`zfp-x2g5`** | Zone G (`5324..5355`)<br>Zone E2A (`11124..11179`) | `ZX279201` 伴随桥 10GBASE-R `UNI57` 2.5G 网口硬件卸载（保留硬件四元组 `RXHASH` 并支持 SSCH Port 4 硬件整形） | 仅配备 `ZX279201` 伴随桥机型启用 |
 | **`zfp-mesh`** | Zone E2A (`11180..11195`) | FTTR `UNI56` 及 802.11s / 4-addr WDS Mesh 回程与漫游硬件快转预留 | 伴随桥 / FTTR & Mesh 场景按需启用 |
 | **`zfp-usb`** | Zone E2A (`11136..11163`) | USB 网卡 / 外设 NPU 硬件回环快转（独立 vport 47 / SSCH Port 0） | 按设备树活跃 xHCI 节点动态门控加载 |
+| **`zfp-l2b-ut-ovf`** | Zone E2A (`11576..11579`) | `zfp-l2b` 第 7 个无标签入口端口（LAN 1..6 + FTTR `UNI56`）的 `in_port` CBR 与落空 JMP，由 Ext `PC 5492` 跳入 | 仅当网桥需要 7 个无标签 LAN 口时写入；否则 IDLE；非空闲则不覆盖并计 `ut_slots_full` |
 | **`zfp-fttr`** | Zone E2A (`11316..11327`)<br>Zone E2A (`11328..11335`) | FTTR 主机 mini-OLT `UNI56`（`fttr0`）下行 SDT `0x0c` ZCAM DA→GEM 查表与 `0x0702` 封装；`11328..11335` 为上行硬件转发的 GEM CPU 尾（由 `zfp-rss` RX 哈希出口 `PC 8891` / `8903` 动态跳入） | 仅 FTTR 主机启用；GEM CPU 尾随 `zfp-fttr` 装载，RX 哈希布局校验通过才挂钩，摘钩后 100% 刷回 IDLE |
 | **`zfp-tun`** | Zone E2B (`11800..11855`) | 多 TUN 零 `sk_buff` XDP 直通（8 路流哈希记忆化归并 + `ptr_ring` 锁合并 + Per-NAPI IPv6 路由微缓存）与双栈 Fake-IP Bit-Trie 硬件分流 | `ZX279133` / `ZX279132` 随 `kmod-npu-tun` 动态启用（停用即 100% 刷回 IDLE） |
 | **`zfp-frag`** | Zone E2B (`11856..11867`) | L3 MTU 检查与分片硬件协同处理 | `ZX279133` / `ZX279132` 全机型默认启用 |

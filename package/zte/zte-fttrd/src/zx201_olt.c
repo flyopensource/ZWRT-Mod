@@ -2143,10 +2143,13 @@ stuck:
  *    pulled, so this fallback is provisional (no_grants_provisional, see
  *    zx201_dba_provisional): fast, as an engine that stopped granting must
  *    not cost a long outage, but undone if no slave is heard under static.
- *    Not if a slave that is not judged was heard after them: a slave whose
- *    silence proves nothing (bursts not counted and not asked over OMCI
- *    every poll: 2.488G or no URX counts, LOID pending or rejected) still
- *    shows grants when it is heard, so the others were unplugged.
+ *    Not if a slave that is not judged was heard well after them (more
+ *    than FTTR_DBA_WD_SPREAD_SEC): a slave whose silence proves nothing
+ *    (bursts not counted and not asked over OMCI every poll: 2.488G or no
+ *    URX counts, LOID pending or rejected) still shows grants when it is
+ *    heard, so the others were unplugged. Heard within that of them, it
+ *    may have fallen silent with them (OMCI is stamped as it comes, bursts
+ *    at the poll): judged once it has been silent FTTR_DBA_WD_SEC too.
  * Life is a counted burst (the poll's burst_det_delta, which needs the URX
  * indirect read) or a PLOAMu or OMCI frame (last_seen_mono, which needs
  * neither). Each slave is judged over FTTR_DBA_WD_SEC only when its bursts
@@ -2260,7 +2263,7 @@ static void zx201_dba_watchdog(struct fttr_ctx *ctx, int64_t now)
 			ctx->dba_fresh_strikes, FTTR_DBA_FRESH_STRIKES);
 	}
 	if (n_est >= 2U && hi - lo <= FTTR_DBA_WD_SPREAD_SEC) {
-		if (unj > hi) {
+		if (unj > hi + FTTR_DBA_WD_SPREAD_SEC) {
 			/* Grants went on after they fell silent */
 			if (ctx->dba_wd_unj_hi != hi) {
 				ctx->dba_wd_unj_hi = hi;
@@ -2269,6 +2272,9 @@ static void zx201_dba_watchdog(struct fttr_ctx *ctx, int64_t now)
 			}
 			return;
 		}
+		/* Heard just after them: silent with them, or heard again soon */
+		if (unj > hi && now - unj < FTTR_DBA_WD_SEC)
+			return;
 		if (ctx->dba_rearms >= FTTR_DBA_REARM_MAX) {
 			fprintf(stderr, "zte-fttrd: hardware DBA watchdog: all %u slaves fell silent together, %u re-arms used: static until restart\n",
 				n_est, ctx->dba_rearms);

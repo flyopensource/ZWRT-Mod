@@ -56,7 +56,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 
 - **Zone G（`PC 5272..8191`，2,920 槽）**：`< 8192` 13-bit 条件分支黄金核心区（已用 `5272..5747`；**`PC 5748..8191` 共 `2,444+` 槽黄金预留池严格冻结**，仅限 `<= 16` 槽 `13-bit CBR/BREG` 直接跳转极小桩申请）。
 - **Zone E1（`PC 8192..10799`，2,608 槽）**：通用 `>= 8192` 扩展主池（已用 `8192..9063` 承载 RSS、ONU/PPPoE、OMCI 及 `ZX279132` 序言，另有 `9324..9355` 为 4-Bulk DDR Miss-Chain；**`PC 9064..9323` 与 `9356..10799` 共 `1,704` 槽开放申请**）。
-- **Zone E2A（`PC 10800..11799`，1,000 槽）**：流控/无线/伴侣/隧道扩展池（已用 `10800..11335`，其中 `zfp-fttr` 下行占 `11316..11327`、上行 GEM CPU 尾占 `11328..11335`；**`PC 11336..11799` 共 `464` 槽开放申请**）。
+- **Zone E2A（`PC 10800..11799`，1,000 槽）**：流控/无线/伴侣/隧道扩展池（已用 `10800..11335`，其中 `zfp-fttr` 下行占 `11316..11327`、上行 GEM CPU 尾占 `11328..11335`；`11448..11575` 登记给默认关闭的实验性 `zfp-6in4`；其余未分段的 `PC 11336..11447`、`11608..11799` 开放申请）。
   - 有线/WAN 分段 `11576..11607`（`ZFP_WIRED_WAN_START..END`，`static_assert` 守界）：`zfp-l2b-ut-ovf` 占 `11576..11579`，其余 `11580..11607` 留给本分段。
 - **Zone E2B（`PC 11800..12207`，408 槽）**：代理/TUN/分片/加密扩展池（已用 `11800..11879`；**`PC 11880..12207` 共 `328` 槽开放申请**，`12208+` 为原厂静态尾表禁区）。
 
@@ -70,6 +70,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 | **`zfp-l2b`** / **`zfp-l2b-epon`** / **`zfp-l2b-wifi`** | Zone G (`5356..5639`)<br>Zone E2A (`11100..11123`) | 纯二层透明桥、LAN↔LAN、EPON 裸桥及有线↔无线二层单播硬件快转，带 STP 转发态守卫 | 按桥接模式动态加载；纯 L3 模式下自动擦除回 IDLE |
 | **`zfp-tnl`** | Zone G (`5716..5723`)<br>Zone E2A (`11196..11199`) | 单通 / 双通 4in6、PPPoE+4in6（默认动态 Flow Label 归一化收敛 WANID）与 NAT66 的 ZCAM 硬件内联封装 | 全机型支持，默认启用 PPPoE+4in6 加速 |
 | **`zfp-tnl-rss`** | Zone G (`5724..5747`)<br>Zone E2A (`11200..11315`) | 隧道封装流量（4in6 / 6in4 / GRE 等）按内层五元组对称哈希 RSS 分发 | `ZX279133` / `ZX279132` 全机型默认启用 |
+| **`zfp-6in4`**（实验性，默认关闭） | Zone E2A (`11448..11539`，登记 `11448..11575`) | 6in4 / 6rd（sit）双向硬件转发的预留代码：原厂没有 6in4/IPIP 硬件卸载，本路径未经实机验证 | 默认关闭（`nf_flow_table.hw_6in4=0`、`fnoffload.tun_6in4_offload=0`）：不装载、不改 PPU，6in4 走软件快转；两个参数都置 1 才按需装载；PPPoE / 带 VLAN 的 WAN 不卸载 |
 | **`zfp-sqm`** | Zone E2A (`10800..10807`) | NPU Smart SQM v5 硬件队列调度、`2,028` 桶 `PLCR-4K` `O(1)` 共享限速桶、DPI 与活跃端口单字 RED/USCH 遥测 | 支持无损动态开关（关闭即摘钩透传且与 `4in6` 零冲突） |
 | **`zfp-acl`** | Zone E2A (`10808..10823`) | 本地转发 ACL 与客户端级硬件限速控制（联动 `zx279133-host` `O(1)` MAC 哈希表） | 随 `zte-client-limits` / NPU 策略联动 |
 | **`zfp-wifi`** / **`zfp-wmm`** | Zone E2A (`10824..10875`) | 无线硬件快转、`wifi_wcid_valid` 位图加速、Fake-IP 旁路、每 VAP 隔离/回环及 VLAN PCP / DSCP→WMM 优先级恢复 | 通用无线快转常驻；WMM 仅带硬件 WOE 机型启用 |
@@ -107,7 +108,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 
 ## 核心特性
 
-- **ZFP V4.0 三层全栈硬件转发架构**：标准 `nf_flow_table`（4 分片对称五元组保序队列 + `NF_FLOW_WANT_DEL` 零漏拆 + RCU 无锁终端绑定）→ `fnoffload.ko`（半字节无分支 CRC-32 + 邻居 MAC 变更精准淘汰 + `SE-DDR` 硬件发布屏障）→ `npu.ko` 三层架构，完整支持 IPv4/IPv6、`802.1ad+802.1Q` 双层 QinQ、`802.1p PCP` 优先级透传、PPPoE、NAT44 及 DS-Lite / 4in6（`zfp-tnl`）NPU 硬件隧道卸载；以下走 CPU、不在 NPU 硬件里（隧道部分按“原厂不硬件卸载就不做”的规则：已评估的原厂固件里能证明在硬件里的只有 DS-Lite / 4in6）：NAT66（默认关闭，`experimental_nat66=1` 才尝试卸载）、6in4 / 6rd / IPIP / GREv0（内核软件 `nf_flow_table` 两段式快转）以及 WireGuard / xfrm / OpenVPN / TUN / VXLAN（隧道网卡作为 flowtable 纯软件成员走软件快转），均由 CPU 逐包处理，原厂评估与证据见 `docs/tunnel-and-cpu-paths.md`；IPsec AES-GCM/SM4 另由 BTTL SEC 硬件加解密，并实现 `ZX279133` 与 `ZX279132` 双 SoC 微码能力平权。
+- **ZFP V4.0 三层全栈硬件转发架构**：标准 `nf_flow_table`（4 分片对称五元组保序队列 + `NF_FLOW_WANT_DEL` 零漏拆 + RCU 无锁终端绑定）→ `fnoffload.ko`（半字节无分支 CRC-32 + 邻居 MAC 变更精准淘汰 + `SE-DDR` 硬件发布屏障）→ `npu.ko` 三层架构，完整支持 IPv4/IPv6、`802.1ad+802.1Q` 双层 QinQ、`802.1p PCP` 优先级透传、PPPoE、NAT44 及 DS-Lite / 4in6（`zfp-tnl`）NPU 硬件隧道卸载；以下走 CPU、不在 NPU 硬件里（隧道部分按“原厂不硬件卸载就不做”的规则：已评估的原厂固件里能证明在硬件里的只有 DS-Lite / 4in6）：NAT66（默认关闭，`experimental_nat66=1` 才尝试卸载）、6in4 / 6rd / IPIP / GREv0（内核软件 `nf_flow_table` 两段式快转）以及 WireGuard / xfrm / OpenVPN / TUN / VXLAN（隧道网卡作为 flowtable 纯软件成员走软件快转），均由 CPU 逐包处理，原厂评估与证据见 `docs/tunnel-and-cpu-paths.md`（6in4 另有默认关闭的实验性硬件路径 `zfp-6in4`，未经实机验证）；IPsec AES-GCM/SM4 另由 BTTL SEC 硬件加解密，并实现 `ZX279133` 与 `ZX279132` 双 SoC 微码能力平权。
 - **NPU Smart SQM v5 与 L7 应用流控**：全机型启用 32 MiB `se-ddr`、内联 `struct nf_conn` 无锁零驱逐 SQM 标签、1000 槽 PPU 纯 SRAM 硬件 DPI、`2,028` 桶 `PLCR-4K` `O(1)` 共享桶硬件限速、活跃端口单字 RED 遥测、内置 `ZOAF v2` 应用特征库、按应用/终端时长与流量配额管控及独立内存隔离守护 `sqm-npu-autorate`（默认 `experimental_sqm=0` 保持线速透传，开启时与 `4in6` 硬件隧道零冲突共存）。
 - **TUN 零 `sk_buff` XDP 直通与同流归并加速**：`kmod-npu-tun` 替代标准 `kmod-tun`，提供 64 帧批量 XDP 直灌、8 路流哈希记忆化同流归并、`ptr_ring` 单锁合并、Per-NAPI 无锁 IPv6 路由微缓存与硬件 L4 校验和卸载，支持 Mihomo / Sing-box / Prism / Tailscale / EasyTier / ZeroTier / OpenVPN。
 - **BTTL SEC / TRNG `64B` 安全零拷贝与 `Half-ZC` 硬件加解密**：支持 AES-GCM / CBC / CTR / CCM、SM4 / SM3、SHA1–512 等 26 项算法，严格守护 ARM64 `64B` Cacheline DMA 边界安全，提供非对齐原地加解密 `Half-ZC` 单拷贝快径与 PD0 位图批量回收，配套 `/dev/crypto`、OpenSSL 硬件引擎、kTLS 与 IPsec ESP GRO 卸载。

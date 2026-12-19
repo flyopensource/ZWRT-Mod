@@ -102,7 +102,8 @@
 /* With no established slave to compare with, a newly ranged slave never
  * heard after its T-CONT was written is a strike, not yet a fallback: a
  * receive problem of that slave (phase, EqD) looks the same. This many
- * registrations in a row, with no slave heard in between, fall back.
+ * such registrations (one per slave, several slaves at once add up), with
+ * no slave heard in between, fall back.
  */
 #define FTTR_DBA_FRESH_STRIKES	3U
 /* hw SN / ranging window: how long the second reset lead stays on after the

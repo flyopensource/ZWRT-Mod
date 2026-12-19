@@ -2116,8 +2116,11 @@ stuck:
  *  - a newly ranged slave that has shown no life at all since its OMCC
  *    T-CONT was written, while every established slave fell silent too; or,
  *    with no established slave at all, FTTR_DBA_FRESH_STRIKES registrations
- *    in a row like that with no slave heard in between (one such slave may
- *    have a receive problem of its own: it is dropped and ranges again); or
+ *    like that (of one slave in turn or of several at once) with no slave
+ *    heard in between. One such registration alone may be a receive
+ *    problem of that slave (phase, EqD): it is dropped and ranges again.
+ *    A lone slave that never gets through for good still falls back on
+ *    the third, as the hw DBA cannot be told apart from it then; or
  *  - two or more established slaves that all fell silent together.
  * Life is a counted burst (the poll's burst_det_delta, which needs the URX
  * indirect read) or a PLOAMu or OMCI frame (last_seen_mono, which needs
@@ -2132,7 +2135,8 @@ stuck:
 static void zx201_dba_watchdog(struct fttr_ctx *ctx, int64_t now)
 {
 	struct fttr_onu *fresh = NULL;
-	unsigned int n_est = 0, n_alive = 0;
+	struct fttr_onu *due[FTTR_MAX_ONUS];
+	unsigned int n_est = 0, n_alive = 0, n_due = 0;
 	int64_t lo = INT64_MAX, hi = 0;
 
 	if (!ctx->dba_hw || ctx->relight_pending || !ctx->laser_on)
@@ -2177,8 +2181,11 @@ static void zx201_dba_watchdog(struct fttr_ctx *ctx, int64_t now)
 		if (!o->dba_alive) {
 			wd = ctx->drift_ind_ok && o->rate == FTTR_RATE_GPON ?
 			     FTTR_DBA_WD_SEC : FTTR_DBA_WD_NOBURST_SEC;
-			if (now - o->dba_omcc_mono >= wd)
+			if (now - o->dba_omcc_mono >= wd) {
 				fresh = o;
+				if (!o->dba_wd_struck)
+					due[n_due++] = o;
+			}
 			continue;
 		}
 		if (!counted && !fttr_onu_service_open(ctx, o))
@@ -2201,21 +2208,27 @@ static void zx201_dba_watchdog(struct fttr_ctx *ctx, int64_t now)
 		return;
 	}
 	if (fresh && !n_est) {
-		/* Nothing to compare with: one strike per registration */
-		if (fresh->dba_wd_struck)
+		/* Nothing to compare with: one strike per registration, so
+		 * several slaves never heard at once (a master start with all
+		 * of them ranging) add up at once
+		 */
+		if (!n_due)
 			return;
-		fresh->dba_wd_struck = true;
-		if (ctx->dba_fresh_strikes < UINT8_MAX)
-			ctx->dba_fresh_strikes++;
+		for (unsigned int k = 0; k < n_due; k++) {
+			due[k]->dba_wd_struck = true;
+			if (ctx->dba_fresh_strikes < UINT8_MAX)
+				ctx->dba_fresh_strikes++;
+		}
+		fresh = due[n_due - 1];
 		if (ctx->dba_fresh_strikes < FTTR_DBA_FRESH_STRIKES) {
-			fprintf(stderr, "zte-fttrd: hardware DBA watchdog: onu=%u SN=%s sent nothing in %llds after its T-CONT was written and no other slave is online (%u/%u in a row): left to register again\n",
+			fprintf(stderr, "zte-fttrd: hardware DBA watchdog: onu=%u SN=%s sent nothing in %llds after its T-CONT was written and no established slave to compare with (%u/%u registrations in a row): left to register again\n",
 				fresh->onu_id, fresh->sn, (long long)(now - fresh->dba_omcc_mono),
 				ctx->dba_fresh_strikes, FTTR_DBA_FRESH_STRIKES);
 			return;
 		}
-		fprintf(stderr, "zte-fttrd: hardware DBA watchdog: onu=%u SN=%s sent nothing in %llds after its T-CONT was written, registration %u in a row that never got through\n",
+		fprintf(stderr, "zte-fttrd: hardware DBA watchdog: onu=%u SN=%s sent nothing in %llds after its T-CONT was written (%u slave(s) in this check), registration %u in a row that never got through\n",
 			fresh->onu_id, fresh->sn, (long long)(now - fresh->dba_omcc_mono),
-			ctx->dba_fresh_strikes);
+			n_due, ctx->dba_fresh_strikes);
 		zx201_dba_fallback(ctx, FTTR_DBA_R_NO_GRANTS);
 		return;
 	}

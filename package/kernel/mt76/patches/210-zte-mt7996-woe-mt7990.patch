@@ -26,12 +26,10 @@ G100P firmware (mtk_pci.ko / mt_wifi.ko / np.ko, woe cfg chip_id=0):
 Built only when the package passes CONFIG_MT7996_ZTE_WOE=y (TARGET_zte,
 together with DEPENDS on kmod-zte-npu: mt7996e then links against npu.ko)
 and the kernel has CONFIG_ZTE_ZX279133_ETH. At run time it needs MT7990,
-a single HIF, no WED/NPU and zte_woe_available() (WOE DT node enabled).
+a single HIF, no WED/NPU, zte_woe_available() (WOE DT node enabled) and
+zte_woe_rx_connac3() (kernel patch 791: the DT selects PPU overlay
+Variant C, the mcode_mtk7992 RX path for the connac3 RXD from patch 790).
 mt7996e.zte_woe_en=0 turns it off at load time.
-
-The PPU side (mcode_mtk7992 RX overlay for the connac3 RXD) comes with
-kernel patch 790 and the np.c selection; the G100P DT must not enable
-the WOE node before that, or the MT7916 RX overlay would run.
 
 Signed-off-by: vhu231
 ---
@@ -344,10 +342,10 @@ index 12523dd..6fcd02e 100644
  		goto free_hif2_irq;
 diff --git a/mt7996/zte_woe.c b/mt7996/zte_woe.c
 new file mode 100644
-index 0000000..2295f71
+index 0000000..b849f65
 --- /dev/null
 +++ b/mt7996/zte_woe.c
-@@ -0,0 +1,1574 @@
+@@ -0,0 +1,1580 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 hardware WOE adapter for mt76 / mt7996e (MT7993, "MT7990")
@@ -1278,6 +1276,12 @@ index 0000000..2295f71
 +	    mtk_wed_device_active(&mdev->mmio.wed) ||
 +	    mt76_npu_device_active(mdev) || !zte_woe_available())
 +		return;
++	/* the RX path is PPU overlay Variant C (DT zte,woe-rx-connac3) */
++	if (!zte_woe_rx_connac3()) {
++		dev_warn(mdev->dev,
++			 "ZTE WOE: no zte,woe-rx-connac3 in DT (PPU overlay Variant C), WOE stays off\n");
++		return;
++	}
 +
 +	mdev->hwrro_mode = MT76_HWRRO_V3_1;
 +	dev->zte_woe_rro_host = true;

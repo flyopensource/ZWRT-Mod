@@ -117,6 +117,7 @@ static int omci_send_pdu(struct fttr_ctx *ctx, uint16_t gem, uint8_t msg_type,
  * works only with an ONU that answers within a few milliseconds.
  */
 #define OMCI_ACT_CREATE		0x44U
+#define OMCI_ACT_DELETE		0x46U
 #define OMCI_ACT_SET		0x48U
 #define OMCI_ACT_GET		0x49U
 #define OMCI_ACT_MIB_UPLOAD	0x4dU
@@ -132,6 +133,7 @@ static int omci_send_pdu(struct fttr_ctx *ctx, uint16_t gem, uint8_t msg_type,
 #define OMCI_BP_ANI		0x0101U	/* ME 47 instances, freely chosen by the OLT */
 #define OMCI_BP_UNI		0x2101U
 #define OMCI_BP_VEIP		0xa101U
+#define OMCI_BP_MGMT		0x4101U	/* IP host bridge port, also its ME 84 */
 
 enum omci_prov_phase {
 	OMCI_PROV_IDLE = 0,
@@ -153,6 +155,7 @@ struct omci_req {
 	uint16_t me_inst;
 	uint8_t c[32];
 	bool must;	/* the slave carries no traffic without it */
+	bool mgmt;	/* management VLAN step: a timeout skips it */
 };
 
 static void put16(uint8_t *p, uint16_t v)
@@ -198,6 +201,10 @@ static void omci_oltg_req(struct omci_req *r)
 /* Request number "step" of the service model the factory master builds for its
  * slaves: one transparent MAC bridge that joins every LAN port, the VEIP and
  * the GEM ports. There is no VLAN filter, so tagged frames pass as they are.
+ * With the management VLAN on, the slave's IP host joins the bridge on its own
+ * port, which alone carries a VLAN filter (the management VID). The UNI, VEIP
+ * and ANI ports keep no filter and there is no ME 171: a ZWRT slave would turn
+ * those into flows that take the user LAN's untagged and tagged traffic.
  * Returns false past the last step.
  */
 static bool omci_cfg_step(const struct fttr_onu *onu, unsigned int step,
@@ -345,6 +352,42 @@ static bool omci_cfg_step(const struct fttr_onu *onu, unsigned int step,
 			return true;
 		}
 	}
+
+	/* Management VLAN. None of it is needed for user traffic. The IP host
+	 * is switched on last, and only once its port and VLAN filter exist:
+	 * otherwise it would sit on the user bridge without a filter.
+	 */
+	if (!onu->omci_mgmt_vid || !onu->omci_has_iphost)
+		return false;
+	r->mgmt = true;
+	if (step == n++) {
+		omci_bridge_port(r, OMCI_BP_MGMT, 0x30U, 4U, onu->omci_iphost);
+		return true;
+	}
+	if (step == n++) {
+		/* VLAN tagging filter data: VID list, forward operation, entries */
+		r->me_class = 84U;
+		r->me_inst = OMCI_BP_MGMT;
+		put16(&r->c[0], onu->omci_mgmt_vid); /* TCI: priority 0, CFI 0 */
+		r->c[24] = 0x10U; /* positive VID filter, untagged discarded */
+		r->c[25] = 1U;
+		return true;
+	}
+	if (step == n++) {
+		if (onu->omci_mgmt_ok) {
+			r->type = OMCI_ACT_SET; /* IP host config data: IP options */
+			r->me_class = 134U;
+			r->me_inst = onu->omci_iphost;
+			r->c[0] = 0x80U;
+			r->c[2] = 0x0bU; /* enable IP stack, respond to ping, DHCP */
+		} else {
+			/* Port or filter refused or unanswered: take the port away */
+			r->type = OMCI_ACT_DELETE;
+			r->me_class = 47U;
+			r->me_inst = OMCI_BP_MGMT;
+		}
+		return true;
+	}
 	return false;
 }
 
@@ -425,6 +468,14 @@ static void omci_prov_send(struct fttr_ctx *ctx, struct fttr_onu *onu, bool rese
 
 static void omci_prov_enter(struct fttr_ctx *ctx, struct fttr_onu *onu, uint8_t phase)
 {
+	if (phase == OMCI_PROV_CONFIG && onu->omci_mgmt_vid && !onu->omci_has_iphost &&
+	    !onu->omci_iphost_warned) {
+		onu->omci_iphost_warned = true;
+		fprintf(stderr, "zte-fttrd: onu=%u SN=%s reports no IP host (ME 134): no management VLAN\n",
+			onu->onu_id, onu->sn);
+	}
+	if (phase == OMCI_PROV_CONFIG)
+		onu->omci_mgmt_ok = true;
 	onu->prov_phase = phase;
 	onu->prov_step = 0U;
 	omci_prov_send(ctx, onu, false);
@@ -442,6 +493,9 @@ int omci_olt_provision_onu(struct fttr_ctx *ctx, struct fttr_onu *onu)
 	onu->telemetry_turn = 0U;
 	onu->omci_uni_cnt = 0U;
 	onu->omci_has_veip = false;
+	onu->omci_has_iphost = false;
+	/* Fixed for the whole run, so every step and its reply agree */
+	onu->omci_mgmt_vid = ctx->cfg.mgmt_enabled ? ctx->cfg.mgmt_vid : 0U;
 	onu->omci_tcont = OMCI_DEF_TCONT;
 	onu->omci_tcont_seen = false;
 	onu->omci_us_queue = 0U;
@@ -479,6 +533,12 @@ static void omci_prov_learn(struct fttr_onu *onu, const uint8_t c[32])
 		if (!onu->omci_has_veip || inst < onu->omci_veip)
 			onu->omci_veip = inst;
 		onu->omci_has_veip = true;
+		break;
+	case 134U: /* IP host config data; a ZWRT slave has instance 1 */
+		if (!onu->omci_has_iphost || inst < onu->omci_iphost)
+			onu->omci_iphost = inst;
+		onu->omci_has_iphost = true;
+		onu->omci_iphost_warned = false;
 		break;
 	case 262U: /* T-CONT */
 		if (!onu->omci_tcont_seen || inst < onu->omci_tcont)
@@ -753,6 +813,8 @@ static void omci_prov_reply(struct fttr_ctx *ctx, struct fttr_onu *onu,
 				r.must ? "" : " (optional)");
 			if (r.must)
 				onu->prov_failed = true;
+			if (r.mgmt && r.type == OMCI_ACT_CREATE)
+				onu->omci_mgmt_ok = false;
 		}
 		break;
 	}
@@ -767,6 +829,7 @@ bool omci_olt_provision_tick(struct fttr_ctx *ctx)
 
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
 		struct fttr_onu *o = &ctx->onus[i];
+		struct omci_req r;
 		/* OLT-G is the first request after O5, when the OMCC may lag */
 		bool slow = o->prov_phase == OMCI_PROV_RESET ||
 			    o->prov_phase == OMCI_PROV_UPLOAD ||
@@ -801,6 +864,19 @@ bool omci_olt_provision_tick(struct fttr_ctx *ctx)
 				o->onu_id, o->prov_step, o->prov_total);
 			omci_prov_enter(ctx, o, OMCI_PROV_CONFIG);
 			pending = true;
+			continue;
+		}
+		/* A management VLAN step is optional: go on without it. A Create
+		 * that may or may not have been applied keeps the IP host off.
+		 */
+		if (o->prov_phase == OMCI_PROV_CONFIG && omci_prov_req(o, &r) && r.mgmt) {
+			fprintf(stderr, "zte-fttrd: onu=%u OMCI timeout on ME %u inst 0x%x (optional)\n",
+				o->onu_id, r.me_class, r.me_inst);
+			if (r.type == OMCI_ACT_CREATE)
+				o->omci_mgmt_ok = false;
+			o->prov_step++;
+			omci_prov_send(ctx, o, false);
+			pending |= o->prov_phase != OMCI_PROV_IDLE;
 			continue;
 		}
 		fprintf(stderr, "zte-fttrd: onu=%u SN=%s OMCI timeout in phase %u step %u\n",
@@ -927,6 +1003,35 @@ void omci_olt_handle_rx(struct fttr_ctx *ctx)
 		omci_prov_reply(ctx, o, &f);
 		if (action == 9U && me_class == 2U && f.content[0] == 0)
 			omci_audit(ctx, o, f.content[3]);
+	}
+}
+
+/* zte_fttr.mgmt changed: provision again every slave whose service model was
+ * built (or is being built) with another management VLAN. The MIB reset
+ * interrupts its traffic for a few seconds. A slave still in LOID
+ * authentication picks the new settings up when it gets there.
+ */
+void omci_olt_mgmt_changed(struct fttr_ctx *ctx)
+{
+	uint16_t vid = ctx->cfg.mgmt_enabled ? ctx->cfg.mgmt_vid : 0U;
+
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		struct fttr_onu *o = &ctx->onus[i];
+
+		if (!o->present || !o->online || o->prov_phase >= OMCI_PROV_OLTG ||
+		    !fttr_onu_service_open(ctx, o) || o->omci_mgmt_vid == vid)
+			continue;
+		if (o->prov_phase == OMCI_PROV_IDLE && o->state != ONU_STATE_OMCI_SYNCED)
+			continue;
+		/* Its MIB upload showed no IP host: nothing to add or take away */
+		if (!o->omci_has_iphost && (o->prov_phase == OMCI_PROV_IDLE ||
+					    o->prov_phase == OMCI_PROV_CONFIG))
+			continue;
+		fprintf(stderr, "zte-fttrd: onu=%u SN=%s management VLAN changed, provisioning again\n",
+			o->onu_id, o->sn);
+		o->state = ONU_STATE_O5_OPERATION;
+		o->prov_tries = 0U;
+		(void)omci_olt_provision_onu(ctx, o);
 	}
 }
 

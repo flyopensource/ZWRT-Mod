@@ -167,6 +167,79 @@ function valid_vlan(v) {
 	return n >= 1 && n <= 4094 && !(n >= 59 && n <= 62);
 }
 
+/* Management VLAN (section 'mgmt'): defaults used when the section is missing */
+const MGMT_DEF_VID = 4000;
+const MGMT_DEF_IPADDR = '172.31.254.1';
+const MGMT_DEF_NETMASK = '255.255.255.0';
+const MGMT_MAX_LEASES = 256;
+
+/* Dotted quad -> integer, or null */
+function ip4_int(s) {
+	const m = match('' + (s ?? ''), /^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$/);
+	if (!m)
+		return null;
+	let n = 0;
+	for (let i = 1; i <= 4; i++) {
+		const o = +m[i];
+		if (o > 255)
+			return null;
+		n = n * 256 + o;
+	}
+	return n;
+}
+
+/* Prefix length of a contiguous netmask, or -1 */
+function mask_prefix(s) {
+	const n = ip4_int(s);
+	if (n == null)
+		return -1;
+	let len = 0;
+	while (len < 32 && (n & (0x80000000 >> len)) != 0)
+		len++;
+	return (((0xffffffff << (32 - len)) & 0xffffffff) == n) ? len : -1;
+}
+
+function valid_mgmt_vid(v) {
+	const n = +v;
+	return type(n) == 'int' && n >= 2 && n <= 4094 && !(n >= 59 && n <= 62);
+}
+
+function mgmt_config(uci) {
+	const m = uci.get_all('zte_fttr', 'mgmt') || {};
+	const present = (uci.get('zte_fttr', 'mgmt') == 'mgmt');
+	return {
+		present: present,
+		enabled: m.enabled == '1',
+		vid: valid_mgmt_vid(m.vid) ? +m.vid : MGMT_DEF_VID,
+		ipaddr: (ip4_int(m.ipaddr) != null) ? m.ipaddr : MGMT_DEF_IPADDR,
+		netmask: (mask_prefix(m.netmask) > 0) ? m.netmask : MGMT_DEF_NETMASK,
+		lan_access: m.lan_access != '0'
+	};
+}
+
+/* A LAN-side VLAN already using vid (sections made by zte-fttr-mgmt are ours) */
+function lan_uses_vid(uci, vid) {
+	let used = false;
+	if (!uci.load('network'))
+		return false;
+	const lan_if = { 'br-lan': true, 'fttr0': true };
+	uci.foreach('network', 'device', (s) => {
+		if (s.name == 'br-lan' && type(s.ports) == 'array')
+			for (let pt in s.ports)
+				lan_if[pt] = true;
+	});
+	uci.foreach('network', 'bridge-vlan', (s) => {
+		if (s.device == 'br-lan' && +s.vlan == vid)
+			used = true;
+	});
+	uci.foreach('network', 'device', (s) => {
+		if ((s.type == '8021q' || s.type == '8021ad') && s.zte_fttr_mgmt != '1' &&
+		    +s.vid == vid && lan_if[s.ifname || ''])
+			used = true;
+	});
+	return used;
+}
+
 /* Query upstream GPON/XG-PON/10G-EPON link state directly via zte-ponctl (zero rpcd self-call) */
 function query_upstream_pon(uci) {
 	const up = {
@@ -296,6 +369,7 @@ const methods = {
 				request_password: g.request_password == '1',
 				o5_burst_watchdog: g.o5_burst_watchdog != '0'
 			};
+			const mgmt = mgmt_config(uci);
 
 			const saved_onus = {};
 			uci.foreach('zte_fttr', 'onu', (s) => {
@@ -385,6 +459,7 @@ const methods = {
 				service_running: type(daemon) == 'object',
 				board_model: trim(readfile('/tmp/sysinfo/model') || 'ZTE FTTR Gateway'),
 				config: cfg,
+				mgmt: mgmt,
 				upstream_pon: up_pon,
 				fttr_slave: {
 					enabled: !!up_pon.fttr_slave_enabled,
@@ -645,6 +720,111 @@ const methods = {
 			else
 				bus_call('zte.fttr', 'reload');
 			return { ok: true, restarted: restart };
+		}
+	},
+
+	/* Leases of the management subnet from the dnsmasq lease file(s) */
+	get_mgmt_leases: {
+		call: function() {
+			const uci = cursor();
+			uci.load('zte_fttr');
+			const mgmt = mgmt_config(uci);
+			const plen = mask_prefix(mgmt.netmask);
+			const mask = (0xffffffff << (32 - plen)) & 0xffffffff;
+			const net = ip4_int(mgmt.ipaddr) & mask;
+
+			const files = [];
+			if (uci.load('dhcp'))
+				uci.foreach('dhcp', 'dnsmasq', (s) => {
+					if (s.leasefile && !(s.leasefile in files))
+						push(files, s.leasefile);
+				});
+			if (!length(files))
+				push(files, '/tmp/dhcp.leases');
+
+			const leases = [];
+			const seen = {};
+			for (let f in files) {
+				for (let line in split(readfile(f) || '', '\n')) {
+					const c = split(trim(line), /[ \t]+/);
+					if (length(c) < 4 || length(leases) >= MGMT_MAX_LEASES)
+						continue;
+					const ipn = ip4_int(c[2]);
+					if (ipn == null || (ipn & mask) != net || seen[c[2]])
+						continue;
+					if (!match(c[1], /^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$/))
+						continue;
+					seen[c[2]] = true;
+					push(leases, {
+						ip: c[2],
+						ipn: ipn,
+						mac: lc(c[1]),
+						hostname: (c[3] == '*') ? '' : clean_ascii(c[3], 63),
+						expires: match(c[0], /^[0-9]+$/) ? +c[0] : 0
+					});
+				}
+			}
+			sort(leases, (a, b) => a.ipn - b.ipn);
+			for (let l in leases)
+				delete l.ipn;
+
+			const st = bus_call('network.interface.fttr_mgmtdn', 'status');
+			return {
+				mgmt: mgmt,
+				iface: {
+					present: type(st) == 'object',
+					up: !!st?.up,
+					device: st?.l3_device || st?.device || '',
+					address: st?.['ipv4-address']?.[0]?.address || ''
+				},
+				leases: leases
+			};
+		}
+	},
+
+	set_mgmt: {
+		args: { payload: {} },
+		call: function(req) {
+			const p = req.args?.payload || {};
+			const vid = +(p.vid ?? MGMT_DEF_VID);
+			const ipaddr = trim('' + (p.ipaddr ?? ''));
+			const netmask = trim('' + (p.netmask ?? ''));
+
+			if (!valid_mgmt_vid(vid))
+				return { ok: false, error: '管理 VLAN ID 需为 2..4094 的整数，且不能使用系统保留 VID 59..62' };
+			const ipn = ip4_int(ipaddr);
+			if (ipn == null)
+				return { ok: false, error: '主光猫管理地址不是有效的 IPv4 地址' };
+			const plen = mask_prefix(netmask);
+			/* The DHCP pool is .100-.199 of the subnet: /24 or larger */
+			if (plen < 8 || plen > 24)
+				return { ok: false, error: '子网掩码需为 255.0.0.0 到 255.255.255.0 之间的连续掩码' };
+			const hostmask = 0xffffffff >> plen;
+			if ((ipn & hostmask) == 0 || (ipn & hostmask) == hostmask)
+				return { ok: false, error: '主光猫管理地址不能是网络地址或广播地址' };
+
+			const uci = cursor();
+			uci.load('zte_fttr');
+			const iptv = +(uci.get('zte_fttr', 'global', 'iptv_vlan') || 0);
+			if (iptv && iptv == vid)
+				return { ok: false, error: '管理 VLAN ID 与 IPTV 组播 VLAN 相同' };
+			if (lan_uses_vid(uci, vid))
+				return { ok: false, error: `VLAN ${vid} 已被局域网（br-lan / fttr0）使用，请换一个管理 VLAN ID` };
+
+			if (uci.get('zte_fttr', 'mgmt') != 'mgmt')
+				uci.set('zte_fttr', 'mgmt', 'mgmt');
+			uci.set('zte_fttr', 'mgmt', 'enabled', p.enabled ? '1' : '0');
+			uci.set('zte_fttr', 'mgmt', 'vid', '' + vid);
+			uci.set('zte_fttr', 'mgmt', 'ipaddr', ipaddr);
+			uci.set('zte_fttr', 'mgmt', 'netmask', netmask);
+			uci.set('zte_fttr', 'mgmt', 'lan_access', (p.lan_access === false) ? '0' : '1');
+			uci.commit('zte_fttr');
+
+			/* The init script runs zte-fttr-mgmt sync (network, dhcp,
+			 * firewall) and re-provisions the slaves.
+			 */
+			system(['/bin/sh', '-c', '(/etc/init.d/zte-fttrd reload >/dev/null 2>&1) &']);
+			return { ok: true };
 		}
 	},
 

@@ -929,6 +929,7 @@ function build_hw_regs() {
 	const omci_ik = c.get('pon', 'main', 'omci_ik_mode') || '1';
 	const mcast_gem = c.get('pon', 'main', 'mcast_gem') || 'auto';
 	const olt_time = c.get('pon', 'main', 'olt_time') || '1';
+	const mgmt_vlan = c.get('pon', 'main', 'mgmt_vlan') || 'auto';
 	const pon_in_lan = access('/sys/class/net/br-lan/brif/pon') ? '1' : '0';
 	const l2br_untagged = read_trim('/sys/module/npu_pon/parameters/l2br_gpon_untagged_state') ||
 		read_trim('/sys/module/npu_pon/parameters/l2br_gpon_untagged') || 'n/a';
@@ -942,6 +943,7 @@ function build_hw_regs() {
 	push(lines, `omci_ik_mode : ${omci_ik}`);
 	push(lines, `mcast_gem    : ${mcast_gem}`);
 	push(lines, `olt_time     : ${olt_time}`);
+	push(lines, `mgmt_vlan    : ${mgmt_vlan}`);
 	push(lines, `pon_in_lan   : ${pon_in_lan} (l2br_gpon_untagged: ${l2br_untagged})`);
 	push(lines, `pon_sdt_wan  : ${sdt_wan}`);
 	push(lines, `enh_sec_dis  : ${enh_dis}`);

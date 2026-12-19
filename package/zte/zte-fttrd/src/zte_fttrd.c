@@ -498,6 +498,9 @@ static void load_uci_config(struct fttr_ctx *ctx)
 	ctx->cfg.keepalive_by_burst = false;
 	ctx->cfg.request_password = false;
 	ctx->cfg.o5_burst_watchdog = true;
+	/* No 'mgmt' section (a config kept from an older release): off */
+	ctx->cfg.mgmt_enabled = false;
+	ctx->cfg.mgmt_vid = FTTR_MGMT_VID_DEF;
 
 	if (!u)
 		return;
@@ -599,6 +602,26 @@ static void load_uci_config(struct fttr_ctx *ctx)
 					lo.password = uci_lookup_option_string(u, s, "loid_password");
 					lo.dup_check = uci_lookup_option_string(u, s, "loid_dup_check");
 					lo.retry_sec = uci_lookup_option_string(u, s, "loid_retry_sec");
+				}
+			} else if (strcmp(s->type, "mgmt") == 0 &&
+				   strcmp(s->e.name, "mgmt") == 0) {
+				const char *v;
+				char *end = NULL;
+				unsigned long n;
+
+				if ((v = uci_lookup_option_string(u, s, "enabled")))
+					ctx->cfg.mgmt_enabled = !strcmp(v, "1");
+				/* Decimal, as zte-fttr-mgmt reads it. 59..62 are the
+				 * internal DSA VIDs.
+				 */
+				if ((v = uci_lookup_option_string(u, s, "vid")) && v[0]) {
+					errno = 0;
+					n = strtoul(v, &end, 10);
+					if (v[0] >= '0' && v[0] <= '9' && !errno && end && !*end &&
+					    n >= 2UL && n <= 4094UL && (n < 59UL || n > 62UL))
+						ctx->cfg.mgmt_vid = (uint16_t)n;
+					else
+						fprintf(stderr, "zte-fttrd: uci mgmt vid '%s' ignored (2..4094, not 59..62)\n", v);
 				}
 			} else if (strcmp(s->type, "onu") == 0) {
 				const char *sn = uci_lookup_option_string(u, s, "sn");
@@ -974,6 +997,7 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 {
 	static struct blob_buf b;
 	struct fttr_cfg old = g_ctx.cfg;
+	bool mgmt_changed;
 
 	(void)obj;
 	(void)method;
@@ -983,6 +1007,8 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 	/* Slaves admitted under other LOID rules register again */
 	if (!fttr_loid_policy_equal(&old, &g_ctx.cfg) && g_ctx.hw_ready && g_ctx.cfg.enabled)
 		zx201_olt_auth_policy_changed(&g_ctx);
+	mgmt_changed = old.mgmt_enabled != g_ctx.cfg.mgmt_enabled ||
+		       old.mgmt_vid != g_ctx.cfg.mgmt_vid;
 	fttr_secure_zero(&old, sizeof(old));
 	fttr_up_hw_guard_reset(&g_ctx);
 	g_ctx.idle_ticks = 0;
@@ -991,6 +1017,9 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 			g_ctx.onus[i].online = false;
 	}
 	fttr_sync_datapath_sysfs(&g_ctx, true);
+	/* Provisioned slaves get the new management VLAN MEs (MIB reset) */
+	if (mgmt_changed && g_ctx.hw_ready && g_ctx.cfg.enabled)
+		omci_olt_mgmt_changed(&g_ctx);
 	/* The new config decides what a UX3326S back from an I2C fault does */
 	if (g_ctx.bosa.i2c_fault)
 		g_ctx.bosa.i2c_fault_lit = g_ctx.cfg.enabled;

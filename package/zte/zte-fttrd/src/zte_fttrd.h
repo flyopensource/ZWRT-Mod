@@ -18,6 +18,7 @@
 #define FTTR_OMCI_MAX_TRIES	5U
 #define FTTR_OMCI_MAX_UNIS	8U
 #define FTTR_OLT_EQUIPMENT_ID	"ZWRT-FTTR"	/* OLT-G, tells a ZWRT slave who its master is */
+#define FTTR_MGMT_VID_DEF	4000U	/* zte_fttr.mgmt.vid when unset or invalid */
 #define FTTR_FRAME_BITS		(19440U * 8U)	/* 125 us at 1.24416G upstream */
 /* Pre-assigned delay (Teqd): the receiver expects every burst this many frames
  * after its grant. ZX201_REG_URX_TRDIS and the EqD sent to ONUs must agree.
@@ -374,6 +375,12 @@ struct fttr_onu {
 	uint16_t omci_us_queue;	/* ME 277 */
 	uint16_t omci_usq_tcont;	/* the T-CONT that queue feeds */
 	uint16_t omci_ds_queue;
+	/* Management VLAN (zte_fttr.mgmt) */
+	bool omci_has_iphost;
+	bool omci_iphost_warned;	/* "no ME 134" logged; cleared when one is seen */
+	bool omci_mgmt_ok;	/* IP host port and filter created: switch it on */
+	uint16_t omci_iphost;	/* ME 134 */
+	uint16_t omci_mgmt_vid;	/* VID this provisioning run uses, 0 = none */
 	uint8_t prov_tries;	/* attempts since the ONU entered O5 */
 	/* LOID authentication; until it succeeds only the OMCC is open */
 	uint8_t auth_state;	/* enum fttr_auth_state */
@@ -474,6 +481,11 @@ struct fttr_cfg {
 	uint32_t guaranteed_mbps;
 	uint32_t max_mbps;
 	uint16_t iptv_vlan;
+	/* Management VLAN to the slaves (section 'mgmt'); the interface,
+	 * DHCP and firewall side is /usr/libexec/zte-fttr-mgmt.
+	 */
+	bool mgmt_enabled;
+	uint16_t mgmt_vid;
 	/* LOID authentication. An invalid setting in a non-legacy mode keeps
 	 * every new slave on the OMCC only, it never falls back to legacy.
 	 */
@@ -691,6 +703,7 @@ int omci_olt_provision_onu(struct fttr_ctx *ctx, struct fttr_onu *onu);
 void omci_olt_auth_start(struct fttr_ctx *ctx, struct fttr_onu *onu);
 bool omci_olt_provision_tick(struct fttr_ctx *ctx);
 int omci_olt_poll_onu_telemetry(struct fttr_ctx *ctx, struct fttr_onu *onu);
+void omci_olt_mgmt_changed(struct fttr_ctx *ctx);
 void omci_olt_close(struct fttr_ctx *ctx);
 
 /* zte_fttrd.c */

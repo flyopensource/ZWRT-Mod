@@ -20,6 +20,24 @@ function renderKvRow(label, value) {
 	]);
 }
 
+/* pon_mgmt is created by zte-pond (zte-pon-mgmt) when the OLT provisions a management VLAN */
+function formatMgmtVlan(ifaces) {
+	var ifc = null;
+	(ifaces || []).forEach(function(i) {
+		if (i && i.interface === 'pon_mgmt')
+			ifc = i;
+	});
+	if (!ifc)
+		return (uci.get('pon', 'main', 'mgmt_vlan') === 'off') ? _('Disabled') : _('Not provisioned');
+
+	var m = String(ifc.l3_device || ifc.device || '').match(/\.(\d+)$/);
+	var addrs = Array.isArray(ifc['ipv4-address']) ? ifc['ipv4-address'] : [];
+	var addr = addrs.length && addrs[0].address
+		? addrs[0].address + '/' + addrs[0].mask
+		: (ifc.up ? _('No address') : _('Down'));
+	return (m ? m[1] : '-') + ' · ' + addr;
+}
+
 function renderSignalCell(label, ok, okText, badText, warnWhenBad) {
 	var tone = ok ? 'ok' : (warnWhenBad ? 'warn' : 'err');
 	return E('div', { 'class': 'zpon-signal-cell' }, [
@@ -758,6 +776,7 @@ return view.extend({
 				(drv.omci_tx_mode !== undefined ? drv.omci_tx_mode : '-') + ' / ' +
 				(drv.omci_ik_mode !== undefined ? drv.omci_ik_mode : '-')));
 			physRows.push(renderKvRow(_('OMCC Version'), omccHex));
+			physRows.push(renderKvRow(_('Management VLAN'), formatMgmtVlan(this.wanIfaces)));
 		}
 
 		var physCard = E('section', { 'class': 'zpon-card' }, [

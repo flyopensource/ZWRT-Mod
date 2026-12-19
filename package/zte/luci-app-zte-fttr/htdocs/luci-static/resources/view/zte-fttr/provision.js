@@ -7,17 +7,25 @@
 return view.extend({
 	load: function() {
 		api.ensureCss();
-		return api.getDashboard();
+		return this.loadAll();
+	},
+
+	/* Leases are optional: an older backend must not break the page */
+	loadAll: function() {
+		return Promise.all([
+			api.getDashboard(),
+			api.getMgmtLeases().catch(function() { return null; })
+		]);
 	},
 
 	reloadView: function(container) {
 		var self = this;
-		return api.getDashboard().then(function(d) {
-			dom.content(container, self.renderBody(d, container));
+		return this.loadAll().then(function(r) {
+			dom.content(container, self.renderBody(r[0], container, r[1]));
 		});
 	},
 
-	renderBody: function(data, container) {
+	renderBody: function(data, container, mgmtData) {
 		var self = this;
 		if (!data || !data.supported) {
 			return E('div', { 'class': 'zfttr-card' }, [
@@ -108,6 +116,45 @@ return view.extend({
 			return api.pill('err', '已拒绝：' + (why[o.auth_status] || '无结果（未应答或不支持）') + tail +
 				(o.auth_retry_s ? ('，' + o.auth_retry_s + ' 秒后重试') : ''));
 		};
+
+		/* 管理 VLAN（zte_fttr.mgmt） */
+		var mg = data.mgmt || {};
+		var mgPresent = mg.present === true;
+		var mgEn = E('input', { 'type': 'checkbox', 'checked': mg.enabled === true ? 'checked' : null });
+		var mgVid = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '2', 'max': '4094', 'value': String(mg.vid || 4000) });
+		var mgIp = E('input', { 'class': 'zfttr-input', 'maxlength': '15', 'value': mg.ipaddr || '172.31.254.1', 'placeholder': '例如 172.31.254.1' });
+		var mgMaskCur = mg.netmask || '255.255.255.0';
+		var mgMasks = [
+			['255.255.255.0', '255.255.255.0 (/24)'],
+			['255.255.254.0', '255.255.254.0 (/23)'],
+			['255.255.252.0', '255.255.252.0 (/22)'],
+			['255.255.0.0', '255.255.0.0 (/16)']
+		];
+		if (!mgMasks.some(function(o) { return o[0] === mgMaskCur; }))
+			mgMasks.push([mgMaskCur, mgMaskCur]);
+		var mgMask = E('select', { 'class': 'zfttr-select' }, mkOpts(mgMasks, mgMaskCur));
+		var mgLan = E('input', { 'type': 'checkbox', 'checked': mg.lan_access !== false ? 'checked' : null });
+
+		var ml = mgmtData || {};
+		var mlIf = ml.iface || {};
+		var mlLeases = Array.isArray(ml.leases) ? ml.leases : [];
+		var mgIfText = !mgmtData ? '无法读取管理口状态' :
+			!mlIf.present ? '主光猫管理口未创建（启用并保存后由 zte-fttrd 创建）' :
+			mlIf.up ? ('主光猫管理口已启用：' + (mlIf.address || '-') + (mlIf.device ? (' · ' + mlIf.device) : '')) :
+			'主光猫管理口未启用' + (mlIf.device ? (' · ' + mlIf.device) : '');
+		var validIp = function(ip) {
+			return /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(ip || '') &&
+				String(ip).split('.').every(function(o) { return Number(o) <= 255; });
+		};
+		var mlRows = mlLeases.map(function(l) {
+			var url = 'http://' + l.ip + '/';
+			return E('tr', {}, [
+				E('td', {}, l.hostname || '-'),
+				E('td', { 'style': 'font-family:var(--zfttr-mono);' }, l.ip),
+				E('td', { 'style': 'font-family:var(--zfttr-mono);' }, l.mac || '-'),
+				E('td', {}, validIp(l.ip) ? E('a', { 'href': url, 'target': '_blank', 'rel': 'noopener noreferrer' }, url) : '-')
+			]);
+		});
 
 		var newSn = E('input', { 'class': 'zfttr-input', 'placeholder': '例如 ZTEG1A2B3C4D' });
 		var newAlias = E('input', { 'class': 'zfttr-input', 'placeholder': '例如 主卧从光猫' });
@@ -281,6 +328,69 @@ return view.extend({
 			E('div', { 'class': 'zfttr-card' }, [
 				E('div', { 'class': 'zfttr-head' }, [
 					E('div', {}, [
+						E('h3', { 'class': 'zfttr-title' }, '管理 VLAN'),
+						E('div', { 'class': 'zfttr-sub' }, '主光猫通过 OMCI 向从光猫下发一个管理 VLAN，并在该 VLAN 上提供独立的小子网和 DHCP。ZWRT 从光猫在这个 VLAN 上获取管理地址，可直接 ssh 或打开网页管理，与用户局域网隔离。')
+					])
+				]),
+				mgPresent ? '' : E('div', { 'class': 'zfttr-sub', 'style': 'margin:0 0 10px;' }, '当前配置中还没有管理 VLAN 设置，下面显示的是默认值，保存后创建。'),
+				E('div', { 'class': 'zfttr-form' }, [
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '启用管理 VLAN'), mkCheck(mgEn, '向从光猫下发管理 VLAN，并在主光猫上提供管理子网') ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '管理 VLAN ID (2..4094)'), mgVid ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '主光猫管理地址'), mgIp ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '子网掩码'), mgMask ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '允许局域网访问'), mkCheck(mgLan, '局域网电脑可打开从光猫的管理网页（经主光猫转发并做地址转换）') ]),
+					E('div', { 'class': 'zfttr-sub', 'style': 'margin:6px 0 10px;' }, '管理 VLAN ID 不能是局域网已在使用的 VLAN，也不能是系统保留的 59..62。DHCP 地址池为子网内的 .100 到 .199，所以掩码最长 /24。修改 VLAN ID 或开关后，在线的从光猫会重新下发配置。'),
+					E('div', { 'class': 'zfttr-actions' }, [
+						E('button', {
+							'type': 'button',
+							'class': 'zfttr-btn zfttr-btn-primary',
+							'click': function(ev) {
+								var btn = ev.currentTarget;
+								var vid = Number(mgVid.value);
+								if (!(vid >= 2 && vid <= 4094 && Math.floor(vid) === vid)) {
+									ui.addTimeLimitedNotification(null, E('p', {}, '管理 VLAN ID 需为 2..4094 的整数'), 4500, 'danger');
+									return;
+								}
+								if (!validIp(mgIp.value.trim())) {
+									ui.addTimeLimitedNotification(null, E('p', {}, '主光猫管理地址不是有效的 IPv4 地址'), 4500, 'danger');
+									return;
+								}
+								if (btn) btn.disabled = true;
+								api.setMgmt({
+									enabled: mgEn.checked,
+									vid: vid,
+									ipaddr: mgIp.value.trim(),
+									netmask: mgMask.value,
+									lan_access: mgLan.checked
+								}).then(function(res) {
+									if (btn) btn.disabled = false;
+									if (res && res.ok === false)
+										ui.addTimeLimitedNotification(null, E('p', {}, res.error || '管理 VLAN 设置保存失败'), 4500, 'danger');
+									else {
+										ui.addTimeLimitedNotification(null, E('p', {}, '管理 VLAN 设置已保存'), 3000, 'notice');
+										self.reloadView(container);
+									}
+								}).catch(function(err) {
+									if (btn) btn.disabled = false;
+									ui.addTimeLimitedNotification(null, E('p', {}, (err && err.message) ? err.message : String(err)), 4500, 'danger');
+								});
+							}
+						}, '保存管理 VLAN 设置')
+					])
+				]),
+				E('div', { 'class': 'zfttr-sub', 'style': 'margin:14px 0 8px;' }, mgIfText),
+				E('div', { 'class': 'zfttr-table-wrap' }, [
+					E('table', { 'class': 'zfttr-table' }, [
+						E('thead', {}, E('tr', {}, [ E('th', {}, '主机名'), E('th', {}, 'IP 地址'), E('th', {}, 'MAC 地址'), E('th', {}, '管理网页') ])),
+						E('tbody', {}, mlRows.length ? mlRows : [
+							E('tr', {}, E('td', { 'colspan': 4, 'style': 'text-align:center;color:var(--zfttr-muted);padding:16px;' }, '管理子网内暂无 DHCP 租约'))
+						])
+					])
+				])
+			]),
+			E('div', { 'class': 'zfttr-card' }, [
+				E('div', { 'class': 'zfttr-head' }, [
+					E('div', {}, [
 						E('h3', { 'class': 'zfttr-title' }, '普通 GPON 光猫兼容与接收诊断（高级）'),
 						E('div', { 'class': 'zfttr-sub' }, '用于排查非 ZTE FTTR 的普通 GPON 光猫接不上的问题。默认值与原来的行为相同，不了解时请保持默认。诊断计数可用 ubus call zte.fttr status 查看（urx 一项）。')
 					])
@@ -371,9 +481,9 @@ return view.extend({
 		]);
 	},
 
-	render: function(data) {
+	render: function(r) {
 		var container = E('div');
-		dom.content(container, this.renderBody(data, container));
+		dom.content(container, this.renderBody(r[0], container, r[1]));
 		return container;
 	},
 

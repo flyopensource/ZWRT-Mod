@@ -1689,6 +1689,23 @@ void zte_omci_refresh_identity(struct zte_pond_ctx *ctx)
 	}
 }
 
+/*
+ * ME 134 attrs 9..11 (current address, mask, gateway) of the management host,
+ * so the OLT can read them with a Get. ONU-side values: no MIB data sync bump.
+ */
+void zte_omci_set_iphost_current(struct zte_pond_ctx *ctx, uint16_t eid,
+				 const uint8_t ip[4], const uint8_t mask[4],
+				 const uint8_t gw[4])
+{
+	struct zte_omci_me *e = mib_find(ctx, 134U, eid);
+
+	if (!e)
+		return;
+	memcpy(e->attrs[9].val, ip, 4U);
+	memcpy(e->attrs[10].val, mask, 4U);
+	memcpy(e->attrs[11].val, gw, 4U);
+}
+
 static bool is_datapath_me(uint16_t class_id)
 {
 	switch (class_id) {
@@ -2429,6 +2446,9 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 		mib_inc_sync(ctx);
 		if (is_datapath_me(class_id) || class_id == 131U)
 			mark_datapath_dirty(ctx);
+		/* IP options / static address of the management host */
+		if (class_id == 134U)
+			ctx->mgmt_dirty = true;
 		*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
 					       class_id, entity_id,
 					       OMCI_RES_SUCCESS, tx, tx_cap);

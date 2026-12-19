@@ -66,6 +66,18 @@ def main():
          "status": {"br-lan": {"devtype": "bridge"}, "xgpon.41": {"type": "VLAN"}},
          "lowers": {"br-lan": ["lan1"], "xgpon.41": ["xgpon"]},
          "capable": ["lan1", "xgpon"], "expected": ["lan1", "xgpon"]},
+        {"name": "tunnel_software_member", "roots": ["br-lan", "wg0", "vxlan0"],
+         "status": {"br-lan": {"devtype": "bridge"}},
+         "lowers": {"br-lan": ["lan1"]}, "types": {"wg0": "65534", "vxlan0": "1"},
+         "capable": ["lan1", "wg0", "vxlan0"], "expected": ["lan1", "vxlan0", "wg0"]},
+        {"name": "tunnel_members_disabled", "roots": ["br-lan", "wg0", "vxlan0", "tun0"],
+         "status": {"br-lan": {"devtype": "bridge"}},
+         "lowers": {"br-lan": ["lan1"]},
+         "types": {"wg0": "65534", "vxlan0": "1", "tun0": "65534"}, "tunnels": False,
+         "capable": ["lan1", "wg0", "vxlan0", "tun0"], "expected": ["lan1"]},
+        {"name": "tunnel_without_driver_bind", "roots": ["lan1", "wg0"],
+         "types": {"wg0": "65534"},
+         "capable": ["lan1"], "expected": ["lan1"]},
     ]
     program = "let cases = " + json.dumps(cases) + ";\n"
     program += r"""
@@ -76,6 +88,10 @@ let fs = {
         let entries = map(current.lowers?.[name] || [], n => 'lower_' + n);
         let pos = 0;
         return { read: () => entries[pos++] ?? null, close: () => true };
+    },
+    readfile: function(path) {
+        let m = match(path, /^\/sys\/class\/net\/([^\/]+)\/type$/);
+        return m ? (current.types?.[m[1]] ?? '1') + '\n' : null;
     }
 };
 let ubus = { connect: () => ({
@@ -100,7 +116,8 @@ function nft_try_hw_offload(devices) {
 let failures = 0;
 for (let test in cases) {
     current = test; probes = []; warnings = [];
-    target.state = { defaults: { flow_offloading_hw: test.enabled ?? true } };
+    target.state = { defaults: { flow_offloading_hw: test.enabled ?? true,
+                                 flow_offloading_tunnels: test.tunnels ?? true } };
     let actual = target.resolve_hw_offload_devices();
     let enabled = target.state.defaults.flow_offloading_hw;
     let ok = sprintf('%J', actual) == sprintf('%J', test.expected) &&

@@ -5,6 +5,12 @@ Example:
   python3 test-hardware-offload.py /path/to/prepared/fw4.uc \
       --ucode-command 'ssh root@router ucode -e'
 Only the ucode interpreter runs on the router; no network configuration changes.
+
+Each case runs the hardware resolver (resolve_hw_offload_devices) and must
+yield "expected". A case with "sw_expected" also runs the software flowtable
+resolver (resolve_offload_devices with flow_offloading_hw 0), which must yield
+"sw_expected" without any hardware probe. The tunnel cases fail on a fw4.uc
+without patch 007 (tunnel netdevs as flowtable members).
 """
 
 import argparse
@@ -23,14 +29,16 @@ def main():
     lower = source[source.index("function resolve_lower_devices("):
                    source.index("function nft_json_command(")]
     start = source.index("resolve_hw_offload_devices: function()")
-    resolver = source[start:source.index("resolve_offload_devices: function()", start)]
+    # Both resolvers: hardware and the software flowtable fallback
+    resolver = source[start:source.index("check_set_types: function()", start)]
     cases = [
         {"name": "wired", "roots": ["br-lan", "lan4"],
          "status": {"br-lan": {"devtype": "bridge"}},
          "lowers": {"br-lan": ["lan1", "lan2"]},
          "capable": ["lan1", "lan2", "lan4"], "expected": ["lan1", "lan2", "lan4"]},
         {"name": "ppp_ipv6_carrier", "roots": ["lan1", "lan4", "pppoe-wan2"],
-         "capable": ["lan1", "lan4"], "expected": ["lan1", "lan4"]},
+         "capable": ["lan1", "lan4"], "expected": ["lan1", "lan4"],
+         "sw_expected": ["lan1", "lan4"]},
         {"name": "mesh_veth_in_bridge", "roots": ["br-lan", "lan4"],
          "status": {"br-lan": {"devtype": "bridge"}},
          "lowers": {"br-lan": ["lan1", "zmesh0"]},
@@ -69,20 +77,34 @@ def main():
         {"name": "tunnel_software_member", "roots": ["br-lan", "wg0", "vxlan0"],
          "status": {"br-lan": {"devtype": "bridge"}},
          "lowers": {"br-lan": ["lan1"]}, "types": {"wg0": "65534", "vxlan0": "1"},
-         "capable": ["lan1", "wg0", "vxlan0"], "expected": ["lan1", "vxlan0", "wg0"]},
+         "capable": ["lan1", "wg0", "vxlan0"], "expected": ["lan1", "vxlan0", "wg0"],
+         "sw_expected": ["lan1", "vxlan0", "wg0"]},
         {"name": "tunnel_members_disabled", "roots": ["br-lan", "wg0", "vxlan0", "tun0"],
          "status": {"br-lan": {"devtype": "bridge"}},
          "lowers": {"br-lan": ["lan1"]},
          "types": {"wg0": "65534", "vxlan0": "1", "tun0": "65534"}, "tunnels": False,
-         "capable": ["lan1", "wg0", "vxlan0", "tun0"], "expected": ["lan1"]},
+         "capable": ["lan1", "wg0", "vxlan0", "tun0"], "expected": ["lan1"],
+         "sw_expected": ["lan1"]},
         {"name": "tunnel_without_driver_bind", "roots": ["lan1", "wg0"],
          "types": {"wg0": "65534"},
-         "capable": ["lan1"], "expected": ["lan1"]},
+         "capable": ["lan1"], "expected": ["lan1"],
+         "sw_expected": ["lan1", "wg0"]},
+        # Tunnel by ARPHRD type alone (sit = 776), with a name no pattern knows
+        {"name": "tunnel_by_type_disabled", "roots": ["lan1", "link6"],
+         "types": {"link6": "776"}, "tunnels": False,
+         "capable": ["lan1", "link6"], "expected": ["lan1"],
+         "sw_expected": ["lan1"]},
+        # PPP carrier by type (ARPHRD_PPP = 512) under a name no pattern knows
+        {"name": "ppp_by_type", "roots": ["lan1", "wwan0", "pppoe-wan"],
+         "types": {"wwan0": "512"},
+         "capable": ["lan1"], "expected": ["lan1"],
+         "sw_expected": ["lan1"]},
     ]
     program = "let cases = " + json.dumps(cases) + ";\n"
     program += r"""
 let current, probes, warnings;
 let fs = {
+    access: path => true,
     opendir: function(path) {
         let name = substr(path, length('/sys/class/net/'));
         let entries = map(current.lowers?.[name] || [], n => 'lower_' + n);
@@ -116,7 +138,8 @@ function nft_try_hw_offload(devices) {
 let failures = 0;
 for (let test in cases) {
     current = test; probes = []; warnings = [];
-    target.state = { defaults: { flow_offloading_hw: test.enabled ?? true,
+    target.state = { defaults: { flow_offloading: true,
+                                 flow_offloading_hw: test.enabled ?? true,
                                  flow_offloading_tunnels: test.tunnels ?? true } };
     let actual = target.resolve_hw_offload_devices();
     let enabled = target.state.defaults.flow_offloading_hw;
@@ -124,10 +147,21 @@ for (let test in cases) {
         enabled == (test.expected_enabled ?? true);
     if (test.enabled === false && length(probes))
         ok = false;
+    let sw = '';
+    if (exists(test, 'sw_expected')) {
+        probes = [];
+        target.state = { defaults: { flow_offloading: true,
+                                     flow_offloading_hw: false,
+                                     flow_offloading_tunnels: test.tunnels ?? true } };
+        let sw_actual = target.resolve_offload_devices();
+        if (sprintf('%J', sw_actual) != sprintf('%J', test.sw_expected) || length(probes))
+            ok = false;
+        sw = sprintf(' sw=%J', sw_actual);
+    }
     if (!ok)
         failures++;
-    print(sprintf('%s %s devices=%J enabled=%J\n',
-        ok ? 'PASS' : 'FAIL', test.name, actual, enabled));
+    print(sprintf('%s %s devices=%J enabled=%J%s\n',
+        ok ? 'PASS' : 'FAIL', test.name, actual, enabled, sw));
 }
 exit(failures ? 1 : 0);
 """

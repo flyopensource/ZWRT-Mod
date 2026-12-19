@@ -1,0 +1,563 @@
+From: ZWRT Engineering <dev@zwrt.local>
+Subject: [PATCH] net: ethernet: zte: WOE HW BA reorder diagnostics and query API
+
+Issue vhu231/ZWRT-G7615AV5#12: with WOE on, single RX TIDs stall for
+30-135 s without a deauth. These changes only observe the hardware; the
+self-heal itself lives in mt7915e (mt76 patch 201).
+
+zx279133-wifi.c:
+- zte_woe_ba_query(): live state of one (wcid, vport, tid) BAID through
+  the same IND_CMD BIT(17) read the BAR path uses (cur_ssn, valid bit),
+  softirq-safe trylock. Used by mt7915e for the HW->SW switch and the
+  desync watchdog.
+- New debugfs file zx279133_wifi_reorder: BAID -> wcid/vport/tid map,
+  window, live cur_ssn and valid bit, ms since the head last moved,
+  0x18068 age threshold, 0x1806c/0x18070 aging and BA status bitmaps,
+  and a 64-entry BAR log (old SSN, new SSN, delta, result) fed by every
+  BAR SSN sync. Large BAR jumps (>64) are logged rate-limited.
+- Count ba_alloc -ENOSPC (BA accepted without a hardware BAID).
+
+zx279133-woe.c:
+- Timestamp, kind and RD gap of the last IRQ-storm heal in debugfs.
+- Split RX slab recycling by source: IDM release rings vs per-PA CPU
+  trap path.
+- Review note in zte_woe_133_irq_heal_work_fn: the RX_CPU_RD_SOFT resync
+  cannot skip descriptors (RX_DESC_Q_RD is the WOE consume pointer, the CPU
+  only reaps up to it, and every normal path does the same sync). No
+  functional change there.
+
+zx279133-np.c, zx279133-idm.c, zx279133-tm.c and zx279133.h are not
+touched.
+
+Signed-off-by: ZWRT Engineering <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -30,9 +30,11 @@
+ #include <linux/if_bridge.h>
+ #include <linux/if_pppox.h>
+ #include <linux/if_vlan.h>
++#include <linux/iopoll.h>
+ #include <linux/ip.h>
+ #include <net/cfg80211.h>
+ #include <linux/ipv6.h>
++#include <linux/jiffies.h>
+ #include <linux/moduleparam.h>
+ #include <linux/netdevice.h>
+ #include <linux/rcupdate.h>
+@@ -2696,6 +2698,209 @@
+ }
+ 
+ /*
++ * Issue #12 (WOE Wi-Fi RX stalls): HW BA reorder diagnostics.
++ *  - Per-BAID head tracking: every IND_CMD BIT(17) BA state read updates
++ *    the last seen cur_ssn and the jiffies when it last moved, so a frozen
++ *    BAID shows up in debugfs and to the mt7915e desync watchdog.
++ *  - BAR log: each BAR SSN sync records old/new SSN, delta and result.
++ *  - ba_alloc -ENOSPC counter (the BA is accepted with no HW reorder).
++ * Pure observation: none of this changes what the reorder engine does.
++ */
++#define ZX279133_WIFI_REO_BARLOG	64U
++#define ZX279133_WIFI_REO_BAR_ADV	0U
++#define ZX279133_WIFI_REO_BAR_IGN	1U
++#define ZX279133_WIFI_REO_BAR_ERR	2U
++
++struct zx279133_wifi_reo_bar_rec {
++	unsigned long stamp;
++	s16 old_ssn;	/* -1 when the BA state could not be read */
++	u16 new_ssn;
++	u16 delta;
++	u8 baid;
++	u8 result;
++};
++
++static struct {
++	spinlock_t lock;
++	u16 last_ssn[ZTE_WOE_REORDER_MAX_BAIDS];
++	bool last_valid[ZTE_WOE_REORDER_MAX_BAIDS];
++	unsigned long last_move[ZTE_WOE_REORDER_MAX_BAIDS];
++	struct zx279133_wifi_reo_bar_rec bar[ZX279133_WIFI_REO_BARLOG];
++	unsigned int bar_head;
++	atomic64_t bar_logged;
++	atomic64_t ba_enospc;
++	atomic64_t query_busy;
++	atomic64_t query_ok;
++} zx279133_wifi_reo = {
++	.lock = __SPIN_LOCK_UNLOCKED(zx279133_wifi_reo.lock),
++};
++
++static void zx279133_wifi_reo_track(u8 baid, u16 ssn, bool valid)
++{
++	unsigned long flags;
++
++	if (baid >= ZTE_WOE_REORDER_MAX_BAIDS)
++		return;
++	spin_lock_irqsave(&zx279133_wifi_reo.lock, flags);
++	if (valid && (!zx279133_wifi_reo.last_valid[baid] ||
++		      zx279133_wifi_reo.last_ssn[baid] != ssn))
++		zx279133_wifi_reo.last_move[baid] = jiffies;
++	zx279133_wifi_reo.last_ssn[baid] = ssn;
++	zx279133_wifi_reo.last_valid[baid] = valid;
++	spin_unlock_irqrestore(&zx279133_wifi_reo.lock, flags);
++}
++
++/* Caller holds eth->wifi_reorder_lock and the NPPT BIT(3) gate. */
++static int __zx279133_wifi_reo_ind_read(struct zx279133_eth *eth, u8 baid,
++					u16 *ssn, bool *valid)
++{
++	u32 sta, d0, d1;
++	int ret;
++
++	ret = readl_poll_timeout_atomic(eth->base + ZTE_REORDER_IND_STA,
++					sta, sta & BIT(0), 1, 1000);
++	if (ret)
++		return ret;
++	writel(BIT(17) | (baid & 0x3fffU), eth->base + ZTE_REORDER_IND_CMD);
++	ret = readl_poll_timeout_atomic(eth->base + ZTE_REORDER_IND_STA,
++					sta, sta & BIT(0), 1, 1000);
++	if (ret)
++		return ret;
++	d0 = readl(eth->base + ZTE_REORDER_IND_DATA0);
++	d1 = readl(eth->base + ZTE_REORDER_IND_DATA1);
++	*valid = !!(d1 & BIT(2));
++	*ssn = (u16)(((((u64)d1 << 32) | d0) >> 21) & 0xfffU);
++	return 0;
++}
++
++/*
++ * Read one BAID's live HW state (same IND_CMD BIT(17) access as the BAR
++ * path in zx279133-np.c). wait=false only trylocks, for softirq callers.
++ */
++static int zx279133_wifi_reo_read(struct zx279133_eth *eth, u8 baid,
++				  u16 *ssn, bool *valid, bool wait)
++{
++	u32 gate = 0;
++	int ret;
++
++	if (wait) {
++		spin_lock_bh(&eth->wifi_reorder_lock);
++	} else if (!spin_trylock_bh(&eth->wifi_reorder_lock)) {
++		atomic64_inc(&zx279133_wifi_reo.query_busy);
++		return -EBUSY;
++	}
++	if (!READ_ONCE(eth->hardware_prepared) || !eth->wifi_reorder_enabled) {
++		ret = -ENODEV;
++		goto out;
++	}
++	if (baid >= eth->wifi_reorder_max_baids) {
++		ret = -EINVAL;
++		goto out;
++	}
++	if (!eth->is_zx279132)
++		gate = zx279133_nppt_gate_get(eth, BIT(3));
++	ret = __zx279133_wifi_reo_ind_read(eth, baid, ssn, valid);
++	if (!eth->is_zx279132 && gate)
++		zx279133_nppt_gate_put(eth, gate);
++out:
++	spin_unlock_bh(&eth->wifi_reorder_lock);
++	if (!ret)
++		zx279133_wifi_reo_track(baid, *ssn, *valid);
++	return ret;
++}
++
++static void zx279133_wifi_reo_bar_log(struct zx279133_eth *eth, u8 baid,
++				      int old_ssn, u16 new_ssn, u8 result)
++{
++	struct zx279133_wifi_reo_bar_rec *r;
++	unsigned long flags;
++	u16 delta = old_ssn >= 0 ? ((new_ssn - (u16)old_ssn) & 0xfffU) : 0U;
++
++	spin_lock_irqsave(&zx279133_wifi_reo.lock, flags);
++	r = &zx279133_wifi_reo.bar[zx279133_wifi_reo.bar_head];
++	zx279133_wifi_reo.bar_head = (zx279133_wifi_reo.bar_head + 1U) %
++				     ZX279133_WIFI_REO_BARLOG;
++	r->stamp = jiffies;
++	r->baid = baid;
++	r->old_ssn = old_ssn >= 0 ? (s16)old_ssn : -1;
++	r->new_ssn = new_ssn;
++	r->delta = delta;
++	r->result = result;
++	spin_unlock_irqrestore(&zx279133_wifi_reo.lock, flags);
++	atomic64_inc(&zx279133_wifi_reo.bar_logged);
++
++	pr_debug("zx279133-wifi: BAR baid=%u ssn %d -> %u delta=%u result=%u\n",
++		 baid, old_ssn, new_ssn, delta, result);
++	/* A large forward jump is what a lost-BAR desync looks like */
++	if (result == ZX279133_WIFI_REO_BAR_ADV && delta > 64U)
++		dev_info_ratelimited(eth->dev,
++				     "HW Reorder BAID %u BAR SSN jump %d -> %u (delta %u)\n",
++				     baid, old_ssn, new_ssn, delta);
++}
++
++/*
++ * zte_woe_ba_query() - live HW reorder state of one (wcid, vport, tid).
++ * Returns 0 with *cur_ssn set when the TID is HW-reordered and the BA
++ * state is valid; -ENOENT when no BAID is assigned (SW reorder or no BA);
++ * -EINPROGRESS while setup/delete is still pending in wifi_sta_work;
++ * -ENODATA when the BAID is programmed but its HW valid bit is clear;
++ * -EBUSY when the reorder lock is contended (softirq-safe trylock).
++ */
++int zte_woe_ba_query(u16 wcid, u8 vport, u8 tid, int *baid_out, u16 *cur_ssn)
++{
++	struct zx279133_eth *eth;
++	unsigned long flags;
++	unsigned int b;
++	bool programmed = false, valid = false;
++	int found = -1, ret;
++	u16 ssn = 0;
++
++	rcu_read_lock();
++	eth = rcu_dereference(zx279133_wifi_primary_eth);
++	if (!eth || !READ_ONCE(eth->wifi_reorder_enabled)) {
++		rcu_read_unlock();
++		return -ENODEV;
++	}
++	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++	for (b = 0; b < ZTE_WOE_REORDER_MAX_BAIDS; b++) {
++		const struct zx279133_wifi_ba_entry *e = &eth->wifi_bas[b];
++
++		if (e->valid && e->wcid == wcid && e->vport == vport &&
++		    e->tid == tid) {
++			found = (int)b;
++			programmed = e->hw_programmed && !e->setup_pending &&
++				     !e->dirty;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++	if (baid_out)
++		*baid_out = found;
++	if (found < 0) {
++		ret = -ENOENT;
++		goto out;
++	}
++	if (!programmed) {
++		ret = -EINPROGRESS;
++		goto out;
++	}
++	ret = zx279133_wifi_reo_read(eth, (u8)found, &ssn, &valid, false);
++	if (ret)
++		goto out;
++	if (!valid) {
++		ret = -ENODATA;
++		goto out;
++	}
++	atomic64_inc(&zx279133_wifi_reo.query_ok);
++	if (cur_ssn)
++		*cur_ssn = ssn;
++out:
++	rcu_read_unlock();
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zte_woe_ba_query);
++
++/*
+  * Atomic-safe Hardware BA Reorder allocator & session controller.
+  * Safe to invoke from mt_wifi RxReRingLock spinlock / softirq or mt7915
+  * ampdu_action: allocates a 0..max_baids-1 slot under wifi_sta_lock and
+@@ -2817,6 +3022,8 @@
+ 	if (need_work)
+ 		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work, 0);
+ 	rcu_read_unlock();
++	if (found < 0)
++		atomic64_inc(&zx279133_wifi_reo.ba_enospc);
+ 	return found >= 0 ? found : -ENOSPC;
+ }
+ EXPORT_SYMBOL_GPL(zte_woe_ba_alloc_and_setup);
+@@ -2894,8 +3101,25 @@
+ 	}
+ 	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+ 	if (sync_baid >= 0) {
+-		if (zx279133_np_reorder_bar_ssn_sync(eth, (u8)sync_baid,
+-						     new_ssn) == -EBUSY) {
++		s64 upd_before = atomic64_read(&eth->wifi_bar_sync_updates);
++		bool old_valid = false;
++		u16 old_ssn = 0;
++		int old_ret, sync_ret;
++
++		old_ret = zx279133_wifi_reo_read(eth, (u8)sync_baid, &old_ssn,
++						 &old_valid, false);
++		sync_ret = zx279133_np_reorder_bar_ssn_sync(eth, (u8)sync_baid,
++							    new_ssn);
++		if (sync_ret != -EBUSY)
++			zx279133_wifi_reo_bar_log(
++				eth, (u8)sync_baid,
++				(!old_ret && old_valid) ? (int)old_ssn : -1,
++				new_ssn,
++				sync_ret ? ZX279133_WIFI_REO_BAR_ERR :
++				(atomic64_read(&eth->wifi_bar_sync_updates) !=
++				 upd_before) ? ZX279133_WIFI_REO_BAR_ADV :
++				ZX279133_WIFI_REO_BAR_IGN);
++		if (sync_ret == -EBUSY) {
+ 			struct zx279133_wifi_ba_entry *e =
+ 				&eth->wifi_bas[sync_baid];
+ 
+@@ -3213,6 +3437,98 @@
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(zx279133_wifi_debugfs);
++
++static struct dentry *zx279133_wifi_reo_debugfs;
++
++/* Issue #12: per-BAID HW reorder dump (BAID -> wcid/tid, live head, BARs) */
++static int zx279133_wifi_reorder_debugfs_show(struct seq_file *s, void *unused)
++{
++	struct zx279133_eth *eth = s->private;
++	struct zx279133_wifi_ba_entry snap[ZTE_WOE_REORDER_MAX_BAIDS];
++	u32 en = 0, tu = 0, age_thr = 0, age0 = 0, age1 = 0, sta0 = 0, sta1 = 0;
++	unsigned long flags, now = jiffies;
++	unsigned int b, i, cap;
++
++	if (!eth)
++		return 0;
++	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++	memcpy(snap, eth->wifi_bas, sizeof(snap));
++	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++
++	spin_lock_bh(&eth->wifi_reorder_lock);
++	if (READ_ONCE(eth->hardware_prepared) && eth->wifi_reorder_enabled) {
++		en = readl(eth->base + ZTE_REORDER_EN);
++		tu = readl(eth->base + ZTE_REORDER_TU_TIME) & 0xffffU;
++		age_thr = readl(eth->base + 0x18068U);
++		age0 = readl(eth->base + ZTE_REORDER_AGING_31_0);
++		age1 = readl(eth->base + ZTE_REORDER_AGING_63_32);
++		sta0 = readl(eth->base + ZTE_REORDER_STA_31_0);
++		sta1 = readl(eth->base + ZTE_REORDER_STA_63_32);
++	}
++	cap = eth->wifi_reorder_max_baids;
++	spin_unlock_bh(&eth->wifi_reorder_lock);
++
++	seq_printf(s,
++		   "reorder: enabled=%u max_baids=%u en=%#x tu=%#x age_thr(0x18068)=%#x aging(0x1806c/0x18070)=%#010x/%#010x ba_sta=%#010x/%#010x\n",
++		   eth->wifi_reorder_enabled ? 1U : 0U, cap, en, tu, age_thr,
++		   age0, age1, sta0, sta1);
++	seq_printf(s,
++		   "counters: bar_sync_updates=%lld bar_stale_ignored=%lld bar_logged=%lld ba_alloc_enospc=%lld query_ok=%lld query_busy=%lld\n",
++		   (long long)atomic64_read(&eth->wifi_bar_sync_updates),
++		   (long long)atomic64_read(&eth->wifi_bar_stale_ignored),
++		   (long long)atomic64_read(&zx279133_wifi_reo.bar_logged),
++		   (long long)atomic64_read(&zx279133_wifi_reo.ba_enospc),
++		   (long long)atomic64_read(&zx279133_wifi_reo.query_ok),
++		   (long long)atomic64_read(&zx279133_wifi_reo.query_busy));
++	seq_puts(s, "baid\twcid\tvport\ttid\twin\tssn0\tvalid\tprog\tpend\tdirty\tdual\thw_valid\tcur_ssn\tmoved_ms_ago\tbar_ssn\n");
++	for (b = 0; b < ZTE_WOE_REORDER_MAX_BAIDS && b < cap; b++) {
++		const struct zx279133_wifi_ba_entry *e = &snap[b];
++		unsigned long moved;
++		bool hw_valid = false;
++		u16 cur = 0;
++		int ret;
++
++		if (!e->valid && !e->hw_programmed && !e->companion_reserved)
++			continue;
++		if (e->companion_reserved && !e->valid && !e->hw_programmed) {
++			seq_printf(s, "%u\t(companion of %u)\n", b, b ? b - 1U : 0U);
++			continue;
++		}
++		ret = zx279133_wifi_reo_read(eth, (u8)b, &cur, &hw_valid, true);
++		spin_lock_irqsave(&zx279133_wifi_reo.lock, flags);
++		moved = zx279133_wifi_reo.last_move[b];
++		spin_unlock_irqrestore(&zx279133_wifi_reo.lock, flags);
++		seq_printf(s, "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t",
++			   b, e->wcid, e->vport, e->tid, e->win_size, e->ssn,
++			   e->valid, e->hw_programmed, e->setup_pending,
++			   e->dirty, e->dual_slot);
++		if (ret)
++			seq_printf(s, "err%d\t-\t-\t%u\n", ret, e->bar_ssn);
++		else
++			seq_printf(s, "%u\t%u\t%u\t%u\n", hw_valid, cur,
++				   moved ? jiffies_to_msecs(now - moved) : 0U,
++				   e->bar_ssn);
++	}
++
++	seq_puts(s, "bar_log (newest first): age_ms\tbaid\told\tnew\tdelta\tresult(0=adv,1=ignored,2=err)\n");
++	spin_lock_irqsave(&zx279133_wifi_reo.lock, flags);
++	for (i = 0; i < ZX279133_WIFI_REO_BARLOG; i++) {
++		unsigned int idx = (zx279133_wifi_reo.bar_head +
++				    ZX279133_WIFI_REO_BARLOG - 1U - i) %
++				   ZX279133_WIFI_REO_BARLOG;
++		const struct zx279133_wifi_reo_bar_rec *r =
++			&zx279133_wifi_reo.bar[idx];
++
++		if (!r->stamp)
++			break;
++		seq_printf(s, "%u\t%u\t%d\t%u\t%u\t%u\n",
++			   jiffies_to_msecs(now - r->stamp), r->baid,
++			   r->old_ssn, r->new_ssn, r->delta, r->result);
++	}
++	spin_unlock_irqrestore(&zx279133_wifi_reo.lock, flags);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(zx279133_wifi_reorder_debugfs);
+ #endif
+ 
+ static bool zx279133_mtk_woe_available(struct zx279133_eth *eth)
+@@ -3311,6 +3627,8 @@
+ 	}
+ #ifdef CONFIG_DEBUG_FS
+ 	debugfs_remove(eth->wifi_debugfs);
++	debugfs_remove(zx279133_wifi_reo_debugfs);
++	zx279133_wifi_reo_debugfs = NULL;
+ #endif
+ }
+ 
+@@ -3429,6 +3747,10 @@
+ #ifdef CONFIG_DEBUG_FS
+ 	eth->wifi_debugfs = debugfs_create_file(
+ 		"zx279133_wifi", 0400, NULL, eth, &zx279133_wifi_debugfs_fops);
++	if (!zx279133_wifi_reo_debugfs)
++		zx279133_wifi_reo_debugfs = debugfs_create_file(
++			"zx279133_wifi_reorder", 0400, NULL, eth,
++			&zx279133_wifi_reorder_debugfs_fops);
+ #endif
+ 
+ 	return devm_add_action_or_reset(eth->dev, zx279133_wifi_cleanup_action,
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -127,6 +127,9 @@
+ 	atomic64_t dup_recycle_cnt;
+ 	atomic64_t unknown_pa_cnt;
+ 	atomic64_t empty_cnt;
++	/* Issue #12 rls split: PAs offered by IDM release rings vs per-PA CPU path */
++	atomic64_t rls_in_cnt;
++	atomic64_t cpu_in_cnt;
+ 	atomic_t		need_wakeup;
+ };
+ 
+@@ -215,6 +218,10 @@
+ 	bool tx_irq_disabled;
+ 	bool rx_irq_disabled;
+ 	struct delayed_work irq_heal_work;
++	/* Issue #12: last storm heal (133 uses ports[0]) */
++	unsigned long last_heal_jiffies;
++	u32 last_heal_rd_gap;
++	u8 last_heal_kind;	/* BIT(0) TX, BIT(1) RX */
+ };
+ 
+ struct zte_woe_dev {
+@@ -826,6 +833,9 @@
+ 		return;
+ 
+ 	spin_lock_irqsave(&p->tx_lock, flags);
++	WRITE_ONCE(p->last_heal_jiffies, jiffies);
++	WRITE_ONCE(p->last_heal_kind, (p->tx_irq_throttled ? BIT(0) : 0U) |
++				      (p->rx_irq_throttled ? BIT(1) : 0U));
+ 	if (p->tx_irq_throttled) {
+ 		p->tx_irq_throttled = false;
+ 		p->consec_empty_tx_irqs = 0;
+@@ -857,6 +867,9 @@
+ 		reenable_rx = p->rx_irq_disabled;
+ 		p->rx_irq_disabled = false;
+ 		rd = zte_woe_readl(p, ZX132_WOE_RX_DESC_Q_RD);
++		WRITE_ONCE(p->last_heal_rd_gap,
++			   (rd - zte_woe_readl(p, ZX132_WOE_RX_DESC_Q_CPU_RD_PTR)) &
++			   0xffffU);
+ 		zte_woe_writel(p, ZX132_WOE_RX_DESC_Q_CPU_RD_PTR, rd);
+ 		zte_woe_writel(p, ZX132_WOE_RX_INT_CLEAR, 0U);
+ 		(void)zte_woe_readl(p, ZX132_WOE_RX_INT_CLEAR);
+@@ -895,22 +908,41 @@
+ 	if (!w || zte_woe_is_132(w))
+ 		return;
+ 
++	WRITE_ONCE(w->ports[0].last_heal_jiffies, jiffies);
++	WRITE_ONCE(w->ports[0].last_heal_kind,
++		   (READ_ONCE(w->tx_133_irq_throttled) ? BIT(0) : 0U) |
++		   (READ_ONCE(w->rx_133_irq_throttled) ? BIT(1) : 0U));
++
+ 	/*
+ 	 * Preserve strict lock hierarchy (p->tx_lock -> w->hw_reg_lock):
+ 	 * resync RX_CPU_RD_SOFT(ring) to live RX_DESC_Q_RD(ring) before
+ 	 * clearing 0x5050 and re-unmasking 0x504c / GIC SPI 173.
++	 *
++	 * Issue #12 review: this cannot skip RX descriptors. RX_DESC_Q_RD is
++	 * the WOE engine's own consume pointer (frames before it were already
++	 * handed to the PPU); the CPU never parses these descriptors, mt76
++	 * only reaps/refills up to RX_DESC_Q_RD, and RX_CPU_RD_SOFT is just
++	 * the CPU acknowledge that gates the RX latch. Every normal path
++	 * (zx133_woe_rx_irq, woe_update_rx_rd_index, woe_set_rx_wr_index)
++	 * performs the identical live-RD sync. The gap is recorded for the
++	 * debugfs only.
+ 	 */
+ 	if (READ_ONCE(w->rx_133_irq_throttled)) {
+ 		for (i = 0; i < w->soc->num_ports; i++) {
+ 			struct zte_woe_port_ctx *p = &w->ports[i];
+ 			u32 ring = zte_woe_133_ring(i);
+ 			unsigned long pflags;
++			u32 rd;
+ 
+ 			if (!READ_ONCE(p->enabled))
+ 				continue;
+ 			spin_lock_irqsave(&p->tx_lock, pflags);
+-			writel(readl(w->base + ZX133_WOE_RX_DESC_Q_RD(ring)),
+-			       w->base + ZX133_WOE_RX_CPU_RD_SOFT(ring));
++			rd = readl(w->base + ZX133_WOE_RX_DESC_Q_RD(ring));
++			WRITE_ONCE(p->last_heal_rd_gap,
++				   (rd - readl(w->base +
++					       ZX133_WOE_RX_CPU_RD_SOFT(ring))) &
++				   0xffffU);
++			writel(rd, w->base + ZX133_WOE_RX_CPU_RD_SOFT(ring));
+ 			spin_unlock_irqrestore(&p->tx_lock, pflags);
+ 		}
+ 	}
+@@ -3749,6 +3781,7 @@
+ 
+ 	if (unlikely(!zte_woe_port_valid(w, woe_id) || !pa))
+ 		return false;
++	atomic64_inc(&w->ports[woe_id].rx_slab.cpu_in_cnt);
+ 	if (likely(zte_woe_rx_slab_recycle_port(&w->ports[woe_id], pa)))
+ 		return true;
+ 	atomic64_inc(&w->ports[woe_id].rx_slab.unknown_pa_cnt);
+@@ -3768,6 +3801,7 @@
+ 	/* Map ZX279133 FREE_RING4 (ring 2) hint -> WOE1 (port 1) first */
+ 	start = (hint_woe_id < w->soc->num_ports) ? hint_woe_id :
+ 		(w->soc->num_ports - 1U);
++	atomic64_add(count, &w->ports[start].rx_slab.rls_in_cnt);
+ 
+ 	while (off < count) {
+ 		u32 chunk = min_t(u32, count - off,
+@@ -3801,6 +3835,7 @@
+ 	/* Map ZX279133 FREE_RING4 (ring 2) hint -> WOE1 (port 1) first */
+ 	start = (hint_woe_id < w->soc->num_ports) ? hint_woe_id :
+ 		(w->soc->num_ports - 1U);
++	atomic64_inc(&w->ports[start].rx_slab.cpu_in_cnt);
+ 	if (likely(zte_woe_rx_slab_recycle_port(&w->ports[start], pa)))
+ 		return true;
+ 	for (i = 0; i < w->soc->num_ports; i++) {
+@@ -3942,6 +3977,22 @@
+ 				   (long long)atomic64_read(&p->rx_slab.dup_recycle_cnt),
+ 				   (long long)atomic64_read(&p->rx_slab.unknown_pa_cnt),
+ 				   (long long)atomic64_read(&p->rx_slab.empty_cnt));
++			seq_printf(s,
++				   "  rx_slab_in: rls_ring=%lld cpu_trap=%lld\n",
++				   (long long)atomic64_read(&p->rx_slab.rls_in_cnt),
++				   (long long)atomic64_read(&p->rx_slab.cpu_in_cnt));
++		}
++		{
++			unsigned long lh = READ_ONCE(p->last_heal_jiffies);
++			u8 kind = READ_ONCE(p->last_heal_kind);
++
++			seq_printf(s,
++				   "  heal: count=%lld last_ms_ago=%u kind=%s%s rd_gap=%u\n",
++				   (long long)atomic64_read(&p->irq_storm_heals),
++				   lh ? jiffies_to_msecs(jiffies - lh) : 0U,
++				   (kind & BIT(0)) ? "tx" : "",
++				   (kind & BIT(1)) ? "rx" : (kind ? "" : "-"),
++				   READ_ONCE(p->last_heal_rd_gap));
+ 		}
+ 	}
+ 	return 0;
+--- a/include/linux/zte_woe.h
++++ b/include/linux/zte_woe.h
+@@ -501,6 +501,13 @@
+ 			       u16 ssn, u8 max_amsdu);
+ void zte_woe_ba_delete(u16 wcid, u8 vport, u8 tid);
+ void zte_woe_ba_bar_ssn_update(u16 wcid, u8 vport, u8 tid, u16 ssn);
++/*
++ * Live HW reorder state of one TID (issue #12 self-heal): 0 + *cur_ssn when
++ * HW-reordered and valid, -ENOENT no BAID (SW/no BA), -EINPROGRESS setup or
++ * delete pending, -ENODATA HW valid bit clear, -EBUSY lock contended.
++ */
++#define ZTE_WOE_HAVE_BA_QUERY	1
++int zte_woe_ba_query(u16 wcid, u8 vport, u8 tid, int *baid_out, u16 *cur_ssn);
+ int zte_wifi_register_rx_trap_cb(zte_wifi_rx_trap_cb_t cb, void *priv);
+ void zte_wifi_unregister_rx_trap_cb(void);
+ int zte_wifi_register_rx_recycle_cb(u32 woe_id, zte_wifi_rx_recycle_cb_t cb,

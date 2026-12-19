@@ -19,20 +19,56 @@ zx279133-np.c:
   wifi_d21_tagged is on. D-13 v2 EG_UNTAG (5461..5468) has stripped the
   tag and adjusted r20 length (5467) and header offset (5468); the Wi-Fi
   egress recomputes r6 from r20[16] at 4873 like the wired egress at 924.
+  The NOP is only written when a bridge with a Wi-Fi port also has a
+  tagged source (tagged LAN member/subif or tagged PON); otherwise the
+  original word is kept, so VLAN-less setups get the same PPU image.
   No new PPU slot.
 
 Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 ---
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -8523,8 +8523,11 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+@@ -8479,7 +8479,7 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+ 		}
+ 	}
+ 	{
+-		bool want_d21 = false;
++		bool want_d21 = false, want_d21_tagged;
+ 
+ 		memset(d21_prog, 0,
+ 		       sizeof(u64) * ZX279133_PPU_L2BR_D21_WORDS);
+@@ -8523,8 +8523,35 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
  				eth->zx201_tagging ?
  				ZX279133_PPU_COMP_D20_STUB_C_PC : 921U,
  				15U, 4U, 2U, 3U, false);
 -			d21_prog[10] = zx279133_ppu_cbr_raw(1591U, 2U, 4U, 1U,
 -							    0U, true);
-+			/* r2[4] tagged ingress: tag already stripped by EG_UNTAG */
-+			if (!zx279133_wifi_d21_tagged_enabled())
++			/*
++			 * D-21_ext word 10 (PC 11110): r2[4] = tagged ingress.
++			 * EG_UNTAG (5461..5468) already stripped the tag and fixed
++			 * r20 length/offset, so with wifi_d21_tagged on and a
++			 * bridge that has a tagged source (tagged LAN member or
++			 * subif, tagged PON), word 10 becomes a NOP and the frame
++			 * goes on to 4842 in hardware. Without a tagged source the
++			 * original CBR -> 1591 is kept, so the PPU image of a
++			 * VLAN-less setup is unchanged.
++			 */
++			want_d21_tagged = false;
++			if (zx279133_wifi_d21_tagged_enabled()) {
++				for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
++					const struct zx279133_l2br_slot *s =
++						&eth->l2br_slots[k];
++
++					if (s->active && s->has_wifi &&
++					    (!s->has_pon || pon_ok) &&
++					    (s->lan_tag_mask ||
++					     (s->has_pon && !s->pon_untagged))) {
++						want_d21_tagged = true;
++						break;
++					}
++				}
++			}
++			if (!want_d21_tagged)
 +				d21_prog[10] = zx279133_ppu_cbr_raw(1591U, 2U,
 +								    4U, 1U,
 +								    0U, true);

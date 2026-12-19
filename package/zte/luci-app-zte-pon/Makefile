@@ -2,12 +2,12 @@
 include $(TOPDIR)/rules.mk
 
 LUCI_TITLE:=LuCI Support for ZTE ZX279133 Native PON v3.0
-LUCI_DEPENDS:=+luci-base +zte-pon-tools
+LUCI_DEPENDS:=+luci-base +zte-pon-tools +kmod-nft-bridge
 LUCI_PKGARCH:=all
 
 PKG_NAME:=luci-app-zte-pon
 PKG_VERSION:=3.0.0
-PKG_RELEASE:=46
+PKG_RELEASE:=47
 PKG_LICENSE:=GPL-2.0-only
 
 include $(TOPDIR)/feeds/luci/luci.mk

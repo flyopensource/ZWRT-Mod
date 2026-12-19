@@ -443,6 +443,7 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_u32(&b, "bip_errors", g_ctx.bip_watch_total);
 	blobmsg_add_u32(&b, "bip_last_delta", g_ctx.bip_watch_last_delta);
 	blobmsg_add_u32(&b, "relocks", g_ctx.relocks);
+	blobmsg_add_u32(&b, "garbled_relights", g_ctx.garbled_relight_total);
 	blobmsg_add_string(&b, "drift_control",
 			   g_ctx.hw_ready && !g_ctx.drift_ind_ok ? "unavailable" :
 			   g_ctx.cfg.drift_mode == FTTR_DRIFT_ON ? "on" :

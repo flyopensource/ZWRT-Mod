@@ -24,7 +24,7 @@ sit, gre or vxlan created with "dev X" report X as iflink, and the lan_ndev
 iflink test would take them for a LAN VLAN upper and forward the inner
 packet unencapsulated. This refusal does not depend on tunnel_sw_members.
 diff --git a/drivers/net/ethernet/zte/zx279133-offload-api.c b/drivers/net/ethernet/zte/zx279133-offload-api.c
-index 7558e06..26cf4e4 100644
+index 2ac8984..0ab9e2a 100644
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
 @@ -18,6 +18,7 @@
@@ -35,7 +35,7 @@ index 7558e06..26cf4e4 100644
  #include <uapi/linux/zte_npu_ctl.h>
  #include <net/dsa.h>
  #include <net/dsa_zx279133_rtl8372n.h>
-@@ -723,6 +724,29 @@ int (*zx279133_pon_flow_gem_vid_hook)(u16 vlan_id, u8 pcp, u16 *gem_id,
+@@ -731,6 +732,29 @@ int (*zx279133_pon_flow_gem_vid_hook)(u16 vlan_id, u8 pcp, u16 *gem_id,
  				      u8 *tcont_idx, u16 *wire_vid_out);
  EXPORT_SYMBOL_GPL(zx279133_pon_flow_gem_vid_hook);
  
@@ -65,17 +65,17 @@ index 7558e06..26cf4e4 100644
  static enum zx279133_flow_port
  zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
  			    u16 vlan_id, u8 pcp, bool egress,
-@@ -740,6 +764,10 @@ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
+@@ -746,6 +770,10 @@ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
+ 		*pon_wire_vid = 0;
+ 	if (pon_rc)
  		*pon_rc = 0;
- 	if (!eth || !dev || !gemport)
- 		return ZX279133_FLOW_PORT_NONE;
-+	if (zx279133_flow_dev_is_tunnel(dev)) {
++	if (dev && gemport && zx279133_flow_dev_is_tunnel(dev)) {
 +		*gemport = 0;
 +		return ZX279133_FLOW_PORT_NONE;
 +	}
+ 	if (!eth || !dev || !gemport)
+ 		return ZX279133_FLOW_PORT_NONE;
  	if (zx279133_usb_dev_owned(eth, dev)) {
- 		struct net_device *usb_dev;
- 		u16 usb_port;
 diff --git a/drivers/net/ethernet/zte/zx279133-offload-debug.h b/drivers/net/ethernet/zte/zx279133-offload-debug.h
 index b0396bc..903b654 100644
 --- a/drivers/net/ethernet/zte/zx279133-offload-debug.h
@@ -114,7 +114,7 @@ index b0396bc..903b654 100644
  			retired += entry->retired;
  			refused += entry->refused;
 diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
-index 0e31c1d..f30c241 100644
+index 5ec81d6..449a978 100644
 --- a/drivers/net/ethernet/zte/zx279133-offload.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload.c
 @@ -37,6 +37,7 @@
@@ -125,7 +125,7 @@ index 0e31c1d..f30c241 100644
  
  #include <linux/kref.h>
  #include <linux/module.h>
-@@ -599,8 +600,38 @@ struct zx279133_flow_block {
+@@ -631,8 +632,38 @@ struct zx279133_flow_block {
  	/* The flowtable's block; it is shared by all its devices. */
  	struct flow_block *fblock;
  	bool flowtable;
@@ -164,7 +164,7 @@ index 0e31c1d..f30c241 100644
  static int zx279133_fast_index_alloc(unsigned long *used,
  				      unsigned int depth, u16 *index)
  {
-@@ -3609,7 +3640,8 @@ static int zx279133_flow_block_cb(enum tc_setup_type type, void *type_data,
+@@ -3656,7 +3687,8 @@ static int zx279133_flow_block_cb(enum tc_setup_type type, void *type_data,
  	struct flow_cls_offload *f = type_data;
  	int ret;
  
@@ -174,7 +174,7 @@ index 0e31c1d..f30c241 100644
  		return -EOPNOTSUPP;
  	if (f->command == FLOW_CLS_STATS_AGGREGATE) {
  		if (!block->flowtable)
-@@ -3696,7 +3728,8 @@ static bool zx279133_flow_block_bound(struct zx279133_flow_offload *offload,
+@@ -3743,7 +3775,8 @@ static bool zx279133_flow_block_bound(struct zx279133_flow_offload *offload,
  	list_for_each_entry(block_cb, &offload->block_cb_list, driver_list) {
  		struct zx279133_flow_block *block = block_cb->cb_priv;
  
@@ -184,7 +184,7 @@ index 0e31c1d..f30c241 100644
  			return true;
  	}
  	return false;
-@@ -3708,13 +3741,15 @@ static int zx279133_flow_setup_block_ext(struct zx279133_flow_offload *offload,
+@@ -3755,13 +3788,15 @@ static int zx279133_flow_setup_block_ext(struct zx279133_flow_offload *offload,
  					 struct net_device *ndev,
  					 struct flow_block_offload *f,
  					 bool flowtable, void *indr_data,
@@ -202,7 +202,7 @@ index 0e31c1d..f30c241 100644
  	     !zte_nppt_is_vport_dev(offload->np, ndev)) ||
  	    f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
  		return -EOPNOTSUPP;
-@@ -3734,6 +3769,7 @@ static int zx279133_flow_setup_block_ext(struct zx279133_flow_offload *offload,
+@@ -3781,6 +3816,7 @@ static int zx279133_flow_setup_block_ext(struct zx279133_flow_offload *offload,
  		block->ndev = ndev;
  		block->fblock = f->block;
  		block->flowtable = flowtable;
@@ -210,7 +210,7 @@ index 0e31c1d..f30c241 100644
  		if (indr_cleanup)
  			block_cb = flow_indr_block_cb_alloc(
  				cb, ndev, block, zx279133_flow_block_release,
-@@ -3794,7 +3830,7 @@ static int zx279133_flow_setup_block(struct zx279133_flow_offload *offload,
+@@ -3841,7 +3877,7 @@ static int zx279133_flow_setup_block(struct zx279133_flow_offload *offload,
  				     bool flowtable)
  {
  	return zx279133_flow_setup_block_ext(offload, ndev, f, flowtable,
@@ -219,7 +219,7 @@ index 0e31c1d..f30c241 100644
  }
  
  static int zx279133_offload_indr_setup_cb(
-@@ -3805,7 +3841,7 @@ static int zx279133_offload_indr_setup_cb(
+@@ -3852,7 +3888,7 @@ static int zx279133_offload_indr_setup_cb(
  	struct zx279133_flow_offload *offload, *target = NULL;
  	struct flow_block_offload *block_offload = type_data;
  	struct flow_block_cb *block_cb;
@@ -228,7 +228,7 @@ index 0e31c1d..f30c241 100644
  	int ret;
  
  	(void)sch;
-@@ -3816,6 +3852,12 @@ static int zx279133_offload_indr_setup_cb(
+@@ -3863,6 +3899,12 @@ static int zx279133_offload_indr_setup_cb(
  
  	mutex_lock(&zx279133_offload_instances_lock);
  	list_for_each_entry(offload, &zx279133_offload_instances, instance_node) {
@@ -241,7 +241,7 @@ index 0e31c1d..f30c241 100644
  		bound = false;
  		if (block_offload->command == FLOW_BLOCK_UNBIND) {
  			mutex_lock(&offload->lock);
-@@ -3832,7 +3874,7 @@ static int zx279133_offload_indr_setup_cb(
+@@ -3879,7 +3921,7 @@ static int zx279133_offload_indr_setup_cb(
  			mutex_unlock(&offload->lock);
  		}
  		if (!READ_ONCE(offload->detached) &&
@@ -250,7 +250,7 @@ index 0e31c1d..f30c241 100644
  			kref_get(&offload->ref);
  			target = offload;
  			break;
-@@ -3847,11 +3889,12 @@ static int zx279133_offload_indr_setup_cb(
+@@ -3894,11 +3936,12 @@ static int zx279133_offload_indr_setup_cb(
  
  		down_write(&ft->flow_block_lock);
  		ret = zx279133_flow_setup_block_ext(target, ndev, type_data,

@@ -26,7 +26,7 @@ this patch and stay on the software flowtable path. Enable with
 fnoffload.tun_6in4_offload=1 (patch 763).
 
 diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
-index b7252b9..a7aa861 100644
+index b7252b9..9192451 100644
 --- a/net/netfilter/nf_flow_table_offload.c
 +++ b/net/netfilter/nf_flow_table_offload.c
 @@ -31,6 +31,28 @@ struct nf_flow_hw_result {

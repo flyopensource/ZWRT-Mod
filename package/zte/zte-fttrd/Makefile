@@ -37,6 +37,7 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/ux3326.c \
 		$(PKG_BUILD_DIR)/ux3326s.c \
 		$(PKG_BUILD_DIR)/zx201_olt.c \
+		$(PKG_BUILD_DIR)/zx201_dba.c \
 		$(PKG_BUILD_DIR)/omci_olt.c \
 		$(PKG_BUILD_DIR)/loid_auth.c \
 		$(TARGET_LDFLAGS) -lubox -lubus -luci -lblobmsg_json \
@@ -52,6 +53,7 @@ define Package/zte-fttrd/install
 	$(INSTALL_CONF) ./files/zte_fttr.config $(1)/etc/config/zte_fttr
 	$(INSTALL_BIN) ./files/zte-fttrd.init $(1)/etc/init.d/zte-fttrd
 	$(INSTALL_BIN) ./files/96_zte-fttr-bridge $(1)/etc/uci-defaults/96_zte-fttr-bridge
+	$(INSTALL_BIN) ./files/97_zte-fttr-dba $(1)/etc/uci-defaults/97_zte-fttr-dba
 endef
 
 $(eval $(call BuildPackage,zte-fttrd))

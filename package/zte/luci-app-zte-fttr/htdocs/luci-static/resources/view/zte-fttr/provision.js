@@ -296,7 +296,7 @@ return view.extend({
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '按收到的 burst 保活'), mkCheck(kaInput, '接收端计到从光猫的 burst 时也算在线（默认关闭）') ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '测距后请求密码'), mkCheck(pwInput, '发送 Request_Password，日志只记录是否收到应答，不显示密码内容（默认关闭）') ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'O5 无上行提前去激活（仅原生 1.244G）'), mkCheck(wdInput, '进入 O5 后 10 秒内既没有 burst，也没有 PLOAM/OMCI 应答时，提前让其重新注册（默认开启）') ]),
-					E('div', { 'class': 'zfttr-sub', 'style': 'margin:6px 0 10px;' }, '原生接收配置档和 wincfg/ponrst 覆盖值只在 zte-fttrd 启动时写入；保存后服务会重启，已在线的从光猫会重新注册。改回 legacy 并重启即可恢复原来的寄存器值。'),
+					E('div', { 'class': 'zfttr-sub', 'style': 'margin:6px 0 10px;' }, '原生接收配置档和 wincfg/ponrst 覆盖值只在 zte-fttrd 启动时写入，改动这三项后保存会重启服务，已在线的从光猫会重新注册；其余选项保存后直接生效，不会重启。改回 legacy 即可恢复原来的寄存器值。'),
 					E('div', { 'class': 'zfttr-actions' }, [
 						E('button', {
 							'type': 'button',
@@ -319,7 +319,7 @@ return view.extend({
 									if (res && res.ok === false)
 										ui.addTimeLimitedNotification(null, E('p', {}, res.error || '接收诊断设置保存失败'), 4500, 'danger');
 									else {
-										ui.addTimeLimitedNotification(null, E('p', {}, '接收诊断设置已保存，zte-fttrd 正在重启'), 3000, 'notice');
+										ui.addTimeLimitedNotification(null, E('p', {}, (res && res.restarted) ? '接收诊断设置已保存，zte-fttrd 正在重启' : '接收诊断设置已生效'), 3000, 'notice');
 										self.reloadView(container);
 									}
 								}).catch(function(err) {

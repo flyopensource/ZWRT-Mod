@@ -381,6 +381,7 @@ struct fttr_onu {
 	uint32_t burst_det_o5;	/* since O5 */
 	int64_t burst_seen_mono;	/* last poll with a burst, or O5 entry */
 	uint32_t burst_deacts;	/* deactivated for no bursts in O5 (native) */
+	uint32_t burst_deact_streak;	/* of those, since the last counted burst */
 	/* Request_Password (uci request_password): replies are counted, the
 	 * password itself is never kept or shown.
 	 */

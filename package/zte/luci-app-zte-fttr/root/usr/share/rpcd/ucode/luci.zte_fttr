@@ -576,7 +576,8 @@ const methods = {
 	},
 
 	/* Plain GPON ONUs and receiver diagnostics. urx_native_* are read when
-	 * zte-fttrd starts, so it is restarted (every slave registers again).
+	 * zte-fttrd starts: a change to them restarts it (every slave registers
+	 * again); the other options only need a reload.
 	 */
 	set_receiver: {
 		args: { payload: {} },
@@ -599,6 +600,10 @@ const methods = {
 			uci.load('zte_fttr');
 			if (!uci.get('zte_fttr', 'global'))
 				uci.set('zte_fttr', 'global', 'fttr');
+			/* Only these need a restart; the rest is read on reload */
+			const restart = (uci.get('zte_fttr', 'global', 'urx_native_profile') || 'legacy') != prof ||
+				(uci.get('zte_fttr', 'global', 'urx_native_wincfg') || '') != wincfg ||
+				(uci.get('zte_fttr', 'global', 'urx_native_ponrst') || '') != ponrst;
 			const setopt = (k, v) => {
 				if (length(v))
 					uci.set('zte_fttr', 'global', k, v);
@@ -616,9 +621,13 @@ const methods = {
 			uci.set('zte_fttr', 'global', 'o5_burst_watchdog', (p.o5_burst_watchdog === false) ? '0' : '1');
 			uci.commit('zte_fttr');
 
-			if (uci.get('zte_fttr', 'global', 'enabled') == '1')
+			if (uci.get('zte_fttr', 'global', 'enabled') != '1')
+				return { ok: true, restarted: false };
+			if (restart)
 				system(['/bin/sh', '-c', '(/etc/init.d/zte-fttrd restart >/dev/null 2>&1) &']);
-			return { ok: true };
+			else
+				bus_call('zte.fttr', 'reload');
+			return { ok: true, restarted: restart };
 		}
 	},
 

@@ -523,6 +523,17 @@ static bool zx201_native_save(struct fttr_ctx *ctx, uint32_t val[4])
 	return true;
 }
 
+/* Put back a value kept from before a stock run; untouched if it is there */
+static int zx201_native_restore(struct fttr_ctx *ctx, uint32_t reg, uint32_t val,
+				uint32_t id)
+{
+	uint32_t cur = 0;
+
+	if (zx201_reg_read(ctx, reg, &cur) == 0 && cur == val)
+		return 0;
+	return zx201_write_checked(ctx, reg, val, id, "native restore");
+}
+
 static int zx201_urx_apply_native(struct fttr_ctx *ctx, uint32_t id, uint32_t rate)
 {
 	uint8_t prof = ctx->cfg.urx_native;
@@ -571,16 +582,16 @@ static int zx201_urx_apply_native(struct fttr_ctx *ctx, uint32_t id, uint32_t ra
 		 * so xgpon_sel and plo_byte_g must be too
 		 */
 		if (prof == FTTR_URX_NATIVE_STOCK &&
-		    (zx201_write_checked(ctx, ZX201_REG_GREG_XGPON_SEL, saved[2], id, "xgpon_sel") < 0 ||
-		     zx201_write_checked(ctx, ZX201_REG_DBA_PLO_BYTE_G, saved[3], id, "plo_byte_g") < 0))
+		    (zx201_native_restore(ctx, ZX201_REG_GREG_XGPON_SEL, saved[2], id) < 0 ||
+		     zx201_native_restore(ctx, ZX201_REG_DBA_PLO_BYTE_G, saved[3], id) < 0))
 			return -EIO;
 		break;
 	default:
 		/* A stock run before this one: put back what it changed */
 		if (have_saved) {
 			for (int i = 0; i < 4; i++) {
-				if (zx201_write_checked(ctx, zx201_native_saved_regs[i], saved[i],
-							id, "native restore") < 0)
+				if (zx201_native_restore(ctx, zx201_native_saved_regs[i],
+							 saved[i], id) < 0)
 					return -EIO;
 			}
 			unlink(ZX201_URX_NATIVE_SAVE);
@@ -2480,11 +2491,12 @@ static bool zx201_onu_burst_tick(struct fttr_ctx *ctx, struct fttr_onu *o,
 				 int64_t mono_now)
 {
 	const int64_t idle = mono_now - o->burst_seen_mono;
-	/* A slave that never gets through cycles every ~15 s: log the first
-	 * few rounds, then every 20th (all of them in debug mode)
+	/* A slave that never gets through cycles every ~15 s: the long lines
+	 * for the first rounds of such a streak, then every 20th (all of them
+	 * in debug mode). A counted burst ends the streak.
 	 */
-	const bool quiet = !ctx->cfg.debug && o->burst_deacts >= 5U &&
-			   o->burst_deacts % 20U != 0U;
+	const bool quiet = !ctx->cfg.debug && o->burst_deact_streak >= 5U &&
+			   o->burst_deact_streak % 20U != 0U;
 	char sum[256];
 
 	o->burst_valid = zx201_onu_burst_read(ctx, o, NULL) == 0;
@@ -2501,6 +2513,7 @@ static bool zx201_onu_burst_tick(struct fttr_ctx *ctx, struct fttr_onu *o,
 			fprintf(stderr, "zte-fttrd: onu=%u bursts counted again after %llds (%u)\n",
 				o->onu_id, (long long)idle, o->burst_det_delta);
 		o->burst_warned = false;
+		o->burst_deact_streak = 0;
 		o->burst_seen_mono = mono_now;
 		/* uci keepalive_by_burst: the receiver hears it, so it is alive */
 		if (ctx->cfg.keepalive_by_burst)
@@ -2527,7 +2540,11 @@ warned:
 
 	if (o->burst_deacts < UINT32_MAX)
 		o->burst_deacts++;
+	if (o->burst_deact_streak < UINT32_MAX)
+		o->burst_deact_streak++;
 	if (quiet) {
+		fprintf(stderr, "zte-fttrd: onu=%u silent for %llds in O5, deactivated early (%u in a row)\n",
+			o->onu_id, (long long)idle, o->burst_deact_streak);
 		zx201_onu_offline(ctx, o);
 		return true;
 	}

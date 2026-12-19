@@ -1,0 +1,395 @@
+From: vhu231
+Subject: [PATCH] net: ethernet: zte: WOE 133 band tokens and buffers from DT
+
+The G100P (MT7993) stock woe_global_cfg.dat gives band0 tokens
+2048..9215 with 8192 TX buffers and band1 tokens 9216..25599 with
+16384 TX buffers; the built-in ZX279133 layout (patch 781) is sized
+for the MT7916 stock split (1024..3071 / 3072..9215, 18 MiB of
+slices). Optional properties on the woe node select a layout instead:
+
+  zte,woe-band-tokens = <start0 count0>, <start1 count1>;
+  zte,woe-band-buffers = <nbuf0 nbuf1>;
+
+- Band slices are packed from offset 0: 1 MiB of rings plus nbuf x
+  2 KiB buffers, 64 KiB aligned. TKPLA (256 KiB) follows, then the BA
+  reorder area up to the end of woe_ddr. The TKPLA ring base and
+  zte_woe_get_reorder_ddr() follow the layout.
+- A BP ring deeper than 8192 entries does not fit below the token ring
+  at 0x8000; it moves to the free 0x90000..0xc0000 window between the
+  CPU TXD ring (at most 2560 x 128 B from 0x40000, as 781 sizes it)
+  and the WOE TXD ring at 0xc0000, up to 49152 entries. The token ring
+  keeps 0x8000 and holds up to 16384 tokens.
+- Checks: start >= 1024 (mt76 host tokens), start + count <= 32768
+  (15-bit TXFREE MSDU id), bands in ascending token order, nbuf >=
+  count, the layout fits woe_ddr. A failed check logs it and keeps the
+  built-in layout.
+- The DT tokens replace the 781 split for any Wi-Fi chip; the CPU ring
+  depths stay as 781 sets them (1280 / 2560 for chip id 0x7916, which
+  the mt7996e adapter also passes). woe_band0_tokens / woe_band1_tokens
+  apply only to the built-in layout.
+- Per-port token arrays grow to 16384 entries.
+- debugfs: "layout=" line; token range and BP ring offset per band.
+
+Boards without the properties (G7615AV5 and the others) keep the 781
+layout; their BP rings stay at offset 0.
+
+Differences from stock kept on purpose: buffers stay 2 KiB, not 1600 B
+(the TKPLA PA check needs a power-of-two size); one shared TKPLA ring
+of 4096 entries instead of one per band; CPU DMAD/TXD depths are one
+value per band (stock G100P: DMAD 2048, TXD 1024).
+
+Signed-off-by: vhu231
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-woe.c b/drivers/net/ethernet/zte/zx279133-woe.c
+index 5a45ad5..e21ef96 100644
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -62,7 +62,7 @@
+ #define ZTE_WOE_BAND0_TOKEN_COUNT	2048U /* 1024..3071 (inside Band0 0..4095) */
+ #define ZTE_WOE_BAND1_TOKEN_START	4096U
+ #define ZTE_WOE_BAND1_TOKEN_COUNT	4096U /* 4096..8191 (Issue #49 + MT7916 Band1) */
+-#define ZTE_WOE_MAX_TOKENS_PER_PORT	8192U
++#define ZTE_WOE_MAX_TOKENS_PER_PORT	16384U
+ #define ZTE_WOE_DEFERRED_FREE_MAX		ZTE_WOE_MAX_TOKENS_PER_PORT
+ #define ZTE_WOE_RX_SLAB_REJECT_MAX		16U
+ #define ZTE_WOE_RX_SLAB_SLOT_SHIFT		11U
+@@ -116,6 +116,27 @@ static_assert(ZTE_WOE_RX_SLAB_MAX_SLOTS < ZTE_WOE_SPSC_RING_SIZE);
+ #define ZTE_WOE_CPU_RING_MAX		ZTE_WOE_7916_CPU_RING_BAND1
+ #define ZTE_WOE_TX_BUFRING_MAX		(ZTE_WOE_TX_TOKRING_OFFSET / 4U)
+ 
++/*
++ * DT layout (G100P: stock woe_global_cfg.dat band sizes) on the &woe node:
++ *   zte,woe-band-tokens = <start0 count0>, <start1 count1>;
++ *   zte,woe-band-buffers = <nbuf0 nbuf1>;
++ * Band slices are packed from 0 (1 MiB rings + nbuf x 2 KiB, 64 KiB aligned),
++ * then TKPLA (256 KiB) and the BA reorder area up to the end of woe_ddr.
++ * A BP ring deeper than 8192 moves from slice offset 0 into the free
++ * 0x90000..0xc0000 window between the CPU TXD ring (2560 x 128 B at most)
++ * and the WOE TXD ring; the token ring at 0x8000 holds 16384 entries.
++ * Without the properties the layout above is used.
++ */
++#define ZTE_WOE_TX_BUFRING_HI_OFFSET	0x00090000U
++#define ZTE_WOE_TX_BUFRING_HI_MAX	((ZTE_WOE_133_TX_TXDRING_OFFSET - \
++					  ZTE_WOE_TX_BUFRING_HI_OFFSET) / 4U)
++#define ZTE_WOE_TX_TOKRING_MAX		((ZTE_WOE_TX_DMADRING_OFFSET - \
++					  ZTE_WOE_TX_TOKRING_OFFSET) / 2U)
++#define ZTE_WOE_TKPLA_DDR_SIZE		(ZTE_WOE_REORDER_DDR_OFFSET - \
++					 ZTE_WOE_TKPLA_DDR_OFFSET)
++#define ZTE_WOE_DT_TOKEN_END		0x8000U	/* 15-bit TXFREE MSDU id */
++#define ZTE_WOE_DT_SLICE_ALIGN		0x10000U
++
+ static_assert(ZTE_WOE_BAND0_TOKEN_START + ZTE_WOE_BAND0_TOKEN_COUNT <=
+ 	      ZTE_WOE_BAND1_TOKEN_START);
+ static_assert(ZTE_WOE_BAND1_TOKEN_START + ZTE_WOE_BAND1_TOKEN_COUNT <= 8192U);
+@@ -149,6 +170,12 @@ static_assert(ZTE_WOE_133_TX_TXDRING_OFFSET +
+ 	      ZTE_WOE_WFDMA_MAX_SAFE_DEPTH * ZTE_WOE_CPU_TXD_STRIDE <=
+ 	      ZTE_WOE_TX_BUF_POOL_OFFSET);
+ static_assert(ZTE_WOE_WFDMA_MAX_SAFE_DEPTH == 2048U);
++static_assert(ZTE_WOE_CPU_TXDRING_OFFSET +
++	      ZTE_WOE_CPU_RING_MAX * ZTE_WOE_CPU_TXD_STRIDE <=
++	      ZTE_WOE_TX_BUFRING_HI_OFFSET);
++static_assert(ZTE_WOE_TX_TOKRING_MAX >= ZTE_WOE_MAX_TOKENS_PER_PORT);
++static_assert(ZTE_WOE_TKPLA_DEPTH * 8U <= ZTE_WOE_TKPLA_DDR_SIZE);
++static_assert(ZTE_WOE_DT_TOKEN_END - 1U <= U16_MAX);
+ 
+ static unsigned int woe_band0_tokens = ZTE_WOE_133_BAND0_TOKENS_MAX;
+ module_param(woe_band0_tokens, uint, 0444);
+@@ -258,6 +285,7 @@ struct zte_woe_port_ctx {
+ 	/* Ring geometry & token ranges */
+ 	u32 tx_ring_depth;
+ 	u32 buf_ring_depth;
++	u32 buf_ring_off;	/* BP ring offset in the slice */
+ 	u32 tok_ring_depth;
+ 	u32 rx_ring_depth;
+ 	u32 token_start;
+@@ -339,6 +367,15 @@ struct zte_woe_dev {
+ 	void *ddr_virt;
+ 	bool has_reserved_ddr;
+ 
++	/* woe_ddr layout: built-in, or DT zte,woe-band-tokens/-buffers */
++	bool dt_layout;
++	u32 dt_tok_start[ZTE_WOE_MAX_PORTS];
++	u32 dt_tok_count[ZTE_WOE_MAX_PORTS];
++	resource_size_t dt_slice_off[ZTE_WOE_MAX_PORTS];
++	size_t dt_slice_size[ZTE_WOE_MAX_PORTS];
++	resource_size_t tkpla_off;
++	resource_size_t reorder_off;
++
+ 	/* ZX279133 shared IRQ, shared RMW reg lock & global TKPLA state */
+ 	int shared_tx_irq;
+ 	int shared_rx_irq;
+@@ -387,6 +424,19 @@ static inline bool zte_woe_is_132(const struct zte_woe_dev *w)
+ 	return w && w->soc && w->soc->is_zx279132;
+ }
+ 
++static resource_size_t zte_woe_dev_slice_off(const struct zte_woe_dev *w,
++					     u32 idx)
++{
++	return w->dt_layout ? w->dt_slice_off[idx] :
++			      zte_woe_slice_off(zte_woe_is_132(w), idx);
++}
++
++static size_t zte_woe_dev_slice_size(const struct zte_woe_dev *w, u32 idx)
++{
++	return w->dt_layout ? w->dt_slice_size[idx] :
++			      zte_woe_slice_size(zte_woe_is_132(w), idx);
++}
++
+ static inline u32 zte_woe_ctrl_reg(const struct zte_woe_dev *w)
+ {
+ 	return zte_woe_is_132(w) ? ZX132_WOE_CTRL : ZX133_WOE_CTRL;
+@@ -430,12 +480,12 @@ bool zte_woe_get_reorder_ddr(phys_addr_t *pa, size_t *sz)
+ 	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
+ 
+ 	if (!w || !w->has_reserved_ddr ||
+-	    w->ddr_size <= ZTE_WOE_REORDER_DDR_OFFSET)
++	    w->ddr_size <= w->reorder_off)
+ 		return false;
+ 	if (pa)
+-		*pa = w->ddr_phys + ZTE_WOE_REORDER_DDR_OFFSET;
++		*pa = w->ddr_phys + w->reorder_off;
+ 	if (sz)
+-		*sz = w->ddr_size - ZTE_WOE_REORDER_DDR_OFFSET;
++		*sz = w->ddr_size - w->reorder_off;
+ 	return true;
+ }
+ 
+@@ -618,10 +668,10 @@ static void zte_woe_133_program_mt7916_fmt(struct zte_woe_dev *w)
+ 
+ 	/* Shared 8B non-PAO TKPLA ring (token -> TX buffer PA mapping) */
+ 	if (w->has_reserved_ddr && w->ddr_virt &&
+-	    w->ddr_size > ZTE_WOE_TKPLA_DDR_OFFSET + ZTE_WOE_TKPLA_DEPTH * 8U) {
+-		phys_addr_t tkpla_pa = w->ddr_phys + ZTE_WOE_TKPLA_DDR_OFFSET;
++	    w->ddr_size > w->tkpla_off + ZTE_WOE_TKPLA_DEPTH * 8U) {
++		phys_addr_t tkpla_pa = w->ddr_phys + w->tkpla_off;
+ 
+-		memset((u8 *)w->ddr_virt + ZTE_WOE_TKPLA_DDR_OFFSET, 0,
++		memset((u8 *)w->ddr_virt + w->tkpla_off, 0,
+ 		       ZTE_WOE_TKPLA_DEPTH * sizeof(struct zte_woe_tkpla_entry_8b));
+ 		w->tkpla_rdp = 0;
+ 		writel(lower_32_bits(tkpla_pa), w->base + ZX133_WOE_TKPLA_SADDR);
+@@ -701,7 +751,7 @@ static u32 zte_woe_133_drain_tkpla(struct zte_woe_dev *w)
+ 
+ 	dma_rmb();
+ 	ring = (struct zte_woe_tkpla_entry_8b *)((u8 *)w->ddr_virt +
+-						 ZTE_WOE_TKPLA_DDR_OFFSET);
++						 w->tkpla_off);
+ 	while (rdp != wrp && budget--) {
+ 		u16 tok = le16_to_cpu(READ_ONCE(ring[rdp].token_id));
+ 		u8 cnt = READ_ONCE(ring[rdp].buf_cnt) & 0x1fU;
+@@ -850,7 +900,7 @@ static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
+ 
+ 	if (zte_woe_is_132(w)) {
+ 		__le32 *buf_ring = (__le32 *)((u8 *)p->ddr_virt +
+-					      ZTE_WOE_TX_BUFRING_OFFSET);
++					      p->buf_ring_off);
+ 		__le16 *tok_ring = (__le16 *)((u8 *)p->ddr_virt +
+ 					      ZTE_WOE_TX_TOKRING_OFFSET);
+ 
+@@ -876,7 +926,7 @@ static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
+ 		dma_wmb();
+ 
+ 		zte_woe_writel(p, ZX132_WOE_TX_BUF_RING_BASE,
+-			       lower_32_bits(p->ddr_phys + ZTE_WOE_TX_BUFRING_OFFSET));
++			       lower_32_bits(p->ddr_phys + p->buf_ring_off));
+ 		zte_woe_writel(p, ZX132_WOE_TX_BUF_RING_WR, p->buf_ring_wr);
+ 		zte_woe_writel(p, ZX132_WOE_TX_BUF_RING_DEPTH, p->buf_ring_depth);
+ 
+@@ -888,7 +938,7 @@ static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
+ 		u32 band = zte_woe_133_band(p->woe_id);
+ 		void __iomem *idm = zte_woe_idm_base();
+ 		__be32 *buf_ring = (__be32 *)((u8 *)p->ddr_virt +
+-					      ZTE_WOE_TX_BUFRING_OFFSET);
++					      p->buf_ring_off);
+ 		__be16 *tok_ring = (__be16 *)((u8 *)p->ddr_virt +
+ 					      ZTE_WOE_TX_TOKRING_OFFSET);
+ 		u32 depth_field, nbuf = zte_woe_port_buf_count(p);
+@@ -919,7 +969,7 @@ static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
+ 				       ((p->buf_ring_depth >> 12) - 1U) : 0U) << 21;
+ 			writel((bp_depth_val & ~GENMASK(31, 21)) | depth_field,
+ 			       idm + ZX133_IDM_WOE_BP_DEPTH(band));
+-			writel(lower_32_bits(p->ddr_phys + ZTE_WOE_TX_BUFRING_OFFSET),
++			writel(lower_32_bits(p->ddr_phys + p->buf_ring_off),
+ 			       idm + ZX133_IDM_WOE_BP_BASE(band));
+ 			writel(ZTE_WOE_TX_BUF_SIZE,
+ 			       idm + ZX133_IDM_WOE_BP_MAX_LEN(band));
+@@ -2098,7 +2148,7 @@ int zte_woe_tx_free_batch(u32 woe_id, const u16 *tokens, unsigned int count,
+ 
+ 	if (count && zte_woe_is_132(w)) {
+ 		__le32 *buf_ring = (__le32 *)((u8 *)p->ddr_virt +
+-					      ZTE_WOE_TX_BUFRING_OFFSET);
++					      p->buf_ring_off);
+ 		__le16 *tok_ring = (__le16 *)((u8 *)p->ddr_virt +
+ 					      ZTE_WOE_TX_TOKRING_OFFSET);
+ 
+@@ -2149,7 +2199,7 @@ int zte_woe_tx_free_batch(u32 woe_id, const u16 *tokens, unsigned int count,
+ 		u32 band = zte_woe_133_band(woe_id);
+ 		void __iomem *idm = zte_woe_idm_base();
+ 		__be32 *buf_ring = (__be32 *)((u8 *)p->ddr_virt +
+-					      ZTE_WOE_TX_BUFRING_OFFSET);
++					      p->buf_ring_off);
+ 		__be16 *tok_ring = (__be16 *)((u8 *)p->ddr_virt +
+ 					      ZTE_WOE_TX_TOKRING_OFFSET);
+ 		bool bp_dirty = false;
+@@ -2285,15 +2335,14 @@ static int zte_woe_ensure_port_dma_locked(struct zte_woe_dev *w,
+ 			memset(w->ddr_virt, 0, w->ddr_size);
+ 			w->ports[0].ddr_virt = w->ddr_virt;
+ 			if (w->soc->num_ports > 1 &&
+-			    w->ddr_size >= zte_woe_slice_off(zte_woe_is_132(w), 1U) +
+-					   zte_woe_slice_size(zte_woe_is_132(w), 1U))
++			    w->ddr_size >= zte_woe_dev_slice_off(w, 1U) +
++					   zte_woe_dev_slice_size(w, 1U))
+ 				w->ports[1].ddr_virt =
+ 					(u8 *)w->ddr_virt +
+-					zte_woe_slice_off(zte_woe_is_132(w), 1U);
++					zte_woe_dev_slice_off(w, 1U);
+ 		}
+ 		return (p->ddr_virt &&
+-			p->ddr_size >= zte_woe_slice_size(zte_woe_is_132(w),
+-							  p->woe_id)) ?
++			p->ddr_size >= zte_woe_dev_slice_size(w, p->woe_id)) ?
+ 		       0 : -ENOMEM;
+ 	}
+ 
+@@ -2369,11 +2418,16 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
+ 			p->cpu_ring_depth = woe_id ? ZTE_WOE_7916_CPU_RING_BAND1 :
+ 						     ZTE_WOE_7916_CPU_RING_BAND0;
+ 		}
++		if (w->dt_layout) {
++			/* DT band layout (G100P stock), any Wi-Fi chip */
++			p->token_start = w->dt_tok_start[woe_id];
++			tok_depth = w->dt_tok_count[woe_id];
++		}
+ 		nbuf = p->ddr_size > ZTE_WOE_TX_BUF_POOL_OFFSET ?
+ 		       (u32)((p->ddr_size - ZTE_WOE_TX_BUF_POOL_OFFSET) /
+ 			     ZTE_WOE_TX_BUF_SIZE) : 0U;
+ 		buf_depth = round_up(max(nbuf, 1U), 4096U);
+-		if (nbuf < tok_depth || buf_depth > ZTE_WOE_TX_BUFRING_MAX) {
++		if (nbuf < tok_depth || buf_depth > ZTE_WOE_TX_BUFRING_HI_MAX) {
+ 			dev_err(w->dev,
+ 				"WOE%u slice holds %u buffers for %u tokens (BP depth %u)\n",
+ 				woe_id, nbuf, tok_depth, buf_depth);
+@@ -2414,6 +2468,9 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
+ 
+ 	p->tx_ring_depth = tx_depth;
+ 	p->buf_ring_depth = buf_depth;
++	p->buf_ring_off = (!zte_woe_is_132(w) &&
++			   buf_depth > ZTE_WOE_TX_BUFRING_MAX) ?
++			  ZTE_WOE_TX_BUFRING_HI_OFFSET : ZTE_WOE_TX_BUFRING_OFFSET;
+ 	p->tok_ring_depth = tok_depth;
+ 	p->token_count = tok_depth;
+ 	p->rx_ring_depth = rx_depth;
+@@ -4121,6 +4178,10 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
+ 			   readl(w->base + ZX133_WOE_RX_THROW_INT_STA),
+ 			   READ_ONCE(w->last_133_rx_stray),
+ 			   (long long)atomic64_read(&w->tkpla_err_count));
++		seq_printf(s, "layout=%s tkpla_off=%#llx reorder_off=%#llx\n",
++			   w->dt_layout ? "dt" : "builtin",
++			   (unsigned long long)w->tkpla_off,
++			   (unsigned long long)w->reorder_off);
+ 	}
+ 	for (i = 0; i < w->soc->num_ports; i++) {
+ 		struct zte_woe_port_ctx *p = &w->ports[i];
+@@ -4146,10 +4207,11 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
+ 			   (long long)atomic64_read(&p->tx_bad_didx));
+ 		if (p->initialized)
+ 			seq_printf(s,
+-				   "  tx_bp: depth=%u bufs=%u tok_ring=%u tokens=%u cpu_ring=%u\n",
++				   "  tx_bp: depth=%u bufs=%u tok_ring=%u tokens=%u..%u cpu_ring=%u bp_off=%#x\n",
+ 				   p->buf_ring_depth, zte_woe_port_buf_count(p),
+-				   p->tok_ring_depth, p->token_count,
+-				   zte_woe_cpu_depth(p));
++				   p->tok_ring_depth, p->token_start,
++				   p->token_start + p->token_count - 1U,
++				   zte_woe_cpu_depth(p), p->buf_ring_off);
+ 		if (smp_load_acquire(&p->rx_slab.active)) {
+ 			seq_printf(s,
+ 				   "  rx_slab: chunks=%u slots=%u avail=%u pa=%#x..%#x pop=%lld rec=%lld dup=%lld unk=%lld empty=%lld\n",
+@@ -4184,6 +4246,60 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
+ DEFINE_SHOW_ATTRIBUTE(zx279133_woe_debugfs);
+ #endif
+ 
++/* ZX279133: band tokens/buffers from DT; validated, else the built-in layout */
++static void zte_woe_parse_dt_layout(struct zte_woe_dev *w,
++				    const struct device_node *np)
++{
++	u32 tok[2 * ZTE_WOE_MAX_PORTS], nbuf[ZTE_WOE_MAX_PORTS];
++	u32 n = w->soc->num_ports, i;
++	resource_size_t off = 0;
++
++	if (n > ZTE_WOE_MAX_PORTS ||
++	    of_property_read_u32_array(np, "zte,woe-band-tokens", tok, 2 * n) ||
++	    of_property_read_u32_array(np, "zte,woe-band-buffers", nbuf, n))
++		return;
++
++	for (i = 0; i < n; i++) {
++		u32 start = tok[2 * i], cnt = tok[2 * i + 1];
++
++		if (start < ZTE_WOE_CPU_RING_DEPTH || !cnt ||
++		    cnt > ZTE_WOE_MAX_TOKENS_PER_PORT ||
++		    start + cnt > ZTE_WOE_DT_TOKEN_END ||
++		    (i && start < tok[2 * i - 2] + tok[2 * i - 1]) ||
++		    nbuf[i] < cnt ||
++		    round_up(nbuf[i], 4096U) > ZTE_WOE_TX_BUFRING_HI_MAX)
++			goto bad;
++		w->dt_tok_start[i] = start;
++		w->dt_tok_count[i] = cnt;
++		w->dt_slice_off[i] = off;
++		w->dt_slice_size[i] = ALIGN(ZTE_WOE_TX_BUF_POOL_OFFSET +
++					    (size_t)nbuf[i] * ZTE_WOE_TX_BUF_SIZE,
++					    ZTE_WOE_DT_SLICE_ALIGN);
++		off += w->dt_slice_size[i];
++	}
++	if (off + ZTE_WOE_TKPLA_DDR_SIZE >= w->ddr_size)
++		goto bad;
++
++	w->tkpla_off = off;
++	w->reorder_off = off + ZTE_WOE_TKPLA_DDR_SIZE;
++	w->dt_layout = true;
++	for (i = 0; i < n; i++)
++		dev_info(w->dev,
++			 "woe_ddr band%u: tokens %u..%u, %u buffers, slice %#llx+%#zx (DT)\n",
++			 i, w->dt_tok_start[i],
++			 w->dt_tok_start[i] + w->dt_tok_count[i] - 1U, nbuf[i],
++			 (unsigned long long)w->dt_slice_off[i],
++			 w->dt_slice_size[i]);
++	dev_info(w->dev, "woe_ddr tkpla %#llx, reorder %#llx..%#zx (DT)\n",
++		 (unsigned long long)w->tkpla_off,
++		 (unsigned long long)w->reorder_off, w->ddr_size);
++	return;
++bad:
++	dev_err(w->dev,
++		"zte,woe-band-tokens/-buffers do not fit %zu MiB woe_ddr, using the built-in layout\n",
++		w->ddr_size >> 20);
++}
++
+ static int zx279133_woe_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -4265,6 +4381,10 @@ static int zx279133_woe_probe(struct platform_device *pdev)
+ 	} else {
+ 		w->has_reserved_ddr = false;
+ 	}
++	w->tkpla_off = ZTE_WOE_TKPLA_DDR_OFFSET;
++	w->reorder_off = ZTE_WOE_REORDER_DDR_OFFSET;
++	if (!soc->is_zx279132 && w->has_reserved_ddr)
++		zte_woe_parse_dt_layout(w, dev->of_node);
+ 
+ 	if (!soc->is_zx279132) {
+ 		w->shared_tx_irq = platform_get_irq_optional(pdev, 0);
+@@ -4295,13 +4415,11 @@ static int zx279133_woe_probe(struct platform_device *pdev)
+ 		}
+ 
+ 		if (w->has_reserved_ddr) {
+-			resource_size_t off =
+-				zte_woe_slice_off(soc->is_zx279132, i);
++			resource_size_t off = zte_woe_dev_slice_off(w, i);
+ 
+ 			p->ddr_phys = w->ddr_phys + min(off, w->ddr_size);
+ 			p->ddr_size = (w->ddr_size > off) ?
+-				min_t(size_t,
+-				      zte_woe_slice_size(soc->is_zx279132, i),
++				min_t(size_t, zte_woe_dev_slice_size(w, i),
+ 				      w->ddr_size - off) : 0;
+ 		}
+ 	}

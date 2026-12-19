@@ -502,6 +502,13 @@
  */
 &woe {
 	memory-region = <&woe_ddr_reserved>;
+	/*
+	 * Stock woe_global_cfg.dat band sizes (patch 792). woe_ddr layout:
+	 * band0 0x0000000+17 MiB, band1 0x1100000+33 MiB (BP ring at
+	 * +0x90000), TKPLA 0x3200000, BA reorder 0x3240000..0x4000000.
+	 */
+	zte,woe-band-tokens = <2048 7168>, <9216 16384>;
+	zte,woe-band-buffers = <8192 16384>;
 	status = "okay";
 };
 

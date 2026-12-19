@@ -1,0 +1,209 @@
+From: ZWRT Engineering <dev@zwrt.local>
+Subject: [PATCH] net: ethernet: zte: Wi-Fi same-VAP hairpin in hardware, opt-in tagged D-21
+
+zx279133-wifi.c / zx279133-qca-woe.c:
+- New npu parameter wifi_hairpin_cpu (default N). netifd sets
+  BR_HAIRPIN_MODE on every AP port with multicast_to_unicast on, and the
+  bridge flag used to reach D-17a as r36.23, so all same-VAP STA<->STA
+  unicast trapped to the CPU (0x26). Stock mcode forwards it in hardware
+  (PC 4766 -> 4842) and D-17a only sees unicast, so the flag is now only
+  applied when asked for. Isolation (r36.24) is unchanged. debugfs shows
+  'H' (CPU punt) or 'h' (bridge hairpin, hardware forward).
+- New npu parameter wifi_d21_tagged (default N; experimental, not
+  bench-verified: own design, no stock counterpart found, so tagged
+  ingress stays on the CPU unless asked for),
+  read by np.c. Setting either parameter also schedules the l2br sync,
+  which builds D-21.
+- debugfs "policy:" line with both parameters and wmm_tid=dscp-prec
+  (D-17 replays 4886 without SQM, so 4887..4897 pick the TID from the
+  IP precedence for every WOE TX).
+
+zx279133-np.c:
+- D-21_ext word 10 (CBR 1591 on r2[4], tagged ingress) is a NOP while
+  wifi_d21_tagged is on. D-13 v2 EG_UNTAG (5461..5468) has stripped the
+  tag and adjusted r20 length (5467) and header offset (5468); the Wi-Fi
+  egress recomputes r6 from r20[16] at 4873 like the wired egress at 924.
+  The NOP is only written when a bridge with a Wi-Fi port also has a
+  tagged source (tagged LAN member/subif or tagged PON); otherwise the
+  original word is kept, so VLAN-less setups get the same PPU image.
+  No new PPU slot.
+
+Signed-off-by: ZWRT Engineering <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -9365,7 +9365,7 @@ static bool zx279133_ppu_l2br_build_prog
+ 		ut->armed = (u8)ut_idx;
+ 	}
+ 	{
+-		bool want_d21 = false;
++		bool want_d21 = false, want_d21_tagged;
+ 
+ 		memset(d21_prog, 0,
+ 		       sizeof(u64) * ZX279133_PPU_L2BR_D21_WORDS);
+@@ -9409,8 +9409,35 @@ static bool zx279133_ppu_l2br_build_prog
+ 				eth->zx201_tagging ?
+ 				ZX279133_PPU_COMP_D20_STUB_C_PC : 921U,
+ 				15U, 4U, 2U, 3U, false);
+-			d21_prog[10] = zx279133_ppu_cbr_raw(1591U, 2U, 4U, 1U,
+-							    0U, true);
++			/*
++			 * D-21_ext word 10 (PC 11110): r2[4] = tagged ingress.
++			 * EG_UNTAG (5461..5468) already stripped the tag and fixed
++			 * r20 length/offset, so with wifi_d21_tagged on and a
++			 * bridge that has a tagged source (tagged LAN member or
++			 * subif, tagged PON), word 10 becomes a NOP and the frame
++			 * goes on to 4842 in hardware. Without a tagged source the
++			 * original CBR -> 1591 is kept, so the PPU image of a
++			 * VLAN-less setup is unchanged.
++			 */
++			want_d21_tagged = false;
++			if (zx279133_wifi_d21_tagged_enabled()) {
++				for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
++					const struct zx279133_l2br_slot *s =
++						&eth->l2br_slots[k];
++
++					if (s->active && s->has_wifi &&
++					    (!s->has_pon || pon_ok) &&
++					    (s->lan_tag_mask ||
++					     (s->has_pon && !s->pon_untagged))) {
++						want_d21_tagged = true;
++						break;
++					}
++				}
++			}
++			if (!want_d21_tagged)
++				d21_prog[10] = zx279133_ppu_cbr_raw(1591U, 2U,
++								    4U, 1U,
++								    0U, true);
+ 			d21_prog[11] = zx279133_ppu_jmp_raw(
+ 				4842U, ZX279133_PPU_L2BR_D21_PC + 11U);
+ 
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -1766,7 +1766,7 @@ static u32 zx279133_woe_ap_bssid_r36(const struct zte_nppt_woe_peer *peer,
+ 
+ 	if (isolate)
+ 		flags |= ZX279133_WIFI_VPORT_F_ISOLATE;
+-	if (hairpin_cpu)
++	if (hairpin_cpu && zx279133_wifi_hairpin_cpu_enabled())
+ 		flags |= ZX279133_WIFI_VPORT_F_HAIRPIN_CPU;
+ 	return BIT(31) | BIT(27) | BIT(25) | flags |
+ 	       FIELD_PREP(GENMASK(21, 20), peer->pdev_id) |
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -112,6 +112,74 @@ module_param_cb(wifi_wmm_qos, &zx279133_
+ MODULE_PARM_DESC(wifi_wmm_qos,
+ 		 "Map NPU-SQM v5 / OAF 3.0 queues to MT7916 WMM AC via PPU zfp-wmm (default: Y)");
+ 
++/*
++ * Same-VAP STA<->STA unicast: stock mcode forwards it in hardware (PC 4766 ->
++ * 4842). netifd sets BR_HAIRPIN_MODE on every AP port that has
++ * multicast_to_unicast on, which is not a request to punt unicast, so the
++ * bridge flag only reaches D-17a (r36.23 -> trap 0x26) when asked for here.
++ */
++static bool wifi_hairpin_cpu;
++/*
++ * D-21: a frame that entered tagged (LAN tagged member or VLAN subif) has its
++ * tag stripped by D-13 v2 EG_UNTAG, which also fixes r20 length/offset, before
++ * the Wi-Fi egress at PC 4842. Experimental; not bench-verified. Own design,
++ * no stock counterpart found, so it is off by default (tagged ingress -> CPU,
++ * as before); Y keeps it in hardware.
++ */
++static bool wifi_d21_tagged;
++
++static int zx279133_wifi_policy_param_set(const char *val,
++					  const struct kernel_param *kp)
++{
++	struct zx279133_eth *eth;
++	bool *p = kp->arg;
++	bool old_v = READ_ONCE(*p);
++	int ret = param_set_bool(val, kp);
++
++	if (ret || old_v == READ_ONCE(*p))
++		return ret;
++
++	rcu_read_lock();
++	eth = rcu_dereference(zx279133_wifi_primary_eth);
++	if (eth) {
++		queue_work(system_percpu_wq, &eth->wifi_sync_work);
++		/* D-21 word 10 is built by the l2br sync */
++		zx279133_wan_port_schedule_sync(eth);
++	}
++	rcu_read_unlock();
++	return 0;
++}
++
++static const struct kernel_param_ops zx279133_wifi_policy_param_ops = {
++	.set = zx279133_wifi_policy_param_set,
++	.get = param_get_bool,
++};
++
++module_param_cb(wifi_hairpin_cpu, &zx279133_wifi_policy_param_ops,
++		&wifi_hairpin_cpu, 0644);
++MODULE_PARM_DESC(wifi_hairpin_cpu,
++		 "Punt same-VAP Wi-Fi unicast to the CPU when the bridge port is in hairpin mode (default: N, hardware forward)");
++module_param_cb(wifi_d21_tagged, &zx279133_wifi_policy_param_ops,
++		&wifi_d21_tagged, 0644);
++MODULE_PARM_DESC(wifi_d21_tagged,
++		 "D-21: forward tagged-ingress L2 frames to untagged Wi-Fi ports in hardware (experimental, not bench-verified; default: N)");
++
++bool zx279133_wifi_hairpin_cpu_enabled(void)
++{
++	return READ_ONCE(wifi_hairpin_cpu);
++}
++
++bool zx279133_wifi_d21_tagged_enabled(void)
++{
++	return READ_ONCE(wifi_d21_tagged);
++}
++
++static inline bool
++zx279133_wifi_slot_hairpin_punt(const struct zx279133_wifi_slot *s)
++{
++	return READ_ONCE(s->hairpin_cpu) && READ_ONCE(wifi_hairpin_cpu);
++}
++
+ static inline u32
+ zx279133_wifi_slot_policy_flags(const struct zx279133_wifi_slot *s)
+ {
+@@ -119,7 +187,7 @@ zx279133_wifi_slot_policy_flags(const st
+ 
+ 	if (READ_ONCE(s->isolate) && !READ_ONCE(s->is_mesh_backhaul))
+ 		flags |= ZX279133_WIFI_VPORT_F_ISOLATE;
+-	if (READ_ONCE(s->hairpin_cpu))
++	if (zx279133_wifi_slot_hairpin_punt(s))
+ 		flags |= ZX279133_WIFI_VPORT_F_HAIRPIN_CPU;
+ 	if (READ_ONCE(s->mc2uc))
+ 		flags |= ZX279133_WIFI_VPORT_F_MC2UC;
+@@ -3450,6 +3518,9 @@ static void zx279133_mtk_woe_debugfs_sho
+ 			   eth->is_zx279132 ? "q378" : "q393",
+ 			   enq1, prob1, pass1, tail1);
+ 	}
++	seq_printf(s, "policy: hairpin_cpu=%u d21_tagged=%u wmm_tid=dscp-prec\n",
++		   READ_ONCE(wifi_hairpin_cpu) ? 1U : 0U,
++		   READ_ONCE(wifi_d21_tagged) ? 1U : 0U);
+ 	seq_puts(s, "vport\tifname\tband\trole\tup\tflags\tbssid\tup_ppu_pkts\tup_ppu_bytes\tup_punt_pkts\tdn_xmit_pkts\tdn_xmit_bytes\tdn_drops\n");
+ 
+ 	mutex_lock(&zx279133_wifi_reg_lock);
+@@ -3464,7 +3535,8 @@ static void zx279133_mtk_woe_debugfs_sho
+ 			   sl->is_wan ? "WAN" : "LAN",
+ 			   sl->up ? 1U : 0U,
+ 			   READ_ONCE(sl->isolate) ? 'I' : '-',
+-			   READ_ONCE(sl->hairpin_cpu) ? 'H' : '-',
++			   zx279133_wifi_slot_hairpin_punt(sl) ? 'H' :
++			   (READ_ONCE(sl->hairpin_cpu) ? 'h' : '-'),
+ 			   READ_ONCE(sl->mc2uc) ? 'M' : '-',
+ 			   READ_ONCE(sl->is_mesh_backhaul) ? 'B' : '-',
+ 			   sl->bssid,
+--- a/drivers/net/ethernet/zte/zx279133-wifi.h
++++ b/drivers/net/ethernet/zte/zx279133-wifi.h
+@@ -237,6 +237,8 @@ struct zte_woe_ops {
+ };
+ 
+ bool zx279133_wifi_wmm_qos_enabled(void);
++bool zx279133_wifi_hairpin_cpu_enabled(void);
++bool zx279133_wifi_d21_tagged_enabled(void);
+ bool zx279133_wifi_compute_is_wan(struct net_device *dev);
+ void zx279133_wifi_hw_quiesce_locked(struct zx279133_eth *eth);
+ bool zx279133_wifi_sta_present(const struct zx279133_eth *eth,

@@ -138,6 +138,138 @@ function ensure_batman_network(enable) {
 	return false;
 }
 
+/*
+ * Stock-style fronthaul takeover: the user's own AP keeps its section, ifname
+ * and SSID and only gains the mesh options (fronthaul flags, FT/11k/11v, ACL,
+ * on agents the synced credentials). Every option zte-meshd changes on a user
+ * wifi-iface or wifi-device is first recorded as zmesh_orig_<opt> (ZMESH_UNSET
+ * when it was absent), so teardown puts back exactly what the user had.
+ */
+const ZMESH_UNSET = '__unset__';
+
+function zmesh_same(a, b) {
+	if (type(a) == 'array' || type(b) == 'array')
+		return sprintf('%J', a) == sprintf('%J', b);
+	return a == b;
+}
+
+function zmesh_save_opt(uci, sec, opt) {
+	const key = `zmesh_orig_${opt}`;
+	if (uci.get('wireless', sec, key) != null)
+		return;
+	const cur = uci.get('wireless', sec, opt);
+	uci.set('wireless', sec, key, (cur == null) ? ZMESH_UNSET : cur);
+}
+
+function zmesh_set_opt(uci, sec, opt, val) {
+	if (zmesh_same(uci.get('wireless', sec, opt), val))
+		return;
+	zmesh_save_opt(uci, sec, opt);
+	uci.set('wireless', sec, opt, val);
+}
+
+function zmesh_has_saved(s) {
+	if (s?.zmesh_fh == '1')
+		return true;
+	for (let k in s)
+		if (index(k, 'zmesh_orig_') == 0)
+			return true;
+	return false;
+}
+
+/* Put back every option recorded by zmesh_save_opt() and drop the markers */
+function zmesh_restore_sec(uci, sec) {
+	const s = uci.get_all('wireless', sec);
+	if (!s)
+		return false;
+	let changed = false;
+	for (let k, v in s) {
+		if (index(k, 'zmesh_orig_') != 0)
+			continue;
+		const opt = substr(k, 11);
+		if (v == ZMESH_UNSET)
+			uci.delete('wireless', sec, opt);
+		else
+			uci.set('wireless', sec, opt, v);
+		uci.delete('wireless', sec, k);
+		changed = true;
+	}
+	if (s.zmesh_fh != null) {
+		uci.delete('wireless', sec, 'zmesh_fh');
+		changed = true;
+	}
+	return changed;
+}
+
+function zmesh_restore_all(uci) {
+	const secs = [];
+	let changed = false;
+	for (let t in [ 'wifi-iface', 'wifi-device' ])
+		uci.foreach('wireless', t, (s) => {
+			if (zmesh_has_saved(s))
+				push(secs, s['.name']);
+		});
+	for (let sec in secs)
+		if (zmesh_restore_sec(uci, sec))
+			changed = true;
+	return changed;
+}
+
+/* A user AP that can carry the mesh fronthaul on radio @dev */
+function zmesh_user_ap_ok(s, dev) {
+	if (s.device != dev || s.zmesh_managed == '1' || s.mld)
+		return false;
+	if ((s.mode || 'ap') != 'ap' || s.disabled == '1' || s.isolate == '1')
+		return false;
+	if (s.network && s.network != 'lan')
+		return false;
+	return length(s.ssid || '') > 0;
+}
+
+function zmesh_pick_user_ap(uci, dev) {
+	let best = null;
+	uci.foreach('wireless', 'wifi-iface', (s) => {
+		if (!best && zmesh_user_ap_ok(s, dev))
+			best = s['.name'];
+	});
+	return best;
+}
+
+/*
+ * Upgrade from the suspend-and-replace scheme: re-enable the user VAPs. On a
+ * controller the profile was imported from them, so its current managed
+ * zmesh_ap_<radio> credentials go back on the first user AP of that radio
+ * (the SSID on the air stays the same); an agent re-applies the synced
+ * credentials through zmesh_set_opt(), which records the user's own.
+ */
+function zmesh_migrate_suspended(uci, is_controller) {
+	const old_ap = {};
+	const susp = [];
+	uci.foreach('wireless', 'wifi-iface', (s) => {
+		if (s.zmesh_managed == '1' && index(s['.name'], 'zmesh_ap_') == 0 && s.device)
+			old_ap[s.device] = s;
+		else if (s.zmesh_suspended == '1')
+			push(susp, s['.name']);
+	});
+	if (!length(susp))
+		return false;
+	for (let sec in susp) {
+		uci.set('wireless', sec, 'disabled', '0');
+		uci.delete('wireless', sec, 'zmesh_suspended');
+	}
+	if (is_controller) {
+		for (let dev, o in old_ap) {
+			const sec = zmesh_pick_user_ap(uci, dev);
+			if (!sec)
+				continue;
+			for (let opt in [ 'ssid', 'key', 'encryption' ])
+				if (o[opt] != null)
+					uci.set('wireless', sec, opt, o[opt]);
+		}
+	}
+	return true;
+}
+
 /* Remove zmesh-managed VAPs / MLD sections and re-enable any suspended default VAPs */
 function teardown_managed_wireless() {
 	let changed = false;
@@ -169,6 +301,8 @@ function teardown_managed_wireless() {
 		});
 		for (let sec in stale)
 			uci.delete('wireless', sec);
+		if (zmesh_restore_all(uci))
+			uci_dirty = true;
 
 		if (uci_dirty) {
 			uci.commit('wireless');
@@ -2216,14 +2350,15 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 	const uci = cursor();
 	uci.load('wireless');
 
+	/* Keep the user's own APs (stock fronthaul flag model), never suspend them */
+	zmesh_migrate_suspended(uci, state.role == 'controller');
 	const stale = [];
+	const prev_fh = {};
 	uci.foreach('wireless', 'wifi-iface', (s) => {
-		if (s.zmesh_managed == '1') {
+		if (s.zmesh_managed == '1')
 			push(stale, s['.name']);
-		} else if (s.disabled != '1') {
-			uci.set('wireless', s['.name'], 'disabled', '1');
-			uci.set('wireless', s['.name'], 'zmesh_suspended', '1');
-		}
+		else if (s.zmesh_fh == '1' && s.device && !prev_fh[s.device])
+			prev_fh[s.device] = s['.name'];
 	});
 	uci.foreach('wireless', 'wifi-mld', (m) => {
 		if (m.zmesh_managed == '1')
@@ -2231,6 +2366,16 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 	});
 	for (let sec in stale)
 		uci.delete('wireless', sec);
+	/* Start every apply from the user's values; re-add the mesh ones below */
+	zmesh_restore_all(uci);
+	const user_fh = {};
+	for (let r in radios) {
+		const dev_ok = prev_fh[r.section] &&
+			       uci.get('wireless', prev_fh[r.section], 'device') == r.section;
+		user_fh[r.section] = dev_ok ? prev_fh[r.section] :
+				     zmesh_pick_user_ap(uci, r.section);
+	}
+	const radio_set = (sec, opt, val) => zmesh_set_opt(uci, sec, opt, val);
 
 	const use_wifi7_mld = (state.hal.name == 'ath12k' && profile.mlo_enable &&
 			       !profile.wifi5_compat &&
@@ -2256,30 +2401,53 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 		const bkey = is_5gh ? 'band_5gh' : `band_${r.band}`;
 		const fb_bkey = `band_${r.band}`;
 		const dis = ((node_ov?.[`${bkey}_disabled`] ?? node_ov?.[`${fb_bkey}_disabled`]) == '1') ? '1' : '0';
-		let chan = node_ov?.[`${bkey}_channel`] || node_ov?.[`${fb_bkey}_channel`] || r.channel || 'auto';
+		/*
+		 * Radio settings stay the user's (stock: Mesh changes no channel,
+		 * bandwidth or power). Only explicit per-node overrides, wifi5_compat
+		 * and the fixed 802.11s backhaul channel are written, each recorded
+		 * for teardown; an agent's radio is switched on to serve the mesh.
+		 */
+		const ov_chan = node_ov?.[`${bkey}_channel`] || node_ov?.[`${fb_bkey}_channel`];
+		let chan = ov_chan;
 		if (!bh_created && !is_5gh && r.band == profile.backhaul_band &&
 		    profile.backhaul_mode != 'wired' && !suppress_agent_wlbh &&
-		    profile.arch_mode != 'zte_oem_1905' && !use_em_bsta)
+		    profile.arch_mode != 'zte_oem_1905' && !use_em_bsta &&
+		    r.supports_80211s && length(profile.mesh_key) >= 8)
 			chan = profile.backhaul_channel || '36';
 
-		const req_ht = node_ov?.[`${bkey}_htmode`] || node_ov?.[`${fb_bkey}_htmode`] || r.htmode;
-		let safe_ht = state.hal.cap_htmode(r.band, req_ht);
+		const ov_ht = node_ov?.[`${bkey}_htmode`] || node_ov?.[`${fb_bkey}_htmode`];
+		let safe_ht = ov_ht ? state.hal.cap_htmode(r.band, ov_ht) : null;
 		if (profile.wifi5_compat)
 			safe_ht = (r.band == '5g') ? 'VHT80' : ((r.band == '2g') ? 'HT40' : safe_ht);
-		const bint = +(node_ov?.[`${bkey}_beacon_int`] || node_ov?.[`${fb_bkey}_beacon_int`] || profile.beacon_interval || 100);
+		const ov_bint = node_ov?.[`${bkey}_beacon_int`] || node_ov?.[`${fb_bkey}_beacon_int`];
+		const bint = +(ov_bint || profile.beacon_interval || 100);
+		const ov_dis = node_ov?.[`${bkey}_disabled`] ?? node_ov?.[`${fb_bkey}_disabled`];
 
-		uci.set('wireless', r.section, 'disabled', dis);
-		uci.set('wireless', r.section, 'channel', chan);
-		uci.set('wireless', r.section, 'htmode', safe_ht);
-		if (bint >= 40 && bint <= 1000)
-			uci.set('wireless', r.section, 'beacon_int', '' + bint);
+		if (ov_dis != null)
+			radio_set(r.section, 'disabled', dis);
+		else if (state.role == 'agent')
+			radio_set(r.section, 'disabled', '0');
+		if (chan)
+			radio_set(r.section, 'channel', '' + chan);
+		if (safe_ht)
+			radio_set(r.section, 'htmode', safe_ht);
+		if (bint >= 40 && bint <= 1000 && (ov_bint || bint != 100))
+			radio_set(r.section, 'beacon_int', '' + bint);
 		const txp_num = +(node_ov?.[`${bkey}_txpower`] || node_ov?.[`${fb_bkey}_txpower`] || 0);
 		const txp_lv = power_level_to_dbm(node_ov?.[`${bkey}_power_level`] || node_ov?.[`${fb_bkey}_power_level`] || '');
 		const txp_ov = (txp_num > 0) ? txp_num : txp_lv;
 		if (txp_ov > 0)
-			uci.set('wireless', r.section, 'txpower', '' + txp_ov);
-		else
-			uci.delete('wireless', r.section, 'txpower');
+			radio_set(r.section, 'txpower', '' + txp_ov);
+		if (state.sched_mute_all) {
+			const mute = [];
+			uci.foreach('wireless', 'wifi-iface', (s) => {
+				if (s.device == r.section && s.zmesh_managed != '1' &&
+				    (s.mode || 'ap') == 'ap' && s.disabled != '1')
+					push(mute, s['.name']);
+			});
+			for (let sec in mute)
+				zmesh_set_opt(uci, sec, 'disabled', '1');
+		}
 
 		/* 1. Front-haul AP VAP (collision-free per-radio section naming for dual/tri-band boards, R2-046) */
 		if (!state.sched_mute_all) {
@@ -2314,65 +2482,82 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 			const eff_enc = use_key ? vap_enc : 'none';
 			const nas_hex = derive_vap_bssid_hex(state.br_mac, band_idx);
 
-			uci.set('wireless', ap_sec, 'wifi-iface');
-			uci.set('wireless', ap_sec, 'zmesh_managed', '1');
-			uci.set('wireless', ap_sec, 'device', r.section);
-			uci.set('wireless', ap_sec, 'network', 'lan');
-			uci.set('wireless', ap_sec, 'mode', 'ap');
+			/*
+			 * Stock fronthaul: reuse the user's AP of this radio and add the
+			 * mesh options to it (recorded for teardown). Only a radio without
+			 * a usable user AP gets the managed zmesh_ap_<radio>.
+			 */
+			const fh_user = (!use_wifi7_mld && user_fh[r.section]) ? user_fh[r.section] : null;
+			const vap = fh_user || ap_sec;
+			const vset = fh_user ?
+				     ((o, v) => zmesh_set_opt(uci, vap, o, v)) :
+				     ((o, v) => uci.set('wireless', vap, o, v));
+			if (fh_user) {
+				uci.set('wireless', vap, 'zmesh_fh', '1');
+				if (state.role == 'agent')
+					vset('disabled', '0');
+			} else {
+				uci.set('wireless', vap, 'wifi-iface');
+				uci.set('wireless', vap, 'zmesh_managed', '1');
+				uci.set('wireless', vap, 'device', r.section);
+				uci.set('wireless', vap, 'network', 'lan');
+				uci.set('wireless', vap, 'mode', 'ap');
+			}
 			if (use_wifi7_mld)
-				uci.set('wireless', ap_sec, 'mld', 'zmesh_mld_main');
+				uci.set('wireless', vap, 'mld', 'zmesh_mld_main');
 			const want_split_bh_ap = ((state.role == 'controller' && profile.oem_direct_pair) ||
 						  (state.role == 'agent' && length(profile.bh_ssid || '') > 0 && length(profile.bh_key || '') >= 8)) &&
 						 r.supports_wds && profile.backhaul_mode != 'wired' &&
-						 length(bh_ap_ssid) > 0 && length(bh_ap_key) >= 9;
+						 length(bh_ap_ssid) > 0 && length(bh_ap_key) >= 8;
 			if (r.supports_wds && profile.backhaul_mode != 'wired') {
-				uci.set('wireless', ap_sec, 'wds', '1');
-				uci.set('wireless', ap_sec, 'multi_ap', want_split_bh_ap ? '2' : '3');
-				uci.set('wireless', ap_sec, 'multi_ap_profile', '2');
+				vset('wds', '1');
+				vset('multi_ap', want_split_bh_ap ? '2' : '3');
+				vset('multi_ap_profile', '2');
 				if (want_split_bh_ap) {
-					uci.set('wireless', ap_sec, 'multi_ap_backhaul_ssid', bh_ap_ssid);
-					uci.set('wireless', ap_sec, 'multi_ap_backhaul_key', bh_ap_key);
+					vset('multi_ap_backhaul_ssid', bh_ap_ssid);
+					vset('multi_ap_backhaul_key', bh_ap_key);
 				}
 			}
 			/* E6-102 Counter-Proof: Enable WPS PBC on visible 2.4G/5G fronthaul VAPs without wps_independent */
 			if (!profile.hidden && r.band != '6g' && use_key)
-				uci.set('wireless', ap_sec, 'wps_pushbutton', '1');
-			uci.set('wireless', ap_sec, 'ssid', vap_ssid);
-			uci.set('wireless', ap_sec, 'hidden', profile.hidden ? '1' : '0');
-			uci.set('wireless', ap_sec, 'encryption', eff_enc);
+				vset('wps_pushbutton', '1');
+			/* Controller: the profile was imported from this AP, so these match */
+			vset('ssid', vap_ssid);
+			vset('hidden', profile.hidden ? '1' : '0');
+			vset('encryption', eff_enc);
 			if (use_key) {
-				uci.set('wireless', ap_sec, 'key', vap_key);
+				vset('key', vap_key);
 				if (eff_enc == 'sae' || eff_enc == 'sae-mixed')
-					uci.set('wireless', ap_sec, 'sae_pwe', '2');
+					vset('sae_pwe', '2');
 			}
 
 			if (profile.acl_mode in [ 'deny', 'allow' ] && length(profile.acl_macs || []) > 0) {
-				uci.set('wireless', ap_sec, 'macfilter', profile.acl_mode);
-				uci.set('wireless', ap_sec, 'maclist', profile.acl_macs);
+				vset('macfilter', profile.acl_mode);
+				vset('maclist', profile.acl_macs);
 			}
 
 			if (profile.ieee80211r && use_key) {
-				uci.set('wireless', ap_sec, 'ieee80211r', '1');
-				uci.set('wireless', ap_sec, 'mobility_domain', profile.mobility_domain);
-				uci.set('wireless', ap_sec, 'ft_over_ds', profile.ft_over_ds ? '1' : '0');
-				uci.set('wireless', ap_sec, 'nasid', nas_hex);
-				uci.set('wireless', ap_sec, 'r1_key_holder', nas_hex);
-				uci.set('wireless', ap_sec, 'ft_psk_generate_local',
-					(eff_enc == 'psk2') ? '1' : '0');
+				vset('ieee80211r', '1');
+				vset('mobility_domain', profile.mobility_domain);
+				vset('ft_over_ds', profile.ft_over_ds ? '1' : '0');
+				vset('nasid', nas_hex);
+				vset('r1_key_holder', nas_hex);
+				vset('ft_psk_generate_local',
+				     (eff_enc == 'psk2') ? '1' : '0');
 				if (eff_enc != 'psk2') {
-					uci.set('wireless', ap_sec, 'pmk_r1_push', '1');
-					uci.set('wireless', ap_sec, 'r0kh', [ `ff:ff:ff:ff:ff:ff,*,${ft_key}` ]);
-					uci.set('wireless', ap_sec, 'r1kh', [ `00:00:00:00:00:00,00:00:00:00:00:00,${ft_key}` ]);
+					vset('pmk_r1_push', '1');
+					vset('r0kh', [ `ff:ff:ff:ff:ff:ff,*,${ft_key}` ]);
+					vset('r1kh', [ `00:00:00:00:00:00,00:00:00:00:00:00,${ft_key}` ]);
 				}
 			}
 			if (profile.ieee80211k) {
-				uci.set('wireless', ap_sec, 'ieee80211k', '1');
-				uci.set('wireless', ap_sec, 'rrm_neighbor_report', '1');
-				uci.set('wireless', ap_sec, 'rrm_beacon_report', '1');
+				vset('ieee80211k', '1');
+				vset('rrm_neighbor_report', '1');
+				vset('rrm_beacon_report', '1');
 			}
 			if (profile.ieee80211v) {
-				uci.set('wireless', ap_sec, 'bss_transition', '1');
-				uci.set('wireless', ap_sec, 'time_advertisement', '2');
+				vset('bss_transition', '1');
+				vset('time_advertisement', '2');
 			}
 		}
 
@@ -5755,10 +5940,35 @@ function cleanup_temp_easymesh_bsta() {
 	}
 }
 
+/*
+ * hostapd ubus objects of the fronthaul APs. Adopted user APs keep their
+ * ifname (phyN-apM on mt76) and even managed zmesh_ap_* sections get the
+ * default ifname, so map the uci sections through network.wireless status.
+ */
+function fronthaul_hostapd_objs() {
+	const fh = {};
+	const out = {};
+	const uci = cursor();
+	if (uci.load('wireless'))
+		uci.foreach('wireless', 'wifi-iface', (s) => {
+			if (s.zmesh_fh == '1' || index(s['.name'], 'zmesh_ap_') == 0)
+				fh[s['.name']] = true;
+		});
+	const st = bus_call('network.wireless', 'status', {}) || {};
+	for (let dev, d in st) {
+		for (let ifc in (d?.interfaces || [])) {
+			if (fh[ifc?.section] && length(ifc?.ifname || ''))
+				out[`hostapd.${ifc.ifname}`] = true;
+		}
+	}
+	return out;
+}
+
 function close_controller_pair_channels() {
+	const fh_objs = fronthaul_hostapd_objs();
 	for (let name in bus_list()) {
 		if (name == 'hostapd.zmesh_bh_ap' || index(name, 'hostapd.zmesh_ap_') == 0 ||
-		    index(name, 'wpa_supplicant.') == 0)
+		    fh_objs[name] || index(name, 'wpa_supplicant.') == 0)
 			bus_call(name, 'wps_cancel', {});
 	}
 	cleanup_temp_easymesh_bsta();
@@ -5832,7 +6042,7 @@ function controller_wireless_unmanaged() {
 	let radios = 0, managed = 0;
 	uci.foreach('wireless', 'wifi-device', () => { radios++; });
 	uci.foreach('wireless', 'wifi-iface', (s) => {
-		if (s.zmesh_managed == '1')
+		if (s.zmesh_managed == '1' || s.zmesh_fh == '1')
 			managed++;
 	});
 	return radios > 0 && managed == 0;
@@ -5846,30 +6056,40 @@ function bootstrap_local_controller(prefer_role, is_tentative_auto) {
 	if (!uci.get('zte_mesh', 'global'))
 		uci.set('zte_mesh', 'global', 'mesh');
 
+	/*
+	 * First takeover with an untouched profile (default SSID, no key): the
+	 * user's own APs become the fronthaul unchanged, so import their
+	 * credentials into the profile (2.4G -> ssid/key, 5G -> *_5g) exactly as
+	 * they are. Enabling Mesh then changes no SSID; an SSID typed on the Mesh
+	 * page, now or later, is applied to the same APs.
+	 */
 	const cur_ssid = uci.get('zte_mesh', 'global', 'ssid') || 'ZWRT';
 	const cur_key = uci.get('zte_mesh', 'global', 'key') || '';
-	if (cur_ssid == 'ZWRT' && !length(cur_key) && uci.load('wireless')) {
-		let best = null;
-		uci.foreach('wireless', 'wifi-iface', (s) => {
-			if (s.mode != 'ap' || s.disabled == '1' || s.zmesh_managed == '1' || s.isolate == '1')
-				return;
-			if (s.network && s.network != 'lan')
-				return;
-			if (!length(s.ssid || ''))
-				return;
-			if (!best || (length(s.key || '') >= 8 && length(best.key || '') < 8))
-				best = s;
-		});
-		if (best) {
-			let base_ssid = '' + best.ssid;
-			const band_sfx = (length(base_ssid) > 3) ? substr(base_ssid, length(base_ssid) - 3) : '';
-			if (band_sfx in [ '-5G', '_5G', '-2G', '_2G' ])
-				base_ssid = substr(base_ssid, 0, length(base_ssid) - 3);
-			uci.set('zte_mesh', 'global', 'ssid', base_ssid);
-			if (length(best.key || '') >= 8) {
-				uci.set('zte_mesh', 'global', 'key', best.key);
-				const enc = (best.encryption in [ 'sae-mixed', 'sae', 'psk2' ]) ? best.encryption : 'sae-mixed';
-				uci.set('zte_mesh', 'global', 'encryption', enc);
+	const wuci = cursor();
+	if (cur_ssid == 'ZWRT' && !length(cur_key) &&
+	    controller_wireless_unmanaged() && wuci.load('wireless')) {
+		const imp = {};
+		for (let r in radios) {
+			if (r.subband == '5gh' || imp[r.band])
+				continue;
+			const sec = zmesh_pick_user_ap(wuci, r.section);
+			if (sec)
+				imp[r.band] = wuci.get_all('wireless', sec);
+		}
+		const prim = imp['2g'] || imp['5g'];
+		if (prim) {
+			const enc_of = (s) => s.encryption || (length(s.key || '') ? 'psk2' : 'none');
+			uci.set('zte_mesh', 'global', 'ssid', '' + prim.ssid);
+			uci.set('zte_mesh', 'global', 'key', prim.key || '');
+			uci.set('zte_mesh', 'global', 'encryption', enc_of(prim));
+			uci.set('zte_mesh', 'global', 'hidden', (prim.hidden == '1') ? '1' : '0');
+			const b5 = imp['5g'];
+			if (b5 && b5 != prim) {
+				uci.set('zte_mesh', 'global', 'ssid_5g', '' + b5.ssid);
+				uci.set('zte_mesh', 'global', 'key_5g', b5.key || '');
+				uci.set('zte_mesh', 'global', 'encryption_5g', enc_of(b5));
+				if (b5.ssid != prim.ssid)
+					uci.set('zte_mesh', 'global', 'smart_connect', '0');
 			}
 		}
 	}
@@ -5971,9 +6191,10 @@ function start_wps_pairing(sec, source, prefer_role) {
 
 		bus_call('zte.mesh.net', 'i1905_action', { cmd: 'l2_announce' });
 		const objs = bus_list();
+		const fh_objs = fronthaul_hostapd_objs();
 		let started_fh = 0;
 		for (let name in objs) {
-			if (index(name, 'hostapd.zmesh_ap_') == 0) {
+			if (index(name, 'hostapd.zmesh_ap_') == 0 || fh_objs[name]) {
 				bus_call(name, 'wps_start', {});
 				started_fh++;
 			}

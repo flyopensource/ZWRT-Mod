@@ -701,12 +701,17 @@ function describeOafDb(cfg) {
 	return info;
 }
 
+/* ds_bt_mode values the backend reads as "software" (mode 2) */
+function isDsBtSoftware(v) {
+	return v === 'software' || v === 'SOFTWARE' || v === 'Software' || v === '2';
+}
+
 function describeDsBtStatus(cfg, queueSplit) {
 	if (!queueSplit) return '';
 	var mode = Number(cfg.ds_bt_mode);
 	var lvl = Number(cfg.hi_prio_level) || 0;
 	if (mode === 0) return '下行压制：仅 DWRR';
-	if (mode === 2) return '下行压制：BT 软队列';
+	if (mode === 2) return '下行压制：BT 软队列（非硬件，走 CPU）';
 	if (mode === 1) {
 		return '下行压制：恒定 PLCR' + (cfg.ds_bt_rate_kbps ? (' (BT ' + fmtKbps(cfg.ds_bt_rate_kbps) + ')') : '');
 	}
@@ -4309,8 +4314,11 @@ return view.extend({
 			'纯 OAF 规则驱动（零内置启发式）：仅在队列划分生效时针对 OAF 匹配为 @bt/Q7 与 @bulk/Q6 的下行流量生效；硬件限速模式需填写上方「下载限速 > 0」。');
 		o.value('auto',     '三阶智能硬件限速（推荐：闲时 BT 满速，高优活跃时自动压制 Q7/Q6）');
 		o.value('police',   '恒定硬件令牌桶限速（始终按比例限制下行 Q7 BT / Q6 Bulk 共享上限）');
-		o.value('software', '仅下行 BT 回退软件队列（上行硬件直通，下行由软件队列控速）');
 		o.value('off',      '关闭下行共享压制（仅靠硬件 Q0–Q7 DWRR 权重调度）');
+		/* "software" takes the downstream BT rules out of the NPU: it is no
+		 * longer offered, only shown (as non-hardware) for configs that have it. */
+		if (isDsBtSoftware(uci.get('sqm-npu', 'wan', 'ds_bt_mode')))
+			o.value(uci.get('sqm-npu', 'wan', 'ds_bt_mode'), _('[Not hardware] Downstream BT in a CPU software queue (legacy setting, not recommended)'));
 		o.default = 'auto';
 
 		/* --- Tab 2: Autorate --- */
@@ -4437,6 +4445,9 @@ return view.extend({
 		var self = this;
 		self.weightDraft = null;
 		return this.handleSave(ev).then(function() {
+			if (isDsBtSoftware(uci.get('sqm-npu', 'wan', 'ds_bt_mode')) &&
+			    !window.confirm(_('Downstream BT suppression is set to the software queue: downstream BT traffic leaves the NPU and is shaped by the CPU. Keep this non-hardware setting?')))
+				throw new Error(_('Not applied: choose a hardware downstream BT mode first.'));
 			if (uci.get('sqm-npu', 'wan', 'oaf_mode') != null)
 				uci.unset('sqm-npu', 'wan', 'oaf_mode');
 			if (uci.get('sqm-npu', 'wan', 'enable_oaf_sigs') != null)

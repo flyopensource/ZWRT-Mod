@@ -861,3 +861,12 @@ msgstr "行为历史 NAND 定时落盘周期"
 
 msgid "Behavior history retention (days)"
 msgstr "行为历史自动保留天数"
+
+msgid "[Not hardware] Downstream BT in a CPU software queue (legacy setting, not recommended)"
+msgstr "【非硬件】下行 BT 改由 CPU 软件队列控速（旧配置，不推荐，请改选上面的硬件模式）"
+
+msgid "Downstream BT suppression is set to the software queue: downstream BT traffic leaves the NPU and is shaped by the CPU. Keep this non-hardware setting?"
+msgstr "下行 BT 压制当前为软件队列：下行 BT 流量会撤出 NPU 硬件，改由 CPU 控速。确定保留这个非硬件设置吗？"
+
+msgid "Not applied: choose a hardware downstream BT mode first."
+msgstr "未应用：请先改选一种硬件下行 BT 压制模式。"

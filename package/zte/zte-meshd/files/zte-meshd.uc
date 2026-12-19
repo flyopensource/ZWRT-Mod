@@ -6292,6 +6292,12 @@ const ubus_methods = {
 				if (fdb_m[lc(smac)] == 'fttr0' ||
 				    (is_valid_mac_colon(pkt.src || '') && fdb_m[lc(pkt.src)] == 'fttr0')) {
 					persist_enrolled_peer(smac, pkt.vendor || 'ZTE', null, pkt.model || '');
+					const am = lc('' + smac);
+					const am_mask = is_valid_mac_colon(am) ? `${substr(am, 0, 8)}:xx:xx:${substr(am, 15, 2)}` : '?';
+					const avnd = replace('' + (pkt.vendor || '1905'), /[^A-Za-z0-9 ._-]/g, '');
+					const lgp = popen(`logger -t zte-meshd -p daemon.notice 'fttr auto-enroll: 1905 agent ${am_mask} (${avnd}) learned on fttr0'`, 'r');
+					if (lgp)
+						lgp.close();
 					record_pair_progress(1, pkt.vendor || '1905', smac, 'fttr_auto_enroll',
 						sprintf('光纤下挂设备 (%s) 已自动加入管理列表，等待其下一次配网请求', smac));
 				} else {

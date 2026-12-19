@@ -1,5 +1,5 @@
 From: ZWRT Engineering <dev@zwrt.local>
-Subject: [PATCH] net: ethernet: zte: Wi-Fi same-VAP hairpin in hardware, opt-in tagged D-21
+Subject: [PATCH] net: ethernet: zte: Wi-Fi same-VAP hairpin in hardware, tagged D-21 as stock
 
 zx279133-wifi.c / zx279133-qca-woe.c:
 - New npu parameter wifi_hairpin_cpu (default N). netifd sets
@@ -9,30 +9,124 @@ zx279133-wifi.c / zx279133-qca-woe.c:
   (PC 4766 -> 4842) and D-17a only sees unicast, so the flag is now only
   applied when asked for. Isolation (r36.24) is unchanged. debugfs shows
   'H' (CPU punt) or 'h' (bridge hairpin, hardware forward).
-- New npu parameter wifi_d21_tagged (default N; experimental, not
-  bench-verified: own design, no stock counterpart found, so tagged
-  ingress stays on the CPU unless asked for),
-  read by np.c. Setting either parameter also schedules the l2br sync,
-  which builds D-21.
+- New npu parameter wifi_d21_tagged (default Y): tagged LAN/PON ingress
+  to an untagged Wi-Fi port is forwarded in hardware. Stock does the same:
+  its VLAN table untag action strips the tag and fixes the L3 offset
+  (intel 864..876, AV5 mcode_mtk 915..927) and ports >= 16 go to the
+  Wi-Fi egress (921 -> 4842). np.c reads it; setting either parameter
+  schedules the l2br sync, which rebuilds discovery and D-21.
 - debugfs "policy:" line with both parameters and wmm_tid=dscp-prec
   (D-17 replays 4886 without SQM, so 4887..4897 pick the TID from the
   IP precedence for every WOE TX).
 
 zx279133-np.c:
 - D-21_ext word 10 (CBR 1591 on r2[4], tagged ingress) is a NOP while
-  wifi_d21_tagged is on. D-13 v2 EG_UNTAG (5461..5468) has stripped the
-  tag and adjusted r20 length (5467) and header offset (5468); the Wi-Fi
-  egress recomputes r6 from r20[16] at 4873 like the wired egress at 924.
-  The NOP is only written when a bridge with a Wi-Fi port also has a
-  tagged source (tagged LAN member/subif or tagged PON); otherwise the
-  original word is kept, so VLAN-less setups get the same PPU image.
-  No new PPU slot.
+  wifi_d21_tagged is on and a bridge with a Wi-Fi port also has a tagged
+  source (tagged LAN member/subif or tagged PON); otherwise it keeps the
+  CBR. No new PPU slot.
+- Comment and static_asserts for two zfp-l2b template words set in 735:
+  * EG_UNTAG 5464 = MOVI r18[8+:8] = 14, the stock word of PC 2894/3026.
+    Stock's strip (869..876, mtk 920..927) ends by fixing r18[8], which
+    the Wi-Fi egress uses for its L3 pointer (4857, 4888/4889: TID from
+    TOS/TC). Without it a tagged-ingress frame read the TOS 4 bytes too far
+    (IP ID / IPv6 payload length) and one TCP flow hopped between ACs.
+    Only the tagged branch runs 5464, so the PPU image differs from
+    before in this word in every l2br layout but untagged frames are
+    unaffected. PPPoE in a VLAN gets the BE TID (IP header at 22).
+  * zfp-l2b-tpid 5622..5627 (free words at the end of Ext): every tagged
+    ingress (PON_HIT tail 5383, TG_HIT k) checks that the outer TPID is
+    0x8100 and punts anything else with its tag (1591). The SPA parser
+    also counts 0x88a8 as a tag (TPID selectors 1 and 5), so a lone
+    802.1ad tag read as tag type 2 and was stripped/retagged like a
+    C-tag on the wired, PON and Wi-Fi egress; stock re-parse (2893..2899)
+    takes only 0x8100. Priority tags (type 1) and QinQ (types 3/4) stay
+    on the CPU as before.
+- debugfs zx279133-l2br slot rows show the Wi-Fi port count (wifi=).
+
+zx279133-offload-api.c:
+- wifi_d21_tagged=N: the four l2br discovery functions keep Wi-Fi out
+  of a slot that has a tagged source (tagged LAN member or subif, tagged
+  PON from uc_info, as cand.has_pon is set later). Before, N only punted
+  at word 10, after EG_UNTAG had stripped the tag, so Linux got an
+  untagged frame on the ingress port (wrong VLAN). Now the STA is not
+  learned for that slot and a tagged frame for it goes to the CPU before
+  EG_UNTAG with its tag. Side effects of N: Wi-Fi -> tagged egress and
+  same-slot untagged LAN <-> Wi-Fi go to the CPU too, and a bridge left
+  with one hardware port (1 LAN + Wi-Fi, tagged PON + Wi-Fi only) is not
+  armed.
+
+Not bench-verified; the unified acceptance covers it.
 
 Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 ---
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -9365,7 +9365,7 @@ static bool zx279133_ppu_l2br_build_prog
+@@ -2170,7 +2170,7 @@ static int zx279133_l2br_debug_show(stru
+ 			dev_get_by_index_rcu(&init_net, sl->mcast_pon_ifindex) : NULL;
+ 		zx279133_format_l2br_lan_ports_rcu(eth, sl, ports_str,
+ 						   sizeof(ports_str));
+-		seq_printf(s, "slot[%u] mode=%s%s l3=%u br=%s pon=%s mcast=%s ports=%s vf=%u br_vid=%u uni=%u wire=%u mc_vid=%u lan_vid=%u act=%u pon_tci=%#06x lan_tci=%#06x gem=%u tcont=%u usch=%u untag=%#x tag=%#x fdb_sw=%u fdb_hw=%u\n",
++		seq_printf(s, "slot[%u] mode=%s%s l3=%u br=%s pon=%s mcast=%s ports=%s vf=%u br_vid=%u uni=%u wire=%u mc_vid=%u lan_vid=%u act=%u pon_tci=%#06x lan_tci=%#06x gem=%u tcont=%u usch=%u untag=%#x tag=%#x fdb_sw=%u fdb_hw=%u wifi=%u\n",
+ 			   k, sl->has_pon ? "pon" : "local",
+ 			   sl->pon_untagged ? "-untagged" : "",
+ 			   sl->terminates_l3 ? 1U : 0U,
+@@ -2184,7 +2184,7 @@ static int zx279133_l2br_debug_show(stru
+ 			   sl->pon_tci, sl->lan_tci, sl->gem_id,
+ 			   sl->tcont_idx, sl->usch_qid,
+ 			   sl->lan_untag_mask, sl->lan_tag_mask,
+-			   slot_learned[k], slot_hw[k]);
++			   slot_learned[k], slot_hw[k], sl->wifi_port_count);
+ 	}
+ 	for (k = 0; k < READ_ONCE(eth->l2br_diag_count) &&
+ 		    k < ZX279133_MAX_L2BR_DIAGS; k++) {
+@@ -8170,6 +8170,46 @@ static const u64 zx279133_l2br_d13_ext_t
+ 	/*  5624 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x029030182046e40fULL, 0x01080afe0a840520ULL,
+ };
+ 
++/*
++ * Two template fixes for tagged ingress, both taken from stock mcode:
++ *
++ * EG_UNTAG 5464 = MOVI r18[8+:8] = 14, the stock word of PC 2894/3026 (L3
++ * offset of an untagged Ethernet frame). Stock strips a tag at 869..876
++ * (AV5 mcode_mtk 920..927) and its last word fixes r18[8] (L3 offset) for
++ * the Wi-Fi egress, which builds its L3 pointer from it (4857, 4888/4889)
++ * to pick the TID from the TOS/TC. The D-13 path never sets r18[8], so the
++ * strip sets 14 instead of subtracting 4. Only the tagged branch runs it
++ * (5460 skips untagged frames); the wired egress (924..936) does not read it.
++ * PPPoE in a VLAN has its IP header at 22 and gets the BE TID. The word it
++ * replaces (COPY r15 <- da_port) is repeated at 5469.
++ *
++ * zfp-l2b-tpid 5622..5627: tagged ingress (PON_HIT tail 5383, TG_HIT k)
++ * passes here before the protocol check. The SPA parser counts 0x88a8 as
++ * a tag too (TPID selectors 1 and 5), so a lone 802.1ad tag reads as tag
++ * type 2; stock re-parse (2893..2899) takes only 0x8100 as a VLAN tag.
++ * Anything else goes to the CPU with the tag intact. 5623 is the stock LD
++ * of PC 2893 (r3[0+:16] <- L2 + 12); the LD is two words after the r6
++ * write of 5382/TG_HIT and two words before its use, as in stock.
++ * Priority tags (type 1) and QinQ (types 3/4) never get here (5361, 5484).
++ */
++#define ZX279133_D13_EXT_TPID_PC	(ZX279133_PPU_L2BR_D13_EXT_PC + 138U)
++static_assert(ZX279133_D13_EXT_TPID_PC == 5622U &&
++	      ZX279133_D13_EXT_TPID_PC + 6U ==
++	      ZX279133_PPU_L2BR_D13_EXT_PC + ZX279133_PPU_L2BR_D13_EXT_WORDS);
++static_assert(ZFP_MOVI_INSN(18U, 8U, 8U, 14U) == 0x010490001c000527ULL);
++static_assert(ZFP_MOVI_INSN(2U, 4U, 1U, 1U) == 0x0100880002000520ULL);
++static_assert(ZFP_CBR_INSN(1591U, 3U, 0U, 16U, 0x8100U, 1U) ==
++	      0x029030182046e40fULL);
++static_assert(ZX279133_PPU_JMP_INSN(ZX279133_D13_EXT_TPID_PC,
++				    ZX279133_D13_PROTO_CHK_PC - 1U) ==
++	      0x01080a840afb0520ULL);
++static_assert(ZX279133_PPU_JMP_INSN(ZX279133_D13_PROTO_CHK_PC,
++				    ZX279133_D13_EXT_TPID_PC + 5U) ==
++	      0x01080afe0a840520ULL);
++static_assert(ZX279133_PPU_JMP_INSN(ZX279133_D13_EXT_TPID_PC,
++				    ZX279133_D13_EXT_TG_HIT0_PC + 5U) ==
++	      0x01080ad60afb0520ULL);
++
+ static u64 zx279133_ppu_jmp_raw(u16 target_pc, u16 cur_pc)
+ {
+ 	return ZX279133_PPU_JMP_INSN(target_pc, cur_pc);
+@@ -9365,7 +9405,7 @@ static bool zx279133_ppu_l2br_build_prog
  		ut->armed = (u8)ut_idx;
  	}
  	{
@@ -41,7 +135,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  		memset(d21_prog, 0,
  		       sizeof(u64) * ZX279133_PPU_L2BR_D21_WORDS);
-@@ -9409,8 +9409,35 @@ static bool zx279133_ppu_l2br_build_prog
+@@ -9409,8 +9449,38 @@ static bool zx279133_ppu_l2br_build_prog
  				eth->zx201_tagging ?
  				ZX279133_PPU_COMP_D20_STUB_C_PC : 921U,
  				15U, 4U, 2U, 3U, false);
@@ -49,13 +143,16 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 -							    0U, true);
 +			/*
 +			 * D-21_ext word 10 (PC 11110): r2[4] = tagged ingress.
-+			 * EG_UNTAG (5461..5468) already stripped the tag and fixed
-+			 * r20 length/offset, so with wifi_d21_tagged on and a
-+			 * bridge that has a tagged source (tagged LAN member or
-+			 * subif, tagged PON), word 10 becomes a NOP and the frame
-+			 * goes on to 4842 in hardware. Without a tagged source the
-+			 * original CBR -> 1591 is kept, so the PPU image of a
-+			 * VLAN-less setup is unchanged.
++			 * EG_UNTAG (5461..5468) has stripped the tag and fixed the
++			 * r20 length/offset and r18[8] (5464), as stock does before
++			 * its Wi-Fi egress (869..876 -> 921 -> 4842). With
++			 * wifi_d21_tagged on (default) and a bridge that has a
++			 * tagged source (tagged LAN member or subif, tagged PON),
++			 * word 10 is a NOP and the frame goes on to 4842 in
++			 * hardware. Off, discovery keeps Wi-Fi out of such bridges
++			 * (zx279133_l2br_d21_tagged_gate()), so no tagged frame
++			 * gets here for a Wi-Fi DA and the CBR -> 1591 is only a
++			 * backstop. Without a tagged source word 10 keeps the CBR.
 +			 */
 +			want_d21_tagged = false;
 +			if (zx279133_wifi_d21_tagged_enabled()) {
@@ -81,7 +178,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
 --- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
 +++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
-@@ -1766,7 +1766,7 @@ static u32 zx279133_woe_ap_bssid_r36(const struct zte_nppt_woe_peer *peer,
+@@ -1766,7 +1766,7 @@ static u32 zx279133_woe_ap_bssid_r36(con
  
  	if (isolate)
  		flags |= ZX279133_WIFI_VPORT_F_ISOLATE;
@@ -104,13 +201,13 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 + */
 +static bool wifi_hairpin_cpu;
 +/*
-+ * D-21: a frame that entered tagged (LAN tagged member or VLAN subif) has its
-+ * tag stripped by D-13 v2 EG_UNTAG, which also fixes r20 length/offset, before
-+ * the Wi-Fi egress at PC 4842. Experimental; not bench-verified. Own design,
-+ * no stock counterpart found, so it is off by default (tagged ingress -> CPU,
-+ * as before); Y keeps it in hardware.
++ * D-21: tagged LAN/PON ingress -> untagged Wi-Fi in hardware, as stock (VLAN
++ * untag action 864..876 / mtk 915..927, then Wi-Fi egress 921 -> 4842).
++ * EG_UNTAG strips the tag and fixes r20 length/offset and r18[8]. N keeps Wi-Fi
++ * out of every L2 slot with a tagged source, so Wi-Fi <-> tagged and same-slot
++ * untagged LAN <-> Wi-Fi go to the CPU and a 1 LAN + Wi-Fi bridge is not armed.
 + */
-+static bool wifi_d21_tagged;
++static bool wifi_d21_tagged = true;
 +
 +static int zx279133_wifi_policy_param_set(const char *val,
 +					  const struct kernel_param *kp)
@@ -146,7 +243,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +module_param_cb(wifi_d21_tagged, &zx279133_wifi_policy_param_ops,
 +		&wifi_d21_tagged, 0644);
 +MODULE_PARM_DESC(wifi_d21_tagged,
-+		 "D-21: forward tagged-ingress L2 frames to untagged Wi-Fi ports in hardware (experimental, not bench-verified; default: N)");
++		 "D-21: forward tagged-ingress L2 frames to untagged Wi-Fi ports in hardware, as stock (default: Y; N keeps Wi-Fi out of L2 bridges with a tagged source)");
 +
 +bool zx279133_wifi_hairpin_cpu_enabled(void)
 +{
@@ -207,3 +304,68 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  bool zx279133_wifi_compute_is_wan(struct net_device *dev);
  void zx279133_wifi_hw_quiesce_locked(struct zx279133_eth *eth);
  bool zx279133_wifi_sta_present(const struct zx279133_eth *eth,
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -2199,6 +2199,28 @@ static bool zx279133_l2br_domain_active(
+ 	return false;
+ }
+ 
++/*
++ * npu.wifi_d21_tagged=N: keep Wi-Fi out of a slot that has a tagged source
++ * (tagged LAN member or VLAN subif, tagged PON). EG_UNTAG strips the tag
++ * before D-21, so a tagged frame for a Wi-Fi STA would reach the CPU from
++ * D-21 word 10 untagged, on its ingress port (wrong VLAN). Without Wi-Fi in
++ * the slot no STA is learned for it, the DA check fails and the frame goes
++ * to the CPU before EG_UNTAG with its tag. Side effects of N: Wi-Fi ->
++ * tagged egress and untagged LAN <-> Wi-Fi of that slot go to the CPU too,
++ * and a bridge left with one hardware port (1 LAN + Wi-Fi, or tagged PON +
++ * Wi-Fi only) is not armed. Called before the port-count checks, with the
++ * PON test from uc_info (cand.has_pon/pon_untagged are set later).
++ */
++static void zx279133_l2br_d21_tagged_gate(struct zx279133_l2br_slot *cand,
++					  bool tagged_pon)
++{
++	if (!cand->has_wifi || zx279133_wifi_d21_tagged_enabled() ||
++	    (!cand->lan_tag_mask && !tagged_pon))
++		return;
++	cand->has_wifi = false;
++	cand->wifi_port_count = 0;
++}
++
+ static bool zx279133_l2br_slot_conflicts(
+ 	const struct zx279133_l2br_slot slots[ZX279133_MAX_L2_PON_BRIDGES],
+ 	u8 cnt, const struct zx279133_l2br_slot *cand)
+@@ -2396,6 +2418,8 @@ static void zx279133_l2br_discover_unfil
+ 		return;
+ 	if (!rej && uc_pon_cnt != 1)
+ 		rej = ZX279133_L2BR_REJ_PON_PORT_INVALID;
++	zx279133_l2br_d21_tagged_gate(&cand, uc_pon_cnt == 1 &&
++					     !uc_info.pon_untagged);
+ 	if (!rej && !cand.lan_port_mask && !cand.wifi_port_count)
+ 		rej = ZX279133_L2BR_REJ_NO_LAN_PORTS;
+ 	if (!rej && *cnt >= ZX279133_MAX_L2_PON_BRIDGES)
+@@ -2731,6 +2755,8 @@ static void zx279133_l2br_discover_vlan_
+ 			continue;
+ 		if (!rej && uc_pon_cnt != 1)
+ 			rej = ZX279133_L2BR_REJ_PON_PORT_INVALID;
++		zx279133_l2br_d21_tagged_gate(&cand, uc_pon_cnt == 1 &&
++						     !uc_info.pon_untagged);
+ 		if (!rej && !cand.lan_port_mask && !cand.wifi_port_count)
+ 			rej = ZX279133_L2BR_REJ_NO_LAN_PORTS;
+ 		if (!rej && *cnt >= ZX279133_MAX_L2_PON_BRIDGES)
+@@ -2852,6 +2878,7 @@ static void zx279133_l2br_discover_local
+ 		}
+ 	}
+ 
++	zx279133_l2br_d21_tagged_gate(&cand, false);
+ 	if (hweight32(cand.lan_port_mask) + cand.wifi_port_count < 2U)
+ 		return;
+ 	cand.has_pon = false;
+@@ -3053,6 +3080,7 @@ static void zx279133_l2br_discover_local
+ 			}
+ 		}
+ 
++		zx279133_l2br_d21_tagged_gate(&cand, false);
+ 		if (invalid ||
+ 		    hweight32(cand.lan_port_mask) + cand.wifi_port_count < 2U)
+ 			continue;

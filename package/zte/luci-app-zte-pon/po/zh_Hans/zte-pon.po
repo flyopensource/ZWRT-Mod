@@ -321,6 +321,9 @@ msgstr "NPU 硬件加速自动适配任意 %s.<VID> VLAN 接口"
 msgid "Tip: In Network → Interfaces, you can bind WAN (PPPoE/DHCP) to %s.<VLAN_ID> with any VLAN ID (1–4094), or swap WAN/LAN freely across Ethernet and PON ports with hardware flow offloading enabled."
 msgstr "提示：在「网络 → 接口」中，可直接将 WAN（PPPoE/DHCP）绑定到任意 VLAN ID（1–4094）的 %s.<VLAN_ID> 接口，或在所有电口与 PON 口间自由切换 WAN/LAN，NPU 硬件加速将自动生效。"
 
+msgid "PPPoE on an Ethernet port: remove the port from br-lan first. A PPPoE interface makes its port a WAN port in the NPU, whatever its firewall zone, so the session stays hardware offloaded; PPPoE over a br-lan port stays on the CPU."
+msgstr "在电口上拨 PPPoE：先把该口移出 br-lan。PPPoE 接口会让它的网口在 NPU 中成为 WAN 口（与防火墙区域无关），会话保持硬件加速；经 br-lan 网口拨号的 PPPoE 只能走 CPU。"
+
 msgid "Type"
 msgstr "类型"
 

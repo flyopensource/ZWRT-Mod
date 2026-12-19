@@ -554,9 +554,9 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +/*
 + * Live HW reorder state of one TID (issue #12 self-heal): 0 + *cur_ssn when
 + * HW-reordered and valid, -ENOENT no BAID (SW/no BA), -EINPROGRESS setup or
-+ * delete pending, -ENODATA HW valid bit clear, -EBUSY lock contended.
++ * delete pending, -ENODATA programmed but HW valid bit clear, -EBUSY lock
++ * contended. *baid_out is set whenever a BAID is assigned.
 + */
-+#define ZTE_WOE_HAVE_BA_QUERY	1
 +int zte_woe_ba_query(u16 wcid, u8 vport, u8 tid, int *baid_out, u16 *cur_ssn);
  int zte_wifi_register_rx_trap_cb(zte_wifi_rx_trap_cb_t cb, void *priv);
  void zte_wifi_unregister_rx_trap_cb(void);

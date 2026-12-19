@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 'use strict';
 
-import { readfile, writefile, access, basename, realpath } from 'fs';
+import { readfile, writefile, access, unlink, basename, realpath } from 'fs';
 import { cursor } from 'uci';
 
 /* WOE offload exists only in the patched mt7915e; mt7996e (MT7993 on the
@@ -15,6 +15,10 @@ const WOE_PARAMS = [
  * sysfs write never worked. The setting is kept as a module option in the
  * kmod's modules.d file and takes effect on the next boot. */
 const WOE_MODCONF = '/etc/modules.d/mt7915e';
+/* Present while the zte_woe_en=0 in WOE_MODCONF was written by meshd. A
+ * hand-written zte_woe_en=0 (the documented workaround) has no marker and
+ * is never removed by meshd. */
+const WOE_OWNER = '/etc/zte-mesh-woe-off';
 
 function woe_param() {
 	for (let p in WOE_PARAMS)
@@ -53,7 +57,8 @@ function detect_woe() {
 		supported: true,
 		active: active,
 		configured: (conf == null) ? active : conf,
-		reboot_required: (conf != null && conf != active)
+		reboot_required: (conf != null && conf != active),
+		manual_off: (conf === false && !access(WOE_OWNER))
 	};
 }
 
@@ -182,6 +187,16 @@ export default {
 		const cur = readfile(WOE_MODCONF);
 		if (cur == null)
 			return;
+		const conf = woe_configured();
+		const owned = !!access(WOE_OWNER);
+		if (enable) {
+			/* Only undo our own zte_woe_en=0, never a hand-written one */
+			if (!owned)
+				return;
+		} else if (conf === false) {
+			/* Already off (by meshd or by hand): leave it as it is */
+			return;
+		}
 		const out = [];
 		let found = false;
 		for (let l in split(cur, '\n')) {
@@ -197,8 +212,14 @@ export default {
 				push(keep, 'zte_woe_en=0');
 			push(out, join(' ', keep));
 		}
+		if (!found)
+			return;
 		const next = join('\n', out);
-		if (found && next != cur)
+		if (next != cur)
 			writefile(WOE_MODCONF, next);
+		if (enable)
+			unlink(WOE_OWNER);
+		else
+			writefile(WOE_OWNER, 'zte-meshd wrote zte_woe_en=0 in ' + WOE_MODCONF + '\n');
 	}
 };

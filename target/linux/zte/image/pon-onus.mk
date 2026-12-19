@@ -25,10 +25,14 @@
 #          `prod-single-104` dual-UBI (`kernel` + single-volume `rootfs` UBI +
 #          dedicated `rootfs_data` UBI) boards like G7615 V1.
 
+# zte-mcast-offload (IGMP/MLD snooping on PON bridges for the NPU multicast
+# pipeline) is ONU-only: routers have no PON bridge, and the G100P RAM
+# transit replaces this list (its initramfs has a 0xf00000 hard limit).
 ZTE_ONU_COMMON_PACKAGES := \
 	kmod-gpio-button-hotplug \
 	kmod-zte-direct-ge kmod-zte-npu-pon \
 	zte-pon-tools luci-app-zte-pon luci-i18n-zte-pon-zh-cn \
+	zte-mcast-offload \
 	npu-qos sqm-npu-policy luci-app-zte-sqm luci-i18n-zte-sqm-zh-cn \
 	kmod-usb-core kmod-usb-storage kmod-usb-storage-uas kmod-loop \
 	dnsmasq-full ip-full ip-bridge mdio-tools i2c-tools \

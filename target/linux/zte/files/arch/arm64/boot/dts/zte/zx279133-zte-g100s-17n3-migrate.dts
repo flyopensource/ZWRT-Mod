@@ -21,3 +21,15 @@
 &g100s_env_part {
 	/delete-property/ read-only;
 };
+
+/*
+ * No hardware Wi-Fi forwarding in the transit: it carries no Wi-Fi driver,
+ * so WOE stays off and its 64 MiB no-map DDR buffer is given back. With
+ * woe disabled the driver also ignores zte,woe-rx-connac3 on nppt.
+ */
+&woe {
+	/delete-property/ memory-region;
+	status = "disabled";
+};
+
+/delete-node/ &woe_ddr_reserved;

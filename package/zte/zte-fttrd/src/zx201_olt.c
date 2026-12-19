@@ -1057,6 +1057,9 @@ int zx201_olt_set_laser(struct fttr_ctx *ctx, bool on)
 	}
 
 	ctx->laser_on = on;
+	/* hw DBA watchdog: the slaves lose the downstream, not their grants */
+	if (!on)
+		ctx->dba_dark = true;
 	if (on) {
 		zx201_lease_arm(ctx);
 	} else if (rc < 0) {
@@ -1683,6 +1686,7 @@ static void zx201_dba_forget(struct fttr_ctx *ctx)
 		o->dba_omcc_mono = 0;
 		o->dba_alive = false;
 		o->dba_wd_logged = false;
+		o->dba_wd_hold = false;
 		o->dba_alive_mono = 0;
 		o->dba_ctr_valid = false;
 		o->dba_tbl_valid = false;
@@ -1761,7 +1765,7 @@ static int zx201_dba_start(struct fttr_ctx *ctx, uint32_t id)
 
 	zx201_dba_forget(ctx);
 	if (starts >= FTTR_DBA_GUARD_MAX) {
-		fprintf(stderr, "zte-fttrd: hardware DBA: the last %u starts did not finish (%s), staying on the static map until the FTTR settings are saved\n",
+		fprintf(stderr, "zte-fttrd: hardware DBA: the last %u starts did not finish (%s), static map; saving the FTTR settings lets the next start try again\n",
 			starts, ZX201_DBA_GUARD);
 		ctx->dba_reason = FTTR_DBA_R_GUARD;
 		return 1;
@@ -1923,6 +1927,7 @@ static int zx201_dba_sync(struct fttr_ctx *ctx)
 			ctx->onus[i].dba_omcc_mono = 0;
 			ctx->onus[i].dba_alive = false;
 			ctx->onus[i].dba_wd_logged = false;
+			ctx->onus[i].dba_wd_hold = false;
 			ctx->onus[i].dba_alive_mono = 0;
 			continue;
 		}
@@ -2045,7 +2050,7 @@ static void zx201_dba_sn_window(struct fttr_ctx *ctx, const struct zx201_bwm_ent
 	}
 	if (zx201_reg_read(ctx, ZX201_REG_DBA_CPU_CTRL, &cc) < 0)
 		goto stuck;
-	cc &= ~((0x3fU << 23) | (0xfffU << 11) | (0x3fU << 5));
+	cc &= ~((0xfffU << 11) | (0x3fU << 5));
 	cc |= (1U << 11) | ((n - 1U) << 5) | ZX201_DBA_CPU_SN_START;
 	if (zx201_reg_write(ctx, ZX201_REG_DBA_CPU_CTRL, cc) < 0)
 		goto stuck;
@@ -2075,16 +2080,33 @@ stuck:
  * Life is a counted burst (the poll's burst_det_delta, which needs the URX
  * indirect read) or a PLOAMu or OMCI frame (last_seen_mono, which needs
  * neither). Without burst counts only slaves that are asked over OMCI every
- * poll are judged as established.
+ * poll are judged as established, over FTTR_DBA_WD_NOBURST_SEC. Slaves that
+ * were online while the laser was off are judged only once heard after it.
+ * Known limit: the master's fibre pulled with two or more slaves online
+ * looks like no grants and falls back.
  */
 static void zx201_dba_watchdog(struct fttr_ctx *ctx, int64_t now)
 {
+	/* Without burst counts life is only OMCI (asked every 2 s poll) */
+	const int64_t wd = ctx->drift_ind_ok ? FTTR_DBA_WD_SEC : FTTR_DBA_WD_NOBURST_SEC;
 	struct fttr_onu *fresh = NULL;
 	unsigned int n_est = 0, n_alive = 0;
 	int64_t lo = INT64_MAX, hi = 0;
 
 	if (!ctx->dba_hw || ctx->relight_pending || !ctx->laser_on)
 		return;
+	/* The laser was off (relight, relock, laser_off, reload) since the
+	 * last look: the slaves online then lost the downstream and may have
+	 * to register again. Judge them only once heard after it.
+	 */
+	if (ctx->dba_dark) {
+		ctx->dba_dark = false;
+		ctx->dba_lit_mono = now;
+		for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+			if (ctx->onus[i].online && ctx->onus[i].dba_omcc_mono)
+				ctx->onus[i].dba_wd_hold = true;
+		}
+	}
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
 		struct fttr_onu *o = &ctx->onus[i];
 		int64_t t = 0;
@@ -2095,20 +2117,25 @@ static void zx201_dba_watchdog(struct fttr_ctx *ctx, int64_t now)
 			t = now;
 		if (o->last_seen_mono > o->dba_omcc_mono && o->last_seen_mono > t)
 			t = o->last_seen_mono;
+		if (o->dba_wd_hold) {
+			if (t <= ctx->dba_lit_mono)
+				continue;
+			o->dba_wd_hold = false;
+		}
 		if (t) {
 			o->dba_alive = true;
 			if (t > o->dba_alive_mono)
 				o->dba_alive_mono = t;
 		}
 		if (!o->dba_alive) {
-			if (now - o->dba_omcc_mono >= FTTR_DBA_WD_SEC)
+			if (now - o->dba_omcc_mono >= wd)
 				fresh = o;
 			continue;
 		}
 		if (!o->burst_valid && !fttr_onu_service_open(ctx, o))
 			continue;
 		n_est++;
-		if (now - o->dba_alive_mono < FTTR_DBA_WD_SEC)
+		if (now - o->dba_alive_mono < wd)
 			n_alive++;
 		if (o->dba_alive_mono < lo)
 			lo = o->dba_alive_mono;
@@ -2432,10 +2459,10 @@ static uint32_t zx201_upstream_errors(struct fttr_ctx *ctx, uint32_t ms)
 
 	want = (frm[1] - frm[0]) * n;
 	got = ((sop[1] >> 16) - (sop[0] >> 16)) & 0xffffU;
-	lost = (want > got + 2U * n) ? want - got : 0U;
-	/* hw DBA grants bursts by demand, not one per ONU per frame */
+	/* hw DBA grants by demand; only the OMCC grant of every map is sure */
 	if (ctx->dba_hw)
-		lost = 0U;
+		want /= FTTR_DBA_FRAMES_PER_MAP;
+	lost = (want > got + 2U * n) ? want - got : 0U;
 	return lost * FTTR_LOST_BURST_WEIGHT + ((bip[1] - bip[0]) & 0xffffffU);
 }
 
@@ -2827,6 +2854,8 @@ static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now)
 	delta = (bip - ctx->bip_watch_prev) & 0xffffffU;
 	frm_delta = frm - ctx->bip_watch_prev_frm;
 	want = frm_delta * online;
+	if (ctx->dba_hw)
+		want /= FTTR_DBA_FRAMES_PER_MAP;
 	got = ((sop >> 16) - (ctx->bip_watch_prev_sop >> 16)) & 0xffffU;
 	ctx->bip_watch_prev = bip;
 	ctx->bip_watch_prev_sop = sop;
@@ -2835,11 +2864,10 @@ static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now)
 	ctx->bip_watch_total += delta;
 
 	/* Hardly a burst from the ONU(s): gone/unplugged, not marginal clock
-	 * phase. hw DBA grants by demand, so there only none at all counts.
+	 * phase. hw DBA: against the one OMCC grant per map it always gives.
 	 */
-	if (ctx->dba_hw ? got == 0U :
-	    (frm_delta < 0x10000U && want > 0U && want < 0xe000U &&
-	     got <= want / 8U)) {
+	if (frm_delta < 0x10000U && want > 0U && want < 0xe000U &&
+	    got <= want / 8U) {
 		ctx->us_bad_ticks = 0;
 		return;
 	}

@@ -94,6 +94,7 @@
  * when their last signs of life lie at most FTTR_DBA_WD_SPREAD_SEC apart.
  */
 #define FTTR_DBA_WD_SEC		4LL
+#define FTTR_DBA_WD_NOBURST_SEC	10LL	/* without URX burst counts: OMCI only */
 #define FTTR_DBA_WD_SPREAD_SEC	3LL
 #define FTTR_DBA_TBL_FAIL_MAX	5U	/* table writes in a row without tbl_ack */
 #define FTTR_DBA_SN_FAIL_MAX	3U	/* windows in a row the engine did not take */
@@ -553,6 +554,7 @@ struct fttr_onu {
 	int64_t dba_omcc_mono;
 	bool dba_alive;
 	bool dba_wd_logged;
+	bool dba_wd_hold;	/* online across a laser-off: judged once heard again */
 	int64_t dba_alive_mono;
 	/* Per-T-CONT counters read by the poll in hw mode (raw, see ubus) */
 	bool dba_ctr_valid;
@@ -807,6 +809,8 @@ struct fttr_ctx {
 	bool dba_hw;
 	uint8_t dba_reason;	/* enum fttr_dba_reason */
 	bool dba_test_block;	/* ubus dba_test_block: grants held off (T7) */
+	bool dba_dark;		/* the laser went off since the watchdog last ran */
+	int64_t dba_lit_mono;
 	uint32_t dba_fallbacks;
 	uint32_t dba_tbl_writes;	/* table windows written */
 	uint32_t dba_tbl_timeouts;

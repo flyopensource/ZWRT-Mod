@@ -140,19 +140,19 @@
 - **做什么**：主猫 mini-OLT 的上行带宽默认交给 ZX201 自带的硬件 SR-DBA 按需分配（工作守恒：空闲从猫的带宽借给忙的从猫）。启动流程照原厂 G7615AV5 `xpondrv` 的 `Sub_DbaManagerEnable`：寄存器只按读改写改需要的字段，清 T-CONT 动态表，执行 `BwMapInitToHW`，最后启动引擎。T-CONT 表由 `zx201_dba.c` 按原厂参数生成：OMCC 固定 44 B/map；数据 T-CONT fixed 100000 B/s、assured 200000 B/s、max 1230 Mb/s（1.244G 上行）或 2460 Mb/s（2.488G 上行）。发现和测距窗口改走 SN 内存，不再停 DBA 引擎。
 - **原厂**：照原厂。原厂 AV5 主猫就是用硬件 DBA；以前的静态平分（每帧按台数均分、空闲带宽不能借用）是自研的过渡做法。
 - **设置**：`guaranteed_mbps` / `max_mbps` 只在 `hw` 模式下生效，对每台从猫都一样（全局）；`0` 表示原厂值（保证约 1.6 Mb/s，最大 1230 / 2460 Mb/s）。旧版本留下的占位值（`guaranteed_mbps 100`、`max_mbps 2400` / `1244`）由 `97_zte-fttr-dba` 在升级后改成 `0`，只改一次（标记 `dba_migrated=1`）。`hw` 模式下 `t3_ranged` 上限是 117。
-- **自动回退**：出现下面任一情况就单向退回 `static`（以前的静态平分，代码没改）：`bwmap_not_ready`、`start_guard`（连续 2 次启动没走完）、`start_failed`、`no_grants`、`sn_window_stuck`、`table_write_timeout`、`engine_stalled`。单台从猫掉线或拔纤不会触发回退。`no_grants` 分三种情况：
+- **自动回退**：出现下面任一情况就单向退回 `static`（以前的静态平分，代码没改）：`bwmap_not_ready`、`start_guard`（连续 2 次启动没走完）、`start_failed`、`no_grants`、`sn_window_stuck`、`table_write_timeout`、`engine_stalled`。单台从猫掉线或拔纤不会触发回退。回退后，下次重启服务时再试 `hw`；`start_guard` 例外：启动守护文件 `/etc/zte_fttr.hw_dba.arming` 在重启后仍在，要先保存一次 FTTR 设置（或 `/etc/init.d/zte-fttrd reload`）清掉它，下次启动才再试 `hw`。当前状态看 `ubus call zte.fttr status` 的 `dba_mode`、`dba_mode_active`、`dba_fallback_reason` 和 `dba` 表，LuCI 的 FTTR 配置页也会显示"当前生效 / 回退原因"。
+- **`no_grants` 的判定**：
   - 两台以上已建立的从猫在 3 s 内一起静默：马上回退，从猫不掉线。
   - 新测距的从猫写表后一直没有任何上行（1.244G 从猫 4 s，2.488G 从猫或没有 burst 计数时 10 s），同时已建立的从猫也都静默：马上回退。
-  - 只有一台从猫（没有已建立的从猫可对照）：一次注册后听不到不算回退，因为这也可能是这台从猫自己的接收相位或 EqD 问题。这台从猫会掉线（原生 1.244G 接收的 1.244G 从猫约 10 s 后由 `o5_burst_watchdog` 踢下线，其余等 30 s 超时）再重新注册；连续 3 次注册都听不到、中间也没有听到任何从猫，才回退。所以单台从猫遇到真正的 DBA 故障时，回退前会反复掉线、断流（1.244G 约 45 s，其余最长约 2 分钟）；回退时那台从猫如果还在 O5 就不再掉线。计数见 `ubus call zte.fttr status` 的 `dba.fresh_strikes`。
+  - 没有已建立的从猫可对照时（只有一台从猫，或主猫刚启动、所有从猫都在首次注册）：每台写表后听不到的从猫记一次（`dba.fresh_strikes`），不马上回退，因为单独一次也可能是那台从猫自己的接收相位或 EqD 问题。这样的从猫会掉线（原生 1.244G 接收的 1.244G 从猫约 10 s 后由 `o5_burst_watchdog` 踢下线，其余等 30 s 超时）再重新注册。累计 3 次、中间没有听到任何从猫，才回退；三台以上从猫同时首次注册、都听不到时，通常第一次判定就够 3 次。只有一台从猫时，真正的 DBA 故障在回退前会让它反复掉线、断流（1.244G 约 45 s，其余最长约 2 分钟）；回退时那台从猫如果还在 O5 就不再掉线。
   - 判定窗口按每台从猫各自选：本次 O5 计到过 burst 的从猫用 4 s；没计到过的（比如 2.488G 从猫的 burst 计数不涨，或芯片不支持 URX 间接读）只看 PLOAMu / OMCI，用 10 s，而且只有 OMCI 每轮都问的（已放行）从猫才参与判断。
-  - 回退后，下次重启服务时再试 `hw`；`start_guard` 例外：启动守护文件 `/etc/zte_fttr.hw_dba.arming` 在重启后仍在，要先保存一次 FTTR 设置（或 `/etc/init.d/zte-fttrd reload`）清掉它，下次启动才再试 `hw`。当前状态看 `ubus call zte.fttr status` 的 `dba_mode`、`dba_mode_active`、`dba_fallback_reason` 和 `dba` 表，LuCI 的 FTTR 配置页也会显示"当前生效 / 回退原因"。
 - **关闭**：
   - 长期：`uci set zte_fttr.global.dba_mode='static'; uci commit zte_fttr; /etc/init.d/zte-fttrd restart`，或在 LuCI FTTR 配置页把"DBA 模式"改成静态平分（保存时自动重启服务）。改模式需要重启服务，LuCI 会自动做。
   - 临时（到下次重启服务为止）：`ubus call zte.fttr action '{"cmd":"dba_static"}'`。
   - 台架 T7 用的 `ubus call zte.fttr action '{"cmd":"dba_test_block"}'` 会故意关掉全部授权，用来触发自动回退，平时不要用。
 - **已知限制**：
   - 有两台以上从猫在线时拔主猫的光纤，会被当成 `no_grants` 退回 `static`，直到下次重启服务。
-  - 只有一台从猫时，DBA 故障要等连续 3 次注册失败才回退（见上），期间从猫反复掉线。
+  - 只有一台从猫时，DBA 故障要等 3 次注册都听不到才回退（见上），期间从猫反复掉线。反过来，这台从猫如果是自己持续收不通（接收相位、EqD），第 3 次注册后也会回退：只有一台时分不清是 DBA 还是从猫的问题。回退到 `static` 不会让它更差，只是到下次重启服务前不再用 `hw`。
   - `hw` 模式下发现 / 测距窗口用第二路复位引线时，引擎取走窗口后保持 2 ms（静态模式是 1.5 ms），在线从猫这段时间可能丢几帧；保持时间是按 map 提前量、Teqd 和窗口位置估算的，要在验收 T6 确认用到第二路引线的从猫（发现的奇数轮、测距的奇数次）能注册。
   - OMCC 照原厂 44 B/map，上行 OMCI 带宽约为以前静态 map 的 1/23；验收 T5 要确认 MIB 上传和 OMCI 往返没有明显变慢。
   - 硬件 DBA 的实际行为（引擎出 map、DBRu、计数是否读清）要靠验收门槛 0（和原厂主猫逐项回读对比）证实，门槛 0 不过就不能把 `hw` 当默认发布。

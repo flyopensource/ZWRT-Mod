@@ -157,7 +157,7 @@ return view.extend({
 			'style': 'border-left:4px solid #d97706;background:rgba(217,119,6,0.08);padding:12px 16px;margin-bottom:14px;'
 		}, [
 			E('strong', {}, '光口硬件转发已由重启保护暂停（held）：'),
-			E('span', {}, '上次开启后 3 分钟内发生异常重启，已自动保持关闭以防循环重启。确认链路稳定后点击下方“保存并应用”可重新启用。')
+			E('span', {}, api.hwGuardHeldText(olt))
 		]) : '';
 
 		return E('div', { 'class': 'zfttr-root' }, [

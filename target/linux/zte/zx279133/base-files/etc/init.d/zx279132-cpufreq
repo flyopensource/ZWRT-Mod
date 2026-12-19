@@ -109,6 +109,27 @@ apply_conntrack_tuning() {
 	[ -w /sys/module/nf_conntrack/parameters/hashsize ] && \
 		printf '%s' "$ct_buckets" > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || true
 	printf '%s' "$ct_max" > /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || true
+	persist_conntrack_tuning "$ct_max" "$ct_buckets"
+}
+
+# /etc/init.d/sysctl restart (or reload) applies 12-sr1010-conntrack.conf
+# again, which would put nf_conntrack_max back to 65536 and the hash back to
+# 16384 buckets. Keep the scaled values in a sysctl.d file that sorts after
+# it; it is rewritten only when the values change, so no flash write per boot.
+CT_SCALE_CONF=/etc/sysctl.d/13-zx279133-conntrack-scale.conf
+
+persist_conntrack_tuning() {
+	local want
+
+	want="# Written by /etc/init.d/zx279132-cpufreq from (MemTotal - CmaTotal); overrides 12-sr1010-conntrack.conf.
+net.netfilter.nf_conntrack_buckets=$2
+net.netfilter.nf_conntrack_max=$1"
+	[ "$(cat "$CT_SCALE_CONF" 2>/dev/null)" = "$want" ] && return 0
+	[ -d /etc/sysctl.d ] || return 0
+	printf '%s\n' "$want" > "$CT_SCALE_CONF.tmp" 2>/dev/null &&
+		mv -f "$CT_SCALE_CONF.tmp" "$CT_SCALE_CONF" 2>/dev/null
+	rm -f "$CT_SCALE_CONF.tmp" 2>/dev/null
+	return 0
 }
 
 boot() {

@@ -4,11 +4,16 @@
 #  - ZX279133 (133s, dual Cortex-A53, capped at 1.2 GHz), 512 MiB DDR3,
 #    512 MiB SPI-NAND (256 KiB PEB): 16 MiB raw FIT kernel @ 0x01c00000 +
 #    464 MiB shared dynamic UBI @ 0x02c00000; u-boot/others/parameter tags/
-#    wlan/usercfg/dbus stay read-only, single U-Boot env @ 0x300000.
+#    wlan/usercfg/dbus and the single U-Boot env @ 0x300000 stay read-only.
+#  - Boot: U-Boot runs bootcmd=run zwrt_load_k zwrt_boot (nand read
+#    0x88000000 0x1c00000 0xf00000; bootm 0x88000000#config-1), written once
+#    at migration (zttl transit or TTL), never by this firmware. There is a
+#    single system and no automatic rollback: a broken upgrade needs TTL.
 #  - 1x 2.5G RTL8226B behind the ZX279201 companion (lan1) + 4x 1G
 #    (lan2..lan5), XG-PON GN28L95 upstream BoB on SoC I2C0.
 #  - FTTR master: ZX279201 GPON mini-OLT + UX3326S BoB (zte-fttrd).
-#  - MediaTek MT7993 Wi-Fi 7 (mt7996e), caldata from JFFS2 "wlan".
+#  - MediaTek MT7993 Wi-Fi 7 (mt7996e), caldata from JFFS2 "wlan" built by
+#    zte-wlan-caldata into the DT "mediatek,eeprom-file".
 #
 # The device name, DT compatible, compat version 2.0, SUPPORTED_DEVICES and
 # the flash layout match the Heroicus ZWRT-G100S-17N3 464 MiB builds, so the
@@ -33,6 +38,7 @@ define Device/zte_g100s-17n3
 	iw \
 	iwinfo \
 	uboot-envtools \
+	zte-wlan-caldata \
 	zte-fttrd \
 	zte-meshd \
 	luci-app-zte-fttr \

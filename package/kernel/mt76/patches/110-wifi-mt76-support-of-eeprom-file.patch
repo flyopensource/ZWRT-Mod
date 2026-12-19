@@ -4,8 +4,8 @@ Subject: [PATCH] wifi: mt76: support mediatek,eeprom-file firmware loading
 Let a board name its EEPROM image in DT ("mediatek,eeprom-file") and load
 it with request_firmware() before the of/mtd/nvmem sources are tried.
 The ZTE G100S/G100P-17N3 builds this file at boot from the read-only JFFS2
-"wlan" partition (/etc/hotplug.d/firmware/11-mt76-caldata). Without the
-property nothing changes.
+"wlan" partition (zte-wlan-caldata -m mt7990, run from preinit and from
+firmware hotplug). Without the property nothing changes.
 
 Taken from the Heroicus ZWRT-G100S-17N3 fork (v1.4.4, GPL-2.0-only).
 

@@ -1,0 +1,23 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Warn on every boot when the U-Boot env is still Heroicus' two-try rescue
+# env (zwrt_perm, bootcmd "run zwrt_arm1"...). This firmware never writes
+# the env, so nothing re-arms bootcmd and U-Boot steps down to zwrt_rescue
+# after a few boots; the env has to be fixed over TTL. Read-only: no
+# fw_setenv here. Silent when the env is fine or cannot be read.
+
+START=99
+
+start() {
+	[ -s /etc/fw_env.config ] || return 0
+	[ -r /lib/functions/zte_uboot_env.sh ] || return 0
+	. /lib/functions/zte_uboot_env.sh
+	zte_uboot_env_heroicus_rescue || return 0
+
+	local msg="U-Boot env is Heroicus' two-try rescue env ($ZTE_UBOOT_ENV_DESC); this firmware never re-arms it, so U-Boot will fall back to zwrt_rescue after a few boots. Over TTL, clear zwrt_perm and set bootcmd to \"run zwrt_load_k zwrt_boot\"."
+
+	logger -t zte-uboot-env -p daemon.err "$msg"
+	echo "zte-uboot-env: $msg" > /dev/kmsg 2>/dev/null
+	return 0
+}

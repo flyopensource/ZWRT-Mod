@@ -16,6 +16,9 @@
 #    format empty/corrupt UBI and auto-expand single-volume rootfs_data when
 #    >= 32 free LEBs remain.
 # Skips dual-slot SR1010 (shared JFFS2 Plugin/.owrt) and RAM initramfs boots.
+# Boards that boot their rootfs from ubi0:rootfs (e.g. ZTE G100S/G100P-17N3)
+# always reach the shared-UBI branch on a flash boot: the kernel attached
+# ubi0 and found rootfs, or it could not have mounted root at all.
 
 zte_ubi_ensure_nodes() {
 	local d dev maj min
@@ -140,28 +143,18 @@ do_zte_ubi_overlay_prepare() {
 	local board ubi_mtd rootfs_mtd data_mtd mtd_idx
 	local has_rootfs_data has_rootfs f vname
 
+	# RAM boots (separate initrd, or an initramfs built into the kernel:
+	# OpenWrt's /init exports INITRAMFS=1) never touch the flash. The flash
+	# may still hold another layout there, e.g. a stock ZTE G100 whose data
+	# lies where this firmware's "ubi" partition would be.
 	[ -e /proc/device-tree/chosen/linux,initrd-start ] && return 0
+	[ "$INITRAMFS" = "1" ] && return 0
 
 	board="$(cat /tmp/sysinfo/board_name 2>/dev/null)"
 	if [ -z "$board" ] && [ -r /proc/device-tree/compatible ]; then
 		board="$(tr '\0' '\n' < /proc/device-tree/compatible | head -n1)"
 	fi
 	[ "$board" = "zte,zx279133-sr1010" ] && return 0
-
-	# ZTE G100S/G100P-17N3 (512M): the "ubi" partition overlaps stock
-	# kernel2/framework/plugin_data until the 464 MiB layout is installed.
-	# Never attach, format or recreate it here: skip RAM boots (initramfs
-	# without a separate initrd), skip when the kernel did not attach ubi0,
-	# and never fall through to the destructive dedicated-overlay path.
-	case "$board" in
-	zte,g100s-17n3)
-		grep -qE '^rootfs / rootfs |^tmpfs / tmpfs ' /proc/mounts 2>/dev/null && return 0
-		if [ ! -d /sys/class/ubi/ubi0 ]; then
-			echo "zx279133-preinit: $board: ubi0 not attached; leaving flash untouched" > /dev/kmsg
-			return 0
-		fi
-		;;
-	esac
 
 	command -v ubiattach >/dev/null 2>&1 || return 0
 
@@ -205,14 +198,6 @@ do_zte_ubi_overlay_prepare() {
 		zte_ubi_ensure_nodes
 		return 0
 	fi
-
-	case "$board" in
-	zte,g100s-17n3)
-		echo "zx279133-preinit: $board: no rootfs volume on ubi0; refusing destructive recovery" > /dev/kmsg
-		zte_ubi_ensure_nodes
-		return 0
-		;;
-	esac
 
 	zte_prepare_dedicated_overlay_mtd "$mtd_idx"
 }

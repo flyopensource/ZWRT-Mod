@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Device-side compat version; must equal DEVICE_COMPAT_VERSION of the image.
+# Boards not listed keep the default 1.0.
+
+. /lib/functions.sh
+. /lib/functions/uci-defaults.sh
+
+board_config_update
+
+case "$(board_name)" in
+zte,g100s-17n3)
+	# 464 MiB single-system UBI layout (kernel @ 0x1c00000, ubi @ 0x2c00000)
+	ucidef_set_compat_version "2.0"
+	;;
+esac
+
+board_config_flush
+
+exit 0

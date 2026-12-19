@@ -24,6 +24,10 @@
  * or raw TAGH0201 tag 0x0100 across "parameter tags" / "wlan" / "wlan_ext"
  * (including concatenated "parameter tags" + "wlan" split-JFFS2 fallback),
  * keeping flash 100% untouched.
+ *
+ * "-m mt7990" handles the MT7993 (mt76 "mt7990", PCI 14c3:7993, mt7996e)
+ * of the ZTE G100S/G100P-17N3: 7680-byte EEPROM from JFFS2 "wlan" /caldata
+ * with the Wi-Fi MACs of /paramtag tags 0x0101/0x0102 (see extract_mt7990).
  */
 
 #define _DEFAULT_SOURCE
@@ -359,63 +363,25 @@ static int cmp_inode_frag(const void *a, const void *b)
 	return 0;
 }
 
-static uint8_t *extract_jffs2_file(const uint8_t *buf, size_t len,
-				   const char *target_name, size_t *out_size)
+/*
+ * Rebuild the data of JFFS2 inode @target_ino from its CRC-verified inode
+ * nodes. Returns 0 with a malloc'ed buffer in *out_buf, 1 if the inode
+ * holds no data (empty file), -1 on a decode or allocation error.
+ */
+static int jffs2_read_ino(const uint8_t *buf, size_t len, uint32_t target_ino,
+			  uint8_t **out_buf, size_t *out_size)
 {
 	size_t pos = 0;
-	size_t name_len = strlen(target_name);
-	uint32_t best_dirent_ver = 0;
-	uint32_t target_ino = 0;
 	struct inode_frag *frags = NULL;
 	size_t frag_cnt = 0, frag_cap = 0;
 	uint32_t file_size = 0;
 	uint8_t *out = NULL;
 	size_t i;
 
-	/* Pass 1: locate active dirent with highest valid version */
-	while (pos + sizeof(struct jffs2_unknown_node) <= len) {
-		const struct jffs2_unknown_node *un =
-			(const struct jffs2_unknown_node *)(buf + pos);
-		uint32_t step;
+	*out_buf = NULL;
+	*out_size = 0;
 
-		if (un->magic != JFFS2_MAGIC_BITMASK) {
-			pos += 4;
-			continue;
-		}
-
-		if (un->totlen < sizeof(*un) || pos + un->totlen > len ||
-		    jffs2_crc32(un, 8) != un->hdr_crc) {
-			pos += 4;
-			continue;
-		}
-
-		if (un->nodetype == JFFS2_NODETYPE_DIRENT &&
-		    un->totlen >= sizeof(struct jffs2_raw_dirent)) {
-			const struct jffs2_raw_dirent *rd =
-				(const struct jffs2_raw_dirent *)(buf + pos);
-			const char *nm = (const char *)(rd + 1);
-
-			if (sizeof(*rd) + rd->nsize <= un->totlen &&
-			    jffs2_crc32(rd, sizeof(*rd) - 8) == rd->node_crc &&
-			    jffs2_crc32(nm, rd->nsize) == rd->name_crc &&
-			    rd->ino != 0 &&
-			    rd->nsize == name_len &&
-			    memcmp(nm, target_name, name_len) == 0 &&
-			    rd->version >= best_dirent_ver) {
-				best_dirent_ver = rd->version;
-				target_ino = rd->ino;
-			}
-		}
-
-		step = (un->totlen + 3U) & ~3U;
-		pos += step ? step : 4;
-	}
-
-	if (target_ino == 0)
-		return NULL;
-
-	/* Pass 2: collect all CRC-verified active inode fragments for target_ino */
-	pos = 0;
+	/* Collect all CRC-verified active inode fragments for target_ino */
 	while (pos + sizeof(struct jffs2_unknown_node) <= len) {
 		const struct jffs2_unknown_node *un =
 			(const struct jffs2_unknown_node *)(buf + pos);
@@ -451,7 +417,7 @@ static uint8_t *extract_jffs2_file(const uint8_t *buf, size_t len,
 						realloc(frags, nc * sizeof(*frags));
 					if (!nf) {
 						free(frags);
-						return NULL;
+						return -1;
 					}
 					frags = nf;
 					frag_cap = nc;
@@ -473,7 +439,7 @@ static uint8_t *extract_jffs2_file(const uint8_t *buf, size_t len,
 
 	if (frag_cnt == 0) {
 		free(frags);
-		return NULL;
+		return 1;
 	}
 
 	qsort(frags, frag_cnt, sizeof(*frags), cmp_inode_frag);
@@ -487,7 +453,7 @@ static uint8_t *extract_jffs2_file(const uint8_t *buf, size_t len,
 		}
 		if (i >= frag_cnt) {
 			free(frags);
-			return NULL;
+			return 1;
 		}
 		file_size = frags[frag_cnt - 1].isize;
 		for (k = i; k < frag_cnt; k++) {
@@ -498,15 +464,19 @@ static uint8_t *extract_jffs2_file(const uint8_t *buf, size_t len,
 		}
 	}
 
-	if (file_size == 0 || file_size > MAX_CALDATA_BYTES) {
+	if (file_size == 0) {
 		free(frags);
-		return NULL;
+		return 1;
+	}
+	if (file_size > MAX_CALDATA_BYTES) {
+		free(frags);
+		return -1;
 	}
 
 	out = calloc(1, file_size);
 	if (!out) {
 		free(frags);
-		return NULL;
+		return -1;
 	}
 
 	for (; i < frag_cnt; i++) {
@@ -562,13 +532,73 @@ static uint8_t *extract_jffs2_file(const uint8_t *buf, size_t len,
 	}
 
 	free(frags);
+	*out_buf = out;
 	*out_size = file_size;
-	return out;
+	return 0;
 
 err_out:
 	free(out);
 	free(frags);
-	return NULL;
+	return -1;
+}
+
+static uint8_t *extract_jffs2_file(const uint8_t *buf, size_t len,
+				   const char *target_name, size_t *out_size)
+{
+	size_t pos = 0;
+	size_t name_len = strlen(target_name);
+	uint32_t best_dirent_ver = 0;
+	uint32_t target_ino = 0;
+	uint8_t *out = NULL;
+	size_t out_len = 0;
+
+	/* Pass 1: locate active dirent with highest valid version */
+	while (pos + sizeof(struct jffs2_unknown_node) <= len) {
+		const struct jffs2_unknown_node *un =
+			(const struct jffs2_unknown_node *)(buf + pos);
+		uint32_t step;
+
+		if (un->magic != JFFS2_MAGIC_BITMASK) {
+			pos += 4;
+			continue;
+		}
+
+		if (un->totlen < sizeof(*un) || pos + un->totlen > len ||
+		    jffs2_crc32(un, 8) != un->hdr_crc) {
+			pos += 4;
+			continue;
+		}
+
+		if (un->nodetype == JFFS2_NODETYPE_DIRENT &&
+		    un->totlen >= sizeof(struct jffs2_raw_dirent)) {
+			const struct jffs2_raw_dirent *rd =
+				(const struct jffs2_raw_dirent *)(buf + pos);
+			const char *nm = (const char *)(rd + 1);
+
+			if (sizeof(*rd) + rd->nsize <= un->totlen &&
+			    jffs2_crc32(rd, sizeof(*rd) - 8) == rd->node_crc &&
+			    jffs2_crc32(nm, rd->nsize) == rd->name_crc &&
+			    rd->ino != 0 &&
+			    rd->nsize == name_len &&
+			    memcmp(nm, target_name, name_len) == 0 &&
+			    rd->version >= best_dirent_ver) {
+				best_dirent_ver = rd->version;
+				target_ino = rd->ino;
+			}
+		}
+
+		step = (un->totlen + 3U) & ~3U;
+		pos += step ? step : 4;
+	}
+
+	if (target_ino == 0)
+		return NULL;
+
+	if (jffs2_read_ino(buf, len, target_ino, &out, &out_len) != 0)
+		return NULL;
+
+	*out_size = out_len;
+	return out;
 }
 
 static int tagh_valid_hdr(const uint8_t *b, size_t pos, size_t n)
@@ -1177,6 +1207,251 @@ static int extract_from_part_buf(uint8_t *part_buf, size_t part_len,
 	return ret;
 }
 
+/*
+ * MT7990 family (MT7993, PCI 14c3:7993, mt7996e) as found on the ZTE
+ * G100S/G100P-17N3: the per-unit calibration is /caldata in the read-only
+ * JFFS2 "wlan" partition. The radio takes the first 7680 bytes
+ * (MT7996_EEPROM_SIZE), which start with the chip id 0x7993 (93 79). The
+ * two Wi-Fi MACs are tags 0x0101 / 0x0102 of the TAGH0201 /paramtag record
+ * and go to 0x04 / 0x0a unchanged. Source order for /paramtag: "wlan",
+ * else "parameter tags" /paramtag, else "parameter tags" /tagparam/paramtag.
+ * Same result as the former G100 firmware hotplug script, which mounted the
+ * partitions read-only and used dd, awk and caldata_patch_data.
+ */
+#define MT7990_EEPROM_SIZE		7680U
+#define ZTE_TAG_WIFI_MAC0		0x0101U
+#define ZTE_TAG_WIFI_MAC1		0x0102U
+#define JFFS2_ROOT_INO			1U
+
+/*
+ * Inode of @name in directory @pino: the dirent with the highest version
+ * wins, and a winning dirent with ino 0 (unlink) means "no such file".
+ */
+static uint32_t jffs2_lookup(const uint8_t *buf, size_t len, uint32_t pino,
+			     const char *name)
+{
+	size_t pos = 0, name_len = strlen(name);
+	uint32_t best_ver = 0, ino = 0;
+	int found = 0;
+
+	while (pos + sizeof(struct jffs2_unknown_node) <= len) {
+		const struct jffs2_unknown_node *un =
+			(const struct jffs2_unknown_node *)(buf + pos);
+		uint32_t step;
+
+		if (un->magic != JFFS2_MAGIC_BITMASK ||
+		    un->totlen < sizeof(*un) || pos + un->totlen > len ||
+		    jffs2_crc32(un, 8) != un->hdr_crc) {
+			pos += 4;
+			continue;
+		}
+
+		if (un->nodetype == JFFS2_NODETYPE_DIRENT &&
+		    un->totlen >= sizeof(struct jffs2_raw_dirent)) {
+			const struct jffs2_raw_dirent *rd =
+				(const struct jffs2_raw_dirent *)(buf + pos);
+			const char *nm = (const char *)(rd + 1);
+
+			if (sizeof(*rd) + rd->nsize <= un->totlen &&
+			    jffs2_crc32(rd, sizeof(*rd) - 8) == rd->node_crc &&
+			    jffs2_crc32(nm, rd->nsize) == rd->name_crc &&
+			    rd->pino == pino && rd->nsize == name_len &&
+			    memcmp(nm, name, name_len) == 0 &&
+			    (!found || rd->version >= best_ver)) {
+				found = 1;
+				best_ver = rd->version;
+				ino = rd->ino;
+			}
+		}
+
+		step = (un->totlen + 3U) & ~3U;
+		pos += step ? step : 4;
+	}
+
+	return ino;
+}
+
+/*
+ * Read file @path ("a" or "dir/a", relative to the JFFS2 root).
+ * Returns 0 with data, 1 for an existing empty file, -1 if the file does
+ * not exist and -2 if it exists but cannot be read back.
+ */
+static int jffs2_read_path(const uint8_t *buf, size_t len, const char *path,
+			   uint8_t **out, size_t *out_len)
+{
+	char comp[256];
+	const char *p = path, *slash;
+	uint32_t ino = JFFS2_ROOT_INO;
+	int rc;
+
+	*out = NULL;
+	*out_len = 0;
+
+	for (;;) {
+		size_t n;
+
+		slash = strchr(p, '/');
+		n = slash ? (size_t)(slash - p) : strlen(p);
+		if (n == 0 || n >= sizeof(comp))
+			return -1;
+		memcpy(comp, p, n);
+		comp[n] = '\0';
+		ino = jffs2_lookup(buf, len, ino, comp);
+		if (ino == 0)
+			return -1;
+		if (!slash)
+			break;
+		p = slash + 1;
+	}
+
+	rc = jffs2_read_ino(buf, len, ino, out, out_len);
+	return rc < 0 ? -2 : rc;
+}
+
+static int wifi_tag_mac_ok(const uint8_t *m)
+{
+	unsigned int sum = (unsigned int)m[0] + m[1] + m[2] + m[3] + m[4] + m[5];
+
+	/* unicast, not all-zero, not all-0xff */
+	return (m[0] & 0x01U) == 0U && sum != 0U && sum != 6U * 0xffU;
+}
+
+/*
+ * Wi-Fi MACs from a TAGH0201 record: the header is the LAST "TAGH0201"
+ * with 20 bytes after its start, the tags follow it as
+ * <u16 tag><u16 len><u16 len><value[len]> (little endian), a broken header
+ * is skipped by up to 3 bytes, and for each of the two tags the last valid
+ * value wins.
+ */
+static void parse_tagh0201_wifi_macs(const uint8_t *b, size_t n,
+				     uint8_t mac0[6], int *have0,
+				     uint8_t mac1[6], int *have1)
+{
+	static const uint8_t magic[8] = { 'T', 'A', 'G', 'H', '0', '2', '0', '1' };
+	size_t off, p = 0;
+	int found = 0;
+
+	*have0 = 0;
+	*have1 = 0;
+
+	for (off = 0; off + 20U <= n; off++) {
+		if (memcmp(b + off, magic, sizeof(magic)) == 0) {
+			p = off + 20U;
+			found = 1;
+		}
+	}
+	if (!found)
+		return;
+
+	while (p + 6U <= n) {
+		uint16_t tag, vlen;
+
+		if (!tagh_seek_hdr(b, &p, n))
+			break;
+		tag = (uint16_t)(b[p] | ((uint16_t)b[p + 1] << 8));
+		vlen = (uint16_t)(b[p + 2] | ((uint16_t)b[p + 3] << 8));
+		if (tag == ZTE_TAG_WIFI_MAC0 && vlen >= 6U) {
+			if (wifi_tag_mac_ok(b + p + 6)) {
+				memcpy(mac0, b + p + 6, 6);
+				*have0 = 1;
+			}
+		} else if (tag == ZTE_TAG_WIFI_MAC1 && vlen >= 6U) {
+			if (wifi_tag_mac_ok(b + p + 6)) {
+				memcpy(mac1, b + p + 6, 6);
+				*have1 = 1;
+			}
+		}
+		p += 6U + vlen;
+	}
+}
+
+static uint8_t *slurp_part(const char *override, const char *mtd_name,
+			   size_t *len)
+{
+	*len = 0;
+	if (override)
+		return slurp_readonly(override, len);
+	return slurp_mtd_by_name(mtd_name, len, NULL, 0);
+}
+
+/*
+ * -m mt7990: @wlan_in / @param_in override the "wlan" / "parameter tags"
+ * partitions (image files, for tests). Writes MT7990_EEPROM_SIZE bytes.
+ */
+static int extract_mt7990(const char *wlan_in, const char *param_in,
+			  const char *out_path)
+{
+	uint8_t *wlan, *cal = NULL, *ptag = NULL, mac0[6], mac1[6];
+	size_t wlan_len, cal_len = 0, ptag_len = 0;
+	const char *ptag_src = "none";
+	int have0 = 0, have1 = 0, rc;
+
+	wlan = slurp_part(wlan_in, "wlan", &wlan_len);
+	if (!wlan || wlan_len == 0) {
+		fprintf(stderr, "zte-wlan-caldata: cannot read %s\n",
+			wlan_in ? wlan_in : "mtd:wlan");
+		free(wlan);
+		return 1;
+	}
+
+	if (jffs2_read_path(wlan, wlan_len, "caldata", &cal, &cal_len) != 0 ||
+	    cal_len < MT7990_EEPROM_SIZE || cal[0] != 0x93U || cal[1] != 0x79U) {
+		fprintf(stderr,
+			"zte-wlan-caldata: no valid MT7990 /caldata (id 0x7993, >= %u bytes) in %s\n",
+			MT7990_EEPROM_SIZE, wlan_in ? wlan_in : "mtd:wlan");
+		free(cal);
+		free(wlan);
+		return 1;
+	}
+
+	/* /paramtag in "wlan" is used whenever it can be read, even if empty */
+	rc = jffs2_read_path(wlan, wlan_len, "paramtag", &ptag, &ptag_len);
+	if (rc >= 0) {
+		ptag_src = "wlan:/paramtag";
+	} else {
+		uint8_t *param;
+		size_t param_len;
+
+		param = slurp_part(param_in, "parameter tags", &param_len);
+		if (param && param_len > 0) {
+			rc = jffs2_read_path(param, param_len, "paramtag",
+					     &ptag, &ptag_len);
+			if (rc >= 0) {
+				ptag_src = "parameter tags:/paramtag";
+			} else if (rc == -1) {
+				rc = jffs2_read_path(param, param_len,
+						     "tagparam/paramtag",
+						     &ptag, &ptag_len);
+				if (rc >= 0)
+					ptag_src = "parameter tags:/tagparam/paramtag";
+			}
+		}
+		free(param);
+	}
+
+	if (ptag && ptag_len > 0)
+		parse_tagh0201_wifi_macs(ptag, ptag_len, mac0, &have0,
+					 mac1, &have1);
+	if (have0)
+		memcpy(cal + MT_EE_MAC_ADDR, mac0, 6);
+	if (have1)
+		memcpy(cal + MT_EE_MAC_ADDR2, mac1, 6);
+
+	rc = write_atomic(out_path, cal, MT7990_EEPROM_SIZE);
+	if (rc == 0)
+		printf("zte-wlan-caldata: MT7990 EEPROM (%u bytes, id=0x7993) from JFFS2 /caldata in %s, Wi-Fi MACs from %s (band0 %s, band1 %s) -> %s\n",
+		       MT7990_EEPROM_SIZE, wlan_in ? wlan_in : "mtd:wlan",
+		       ptag_src, have0 ? "set" : "kept", have1 ? "set" : "kept",
+		       out_path);
+	else
+		fprintf(stderr, "zte-wlan-caldata: cannot write %s\n", out_path);
+
+	free(ptag);
+	free(cal);
+	free(wlan);
+	return rc == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
 	static const char * const wlan_mtds[] = {
@@ -1189,10 +1464,11 @@ int main(int argc, char **argv)
 	const char *out_path = NULL;
 	const char *mt76_eeprom_path = NULL;
 	const char *jffs2_name = "caldata";
+	const char *mode = NULL;
 	int opt;
 	size_t i;
 
-	while ((opt = getopt(argc, argv, "i:p:o:e:n:")) != -1) {
+	while ((opt = getopt(argc, argv, "i:p:o:e:n:m:")) != -1) {
 		switch (opt) {
 		case 'i':
 			in_path = optarg;
@@ -1209,12 +1485,28 @@ int main(int argc, char **argv)
 		case 'n':
 			jffs2_name = optarg;
 			break;
+		case 'm':
+			mode = optarg;
+			break;
 		default:
 			fprintf(stderr,
-				"Usage: %s [-i mtd_or_file] [-p param_file] [-n jffs2_name] [-o full_caldata] [-e mt76_4k_eeprom]\n",
-				argv[0]);
+				"Usage: %s [-i mtd_or_file] [-p param_file] [-n jffs2_name] [-o full_caldata] [-e mt76_4k_eeprom]\n"
+				"       %s -m mt7990 [-i wlan_image] [-p param_tags_image] -e mt7990_eeprom\n",
+				argv[0], argv[0]);
 			return 2;
 		}
+	}
+
+	if (mode) {
+		if (strcmp(mode, "mt7990") != 0) {
+			fprintf(stderr, "zte-wlan-caldata: unknown mode %s\n", mode);
+			return 2;
+		}
+		if (!mt76_eeprom_path) {
+			fprintf(stderr, "zte-wlan-caldata: -m mt7990 needs -e <eeprom>\n");
+			return 2;
+		}
+		return extract_mt7990(in_path, param_path, mt76_eeprom_path);
 	}
 
 	if (!out_path && !mt76_eeprom_path) {

@@ -6,9 +6,18 @@
  * Ported from the Heroicus ZWRT-G100S-17N3 fork (v1.2.3 / v1.4.4,
  * GPL-2.0-only). Drops `compatible = "linux,ubi"` from the ubi partition so
  * Linux never auto-attaches a stock or damaged UBI area when booted from RAM.
+ *
+ * The transit is the one place that writes the U-Boot env (bootcmd=run
+ * zwrt_load_k zwrt_boot at migration, bootcmd=zxboot on --abort or a stock
+ * restore, all through zwrt-nandblk env-write), so u-boot-env is writable
+ * here while the flash firmware keeps it read-only.
  */
 #include "zx279133-zte-g100s-17n3.dts"
 
 &g100s_ubi_part {
 	/delete-property/ compatible;
+};
+
+&g100s_env_part {
+	/delete-property/ read-only;
 };

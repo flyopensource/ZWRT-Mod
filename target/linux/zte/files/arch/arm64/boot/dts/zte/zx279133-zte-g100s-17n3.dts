@@ -351,10 +351,11 @@
 			compatible = "mediatek,mt76";
 			reg = <0x0000 0 0 0 0>;
 			/*
-			 * Built at boot by /etc/hotplug.d/firmware/11-mt76-caldata
-			 * from read-only JFFS2 "wlan" /caldata[0:7680] plus the
-			 * factory Wi-Fi MACs from /paramtag tags 0x0101/0x0102.
-			 * Falls back to mt7990_eeprom_2i5i.bin if that fails.
+			 * Built at boot by zte-wlan-caldata (-m mt7990, preinit
+			 * and firmware hotplug) from read-only JFFS2 "wlan"
+			 * /caldata[0:7680] plus the factory Wi-Fi MACs from
+			 * /paramtag tags 0x0101/0x0102. Falls back to
+			 * mt7990_eeprom_2i5i.bin if that fails.
 			 */
 			mediatek,eeprom-file = "mediatek/mt7996/g100s-17n3-eeprom.bin";
 		};
@@ -512,7 +513,12 @@
  * byte-identical to the Heroicus 464 MiB layout so both firmwares can
  * sysupgrade to each other:
  *  - u-boot, others, parameter tags, wlan, usercfg, dbus (first 28 MiB) are
- *    read-only; u-boot-env (single 128 KiB env at 0x300000) is writable.
+ *    read-only.
+ *  - u-boot-env (single 128 KiB env at 0x300000) is read-only too: its
+ *    bootcmd=run zwrt_load_k zwrt_boot is written once, by the migration
+ *    (zttl / zte-g100-migrate in the RAM transit, whose DTS drops this
+ *    read-only) or over TTL. Nothing in this firmware writes it, so there
+ *    is no automatic fallback to another slot: a broken upgrade needs TTL.
  *  - kernel: 16 MiB @ 0x1c00000, bare FIT (U-Boot reads 0xf00000 bytes).
  *  - ubi: 464 MiB @ 0x2c00000 (stock kernel1 rest + kernel2 + framework +
  *    framework1 + plugin_data), ubi0:rootfs + ubi0:rootfs_data.
@@ -541,9 +547,10 @@
 				read-only;
 			};
 
-			partition@300000 {
+			g100s_env_part: partition@300000 {
 				label = "u-boot-env";
 				reg = <0x00300000 0x00080000>;
+				read-only;
 			};
 
 			partition@380000 {

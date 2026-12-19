@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# config_generate writes compat_version only into a new /etc/config/system.
+# Raise it on configs kept across a sysupgrade from older firmware once the
+# new flash layout is installed; otherwise the next sysupgrade needs -F.
+#  - zte,g100s-17n3: 2.0 = 464 MiB single-system UBI layout.
+
+. /lib/functions.sh
+
+case "$(board_name)" in
+zte,g100s-17n3)
+	compat_version="$(uci -q get system.@system[0].compat_version)"
+	if [ "${compat_version%%.*}" != "2" ]; then
+		uci -q set system.@system[0].compat_version="2.0"
+		uci -q commit system
+	fi
+	;;
+esac
+
+exit 0

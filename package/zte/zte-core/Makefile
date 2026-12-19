@@ -4,7 +4,7 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=zte-core
 PKG_VERSION:=3.0
-PKG_RELEASE:=5
+PKG_RELEASE:=6
 PKG_FILE_DEPENDS:=$(CURDIR)/src $(CURDIR)/files
 PKG_LICENSE:=GPL-2.0-only
 
@@ -77,6 +77,8 @@ define Package/zte-core/install
 	$(INSTALL_DIR) $(1)/usr/sbin
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zte-core $(1)/usr/sbin/zte-core
 	$(INSTALL_BIN) ./files/usr/sbin/zwrt-ppu-selftest $(1)/usr/sbin/zwrt-ppu-selftest
+	$(INSTALL_DIR) $(1)/etc/hotplug.d/iface
+	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/40-zx279133-encaplimit $(1)/etc/hotplug.d/iface/40-zx279133-encaplimit
 endef
 
 define Package/zte-client-limits/install

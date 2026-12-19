@@ -157,8 +157,9 @@ if [ -d /sys/class/net/pon ] || [ -d /sys/module/npu_pon ] || [ -d "$DBG/zx27913
 	HAS_PON=1
 fi
 
+# `zx279133-usb` is a single debugfs *file* (zx279133-usb.c), not a directory
 HAS_USB=0
-if [ -r "$DBG/zx279133-usb/status" ]; then
+if [ -r "$DBG/zx279133-usb" ]; then
 	HAS_USB=1
 fi
 
@@ -216,7 +217,9 @@ test_2_zfp_wifi_woe() {
 	# Kernel registers the WiFi state as a single 0400 debugfs *file* named
 	# `zx279133_wifi` (zx279133-wifi.c), not a `zx279133-wifi/status` directory.
 	_st_file="$DBG/zx279133_wifi"
-	_qca_file="$DBG/zx279133-qca-woe/status"
+	# The WOE state is the single debugfs file `zx279133_woe` (alias
+	# `zte_woe`); the QCN9224 backend prints its own `mode=qca-woe...` lines.
+	_qca_file="$DBG/zx279133_woe"
 	_line=""
 	[ -r "$_st_file" ] && _line=$(head -n 1 "$_st_file" 2>/dev/null)
 	if [ "$WIFI_CLASS" = "0-woe" ]; then
@@ -245,8 +248,8 @@ test_2_zfp_wifi_woe() {
 			record_result "2.zfp-wifi-woe-overlay" "FAIL" "zfp-woe-mtk incomplete: $_line"
 		fi
 	else
-		if [ -r "$_qca_file" ]; then
-			_qline=$(head -n 2 "$_qca_file" 2>/dev/null | tr '\n' ' ')
+		if [ -r "$_qca_file" ] && grep -q "qca" "$_qca_file" 2>/dev/null; then
+			_qline=$(grep "qca" "$_qca_file" 2>/dev/null | head -n 2 | tr '\n' ' ')
 			record_result "2.zfp-wifi-woe-overlay" "PASS" "zfp-woe-qca+zfp-wmm overlay (ZoneG 8 + ZoneE2 132): $_qline"
 		elif [ -n "$_line" ] && echo "$_line" | grep -Eq "d17=1|d18=1|mode=qca-woe"; then
 			record_result "2.zfp-wifi-woe-overlay" "PASS" "zfp-woe-qca+zfp-wmm overlay: $_line"
@@ -256,8 +259,48 @@ test_2_zfp_wifi_woe() {
 	fi
 }
 
+# 4in6 tunnels (DS-Lite / MAP-E / IPIP6) configured with a numeric encaplimit
+# get an 8-byte Destination Options header, which neither the NPU 4in6 path
+# nor the software flowtable path takes: such a tunnel runs on the CPU.
+# netifd and LuCI default to "ignore" (no header); 0 is also fine.
+ENCAPLIMIT_BAD=""
+encaplimit_offenders() {
+	command -v uci >/dev/null 2>&1 || return 0
+	uci -q show network 2>/dev/null | awk -F= -v q="'" '
+	{
+		key = $1
+		val = substr($0, length($1) + 2)
+		gsub(q, "", val)
+		if (split(key, k, ".") != 3)
+			next
+		if (k[3] == "proto")
+			proto[k[2]] = val
+		else if (k[3] == "encaplimit" || k[3] == "encaplimit_dslite" || k[3] == "encaplimit_map")
+			lim[k[2] SUBSEP k[3]] = val
+	}
+	END {
+		for (x in lim) {
+			split(x, p, SUBSEP)
+			v = lim[x]
+			if (v !~ /^[0-9]+$/ || v + 0 == 0)
+				continue
+			if (p[2] == "encaplimit" && proto[p[1]] !~ /^(dslite|map|ipip6)$/)
+				continue
+			if (p[2] != "encaplimit" && proto[p[1]] != "dhcpv6")
+				continue
+			printf "%s%s.%s=%s", sep, p[1], p[2], v
+			sep = " "
+		}
+	}'
+}
+
 # 3. WAN / PPPoE / IPoE / zfp-tnl (single & two-pass 4in6 / PPPoE+4in6 / NAT66) & zfp-acl (PC 10808)
 test_3_zfp_wan_tnl_acl() {
+	ENCAPLIMIT_BAD=$(encaplimit_offenders)
+	if [ -n "$ENCAPLIMIT_BAD" ]; then
+		record_result "3.zfp-pppoe-tnl-acl" "FAIL" "4in6 encaplimit adds an 8B DestOpt header, tunnel stays on the CPU: $ENCAPLIMIT_BAD (set encaplimit=ignore or 0)"
+		return
+	fi
 	# Kernel exposes `zx279133-wanid` as a single 0400 debugfs *file*
 	# (zx279133-np.c) whose lines carry the per-WAN-ID encapsulation state.
 	if [ ! -r "$DBG/zx279133-wanid" ]; then
@@ -431,29 +474,68 @@ test_7_zfp_sqm_userland() {
 	fi
 }
 
+# Value of key= in a line of space-separated key=value words
+kv_get() {
+	printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p" | head -n 1
+}
+
+# Digits only, else 0 (JSON numbers)
+num_or_0() {
+	case "$1" in
+	''|*[!0-9]*) echo 0 ;;
+	*) echo "$1" ;;
+	esac
+}
+
 # 8. zfp-tun (PC 11800 dual-stack Fake-IP bit-trie & Prism/WOE direct-TUN coordination)
+# State comes from the npu_tun attribute of the NPU platform device
+# (zx279133-main.c): enabled/active/ppu_armed plus the RX steering counters.
+# A loaded tun module proves nothing about the hardware.
 test_8_zfp_tun() {
+	_tf=""
+	_tl=""
+	_p=""
 	if [ "$SOC_TYPE" = "zx279132" ]; then
 		record_result "8.zfp-tun-Prism" "SKIP" "ZX279132 omits zfp-tun hardware Fake-IP bit-trie by design"
 		return
 	fi
-	if [ -d "$DBG/zx279133-tun" ]; then
-		_tline=$(head -n 2 "$DBG/zx279133-tun"/* 2>/dev/null | tr '\n' ' ' | cut -c1-120)
-		record_result "8.zfp-tun-Prism" "PASS" "zfp-tun(PC 11800) + zfp-rss[2](8779/8883): ${_tline:-ready}"
-	elif [ -d /sys/module/tun ]; then
-		record_result "8.zfp-tun-Prism" "PASS" "kmod-npu-tun loaded (no active TUN proxy context)"
+	for _p in /sys/bus/platform/devices/*.ethernet/npu_tun; do
+		[ -r "$_p" ] && _tf="$_p" && break
+	done
+	if [ -z "$_tf" ]; then
+		record_result "8.zfp-tun-Prism" "SKIP" "npu_tun attribute not found (NPU driver without TUN steering)"
+		return
+	fi
+	_tl=$(head -n 1 "$_tf" 2>/dev/null)
+	_en=$(kv_get "$_tl" enabled)
+	_act=$(kv_get "$_tl" active)
+	_arm=$(kv_get "$_tl" ppu_armed)
+	_pc=$(kv_get "$_tl" ppu_pc)
+	_dev=$(kv_get "$_tl" bound_dev)
+	_rx=$(kv_get "$_tl" rx_xmit_packets)
+	_fb=$(kv_get "$_tl" rx_fallbacks)
+	_dr=$(kv_get "$_tl" rx_ring_drops)
+	_cnt="rx_xmit_packets=${_rx:-?} rx_fallbacks=${_fb:-?} rx_ring_drops=${_dr:-?}"
+	if [ "${_en:-0}" != "1" ]; then
+		record_result "8.zfp-tun-Prism" "SKIP" "TUN hardware steering not enabled (no TUN proxy configured)"
+	elif [ "${_act:-0}" != "1" ]; then
+		record_result "8.zfp-tun-Prism" "FAIL" "TUN steering enabled but no TUN device bound (bound_dev=${_dev:-none})"
+	elif [ "${_arm:-0}" != "1" ]; then
+		record_result "8.zfp-tun-Prism" "FAIL" "TUN steering bound to ${_dev:-?} but zfp-tun PPU program not armed (ppu_pc=${_pc:-?}); $_cnt"
 	else
-		record_result "8.zfp-tun-Prism" "SKIP" "tun.ko not loaded"
+		record_result "8.zfp-tun-Prism" "PASS" "zfp-tun armed (PC ${_pc:-11800..11855}) dev=${_dev:-?}; $_cnt"
 	fi
 }
 
 # 9. zfp-usb (PC 11136..11163 DT-xhci gated) & BTTL SEC hardware crypto / kTLS health
 test_9_zfp_usb_sec() {
 	_u_ok="usb=skip"
-	if [ -r "$DBG/zx279133-usb/status" ]; then
-		_uline=$(head -n 1 "$DBG/zx279133-usb/status" 2>/dev/null)
-		if echo "$_uline" | grep -q "11136..11163"; then
-			_u_ok="zfp-usb=PASS(11136..11163)"
+	if [ "$HAS_USB" -eq 1 ]; then
+		# First line: "ifname=.. driver=.. vport=.. d22_pc=11136..11163 smac0_active=.."
+		_uline=$(head -n 1 "$DBG/zx279133-usb" 2>/dev/null)
+		_ucnt=$(sed -n 2p "$DBG/zx279133-usb" 2>/dev/null)
+		if echo "$_uline" | grep -q "d22_pc=11136..11163"; then
+			_u_ok="zfp-usb=PASS(11136..11163 ifname=$(kv_get "$_uline" ifname) smac0_active=$(kv_get "$_uline" smac0_active) $_ucnt)"
 		else
 			record_result "9.zfp-usb-BTTL-SEC" "FAIL" "unexpected zfp-usb PC range: $_uline"
 			return
@@ -471,6 +553,124 @@ test_9_zfp_usb_sec() {
 	fi
 }
 
+# fnoffload diag control: the command and its answer use the same open file
+# (the kernel keeps the answer per fd). A busy flow table answers rc=-11.
+fnoffload_summary() {
+	_c="$1"
+	_try=0
+	_out=""
+	while [ "$_try" -lt 5 ]; do
+		_out=$( { exec 3<>"$_c" && printf 'summary\n' >&3 && cat <&3; } 2>/dev/null )
+		case "$_out" in
+		rc=-11*) _try=$((_try + 1)); sleep 1 ;;
+		*) break ;;
+		esac
+	done
+	printf '%s' "$_out" | tr '\n' ' '
+}
+
+# 10. Flowtable hardware share: nf_flowtable_summary (connections/hw), per-direction
+# nf_flowtable_hw states with the refusal reasons, and the fnoffload summary.
+FT_JSON='{"available":false}'
+test_10_flowtable_hw() {
+	_sum=/proc/net/nf_flowtable_summary
+	_hwf=/proc/net/nf_flowtable_hw
+	_ctl=""
+	_p=""
+	if [ ! -r "$_sum" ]; then
+		record_result "10.flowtable-hw-share" "SKIP" "nf_flowtable_summary unavailable"
+		return
+	fi
+	_sl=$(head -n 1 "$_sum" 2>/dev/null)
+	_st=$(kv_get "$_sl" status)
+	_conn=$(num_or_0 "$(kv_get "$_sl" connections)")
+	_hw=$(num_or_0 "$(kv_get "$_sl" hw)")
+	_sw=$(num_or_0 "$(kv_get "$_sl" sw)")
+	_pct=0
+	[ "$_conn" -gt 0 ] && _pct=$((_hw * 100 / _conn))
+
+	# One pass: direction states, then the reasons of the non-installed ones
+	_dirs=""
+	_reasons=""
+	if [ -r "$_hwf" ]; then
+		_hwout=$(awk '
+		/^version=/ { next }
+		{
+			st = "untried"
+			if (match($0, / state=[a-z]+/))
+				st = substr($0, RSTART + 7, RLENGTH - 7)
+			n[st]++
+			if (st == "installed" || st == "disabled" || st == "removed")
+				next
+			i = index($0, "reason=\"")
+			r = (i > 0) ? substr($0, i + 8) : ""
+			sub(/"$/, "", r)
+			gsub(/\\"/, "\"", r)
+			if (r == "")
+				r = "(none)"
+			rc[st ": " r]++
+		}
+		END {
+			printf "D installed=%d retry=%d unsupported=%d quarantined=%d removed=%d untried=%d disabled=%d\n", \
+				n["installed"], n["retry"], n["unsupported"], n["quarantined"], n["removed"], n["untried"], n["disabled"]
+			for (x in rc)
+				printf "R %d\t%s\n", rc[x], x
+		}' "$_hwf" 2>/dev/null)
+		_dirs=$(printf '%s\n' "$_hwout" | sed -n 's/^D //p')
+		_reasons=$(printf '%s\n' "$_hwout" | sed -n 's/^R //p' | sort -rn | head -n 5)
+	fi
+	_d_inst=$(num_or_0 "$(kv_get "$_dirs" installed)")
+	_d_retry=$(num_or_0 "$(kv_get "$_dirs" retry)")
+	_d_uns=$(num_or_0 "$(kv_get "$_dirs" unsupported)")
+	_d_quar=$(num_or_0 "$(kv_get "$_dirs" quarantined)")
+	_d_rem=$(num_or_0 "$(kv_get "$_dirs" removed)")
+	_d_unt=$(num_or_0 "$(kv_get "$_dirs" untried)")
+	_d_dis=$(num_or_0 "$(kv_get "$_dirs" disabled)")
+
+	for _p in "$DBG"/zte-fnoffload-*/control; do
+		[ -e "$_p" ] && _ctl="$_p" && break
+	done
+	_fs=""
+	[ -n "$_ctl" ] && _fs=$(fnoffload_summary "$_ctl")
+	_f_sub=$(num_or_0 "$(kv_get "$_fs" submitted)")
+	_f_ref=$(num_or_0 "$(kv_get "$_fs" refused)")
+	_f_ret=$(num_or_0 "$(kv_get "$_fs" retired)")
+	_f_unc=$(num_or_0 "$(kv_get "$_fs" uncertain)")
+	_f_t46=$(num_or_0 "$(kv_get "$_fs" tun4in6)")
+	_f_fz=$(num_or_0 "$(kv_get "$_fs" full_zcam)")
+	_f_ikey=$(kv_get "$_fs" ikey)
+	_f_ddr=$(kv_get "$_fs" ddr)
+	_f_zcam=$(kv_get "$_fs" zcam)
+	_f_rc=$(kv_get "$_fs" rc)
+
+	_rj=""
+	_rt=""
+	if [ -n "$_reasons" ]; then
+		_rj=$(printf '%s\n' "$_reasons" | while IFS="$(printf '\t')" read -r _n _r; do
+			printf '{"count":%d,"reason":"%s"},' "$_n" "$(json_escape "$_r")"
+		done)
+		_rj="${_rj%,}"
+		_rt=$(printf '%s\n' "$_reasons" | awk -F'\t' '{ printf "%s%s x%s", sep, $2, $1; sep = "; " }')
+	fi
+	FT_JSON=$(printf '{"available":true,"status":"%s","connections":%d,"hw":%d,"sw":%d,"hw_pct":%d,"dirs":{"installed":%d,"retry":%d,"unsupported":%d,"quarantined":%d,"removed":%d,"untried":%d,"disabled":%d},"fnoffload":{"control":"%s","submitted":%d,"refused":%d,"retired":%d,"uncertain":%d,"tun4in6":%d,"ikey":"%s","ddr":"%s","zcam":"%s","full_zcam":%d,"rc":"%s"},"reasons":[%s]}' \
+		"$(json_escape "${_st:-unknown}")" "$_conn" "$_hw" "$_sw" "$_pct" \
+		"$_d_inst" "$_d_retry" "$_d_uns" "$_d_quar" "$_d_rem" "$_d_unt" "$_d_dis" \
+		"$(json_escape "${_ctl:-none}")" "$_f_sub" "$_f_ref" "$_f_ret" "$_f_unc" "$_f_t46" \
+		"$(json_escape "$_f_ikey")" "$(json_escape "$_f_ddr")" "$(json_escape "$_f_zcam")" "$_f_fz" \
+		"$(json_escape "$_f_rc")" "$_rj")
+
+	_detail="hw/connections=$_hw/$_conn (${_pct}%) dirs: installed=$_d_inst retry=$_d_retry unsupported=$_d_uns quarantined=$_d_quar; fnoffload: submitted=$_f_sub refused=$_f_ref ikey=${_f_ikey:-?} ddr=${_f_ddr:-?} zcam=${_f_zcam:-?}"
+	[ -n "$_f_rc" ] && _detail="$_detail fnoffload_rc=$_f_rc"
+	[ -n "$_rt" ] && _detail="$_detail; reasons: $_rt"
+	if [ "$_st" = "warming" ] || [ "$_conn" -eq 0 ]; then
+		record_result "10.flowtable-hw-share" "SKIP" "no flowtable connections sampled yet (status=${_st:-?}); $_detail"
+	elif [ "$_hw" -eq 0 ] || [ "$_d_uns" -gt 0 ] || [ "$_d_quar" -gt 0 ] || [ "$_f_ref" -gt 0 ]; then
+		record_result "10.flowtable-hw-share" "FAIL" "$_detail"
+	else
+		record_result "10.flowtable-hw-share" "PASS" "$_detail"
+	fi
+}
+
 test_1_zfp_core_rss
 test_2_zfp_wifi_woe
 test_3_zfp_wan_tnl_acl
@@ -480,12 +680,13 @@ test_6_zfp_l2b_x2g5_mesh
 test_7_zfp_sqm_userland
 test_8_zfp_tun
 test_9_zfp_usb_sec
+test_10_flowtable_hw
 
 TOTAL=$((PASS_CNT + FAIL_CNT + SKIP_CNT))
 if [ "$JSON_OUT" -eq 1 ]; then
-	printf '{"distro":"%s","board":"%s","soc":"%s","arch":"%s","wifi":"%s","mode":"%s","pass":%d,"fail":%d,"skip":%d,"total":%d,"results":[%s]}\n' \
+	printf '{"distro":"%s","board":"%s","soc":"%s","arch":"%s","wifi":"%s","mode":"%s","pass":%d,"fail":%d,"skip":%d,"total":%d,"results":[%s],"flowtable":%s,"encaplimit":"%s"}\n' \
 		"$(json_escape "$DISTRO_VER")" "$(json_escape "$BOARD_NAME")" "$SOC_TYPE" "$PORT_ARCH" "$WIFI_CLASS" "$MODE" \
-		"$PASS_CNT" "$FAIL_CNT" "$SKIP_CNT" "$TOTAL" "$JSON_ITEMS"
+		"$PASS_CNT" "$FAIL_CNT" "$SKIP_CNT" "$TOTAL" "$JSON_ITEMS" "$FT_JSON" "$(json_escape "$ENCAPLIMIT_BAD")"
 else
 	echo "------------------------------------------------------------------------"
 	printf ' SUMMARY: PASS=%d  FAIL=%d  SKIP=%d  TOTAL=%d\n' "$PASS_CNT" "$FAIL_CNT" "$SKIP_CNT" "$TOTAL"

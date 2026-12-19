@@ -1,0 +1,30 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# A DS-Lite / MAP-E / IPIP6 tunnel with a numeric encaplimit (1..255) carries
+# an 8-byte IPv6 Destination Options header. Neither the NPU 4in6 path nor
+# the software flowtable path takes such a tunnel, so all of its traffic runs
+# on the CPU. netifd and LuCI default to "ignore" (no header), and 0 is fine
+# too; an explicit number is kept as configured, but it is logged here so that
+# the loss of the hardware path is not silent.
+
+[ "$ACTION" = ifup ] || exit 0
+[ -n "$INTERFACE" ] || exit 0
+
+proto="$(uci -q get "network.$INTERFACE.proto")"
+case "$proto" in
+dslite|map|ipip6) opts="encaplimit" ;;
+dhcpv6) opts="encaplimit_dslite encaplimit_map" ;;
+*) exit 0 ;;
+esac
+
+for opt in $opts; do
+	val="$(uci -q get "network.$INTERFACE.$opt")"
+	case "$val" in
+	''|ignore|*[!0-9]*) continue ;;
+	esac
+	[ "$val" -eq 0 ] && continue
+	logger -t zx279133-offload -p daemon.warn \
+		"$INTERFACE: $opt=$val adds an IPv6 Destination Options header; this 4in6 tunnel is not offloaded to the NPU and runs on the CPU (set $opt=ignore or 0 to keep it in hardware)"
+done
+exit 0

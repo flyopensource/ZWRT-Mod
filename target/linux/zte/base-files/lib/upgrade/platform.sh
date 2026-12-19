@@ -12,7 +12,8 @@
 #   - ZTE G100S/G100P-17N3 512M (zte,g100s-17n3): same raw `kernel` + shared
 #     `ubi`, but only sysupgrade-tar images are accepted, the layout is
 #     checked, UBI is written first and the kernel last with a read-back
-#     check, and a half-written flash is never rebooted.
+#     check, and a half-written flash is never rebooted. The U-Boot env is
+#     read-only and never written: U-Boot always boots the raw `kernel`.
 #   - Dual-UBI Syzygy boards (e.g. ZX279132 ZTE ZXHN G7615 `prod-single-104`
 #     with `kernel` MTD + single-volume `rootfs` UBI + dedicated `rootfs_data`
 #     UBI): atomic pre-verified `kernel` FIT + `rootfs` UBI (`UBI#` or `hsqs`)
@@ -26,7 +27,7 @@
 #         (`rootfs_size>0`, e.g. `initramfs-factory.bin` or Slot A rollback)
 #         flashed to `kernel1` with automatic `ubi0:rootfs` cleanup.
 
-RAMFS_COPY_BIN='zte-fwslot nandwrite nanddump flash_erase sha256sum head /usr/sbin/fw_setenv /usr/sbin/zwrt-env-init-cfg ubiattach ubidetach ubiformat ubimkvol ubirmvol ubirsvol ubiupdatevol ubiblock'
+RAMFS_COPY_BIN='zte-fwslot nandwrite nanddump flash_erase sha256sum head ubiattach ubidetach ubiformat ubimkvol ubirmvol ubirsvol ubiupdatevol ubiblock'
 
 zte_board_name() {
 	local name
@@ -1079,7 +1080,10 @@ zte_mtd_is_writeable() {
 # reads 0xf00000 bytes) + shared "ubi" (464 MiB @ 0x2c00000). Same layout,
 # board name and compat 2.0 as the Heroicus 464 MiB builds. The flash write
 # order follows the Heroicus fork (GPL-2.0-only): UBI first, kernel last.
-ZTE_G100_BOARD_DIR="sysupgrade-zte_g100s-17n3"
+# U-Boot runs bootcmd=run zwrt_load_k zwrt_boot (written once at migration:
+# "nand read 0x88000000 0x1c00000 0xf00000; bootm 0x88000000#config-1"), so
+# an upgrade only rewrites the partitions and never the env, which the DTS
+# marks read-only. There is no second slot: a broken upgrade needs TTL.
 ZTE_G100_KERNEL_MAX=$((0xf00000))
 ZTE_G100_KTMP="/tmp/zte-g100-kernel.itb"
 
@@ -1124,6 +1128,14 @@ zte_g100_check_part() {
 	ZTE_G100_IDX="$idx"
 }
 
+# sysupgrade-tar directory of this board ("zte,g100s-17n3" ->
+# "sysupgrade-zte_g100s-17n3"), as in nand_do_platform_check.
+zte_g100_board_dir() {
+	local board="$(zte_board_name)"
+
+	echo "sysupgrade-${board//,/_}"
+}
+
 # Sets ZTE_G100_KMTD and ZTE_G100_UMTD.
 zte_g100_check_layout() {
 	ZTE_G100_KMTD=""
@@ -1141,6 +1153,8 @@ zte_g100_check_layout() {
 zte_g100_check_image() {
 	local img="$1"
 	local cmd ftype ksz ktype rsz rtype
+
+	ZTE_G100_BOARD_DIR="$(zte_g100_board_dir)"
 
 	zte_g100_check_layout || {
 		v "G100: flash layout is not the 464 MiB kernel+ubi layout; refusing"
@@ -1161,7 +1175,7 @@ zte_g100_check_image() {
 		return 1
 	fi
 
-	nand_do_platform_check "zte,g100s-17n3" "$img" || return 1
+	nand_do_platform_check "$(zte_board_name)" "$img" || return 1
 
 	ktype="$(identify_tar "$img" "$cmd" "$ZTE_G100_BOARD_DIR/kernel")"
 	if [ "$ktype" != "fit" ]; then
@@ -1265,6 +1279,8 @@ zte_g100_do_upgrade() {
 	local img="$1"
 	local cmd ftype ksz ksha rsz rsha vsha ubidev rootvol
 	local ebsz bad try
+
+	ZTE_G100_BOARD_DIR="$(zte_g100_board_dir)"
 
 	# 1. Checks only; any failure here leaves the flash untouched and the
 	#    normal reboot brings back the running system.
@@ -1397,16 +1413,6 @@ zte_g100_do_upgrade() {
 	done
 
 	rm -f "$ZTE_G100_KTMP"
-
-	# Heroicus two-try rescue env (zwrt_perm=1): boot the new kernel from
-	# the primary entry, not from a pending "run zwrt_arm2"/"run zwrt_rescue".
-	# Other envs (stock, plain 464 MiB) are left untouched.
-	if [ -x /usr/sbin/zwrt-env-init-cfg ] && command -v fw_setenv >/dev/null 2>&1 &&
-	   /usr/sbin/zwrt-env-init-cfg /tmp/fw_env.config >/dev/null 2>&1 &&
-	   [ "$(fw_printenv -c /tmp/fw_env.config -n zwrt_perm 2>/dev/null)" = "1" ]; then
-		fw_setenv -c /tmp/fw_env.config bootcmd "run zwrt_arm1" >/dev/null 2>&1 ||
-			v "G100: warning: could not reset bootcmd to run zwrt_arm1"
-	fi
 
 	v "G100: sysupgrade done, kernel sha256 $ksha verified"
 	sync

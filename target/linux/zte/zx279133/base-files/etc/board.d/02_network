@@ -179,13 +179,6 @@ else
 	fi
 fi
 
-# Device-side compat version, must equal DEVICE_COMPAT_VERSION of the image.
-case "$(board_name)" in
-zte,g100s-17n3)
-	ucidef_set_compat_version "2.0"
-	;;
-esac
-
 board_config_flush
 
 exit 0

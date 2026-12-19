@@ -2,11 +2,56 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Read-only extraction of MT7916/MT7915 per-unit 4 KiB RF calibration from
 # ZTE "wlan" MTD partition on demand via firmware hotplug.
+#
+# MT7993 (PCI 14c3:7993, mt7996e): serves the EEPROM file a board names in
+# DT ("mediatek,eeprom-file" on the PCI device node), built from the factory
+# calibration (zte-wlan-caldata -m mt7990) or, if that fails, the generic
+# mt7990_eeprom_2i5i.bin. Normally /lib/preinit/86_zte_wlan_caldata has
+# staged it already.
 
 [ -n "$FIRMWARE" ] || exit 0
 [ -e "/lib/firmware/$FIRMWARE" ] && exit 0
 
+# Is $FIRMWARE the DT-named EEPROM file of an MT7993?
+zte_mt7990_requested() {
+	local dev vendor device of fw
+
+	for dev in /sys/bus/pci/devices/*; do
+		of="$dev/of_node/mediatek,eeprom-file"
+		[ -r "$of" ] && [ -r "$dev/vendor" ] && [ -r "$dev/device" ] || continue
+		read -r vendor < "$dev/vendor" 2>/dev/null || continue
+		read -r device < "$dev/device" 2>/dev/null || continue
+		[ "$vendor" = "0x14c3" ] && [ "$device" = "0x7993" ] || continue
+		fw="$(tr -d '\000' < "$of" 2>/dev/null)"
+		[ "$fw" = "$FIRMWARE" ] && return 0
+	done
+	return 1
+}
+
 case "$FIRMWARE" in
+mediatek/mt7996/*)
+	case "$FIRMWARE" in
+	*..*) exit 0 ;;
+	esac
+	zte_mt7990_requested || exit 0
+	[ -x /usr/sbin/zte-wlan-caldata ] || exit 0
+
+	stage="/tmp/zte-wlan/${FIRMWARE##*/}"
+	fallback="/lib/firmware/mediatek/mt7996/mt7990_eeprom_2i5i.bin"
+	mkdir -p "/tmp/zte-wlan" "/lib/firmware/${FIRMWARE%/*}" || exit 0
+
+	if msg="$(/usr/sbin/zte-wlan-caldata -m mt7990 -e "$stage" 2>&1)"; then
+		logger -t zte-wlan-caldata "$msg"
+	else
+		[ -n "$msg" ] && logger -t zte-wlan-caldata "$msg"
+		logger -t zte-wlan-caldata -p daemon.warn \
+			"mtd:wlan caldata unavailable or invalid; using ${fallback##*/}"
+		{ cp "$fallback" "$stage.tmp" && mv -f "$stage.tmp" "$stage"; } 2>/dev/null
+		rm -f "$stage.tmp"
+	fi
+	[ -s "$stage" ] && ln -sf "$stage" "/lib/firmware/$FIRMWARE"
+	exit 0
+	;;
 mediatek/mt7916_eeprom.bin|\
 mt7916_eeprom.bin|\
 mediatek/mt7915_eeprom.bin|\

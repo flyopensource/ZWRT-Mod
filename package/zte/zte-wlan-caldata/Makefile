@@ -4,14 +4,14 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-wlan-caldata
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=4
+PKG_RELEASE:=5
 
 include $(INCLUDE_DIR)/package.mk
 
 define Package/zte-wlan-caldata
   SECTION:=utils
   CATEGORY:=Utilities
-  TITLE:=ZTE MT7916/MT7915 factory WLAN EEPROM calibration extractor
+  TITLE:=ZTE MT7916/MT7915/MT7993 factory WLAN EEPROM calibration extractor
   DEPENDS:=@TARGET_zte +zlib
   PROVIDES:=zte-mtwifi-support
 endef
@@ -23,6 +23,9 @@ define Package/zte-wlan-caldata/description
   CRC32 verification and seeds board-unique 2.4 GHz / 5 GHz MAC addresses from
   "parameter tags" / "wlan" / "wlan_ext" (raw or JFFS2 /paramtag TAGH0201) in
   RAM without modifying flash.
+  For the MediaTek MT7993 (mt7996e) of the ZTE G100S/G100P-17N3 it builds
+  the 7680-byte EEPROM named by the DT "mediatek,eeprom-file" property from
+  JFFS2 "wlan" /caldata plus the /paramtag Wi-Fi MACs (tags 0x0101/0x0102).
 endef
 
 define Build/Prepare

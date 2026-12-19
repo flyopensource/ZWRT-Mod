@@ -2,9 +2,43 @@
 # Pre-stage MT7916/MT7915 4 KiB factory EEPROM in /tmp/zte-wlan before procd
 # runs S10boot/kmodloader so mt7915e direct firmware load succeeds immediately
 # without waiting on procd's serial hotplug queue or the 60s sysfs fallback.
+#
+# MT7993 (PCI 14c3:7993, mt7996e): the board names the EEPROM file in DT
+# ("mediatek,eeprom-file" on the PCI device node). It is built from the
+# factory calibration (zte-wlan-caldata -m mt7990); if that fails the
+# generic mt7990_eeprom_2i5i.bin is served under that name instead. The same
+# is done by /etc/hotplug.d/firmware/11-mt7916-caldata when the file is
+# requested before this ran.
+
+ZTE_MT7990_FALLBACK="mediatek/mt7996/mt7990_eeprom_2i5i.bin"
+
+zte_wlan_mt7990_stage() {
+	local of="$1/of_node/mediatek,eeprom-file" fw stage
+
+	[ -r "$of" ] || return 0
+	fw="$(tr -d '\000' < "$of" 2>/dev/null)"
+	case "$fw" in
+		""|/*|*..*) return 0 ;;
+	esac
+	stage="/tmp/zte-wlan/${fw##*/}"
+	mkdir -p /tmp/zte-wlan "/lib/firmware/${fw%/*}" || return 0
+
+	if [ ! -s "$stage" ]; then
+		if ! /usr/sbin/zte-wlan-caldata -m mt7990 -e "$stage" >/dev/kmsg 2>&1; then
+			echo "zte-wlan-caldata: mtd:wlan caldata unavailable or invalid; using ${ZTE_MT7990_FALLBACK##*/}" >/dev/kmsg
+			{ cp "/lib/firmware/$ZTE_MT7990_FALLBACK" "$stage.tmp" &&
+				mv -f "$stage.tmp" "$stage"; } 2>/dev/null
+			rm -f "$stage.tmp"
+		fi
+	fi
+	[ -s "$stage" ] || return 0
+	if [ "$(readlink "/lib/firmware/$fw" 2>/dev/null)" != "$stage" ]; then
+		ln -sf "$stage" "/lib/firmware/$fw"
+	fi
+}
 
 do_zte_wlan_caldata_preinit() {
-	local dev vendor device fw stage fws has_7906=0 has_7915=0
+	local dev vendor device fw stage fws has_7906=0 has_7915=0 mt7990_devs=""
 
 	[ -x /usr/sbin/zte-wlan-caldata ] || return 0
 
@@ -16,7 +50,12 @@ do_zte_wlan_caldata_preinit() {
 		case "$device" in
 			0x7906) has_7906=1 ;;
 			0x7915) has_7915=1 ;;
+			0x7993) mt7990_devs="$mt7990_devs $dev" ;;
 		esac
+	done
+
+	for dev in $mt7990_devs; do
+		zte_wlan_mt7990_stage "$dev"
 	done
 
 	[ "$has_7906" -eq 1 ] || [ "$has_7915" -eq 1 ] || return 0

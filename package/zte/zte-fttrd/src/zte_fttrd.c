@@ -345,16 +345,81 @@ static bool fttr_up_hw_allowed(struct fttr_ctx *ctx)
 	return true;
 }
 
+#define FTTR_MC_GEM_SYSFS	"/sys/class/net/fttr0/device/fttr_mc_gem"
+#define FTTR_MC_GEM_MARKER	"/var/run/zte-fttrd.mc_gem_fallback"
+
+/* fttr_mc_gem as the kernel has it, or -1 */
+static long fttr_mc_gem_read(void)
+{
+	char buf[32];
+
+	if (read_small_file(FTTR_MC_GEM_SYSFS, buf, sizeof(buf)) <= 0)
+		return -1;
+	return strtol(buf, NULL, 0);
+}
+
+/* Undo a fallback: 0x0ffd back to 0x0fff, unless changed by hand since */
+static bool fttr_mc_gem_restore(void)
+{
+	long cur = fttr_mc_gem_read();
+
+	/* Not written (fttr0 down, zfp-fttr off): the caller tries again */
+	if (cur == 0x0ffdL && !write_sysfs_str(FTTR_MC_GEM_SYSFS, "0x0fff\n"))
+		return false;
+	unlink(FTTR_MC_GEM_MARKER);
+	return true;
+}
+
+/*
+ * The kernel sends every hardware multicast copy for the slaves on one GEM
+ * (fttr_mc_gem, 0x0fff like stock); a GPON downstream copy reaches all of
+ * them, and each drops a GEM it lacks. A slave without 0x0fff (refused or
+ * unanswered in omci_olt.c) would lose those copies, so while one is in
+ * service the copies go on 0x0ffd, which every slave in service has (a
+ * must step), and back on 0x0fff once none is left. Stock keeps 0x0fff
+ * whatever the slave answered; this fallback is ours and changes nothing
+ * while every slave takes 0x0fff. Only 0x0fff is lowered: 0 (copies on
+ * 0x0ffe) or 0x0ffd set by hand stay. The marker keeps "lowered by us"
+ * across a daemon restart.
+ */
+static void fttr_sync_mc_gem(struct fttr_ctx *ctx, bool lack)
+{
+	int fd;
+
+	if (!lack) {
+		if (ctx->mcgem_fallback && fttr_mc_gem_restore()) {
+			ctx->mcgem_fallback = false;
+			fprintf(stderr, "zte-fttrd: every slave has multicast GEM 0x0fff: hardware multicast copies on 0x0fff\n");
+		}
+		return;
+	}
+	/* Checked every time: a driver reload brings back the boot value */
+	if (fttr_mc_gem_read() != 0x0fffL ||
+	    !write_sysfs_str(FTTR_MC_GEM_SYSFS, "0x0ffd\n"))
+		return;
+	fd = open(FTTR_MC_GEM_MARKER, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd >= 0)
+		close(fd);
+	if (!ctx->mcgem_fallback)
+		fprintf(stderr, "zte-fttrd: a slave lacks multicast GEM 0x0fff: hardware multicast copies on 0x0ffd\n");
+	ctx->mcgem_fallback = true;
+}
+
 void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force)
 {
 	uint32_t mask = 0;
+	bool mc_lack = false;
 	char buf[24];
 	bool hw;
 
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
-		if (fttr_onu_service_open(ctx, &ctx->onus[i]))
+		if (fttr_onu_service_open(ctx, &ctx->onus[i])) {
 			mask |= (1U << (ctx->onus[i].onu_id & 0x1fU));
+			if (ctx->onus[i].omci_mcgem == FTTR_MCGEM_MISSING)
+				mc_lack = true;
+		}
 	}
+	fttr_sync_mc_gem(ctx, mc_lack);
 
 	if (!force && ctx->sysfs_synced &&
 	    mask == ctx->last_onu_mask &&
@@ -409,6 +474,9 @@ static int fttr_stop_hw_only(void)
 	(void)write_sysfs_str("/sys/class/net/fttr0/device/fttr_up_hw", "0\n");
 	(void)write_sysfs_str("/sys/module/npu/parameters/mcast_fttr", "0\n");
 	(void)write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", "0x00000000\n");
+	/* A daemon that did not stop cleanly may have left its fallback */
+	if (access(FTTR_MC_GEM_MARKER, F_OK) == 0)
+		(void)fttr_mc_gem_restore();
 
 	s = socket(AF_INET, SOCK_DGRAM | O_CLOEXEC, 0);
 	if (s >= 0) {
@@ -788,6 +856,8 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_double(&b, "olt_temp_c", g_ctx.bosa.temp_c);
 	blobmsg_add_double(&b, "olt_vcc_v", g_ctx.bosa.vcc_v);
 	blobmsg_add_u8(&b, "rogue_alarm", g_ctx.rogue_alarm);
+	/* Hardware multicast copies moved from GEM 0x0fff to 0x0ffd */
+	blobmsg_add_u8(&b, "mc_gem_fallback", g_ctx.mcgem_fallback);
 	blobmsg_add_u32(&b, "rogue_slot", (uint32_t)g_ctx.rogue_slot);
 	/* LOID settings in effect; never the LOID or the password themselves */
 	blobmsg_add_string(&b, "loid_auth", fttr_loid_mode_name(g_ctx.cfg.loid_mode));
@@ -859,6 +929,9 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 			}
 		}
 		blobmsg_add_string(&b, "mgmt_state", omci_olt_mgmt_state_name(&g_ctx, o));
+		blobmsg_add_string(&b, "mc_gem_0fff",
+				   o->omci_mcgem == FTTR_MCGEM_OK ? "ok" :
+				   o->omci_mcgem == FTTR_MCGEM_MISSING ? "missing" : "unknown");
 		if (o->online && o->burst_valid) {
 			blobmsg_add_u32(&b, "burst_detect_delta", o->burst_det_delta);
 			blobmsg_add_u32(&b, "burst_lost_delta", o->burst_lost_delta);
@@ -1259,6 +1332,8 @@ int main(int argc, char **argv)
 	load_uci_config(&g_ctx);
 	/* Trip history for ubus status, whatever hw_upstream is set to */
 	up_hw_load_history(&g_ctx);
+	/* Left by an earlier run of the daemon: undone by the sync below */
+	g_ctx.mcgem_fallback = access(FTTR_MC_GEM_MARKER, F_OK) == 0;
 	fttr_sync_datapath_sysfs(&g_ctx, true);
 
 	int omci_rc = omci_olt_open(&g_ctx);
@@ -1307,6 +1382,10 @@ int main(int argc, char **argv)
 	(void)write_sysfs_str("/sys/class/net/fttr0/device/fttr_up_hw", "0\n");
 	(void)write_sysfs_str("/sys/module/npu/parameters/mcast_fttr", "0\n");
 	(void)write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", "0x00000000\n");
+	/* No slave is served any more (laser off first); what cannot be undone
+	 * now is undone at the next start or by --stop-hw
+	 */
+	fttr_sync_mc_gem(&g_ctx, false);
 	if (g_ubus)
 		ubus_free(g_ubus);
 	omci_olt_close(&g_ctx);

@@ -12,11 +12,25 @@ esac
 # The helper's own interface; pon_mgmt (from zte-pon-mgmt) is checked
 [ "$INTERFACE" = fttr_mgmtdn ] && exit 0
 [ -x /usr/libexec/zte-fttr-mgmt ] || exit 0
-[ "$(uci -q get zte_fttr.global.enabled)" = 1 ] || exit 0
-[ "$(uci -q get zte_fttr.mgmt.enabled)" = 1 ] || exit 0
-# FTTR hardware, and the init script has synced once since boot (until then
-# it is the one that syncs)
-[ -d /sys/class/net/fttr0 ] || exit 0
+# The init script has synced once since boot (until then it is the one that
+# syncs)
 [ -d /var/run/zte-fttr-mgmt ] || exit 0
+
+if [ "$(uci -q get zte_fttr.global.enabled)" != 1 ] ||
+   [ "$(uci -q get zte_fttr.mgmt.enabled)" != 1 ]; then
+	# Off, but switched off without a reload of zte-fttrd (zte-meshd
+	# turning a unit into a slave): sync once more to take the helper's
+	# leftovers away. It deletes only sections tagged zte_fttr_mgmt '1'
+	# and its own nft table.
+	for p in network dhcp firewall; do
+		uci -q -X show "$p" 2>/dev/null |
+			grep -q "^$p\.[^.=]*\.zte_fttr_mgmt='1'\$" && break
+		p=
+	done
+	[ -n "$p" ] || [ -e /var/run/zte-fttr-mgmt/bridge.nft ] || exit 0
+else
+	# FTTR hardware
+	[ -d /sys/class/net/fttr0 ] || exit 0
+fi
 
 /usr/libexec/zte-fttr-mgmt sync >/dev/null 2>&1 &

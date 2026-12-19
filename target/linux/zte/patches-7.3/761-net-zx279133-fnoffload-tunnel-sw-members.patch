@@ -17,6 +17,65 @@ hardware entries. The control file summary lists the members.
 
 Module parameter tunnel_sw_members (default Y) turns this off.
 
+
+Flows whose ingress or redirect device is now a tunnel netdev reach the NPU
+parse. Port resolution refuses every tunnel kind before anything else:
+sit, gre or vxlan created with "dev X" report X as iflink, and the lan_ndev
+iflink test would take them for a LAN VLAN upper and forward the inner
+packet unencapsulated. This refusal does not depend on tunnel_sw_members.
+diff --git a/drivers/net/ethernet/zte/zx279133-offload-api.c b/drivers/net/ethernet/zte/zx279133-offload-api.c
+index 921d7cb..ab64035 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -18,6 +18,7 @@
+ #include <linux/zte_nppt_offload.h>
+ #include <linux/zte_nppt_woe.h>
+ #include <net/flow_offload.h>
++#include <net/rtnetlink.h>
+ #include <uapi/linux/zte_npu_ctl.h>
+ #include <net/dsa.h>
+ #include <net/dsa_zx279133_rtl8372n.h>
+@@ -722,6 +723,29 @@ int (*zx279133_pon_flow_gem_vid_hook)(u16 vlan_id, u8 pcp, u16 *gem_id,
+ 				      u8 *tcont_idx, u16 *wire_vid_out);
+ EXPORT_SYMBOL_GPL(zx279133_pon_flow_gem_vid_hook);
+ 
++/*
++ * Tunnel netdevs never have an NPU port. Some carry their underlay link in
++ * iflink (sit, gre or vxlan created with "dev X"), which the lan_ndev iflink
++ * test below would otherwise take for a LAN VLAN upper and forward the inner
++ * packet unencapsulated. Refuse them by kind, whatever tunnel_sw_members says.
++ */
++static const char * const zx279133_flow_tunnel_kinds[] = {
++	"wireguard", "xfrm", "tun", "ovpn", "vti", "vti6",
++	"sit", "ipip", "gre", "gretap", "erspan",
++	"ip6tnl", "ip6gre", "ip6gretap", "ip6erspan",
++	"vxlan", "geneve",
++};
++
++static bool zx279133_flow_dev_is_tunnel(const struct net_device *dev)
++{
++	const struct rtnl_link_ops *ops = READ_ONCE(dev->rtnl_link_ops);
++
++	return ops && ops->kind &&
++	       match_string(zx279133_flow_tunnel_kinds,
++			    ARRAY_SIZE(zx279133_flow_tunnel_kinds),
++			    ops->kind) >= 0;
++}
++
+ static enum zx279133_flow_port
+ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
+ 			    u16 vlan_id, u8 pcp, bool egress,
+@@ -739,6 +763,10 @@ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
+ 		*pon_rc = 0;
+ 	if (!eth || !dev || !gemport)
+ 		return ZX279133_FLOW_PORT_NONE;
++	if (zx279133_flow_dev_is_tunnel(dev)) {
++		*gemport = 0;
++		return ZX279133_FLOW_PORT_NONE;
++	}
+ 	if (zx279133_usb_dev_owned(eth, dev)) {
+ 		struct net_device *usb_dev;
+ 		u16 usb_port;
 diff --git a/drivers/net/ethernet/zte/zx279133-offload-debug.h b/drivers/net/ethernet/zte/zx279133-offload-debug.h
 index 9585171..6b8b4b1 100644
 --- a/drivers/net/ethernet/zte/zx279133-offload-debug.h

@@ -1099,8 +1099,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +		 *    lan_hairpin says: zfp-fttr-hp drops 56 -> 56 frames back
 +		 *    into their ingress GEM (all with client isolation), routed
 +		 *    or bridged alike.
-+		 *  - UNI 57 (lan1 behind the ZX201): the companion path was not
-+		 *    part of the PORTOUT analysis.
++		 *  - UNI 57 (lan1 behind the ZX201): row 57 has no own bit, but
++		 *    the ZX201 sending a frame back out of UNI 57 is unproven.
  		 */
  		if (*ingress == ZX279133_FLOW_PORT_LAN &&
  		    *egress == ZX279133_FLOW_PORT_LAN && igemport == *gemport &&

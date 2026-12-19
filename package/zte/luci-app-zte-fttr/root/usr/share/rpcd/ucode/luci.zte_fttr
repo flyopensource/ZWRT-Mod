@@ -145,10 +145,32 @@ function valid_reg_hex(v) {
 }
 
 /* Empty (default), or 1..max type 3 preamble bytes. After ranging at most
- * 133 (FTTR_T3_RANGED_MAX): the preamble has to fit between two ONUs.
+ * 133 (FTTR_T3_RANGED_MAX): the preamble has to fit between two ONUs; 117
+ * (FTTR_T3_RANGED_MAX_HW) with dba_mode 'hw', which leaves 128 bytes there.
  */
 const T3_PRERANGED_MAX = 255;
 const T3_RANGED_MAX = 133;
+const T3_RANGED_MAX_HW = 117;
+
+/* zte_fttr.global.dba_mode: 'hw' (stock hardware DBA, the default) or 'static' */
+function dba_mode_of(v) {
+	return (v == 'static') ? 'static' : 'hw';
+}
+
+/*
+ * guaranteed_mbps / max_mbps: 0 is the stock value, so 0 has to stay 0 (no
+ * `||` defaults). Unset or empty is 0 too. null: not a whole number 0..2488.
+ */
+const DBA_MBPS_MAX = 2488;
+function dba_mbps(v) {
+	if (v == null || v == '')
+		return 0;
+	const s = trim('' + v);
+	if (!match(s, /^[0-9]{1,4}$/))
+		return null;
+	const n = +s;
+	return (n <= DBA_MBPS_MAX) ? n : null;
+}
 
 function valid_t3(v, max) {
 	if (v == '')
@@ -568,8 +590,9 @@ const methods = {
 				hairpin: g.hairpin != '0',
 				hw_upstream: g.hw_upstream != '0',
 				rogue_detect: g.rogue_detect != '0',
-				guaranteed_mbps: +(g.guaranteed_mbps || 100),
-				max_mbps: +(g.max_mbps || 2400),
+				dba_mode: dba_mode_of(g.dba_mode),
+				guaranteed_mbps: dba_mbps(g.guaranteed_mbps) ?? 0,
+				max_mbps: dba_mbps(g.max_mbps) ?? 0,
 				iptv_vlan: +(g.iptv_vlan || 0),
 				/* LOID authentication; the password itself never leaves here */
 				loid_auth: (g.loid_auth in LOID_AUTH_MODES) ? g.loid_auth : (g.loid_auth ? 'invalid' : 'legacy'),
@@ -715,7 +738,12 @@ const methods = {
 					loid_auth: daemon?.loid_auth || null,
 					loid_invalid: !!daemon?.loid_invalid,
 					urx_rx_mode: (daemon?.urx_rx_mode == 'native' || daemon?.urx_rx_mode == '2x') ? daemon.urx_rx_mode : null,
-					urx_native_profile: (daemon?.urx_native_profile in URX_NATIVE_PROFILES) ? daemon.urx_native_profile : null
+					urx_native_profile: (daemon?.urx_native_profile in URX_NATIVE_PROFILES) ? daemon.urx_native_profile : null,
+					/* Upstream bandwidth allocation in effect */
+					dba_mode: (daemon?.dba_mode == 'hw' || daemon?.dba_mode == 'static') ? daemon.dba_mode : null,
+					dba_mode_active: (daemon?.dba_mode_active in [ 'hw', 'static', 'none' ]) ? daemon.dba_mode_active : null,
+					dba_fallback_reason: clean_ascii(daemon?.dba_fallback_reason || '', 32),
+					dba_fallbacks: +(daemon?.dba?.fallbacks || 0)
 				},
 				onus: onus
 			};
@@ -729,15 +757,22 @@ const methods = {
 			if (!valid_vlan(p.iptv_vlan ?? 0))
 				return { ok: false, error: 'IPTV VLAN 无效（范围 1..4094，且禁止使用系统保留 VID 59..62）' };
 
-			const g_mbps = +(p.guaranteed_mbps ?? 100);
-			const m_mbps = +(p.max_mbps ?? 2400);
-			if (g_mbps < 10 || m_mbps > 2488 || g_mbps > m_mbps)
-				return { ok: false, error: 'DBA 带宽范围无效（10..2488 Mbps，且保证带宽不得大于峰值带宽）' };
+			/* Left out of the payload: kept as configured */
+			const g_mbps = (p.guaranteed_mbps != null) ? dba_mbps(p.guaranteed_mbps) : -1;
+			const m_mbps = (p.max_mbps != null) ? dba_mbps(p.max_mbps) : -1;
+			if (g_mbps == null || m_mbps == null ||
+			    (g_mbps > 0 && m_mbps > 0 && g_mbps > m_mbps))
+				return { ok: false, error: 'DBA 带宽无效（0..2488 Mbps 的整数，0 为原厂默认；两者都不为 0 时保证带宽不得大于最大带宽）' };
+			if (p.dba_mode != null && p.dba_mode != 'hw' && p.dba_mode != 'static')
+				return { ok: false, error: 'DBA 模式无效' };
 
 			const uci = cursor();
 			uci.load('zte_fttr');
 			if (!uci.get('zte_fttr', 'global'))
 				uci.set('zte_fttr', 'global', 'fttr');
+			/* dba_mode is read at start: a change needs a restart */
+			const old_dba = dba_mode_of(uci.get('zte_fttr', 'global', 'dba_mode'));
+			const new_dba = (p.dba_mode != null) ? p.dba_mode : old_dba;
 
 			uci.set('zte_fttr', 'global', 'enabled', p.enabled ? '1' : '0');
 			uci.set('zte_fttr', 'global', 'auth_mode', (p.auth_mode == 'whitelist') ? 'whitelist' : 'auto');
@@ -746,8 +781,11 @@ const methods = {
 			if (p.hw_upstream != null)
 				uci.set('zte_fttr', 'global', 'hw_upstream', p.hw_upstream ? '1' : '0');
 			uci.set('zte_fttr', 'global', 'rogue_detect', p.rogue_detect ? '1' : '0');
-			uci.set('zte_fttr', 'global', 'guaranteed_mbps', '' + g_mbps);
-			uci.set('zte_fttr', 'global', 'max_mbps', '' + m_mbps);
+			uci.set('zte_fttr', 'global', 'dba_mode', new_dba);
+			if (g_mbps >= 0)
+				uci.set('zte_fttr', 'global', 'guaranteed_mbps', '' + g_mbps);
+			if (m_mbps >= 0)
+				uci.set('zte_fttr', 'global', 'max_mbps', '' + m_mbps);
 			uci.set('zte_fttr', 'global', 'iptv_vlan', '' + (+(p.iptv_vlan ?? 0)));
 			uci.commit('zte_fttr');
 
@@ -781,11 +819,13 @@ const methods = {
 			 * Non-blocking service transition (R9: never block rpcd uloop or
 			 * rely solely on ubus reload when zte-fttrd is stopped by default).
 			 */
-			const svc_cmd = p.enabled ?
-				'(/etc/init.d/zte-fttrd reload >/dev/null 2>&1) &' :
-				'(/etc/init.d/zte-fttrd stop >/dev/null 2>&1) &';
+			const restart = !!p.enabled && new_dba != old_dba;
+			const svc_cmd = !p.enabled ?
+				'(/etc/init.d/zte-fttrd stop >/dev/null 2>&1) &' :
+				restart ? '(/etc/init.d/zte-fttrd restart >/dev/null 2>&1) &' :
+				'(/etc/init.d/zte-fttrd reload >/dev/null 2>&1) &';
 			system(['/bin/sh', '-c', svc_cmd]);
-			return { ok: true };
+			return { ok: true, restarted: restart };
 		}
 	},
 
@@ -900,11 +940,14 @@ const methods = {
 				return { ok: false, error: 'wincfg / ponrst 需留空或写成 0x 开头的十六进制（最多 8 位）' };
 			if (!valid_t3(t3p, T3_PRERANGED_MAX))
 				return { ok: false, error: '测距前 T3 前导长度需留空或为 1..255 的整数' };
-			if (!valid_t3(t3r, T3_RANGED_MAX))
-				return { ok: false, error: '测距后 T3 前导长度需留空或为 1..133 的整数（要放进两个从猫之间的间隔）' };
-
 			const uci = cursor();
 			uci.load('zte_fttr');
+			const t3r_max = dba_mode_of(uci.get('zte_fttr', 'global', 'dba_mode')) == 'hw' ?
+				T3_RANGED_MAX_HW : T3_RANGED_MAX;
+			if (!valid_t3(t3r, t3r_max))
+				return { ok: false, error: sprintf('测距后 T3 前导长度需留空或为 1..%d 的整数（要放进两个从猫之间的间隔%s）',
+					t3r_max, t3r_max == T3_RANGED_MAX_HW ? '，硬件 DBA 下为 128 字节' : '') };
+
 			if (!uci.get('zte_fttr', 'global'))
 				uci.set('zte_fttr', 'global', 'fttr');
 			/* Only these need a restart; the rest is read on reload. A

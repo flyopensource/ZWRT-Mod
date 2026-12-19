@@ -552,8 +552,10 @@ static void load_uci_config(struct fttr_ctx *ctx)
 	ctx->cfg.sym_cfg = -1;
 	ctx->cfg.urx_profile = FTTR_URX_AUTO;
 	ctx->cfg.sym_tcont_ff = false;
-	ctx->cfg.guaranteed_mbps = 100;
-	ctx->cfg.max_mbps = 2400;
+	/* hw DBA; 0 = the stock value (zte_fttr.config, rpcd and LuCI agree) */
+	ctx->cfg.dba_mode = FTTR_DBA_HW;
+	ctx->cfg.guaranteed_mbps = 0;
+	ctx->cfg.max_mbps = 0;
 	ctx->cfg.iptv_vlan = 0;
 	ctx->cfg.debug = false;
 	ctx->cfg.urx_native = FTTR_URX_NATIVE_LEGACY;
@@ -653,10 +655,15 @@ static void load_uci_config(struct fttr_ctx *ctx)
 					if (n >= 100 && n <= 10000)
 						ctx->cfg.drift_interval_ms = (uint16_t)n;
 				}
-				if ((v = uci_lookup_option_string(u, s, "guaranteed_mbps")))
-					ctx->cfg.guaranteed_mbps = (uint32_t)atoi(v);
-				if ((v = uci_lookup_option_string(u, s, "max_mbps")))
-					ctx->cfg.max_mbps = (uint32_t)atoi(v);
+				if ((v = uci_lookup_option_string(u, s, "dba_mode")))
+					ctx->cfg.dba_mode = strcmp(v, "static") == 0 ?
+							    FTTR_DBA_STATIC : FTTR_DBA_HW;
+				if ((v = uci_lookup_option_string(u, s, "guaranteed_mbps")) &&
+				    !parse_u32(v, &ctx->cfg.guaranteed_mbps))
+					fprintf(stderr, "zte-fttrd: uci guaranteed_mbps '%s' ignored\n", v);
+				if ((v = uci_lookup_option_string(u, s, "max_mbps")) &&
+				    !parse_u32(v, &ctx->cfg.max_mbps))
+					fprintf(stderr, "zte-fttrd: uci max_mbps '%s' ignored\n", v);
 				if ((v = uci_lookup_option_string(u, s, "iptv_vlan")))
 					ctx->cfg.iptv_vlan = (uint16_t)atoi(v);
 				/* Only the global section counts; the strings live
@@ -728,6 +735,99 @@ static void load_uci_config(struct fttr_ctx *ctx)
 	uci_free_context(u);
 }
 
+/* Upstream bandwidth allocation: configured, in effect, why not hw */
+static void fttr_status_dba(struct blob_buf *b)
+{
+	void *t;
+
+	blobmsg_add_string(b, "dba_mode", g_ctx.cfg.dba_mode == FTTR_DBA_STATIC ? "static" : "hw");
+	blobmsg_add_string(b, "dba_mode_active", !g_ctx.hw_ready ? "none" :
+			   g_ctx.dba_hw ? "hw" : "static");
+	blobmsg_add_string(b, "dba_fallback_reason",
+			   g_ctx.dba_hw ? "" : zx201_dba_reason_name(g_ctx.dba_reason));
+	t = blobmsg_open_table(b, "dba");
+	/* 0 = stock: assured 200000 B/s, max 1230 / 2460 Mb/s */
+	blobmsg_add_u32(b, "guaranteed_mbps", g_ctx.cfg.guaranteed_mbps);
+	blobmsg_add_u32(b, "max_mbps", g_ctx.cfg.max_mbps);
+	blobmsg_add_u32(b, "fallbacks", g_ctx.dba_fallbacks);
+	blobmsg_add_u32(b, "table_writes", g_ctx.dba_tbl_writes);
+	blobmsg_add_u32(b, "table_timeouts", g_ctx.dba_tbl_timeouts);
+	blobmsg_add_u32(b, "sn_windows", g_ctx.dba_sn_windows);
+	blobmsg_add_u32(b, "sn_timeouts", g_ctx.dba_sn_timeouts);
+	blobmsg_add_u8(b, "test_block", g_ctx.dba_test_block);
+	if (g_ctx.dba_hw) {
+		char hex[12];
+
+		blobmsg_add_u32(b, "tcont_entries", g_ctx.dba_gap_num);
+		snprintf(hex, sizeof(hex), "0x%03x", g_ctx.dba_gap_head);
+		blobmsg_add_string(b, "gap_head", hex);
+		snprintf(hex, sizeof(hex), "0x%03x", g_ctx.dba_new_head);
+		blobmsg_add_string(b, "new_head", hex);
+		blobmsg_add_u8(b, "assured_scaled", g_ctx.dba_table.ass_scaled);
+		if (g_ctx.dba_regs_valid) {
+			void *r = blobmsg_open_table(b, "regs");
+
+			for (unsigned int i = 0; i < 13U; i++) {
+				char key[32];
+
+				snprintf(key, sizeof(key), "%s_0x%06x", zx201_dba_reg_name(i),
+					 zx201_dba_reg_addr(i));
+				snprintf(hex, sizeof(hex), "0x%08x", g_ctx.dba_regs[i]);
+				blobmsg_add_string(b, key, hex);
+			}
+			blobmsg_close_table(b, r);
+		}
+	}
+	blobmsg_close_table(b, t);
+}
+
+/* One slave's T-CONTs in the hw DBA table, and their raw counters */
+static void fttr_status_onu_dba(struct blob_buf *b, const struct fttr_onu *o)
+{
+	const struct fttr_dba_table *tb = &g_ctx.dba_table;
+	const uint32_t kbps = 16U * (o->rate == FTTR_RATE_SYM ? 2U : 1U);
+	void *t = blobmsg_open_table(b, "dba");
+
+	for (unsigned int k = 0; k < 2U; k++) {
+		const struct fttr_dba_entry *e = NULL;
+		const unsigned int slot = o->onu_id + k * FTTR_MAX_ONUS;
+		void *c;
+
+		for (unsigned int i = 0; i < tb->n; i++) {
+			if (tb->e[i].slot == slot)
+				e = &tb->e[i];
+		}
+		c = blobmsg_open_table(b, k ? "data" : "omcc");
+		blobmsg_add_u32(b, "alloc_id", k ? o->alloc_id : o->onu_id);
+		blobmsg_add_u8(b, "alloc_en", slot < FTTR_DBA_SLOTS && g_ctx.dba_en[slot]);
+		if (e) {
+			blobmsg_add_u32(b, "fix", e->fix);
+			blobmsg_add_u32(b, "ass", e->ass);
+			blobmsg_add_u32(b, "bmax", e->bmax);
+			blobmsg_add_u32(b, "fix_kbps", e->fix * kbps);
+			blobmsg_add_u32(b, "ass_kbps", e->ass * kbps);
+			blobmsg_add_u32(b, "bmax_kbps", e->bmax * kbps);
+			blobmsg_add_u32(b, "weight", e->weight);
+			blobmsg_add_u32(b, "rate_mode", o->rate == FTTR_RATE_SYM ? 1U : 0U);
+		}
+		if (o->dba_ctr_valid) {
+			blobmsg_add_u32(b, "payload_raw", o->dba_pl[k]);
+			blobmsg_add_u32(b, "idle_raw", o->dba_idle[k]);
+			blobmsg_add_u32(b, "dbru_raw", o->dba_dbru[k]);
+		}
+		if (o->dba_tbl_valid) {
+			blobmsg_add_u32(b, "act", o->dba_act[k]);
+			blobmsg_add_u32(b, "req", o->dba_req[k]);
+		}
+		blobmsg_close_table(b, c);
+	}
+	if (o->dba_ctr_valid) {
+		blobmsg_add_u32(b, "dbru_valid_raw", o->dba_vld_dbru);
+		blobmsg_add_u32(b, "dbru_error_raw", o->dba_err_dbru);
+	}
+	blobmsg_close_table(b, t);
+}
+
 static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 			    struct ubus_request_data *req, const char *method,
 			    struct blob_attr *msg)
@@ -776,6 +876,7 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 			   g_ctx.urx_prof == FTTR_URX_STOCK ? "stock" : "legacy");
 	blobmsg_add_u32(&b, "sym_windows", g_ctx.sym_windows);
 	blobmsg_add_u32(&b, "sym_sn", g_ctx.sym_sn);
+	fttr_status_dba(&b);
 	/* Plain GPON ONUs (#323): receiver setup in effect and URX counters */
 	blobmsg_add_u8(&b, "debug", g_ctx.cfg.debug);
 	if (g_ctx.hw_ready) {
@@ -941,6 +1042,8 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 					(uint32_t)(mono_now - o->burst_seen_mono) : 0U);
 		}
 		blobmsg_add_u32(&b, "burst_deacts", o->burst_deacts);
+		if (g_ctx.dba_hw && o->online)
+			fttr_status_onu_dba(&b, o);
 		if (g_ctx.cfg.keepalive_by_burst && o->online)
 			blobmsg_add_u8(&b, "kept_by_burst", o->burst_kept);
 		if (g_ctx.cfg.request_password || o->pw_replies)
@@ -1065,6 +1168,12 @@ static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
 		rc = g_ctx.hw_ready ? zx201_olt_reauth(&g_ctx, onu_id) : -ENODEV;
 		if (!g_prov_timer.pending)
 			uloop_timeout_set(&g_prov_timer, 250);
+	} else if (strcmp(cmd, "dba_static") == 0) {
+		/* hw DBA off until the next start, the slaves stay online */
+		rc = zx201_dba_manual_static(&g_ctx);
+	} else if (strcmp(cmd, "dba_test_block") == 0) {
+		/* Bench test T7: grants held off until the watchdog falls back */
+		rc = zx201_dba_test_block(&g_ctx);
 	} else if (strcmp(cmd, "eqd_nudge") == 0 && onu_id >= 0 && tb[ACT_VALUE]) {
 		/* Test only: shift one burst by +-32 bits at most */
 		rc = g_ctx.hw_ready ?
@@ -1092,6 +1201,10 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 	(void)method;
 	(void)msg;
 	load_uci_config(&g_ctx);
+	/* dba_mode counts from the next start (LuCI restarts on a change) */
+	g_ctx.cfg.dba_mode = old.dba_mode;
+	/* Saved settings: hw DBA may try again at the next start */
+	zx201_dba_guard_reset();
 	cancel_pending_relight();
 	/* Slaves admitted under other LOID rules register again */
 	if (!fttr_loid_policy_equal(&old, &g_ctx.cfg) && g_ctx.hw_ready && g_ctx.cfg.enabled)
@@ -1109,6 +1222,8 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 	/* Provisioned slaves get the new management VLAN MEs (MIB reset) */
 	if (mgmt_changed && g_ctx.hw_ready && g_ctx.cfg.enabled)
 		omci_olt_mgmt_changed(&g_ctx);
+	/* guaranteed_mbps / max_mbps into the T-CONT table */
+	zx201_dba_cfg_changed(&g_ctx);
 	/* The new config decides what a UX3326S back from an I2C fault does */
 	if (g_ctx.bosa.i2c_fault)
 		g_ctx.bosa.i2c_fault_lit = g_ctx.cfg.enabled;

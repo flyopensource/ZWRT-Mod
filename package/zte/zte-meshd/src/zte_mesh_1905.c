@@ -2165,10 +2165,13 @@ static void handle_controller_wsc_m1(struct i1905_ctx *ctx, int rx_ifindex,
 		    !peer->is_enrolled && !peer->wsc_provisioned) {
 			send_wsc_m2d(ctx, rx_ifindex, src_mac, rx_mid, &m1);
 			if (ctx->ev_cb) {
-				char bjson[160];
+				char bjson[192];
 				snprintf(bjson, sizeof(bjson),
-					 "{\"vendor\":\"%.*s\",\"model\":\"%.*s\"}",
-					 40, peer->vendor, 40, peer->model);
+					 "{\"vendor\":\"%.*s\",\"model\":\"%.*s\","
+					 "\"src\":\"%02x:%02x:%02x:%02x:%02x:%02x\"}",
+					 40, peer->vendor, 40, peer->model,
+					 src_mac[0], src_mac[1], src_mac[2],
+					 src_mac[3], src_mac[4], src_mac[5]);
 				ctx->ev_cb(ctx->cb_priv, "wsc_m1_blocked", peer_al, rx_ifname, bjson);
 			}
 			return;

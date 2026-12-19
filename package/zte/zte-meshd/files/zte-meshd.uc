@@ -1826,6 +1826,7 @@ function load_config() {
 		fttr_cascade: uci_bool(g.fttr_cascade, false),
 		oem_direct_pair: uci_bool(g.oem_direct_pair, true),
 		wps_gate_1905: uci_bool(g.wps_gate_1905, true),
+		fttr_auto_enroll: uci_bool(g.fttr_auto_enroll, true),
 		ssid: g.ssid || 'ZWRT',
 		key: g.key || '',
 		encryption: g.encryption || 'sae-mixed',
@@ -6277,8 +6278,26 @@ const ubus_methods = {
 						state.cfg.enrolled[rnid].token_ssid = pkt.token_ssid;
 				}
 			} else if (ev == 'wsc_m1_blocked') {
-				record_pair_progress(-1, pkt.vendor || '1905', smac, 'wsc_blocked',
-					sprintf('配对窗口未开启，已忽略未授权设备 (%s) 的配网请求', smac));
+				/*
+				 * A stock ZTE FTTR master answers the M1 of every agent
+				 * (AV5 multiapd acdsRcvApAutoConfigSearch sub_5754C, no
+				 * pairing gate), and a stock G1615 on the fibre keeps
+				 * sending M1 until it is configured. An agent learned on
+				 * our own FTTR port already passed ONU registration on
+				 * this master's fibre: enroll it, the next M1 (10-20 s)
+				 * gets M2. Agents on LAN or Wi-Fi keep the pairing gate.
+				 */
+				const fdb_m = state.cfg.fttr_auto_enroll && is_local_fttr_olt_enabled()
+					? read_bridge_fdb_info().mac_to_port : {};
+				if (fdb_m[lc(smac)] == 'fttr0' ||
+				    (is_valid_mac_colon(pkt.src || '') && fdb_m[lc(pkt.src)] == 'fttr0')) {
+					persist_enrolled_peer(smac, pkt.vendor || 'ZTE', null, pkt.model || '');
+					record_pair_progress(1, pkt.vendor || '1905', smac, 'fttr_auto_enroll',
+						sprintf('光纤下挂设备 (%s) 已自动加入管理列表，等待其下一次配网请求', smac));
+				} else {
+					record_pair_progress(-1, pkt.vendor || '1905', smac, 'wsc_blocked',
+						sprintf('配对窗口未开启，已忽略未授权设备 (%s) 的配网请求', smac));
+				}
 			} else if (ev == 'rogue_dhcp_detected') {
 				if (pkt.kind != 'dhcp_offer' && state.cfg?.enrolled?.[sanitize_hex_mac(smac)]) {
 					/* Paired EasyMesh RE stopped dhcps; ignore fallback-IP ARP probe replies */

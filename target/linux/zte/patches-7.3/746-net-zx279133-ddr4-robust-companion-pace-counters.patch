@@ -1,0 +1,1557 @@
+From: ZWRT Engineering <dev@zwrt.local>
+Subject: [PATCH] net: ethernet: zte: harden 4-Bulk DDR, pace companion flows and add NPU drop/punt counters
+
+Kernel-lane follow-up to the FTTR and 4-Bulk DDR work:
+
+1. 4-Bulk DDR robustness (ZX279133 and ZX279132):
+   - fnoffload re-reads the supplier layout (DDR ways, IKEY/stat/age depth,
+     age sweep) after each reset and before each new placement, and takes it
+     over while no hardware index is in use.  It used to keep the snapshot
+     taken at module load, before the NPU was prepared, so a unit booted the
+     usual way ran one DDR way, ZCAM-first placement, 4096 IKEYs and 1-bit
+     RCLR age.  With this change 4-Bulk DDR placement (DDR-first by default)
+     and the Bank0 age sweep run for the first time; neither has been run on
+     hardware yet.  DDR-first places every flow as a full entry, which uses
+     no IKEY.  zcam_first=1 brings the multi/IKEY entries back with the
+     supplier's IKEY depth (8192 where it set that up), still on top of four
+     DDR ways and the age sweep, so it is not a full return to the old
+     behaviour.
+   - While a new layout waits, unchanged and QoS-only updates of installed
+     rules still go through in place; only new placements stay in software.
+     Quarantined entries that hold indices are retried at most once a second
+     (one pass, ending at the first failure) so they cannot keep the wait
+     going.
+   - IKEY/stat/age bitmaps are sized for the largest layout and the cookie
+     hash is fixed at 2^16.
+   - Single-way DDR buckets stay inside bulk 0 (2^16 buckets, depth 16 as
+     zx279133_se_hash_prepare() programs it).  They used a 2^18 mask, so
+     three quarters of the single-way placements were never looked up.
+   - A failed SDT 0x47/0x48/0x49 create or miss-chain install degrades to
+     single-way bulk 0 with a warning instead of failing probe or the PPU
+     load; the chain hook sites are read back before going on.
+   - Table IDs 8..19 (bulks 2..4) are never handed out by the dynamic SE
+     hash allocator.
+   - fnoffload zcam_first=1 selects ZCAM-first placement on ZX279133 with
+     the chain active (default stays DDR-first; ZX279132 always DDR-first).
+     The supplier reports ZX279132 through ZTE_NPPT_CAP_ZX279132.  The
+     layout and placement are shown on a "geometry" line of the fnoffload
+     control summary and a "se_ddr4" line of zx279133-tm.
+   - A rule carrying both a 4in6 tunnel and IPv6/NAT66 fields, which share
+     one union in the flow spec, is refused with a one-time warning.
+2. FTTR companion RJ45 port: while FTTR is switched on, every routed flow
+   to lan1, with or without an SQM priority, uses Q0, where zfp-l2b puts
+   the bridged frames (r16[24:16] <- 0), so one RJ45-paced queue carries
+   both; the SSCH has no shaping level between port and queue.  CPU frames
+   for lan1 stay on Q1 and the multicast path's queue is not confirmed.
+   With FTTR off the port shaper is the RJ45 rate and the flows keep their
+   SQM queue (a hashed Q4 still moves to Q3).  Switching FTTR resyncs the
+   flows on boards with a companion FTTR port.
+3. Read-only counters in debugfs: zx279133-tm-drops (RED, QMG and SSCH
+   drop counters decoded as stock np.ko prints them, ZX279133-only fields
+   skipped on ZX279132, the QMG monitors with the queue their unprogrammed
+   selectors hold, and the RED depth of every SSCH queue; no configuration
+   or selector register is written, so there is no per-queue drop count);
+   zx279133-idm-punt
+   (opt-in histogram of CPU RX per ingress port, queue and trap
+   type/reason); "punt[k]" lines in zx279133-l2br with the reason each frame
+   of an armed L2B bridge reached the CPU, replayed in the driver from the
+   SDT 9 rows (opt-in through npu l2br_punt_stats, frames on the bridge's
+   own VLAN only; no PPU slot used).
+4. Same-port LAN-to-LAN flows (NAT loopback) that arrive untagged and push
+   no VLAN keep their software path with a specific refusal reason in
+   /proc/net/nf_flowtable_hw; experimental_lan_hairpin=1 admits them for
+   bench tests.  Tagged same-port flows were admitted before and still are.
+
+Signed-off-by: ZWRT Engineering <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-fttr.c
++++ b/drivers/net/ethernet/zte/zx279133-fttr.c
+@@ -1205,6 +1205,9 @@ static ssize_t fttr_enable_store(struct device *dev,
+ 	zx279133_miniolt_update_carrier(eth);
+ 	if (en != prev) {
+ 		zx279133_qos_companion_pace(eth);
++		/* Move routed lan1 flows onto, or off, the shared Q0. */
++		if (eth->zx201_tagging && eth->companion_fttr)
++			zx279133_flow_offload_resync(eth);
+ 		zx279133_nppt_wan_port_sync(eth);
+ 		if (en && !READ_ONCE(eth->fttr_stopping))
+ 			schedule_work(&eth->fttr_zcam_work);
+--- a/drivers/net/ethernet/zte/zx279133-host.c
++++ b/drivers/net/ethernet/zte/zx279133-host.c
+@@ -1720,6 +1720,33 @@ void zx279133_hosts_destroy(struct zx279133_host_manager *manager)
+ 	kfree(manager);
+ }
+ 
++/*
++ * Port and L2 bridge mask of the SDT 9 host row for @mac, as the driver last
++ * wrote it.  Diagnostics only: atomic context, no hardware access, and the
++ * fields may change right after the event lock is dropped.
++ */
++bool zx279133_hosts_l2br_row(struct zx279133_host_manager *manager,
++			     const u8 *mac, u16 *port, u8 *br_mask)
++{
++	struct zte_nppt_host *host;
++	bool found = false;
++
++	if (!manager || READ_ONCE(manager->stopping))
++		return false;
++	spin_lock_bh(&manager->event_lock);
++	hash_for_each_possible(manager->host_by_mac, host, mac_node,
++			       zx279133_host_mac_hash(mac)) {
++		if (!host->zombie && ether_addr_equal(host->mac, mac)) {
++			*port = READ_ONCE(host->port);
++			*br_mask = READ_ONCE(host->l2_br_mask);
++			found = true;
++			break;
++		}
++	}
++	spin_unlock_bh(&manager->event_lock);
++	return found;
++}
++
+ struct zte_nppt_host *zx279133_host_lookup_get(struct zx279133_host_manager *manager,
+ 					       const u8 *mac)
+ {
+--- a/drivers/net/ethernet/zte/zx279133-host.h
++++ b/drivers/net/ethernet/zte/zx279133-host.h
+@@ -68,6 +68,8 @@ bool zx279133_nppt_fdb_is_pure_l2br(struct zte_nppt *np,
+ void zx279133_hosts_observe_l2br_mac(struct zx279133_host_manager *manager,
+ 				     int br_ifindex, int port_ifindex,
+ 				     u16 vid, u8 br_bit, const u8 *mac);
++bool zx279133_hosts_l2br_row(struct zx279133_host_manager *manager,
++			     const u8 *mac, u16 *port, u8 *br_mask);
+ void zx279133_hosts_l2br_stats(struct zx279133_host_manager *manager,
+ 			       const int br_ifidx[4], const u16 br_vids[4],
+ 			       const bool active[4], u16 *cache_used,
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -16,6 +16,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/jiffies.h>
+ #include <linux/prefetch.h>
++#include <linux/seq_file.h>
+ #include <linux/slab.h>
+ #include <linux/tcp.h>
+ #include <linux/udp.h>
+@@ -1263,6 +1264,45 @@ fallback:
+ 	return false;
+ }
+ 
++/*
++ * Count one received descriptor in the IDM RX histogram.  The key is the
++ * ingress port (word1 bits 21:16), the RX queue and metadata[0] bits 15:0,
++ * which the PPU fills with the trap type (7:0) and reason (15:8).  On the
++ * external-switch (DSA) boards, queues 0..7 carry L2-restore data there
++ * instead; the debugfs output marks those rows.
++ */
++static void zx279133_idm_punt_account(struct zx279133_eth *eth,
++				      unsigned int queue, u32 word1,
++				      const struct zx279133_idm_desc *desc)
++{
++	struct zx279133_idm_punt_slot *tab;
++	u32 key, h, i;
++
++	key = BIT(31) | (((word1 >> 16) & 0x3fU) << 24) |
++	      ((queue & 0x1fU) << 16) |
++	      (le32_to_cpu(READ_ONCE(desc->metadata[0])) & 0xffffU);
++	h = hash_32(key, ilog2(ZX279133_IDM_PUNT_SLOTS));
++	rcu_read_lock();
++	tab = rcu_dereference(eth->idm_punt);
++	if (!tab)
++		goto out;
++	for (i = 0; i < ZX279133_IDM_PUNT_PROBES; i++) {
++		struct zx279133_idm_punt_slot *sl =
++			&tab[(h + i) & (ZX279133_IDM_PUNT_SLOTS - 1U)];
++		u32 cur = READ_ONCE(sl->key);
++
++		if (!cur)
++			cur = cmpxchg(&sl->key, 0U, key) ?: key;
++		if (cur == key) {
++			atomic_inc(&sl->count);
++			goto out;
++		}
++	}
++	atomic_inc(&eth->idm_punt_overflow);
++out:
++	rcu_read_unlock();
++}
++
+ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+ 					 struct napi_struct *napi,
+ 					 const struct zx279133_tun_ctx *tun_ctx,
+@@ -1318,6 +1358,8 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+ 		}
+ 		word1 = le32_to_cpu(READ_ONCE(desc->length_flags));
+ 		len = word1 & GENMASK(13, 0);
++		if (unlikely(rcu_access_pointer(eth->idm_punt)))
++			zx279133_idm_punt_account(eth, queue, word1, desc);
+ 		if (unlikely(!valid_dma)) {
+ 			u64_stats_inc(&stats->rx_invalid_dma);
+ 		} else if (!zx279133_idm_rx_take_buffer(eth, dma, &buffer)) {
+@@ -2063,8 +2105,8 @@ deliver_skb:
+ 			}
+ 			skb_record_rx_queue(skb, eth->xsk_pool ? 0 : (queue & 7) >> 2);
+ 			if (unlikely(READ_ONCE(eth->l2br_active_count) > 0))
+-				zx279133_nppt_l2br_observe_skb(eth, rx_ndev,
+-							       skb);
++				zx279133_nppt_l2br_observe_rx_skb(eth, rx_ndev,
++								  skb);
+ 			skb->protocol = eth_type_trans(skb, rx_ndev);
+ 			napi_gro_receive(napi, skb);
+ 			if ((source_port < ZX279133_WIFI_VPORT_BASE ||
+@@ -3574,3 +3616,96 @@ int zx279133_idm_epon_oam_xmit(struct zx279133_eth *eth, const void *data,
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(zx279133_idm_epon_oam_xmit);
++
++#ifdef CONFIG_DEBUG_FS
++static_assert(!(ZX279133_IDM_PUNT_SLOTS & (ZX279133_IDM_PUNT_SLOTS - 1U)));
++static_assert(ZX279133_IDM_RX_QUEUES <= 32);
++
++/* Switch the histogram off and free it; also the devm teardown action. */
++void zx279133_idm_punt_free(void *data)
++{
++	struct zx279133_eth *eth = data;
++	struct zx279133_idm_punt_slot *tab;
++
++	tab = rcu_replace_pointer(eth->idm_punt, NULL, true);
++	if (!tab)
++		return;
++	synchronize_net();
++	kvfree(tab);
++}
++
++static int zx279133_idm_punt_show(struct seq_file *s, void *unused)
++{
++	struct zx279133_eth *eth = s->private;
++	struct zx279133_idm_punt_slot *tab;
++	unsigned int i;
++
++	rcu_read_lock();
++	tab = rcu_dereference(eth->idm_punt);
++	seq_printf(s, "enabled=%u slots=%u overflow=%u\n", tab ? 1U : 0U,
++		   ZX279133_IDM_PUNT_SLOTS,
++		   (unsigned int)atomic_read(&eth->idm_punt_overflow));
++	for (i = 0; tab && i < ZX279133_IDM_PUNT_SLOTS; i++) {
++		u32 key = READ_ONCE(tab[i].key);
++		unsigned int queue = (key >> 16) & 0x1fU;
++
++		if (!key)
++			continue;
++		seq_printf(s, "src=%u queue=%u type=%#04x reason=%#04x count=%u%s\n",
++			   (key >> 24) & 0x3fU, queue, key & 0xffU,
++			   (key >> 8) & 0xffU,
++			   (unsigned int)atomic_read(&tab[i].count),
++			   !eth->multi_port_mode &&
++			   queue < ZX279133_LAN_RX_QUEUE_COUNT ?
++			   " meta=l2restore" : "");
++	}
++	rcu_read_unlock();
++	return 0;
++}
++
++static int zx279133_idm_punt_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, zx279133_idm_punt_show, inode->i_private);
++}
++
++/* "1" starts a fresh histogram, "0" stops and frees it. */
++static ssize_t zx279133_idm_punt_write(struct file *file,
++				       const char __user *ubuf, size_t len,
++				       loff_t *ppos)
++{
++	struct zx279133_eth *eth =
++		((struct seq_file *)file->private_data)->private;
++	struct zx279133_idm_punt_slot *tab = NULL, *old;
++	bool on;
++	int ret;
++
++	ret = kstrtobool_from_user(ubuf, len, &on);
++	if (ret)
++		return ret;
++	if (on) {
++		tab = kvcalloc(ZX279133_IDM_PUNT_SLOTS, sizeof(*tab),
++			       GFP_KERNEL);
++		if (!tab)
++			return -ENOMEM;
++	}
++	mutex_lock(&eth->datapath_lock);
++	atomic_set(&eth->idm_punt_overflow, 0);
++	old = rcu_replace_pointer(eth->idm_punt, tab,
++				  lockdep_is_held(&eth->datapath_lock));
++	mutex_unlock(&eth->datapath_lock);
++	if (old) {
++		synchronize_net();
++		kvfree(old);
++	}
++	return len;
++}
++
++const struct file_operations zx279133_idm_punt_fops = {
++	.owner = THIS_MODULE,
++	.open = zx279133_idm_punt_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = single_release,
++	.write = zx279133_idm_punt_write,
++};
++#endif
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1937,6 +1937,11 @@ static int zx279133_tm_debug_show(struct seq_file *s, void *unused)
+ 			 ZX279133_WSCH_SPEND_BYTE_MASK),
+ 		   (u32)(readl(eth->base + ZX279133_WSCH_FILL_TIME) &
+ 			 ZX279133_WSCH_FILL_TIME_MASK));
++	seq_printf(s, "se_ddr4 sdt_ready=%u chain_active=%u err=%d ddr_ways=%u\n",
++		   eth->se_ddr4_sdt_ready ? 1U : 0U,
++		   eth->ppu_ddr4_chain_active ? 1U : 0U,
++		   eth->ppu_ddr4_chain_err,
++		   eth->ppu_ddr4_chain_active ? 4U : 1U);
+ 
+ out_unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+@@ -1944,6 +1949,142 @@ out_unlock:
+ }
+ DEFINE_SHOW_ATTRIBUTE(zx279133_tm_debug);
+ 
++/*
++ * Read-only TM drop counters, decoded as stock np.ko red_drop_stats(),
++ * qmg_queue_stats() and ssch_stats() print them.  No configuration or
++ * selector register is written; ssch_qlen issues RED indirect read commands.
++ * Stock prints everything after the RED in/out totals only on ZX279133
++ * (isCpuType_133), so ZX279132 gets the totals alone.  The counters may clear
++ * on read and wrap at 8 or 16 bits: compare two reads a few seconds apart.
++ *
++ * There is no per-queue drop counter without a write: the eight QMG monitors
++ * count the queues their selectors (0x24040..0x2405c, 9 bits) hold, which
++ * this driver never programs, so they show the reset selection, printed as
++ * queue=.  Stock sets them only through qmg_set_queue_cnt_id(), which has no
++ * caller inside np.ko, and how its queue number maps onto SSCH queues is not
++ * confirmed, so the selectors are left alone: per-queue drop counts are
++ * not available.  ssch_qlen is the RED output depth of each SSCH queue
++ * (port * 8 + queue), read through the RED indirect window as the QoS code
++ * does; it is a depth, not a drop count.
++ */
++#define ZX279133_RED_IN_FWD_CNT		0x20204
++#define ZX279133_RED_IN_DROP_CNT	0x20208
++#define ZX279133_RED_OUT_FWD_CNT	0x20210
++#define ZX279133_RED_OUT_DROP_CNT	0x20214
++#define ZX279133_RED_BMU_BP_CNT		0x20098
++#define ZX279133_RED_DISCARD0		0x200b8
++#define ZX279133_RED_DISCARD1		0x200bc
++#define ZX279133_RED_QFULL_DNUP		0x200c4
++#define ZX279133_RED_QFULL_WOEIDM	0x200c8
++#define ZX279133_RED_QMG_AFUL		0x2014c
++#define ZX279133_RED_QMG_WM_DROP	0x20150
++#define ZX279133_RED_TAIL_DROP		0x201a0
++#define ZX279133_RED_TAIL_DROP1		0x201a4
++#define ZX279133_RED_OUT_SHARE_DROP	0x203f0
++#define ZX279133_QMG_ENQ_DROP		0x240cc
++#define ZX279133_QMG_CNT_SEL(n)		(0x24040 + 4 * (n))
++#define ZX279133_QMG_CNT_VAL(n)		(0x240e4 + 4 * (n))
++#define ZX279133_QMG_CNT_MONITORS	8U
++#define ZX279133_SSCH_STATE		0x2c208
++#define ZX279133_SSCH_SOPC_FUL_CNT	0x2c218
++#define ZX279133_RED_SSCH_QUEUE_BASE	320U
++#define ZX279133_RED_SSCH_PORTS		9U
++
++static int zx279133_tm_drops_show(struct seq_file *s, void *unused)
++{
++	struct zx279133_eth *eth = s->private;
++	u32 v, v1;
++	unsigned int n, port, q;
++
++	mutex_lock(&eth->datapath_lock);
++	if (!READ_ONCE(eth->hardware_prepared)) {
++		seq_puts(s, "hardware not prepared\n");
++		goto out_unlock;
++	}
++
++	seq_printf(s, "red_total in_fwd=%u in_drop=%u out_fwd=%u out_drop=%u\n",
++		   readl(eth->base + ZX279133_RED_IN_FWD_CNT),
++		   readl(eth->base + ZX279133_RED_IN_DROP_CNT),
++		   readl(eth->base + ZX279133_RED_OUT_FWD_CNT),
++		   readl(eth->base + ZX279133_RED_OUT_DROP_CNT));
++	if (eth->is_zx279132) {
++		seq_puts(s, "red_detail not decoded on ZX279132 (stock prints it on ZX279133 only)\n");
++		goto qmg;
++	}
++	seq_printf(s, "red_bmu bp_fail=%u\n",
++		   readl(eth->base + ZX279133_RED_BMU_BP_CNT) >> 16);
++	v = readl(eth->base + ZX279133_RED_DISCARD0);
++	v1 = readl(eth->base + ZX279133_RED_DISCARD1);
++	seq_printf(s, "red_discard woe_pktlen_err=%u pktlen0=%u in_qid_err=%u pktlen_flt=%u up_link=%u omci=%u woe_band=%u\n",
++		   v >> 24, (v >> 16) & 0xffU, v & 0xffffU,
++		   v1 >> 24, (v1 >> 16) & 0xffU, (v1 >> 8) & 0xffU,
++		   v1 & 0xffU);
++	v = readl(eth->base + ZX279133_RED_QFULL_DNUP);
++	v1 = readl(eth->base + ZX279133_RED_QFULL_WOEIDM);
++	seq_printf(s, "red_queue_full dn=%u up=%u woe=%u idm=%u\n",
++		   v >> 16, v & 0xffffU, v1 >> 16, v1 & 0xffffU);
++	v = readl(eth->base + ZX279133_RED_TAIL_DROP);
++	v1 = readl(eth->base + ZX279133_RED_TAIL_DROP1);
++	seq_printf(s, "red_tail inram_up=%u ddr_up=%u inram_dn=%u ddr_dn=%u wireless_idm_bp_fail=%u ddr_woe=%u inram_idm=%u\n",
++		   v >> 24, (v >> 16) & 0xffU, (v >> 8) & 0xffU, v & 0xffU,
++		   v1 >> 16, (v1 >> 8) & 0xffU, v1 & 0xffU);
++	v = readl(eth->base + ZX279133_RED_OUT_SHARE_DROP);
++	seq_printf(s, "red_out out_share_drop=%u out_all_drop=%u\n",
++		   v >> 16, v & 0xffffU);
++	v = readl(eth->base + ZX279133_RED_QMG_AFUL);
++	v1 = readl(eth->base + ZX279133_RED_QMG_WM_DROP);
++	seq_printf(s, "qmg2red aful_woe=%u aful_up=%u aful_dn=%u aful_dropfifo=%u queue_full=%u wm_woe=%u wm_up=%u wm_dn=%u\n",
++		   v >> 24, (v >> 16) & 0xffU, (v >> 8) & 0xffU, v & 0xffU,
++		   v1 >> 24, (v1 >> 16) & 0xffU, (v1 >> 8) & 0xffU,
++		   v1 & 0xffU);
++qmg:
++	seq_printf(s, "qmg enq_drop=%u\n",
++		   readl(eth->base + ZX279133_QMG_ENQ_DROP) >> 16);
++	for (n = 0; n < ZX279133_QMG_CNT_MONITORS; n++) {
++		v = readl(eth->base + ZX279133_QMG_CNT_VAL(n));
++		seq_printf(s, "qmg_mon%u queue=%u drop=%u enq=%u deq=%u\n", n,
++			   readl(eth->base + ZX279133_QMG_CNT_SEL(n)) & 0x1ffU,
++			   (v >> 16) & 0xffU, (v >> 8) & 0xffU, v & 0xffU);
++	}
++	v = readl(eth->base + ZX279133_SSCH_STATE);
++	v1 = readl(eth->base + ZX279133_SSCH_SOPC_FUL_CNT);
++	seq_printf(s, "ssch sopc_full_mask=%#x sopc_full_cnt uni0=%u uni1=%u uni2=%u uni3=%u uni4=%u uni5=%u uni6=%u loop=%u\n",
++		   (v >> 3) & 0x3ffU,
++		   v1 & 0xfU, (v1 >> 4) & 0xfU, (v1 >> 8) & 0xfU,
++		   (v1 >> 12) & 0xfU, (v1 >> 16) & 0xfU, (v1 >> 20) & 0xfU,
++		   (v1 >> 24) & 0xfU, v1 >> 28);
++	/*
++	 * RED output queue depth of every SSCH queue (port * 8 + queue).  Stop
++	 * at the first indirect timeout rather than wait 72 times.
++	 */
++	for (port = 0; port < ZX279133_RED_SSCH_PORTS; port++) {
++		u32 qlen[8] = {};
++		int ret = 0;
++
++		for (q = 0; q < 8U && !ret; q++)
++			ret = zx279133_native_red_output_qlen_get(eth,
++				ZX279133_RED_SSCH_QUEUE_BASE + port * 8U + q,
++				&qlen[q]);
++		if (ret) {
++			seq_printf(s, "ssch_qlen port%u read failed: %d\n",
++				   port, ret);
++			break;
++		}
++		seq_printf(s, "ssch_qlen port%u%s q0=%u q1=%u q2=%u q3=%u q4=%u q5=%u q6=%u q7=%u\n",
++			   port,
++			   eth->zx201_tagging &&
++			   port == 4U + eth->primary_xmac_index ?
++			   "(companion)" : "",
++			   qlen[0], qlen[1], qlen[2], qlen[3], qlen[4],
++			   qlen[5], qlen[6], qlen[7]);
++	}
++
++out_unlock:
++	mutex_unlock(&eth->datapath_lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(zx279133_tm_drops);
++
+ static const char *zx279133_l2br_reject_str(u8 reason)
+ {
+ 	switch (reason) {
+@@ -2036,6 +2177,29 @@ static int zx279133_l2br_debug_show(struct seq_file *s, void *unused)
+ 			   zx279133_l2br_reject_str(dg->reason));
+ 	}
+ 	rcu_read_unlock();
++	/*
++	 * CPU punt reasons per slot index, replayed in software from the SDT 9
++	 * rows (zx279133_l2br_punt_classify()); cumulative since load, and a
++	 * slot index keeps its counts when another bridge takes it over.
++	 */
++	for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
++		atomic64_t *c = eth->l2br_punt[k];
++
++		seq_printf(s, "punt[%u] short=%llu sa_miss=%llu sa_mask=%llu roam=%llu flood=%llu local=%llu da_miss=%llu da_mask=%llu hairpin=%llu other=%llu\n",
++			   k,
++			   (u64)atomic64_read(&c[ZX279133_L2BR_PUNT_SHORT]),
++			   (u64)atomic64_read(&c[ZX279133_L2BR_PUNT_SA_MISS]),
++			   (u64)atomic64_read(&c[ZX279133_L2BR_PUNT_SA_MASK]),
++			   (u64)atomic64_read(&c[ZX279133_L2BR_PUNT_ROAM]),
++			   (u64)atomic64_read(&c[ZX279133_L2BR_PUNT_FLOOD]),
++			   (u64)atomic64_read(&c[ZX279133_L2BR_PUNT_LOCAL]),
++			   (u64)atomic64_read(&c[ZX279133_L2BR_PUNT_DA_MISS]),
++			   (u64)atomic64_read(&c[ZX279133_L2BR_PUNT_DA_MASK]),
++			   (u64)atomic64_read(&c[ZX279133_L2BR_PUNT_HAIRPIN]),
++			   (u64)atomic64_read(&c[ZX279133_L2BR_PUNT_OTHER]));
++	}
++	seq_printf(s, "punt foreign=%llu\n",
++		   (u64)atomic64_read(&eth->l2br_punt_foreign));
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return 0;
+ }
+@@ -2056,6 +2220,7 @@ static void zx279133_wanid_debugfs_remove(void *data)
+ int zx279133_wanid_debugfs_init(struct zx279133_eth *eth)
+ {
+ 	struct dentry *dentry, *tm_dentry, *l2_dentry, *mc_dentry;
++	struct dentry *drops_dentry, *punt_dentry;
+ 	int ret;
+ 
+ 	dentry = debugfs_create_file("zx279133-wanid", 0400, NULL, eth,
+@@ -2073,6 +2238,26 @@ int zx279133_wanid_debugfs_init(struct zx279133_eth *eth)
+ 	if (ret)
+ 		return ret;
+ 
++	drops_dentry = debugfs_create_file("zx279133-tm-drops", 0400, NULL,
++					   eth, &zx279133_tm_drops_fops);
++	ret = devm_add_action_or_reset(eth->dev,
++				       zx279133_wanid_debugfs_remove,
++				       drops_dentry);
++	if (ret)
++		return ret;
++
++	/* Registered first so the file is gone before the table is freed. */
++	ret = devm_add_action_or_reset(eth->dev, zx279133_idm_punt_free, eth);
++	if (ret)
++		return ret;
++	punt_dentry = debugfs_create_file("zx279133-idm-punt", 0600, NULL,
++					  eth, &zx279133_idm_punt_fops);
++	ret = devm_add_action_or_reset(eth->dev,
++				       zx279133_wanid_debugfs_remove,
++				       punt_dentry);
++	if (ret)
++		return ret;
++
+ 	l2_dentry = debugfs_create_file("zx279133-l2br", 0400, NULL, eth,
+ 					&zx279133_l2br_debug_fops);
+ 	ret = devm_add_action_or_reset(eth->dev,
+@@ -4018,6 +4203,15 @@ static int zx279133_se_stat_sdt_write(struct zx279133_eth *eth, u32 sdt_no,
+ 	return ret;
+ }
+ 
++/*
++ * Table IDs 8..19 are bulks 2, 3 and 4 (bulk = t >> 2), which the 4-Bulk DDR
++ * chain owns through the fixed SDTs 0x47/0x48/0x49 (t = 8, 12, 16).  The
++ * dynamic allocator never hands them out, whatever the key width, so a later
++ * dynamic SDT cannot take a DDR4 table ID nor share a bulk with one.  This is
++ * a constant rather than bits in se_hash_id_map, which se_hash_restore clears.
++ */
++#define ZX279133_SE_HASH_DDR4_RSVD_T	GENMASK(19, 8)
++
+ static int zx279133_se_hash_sdt_create_id(struct zx279133_eth *eth, u32 sdt_no,
+ 					  u32 key_len, u32 tf, int fixed_t)
+ {
+@@ -4049,7 +4243,8 @@ static int zx279133_se_hash_sdt_create_id(struct zx279133_eth *eth, u32 sdt_no,
+ 				return -EBUSY;
+ 			t = (u32)fixed_t;
+ 		} else {
+-			t = ffs(~eth->se_hash_id_map[width]) - 1;
++			t = ffs(~(eth->se_hash_id_map[width] |
++				  ZX279133_SE_HASH_DDR4_RSVD_T)) - 1;
+ 			if (t >= 32)
+ 				return -ENOSPC;
+ 		}
+@@ -4489,16 +4684,33 @@ static int zx279133_se_sdt_create(struct zx279133_eth *eth)
+ 			};
+ 			unsigned int d;
+ 
++			static_assert((ZX279133_SE_HASH_DDR4_RSVD_T &
++				       (BIT(8) | BIT(12) | BIT(16))) ==
++				      (BIT(8) | BIT(12) | BIT(16)));
++			eth->se_ddr4_sdt_ready = false;
+ 			for (d = 0; d < ARRAY_SIZE(ddr4_sdts); d++) {
+ 				ret = zx279133_se_hash_sdt_create_id(eth,
+ 								     ddr4_sdts[d].sdt_no,
+ 								     0x10U, 0xedU,
+ 								     ddr4_sdts[d].table_id);
+ 				if (ret)
+-					return dev_err_probe(eth->dev, ret,
+-						"%s DDR4 SDT %#x (t=%d) create failed\n",
+-						soc, ddr4_sdts[d].sdt_no,
+-						ddr4_sdts[d].table_id);
++					break;
++			}
++			if (ret) {
++				/*
++				 * Without all three SDTs the miss-chain is not
++				 * armed and SDT14 keeps the single-way bulk 0.
++				 * An SDT that was created is never looked up.
++				 */
++				dev_warn(eth->dev,
++					 "%s DDR4 SDT %#x (t=%d) create failed (%d); 4-Bulk DDR off, single-way bulk 0\n",
++					 soc, ddr4_sdts[d].sdt_no,
++					 ddr4_sdts[d].table_id, ret);
++				eth->ppu_ddr4_chain_err = ret;
++				ret = 0;
++			} else {
++				eth->se_ddr4_sdt_ready = true;
++				eth->ppu_ddr4_chain_err = 0;
+ 			}
+ 		}
+ 		zx279133_age_rclr128_probe(eth);
+@@ -9629,6 +9841,26 @@ err_scrub:
+ 	return ret;
+ }
+ 
++/* Read the instruction at each of the four SDT 0x0e MISS hook sites. */
++static int zx279133_ppu_ddr4_hooks_read(struct zx279133_eth *eth,
++					u64 insn[ZX279132_PPU_DDR4_CHAIN_SITES])
++{
++	u64 blk[4];
++	u32 i;
++	int ret;
++
++	static_assert(ARRAY_SIZE(zx279132_ddr4_sites) ==
++		      ZX279132_PPU_DDR4_CHAIN_SITES);
++	for (i = 0; i < ARRAY_SIZE(zx279132_ddr4_sites); i++) {
++		ret = zx279133_ppu_instruction_read(eth,
++				zx279132_ddr4_sites[i].hook_pc & ~3U, blk);
++		if (ret)
++			return ret;
++		insn[i] = blk[zx279132_ddr4_sites[i].hook_pc & 3U];
++	}
++	return 0;
++}
++
+ static void zx279133_ppu_ddr4_chain_restore(struct zx279133_eth *eth)
+ {
+ 	u32 chain_pc = zx279133_ppu_ddr4_chain_pc(eth);
+@@ -9926,9 +10158,33 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ 			if (ret)
+ 				goto out_gate;
+ 		}
+-		ret = zx279133_ppu_ddr4_chain_prepare(eth);
+-		if (ret)
+-			goto out_gate;
++		if (eth->se_ddr4_sdt_ready) {
++			u64 hooks_before[ZX279132_PPU_DDR4_CHAIN_SITES];
++			u64 hooks_after[ZX279132_PPU_DDR4_CHAIN_SITES];
++
++			ret = zx279133_ppu_ddr4_hooks_read(eth, hooks_before);
++			if (ret)
++				goto out_gate;
++			ret = zx279133_ppu_ddr4_chain_prepare(eth);
++			if (ret) {
++				/*
++				 * The prepare undoes its own writes.  Go on
++				 * single-way only if all four hook sites read
++				 * back what they held before the attempt.
++				 */
++				if (zx279133_ppu_ddr4_hooks_read(eth,
++								 hooks_after) ||
++				    memcmp(hooks_before, hooks_after,
++					   sizeof(hooks_before)))
++					goto out_gate;
++				dev_warn(eth->dev,
++					 "%s 4-Bulk DDR miss-chain not installed (%d); fnoffload uses single-way DDR bulk 0\n",
++					 eth->is_zx279132 ? "ZX279132" : "ZX279133",
++					 ret);
++				eth->ppu_ddr4_chain_err = ret;
++				ret = 0;
++			}
++		}
+ 	}
+ 	p = fw->data + 8 * inst_num + 16;
+ 	end = fw->data + fw->size;
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -186,7 +186,8 @@ void zte_nppt_get_info(struct zte_nppt *np, struct zte_nppt_info *info)
+ 				(np->eth && np->eth->ppu_ddr4_chain_active ?
+ 				 ZTE_NPPT_CAP_4BULK_DDR : 0) |
+ 				(np->eth && np->eth->age_rclr128_mode ?
+-				 ZTE_NPPT_CAP_AGE_SWEEP : 0),
++				 ZTE_NPPT_CAP_AGE_SWEEP : 0) |
++				(is_132 ? ZTE_NPPT_CAP_ZX279132 : 0),
+ 		.ppu_version_major = np->eth ? np->eth->ppu_version_major : 0,
+ 		.ppu_version_minor = np->eth ? np->eth->ppu_version_minor : 0,
+ 		.ppu_version_valid = np->eth && np->eth->ppu_mcode_prepared &&
+@@ -3465,9 +3466,89 @@ bool zx279133_nppt_fdb_is_pure_l2br(struct zte_nppt *np,
+ 	return false;
+ }
+ 
+-void zx279133_nppt_l2br_observe_skb(struct zx279133_eth *eth,
+-				    struct net_device *dev,
+-				    const struct sk_buff *skb)
++static bool l2br_punt_stats;
++module_param(l2br_punt_stats, bool, 0644);
++MODULE_PARM_DESC(l2br_punt_stats, "Count why frames of armed L2B bridges reach the CPU (debugfs zx279133-l2br punt lines; two host-table lookups per counted frame, default N)");
++
++/* Outer VID of a received frame, 0 when untagged or priority-tagged. */
++static u16 zx279133_l2br_frame_vid(const struct sk_buff *skb)
++{
++	const struct vlan_ethhdr *vh = (const struct vlan_ethhdr *)skb->data;
++
++	if (skb_vlan_tag_present(skb))
++		return skb_vlan_tag_get_id(skb);
++	if (skb_headlen(skb) >= VLAN_ETH_HLEN &&
++	    (vh->h_vlan_proto == htons(ETH_P_8021Q) ||
++	     vh->h_vlan_proto == htons(ETH_P_8021AD)))
++		return ntohs(vh->h_vlan_TCI) & VLAN_VID_MASK;
++	return 0;
++}
++
++/*
++ * The frame carries the VLAN slot @s bridges on its ingress side.  Other
++ * VLANs of the same port (routed WAN, IPTV, management) are not frames of
++ * this bridge and would read as SA/DA misses.  Armed PON slots never share
++ * a wire VID and LAN slots never share an untagged port or a LAN VID
++ * (zx279133_l2br_slot_conflicts()), so at most one slot matches.
++ */
++static bool zx279133_l2br_frame_in_slot(const struct zx279133_l2br_slot *s,
++					bool pon, bool lan, u8 hw_port, u16 vid)
++{
++	if (pon)
++		return s->pon_untagged ? !vid :
++		       vid && (vid == s->wire_vid || vid == s->uni_vid);
++	if (lan)
++		return vid ? (s->lan_tag_mask & BIT(hw_port)) &&
++			     vid == s->lan_vid :
++			     !!(s->lan_untag_mask & BIT(hw_port));
++	return !vid;
++}
++
++/*
++ * Software replay of the zfp-l2b decision for a frame of slot @k that reached
++ * the CPU.  @in_port is the NPU port the frame came in on, as SDT 9 rows
++ * store it.  Rows are the ones the driver wrote, so a reason that points at a
++ * row ("sa_mask", "roam", "da_mask", "hairpin") also tells which row to look
++ * at in zx279133-flows; "other" means both rows would have hit.
++ */
++static void zx279133_l2br_punt_classify(struct zx279133_eth *eth,
++					struct zte_nppt *np, unsigned int k,
++					const struct net_device *br_dev,
++					const struct sk_buff *skb, u16 in_port)
++{
++	const struct ethhdr *eh = (const struct ethhdr *)skb->data;
++	enum zx279133_l2br_punt why;
++	u16 port = 0;
++	u8 mask = 0;
++
++	if (skb->len < ETH_ZLEN)
++		why = ZX279133_L2BR_PUNT_SHORT;
++	else if (!zx279133_hosts_l2br_row(np->hosts, eh->h_source, &port,
++					  &mask))
++		why = ZX279133_L2BR_PUNT_SA_MISS;
++	else if (!(mask & BIT(k)))
++		why = ZX279133_L2BR_PUNT_SA_MASK;
++	else if (port != in_port)
++		why = ZX279133_L2BR_PUNT_ROAM;
++	else if (is_multicast_ether_addr(eh->h_dest))
++		why = ZX279133_L2BR_PUNT_FLOOD;
++	else if (ether_addr_equal(eh->h_dest, br_dev->dev_addr))
++		why = ZX279133_L2BR_PUNT_LOCAL;
++	else if (!zx279133_hosts_l2br_row(np->hosts, eh->h_dest, &port,
++					  &mask))
++		why = ZX279133_L2BR_PUNT_DA_MISS;
++	else if (!(mask & BIT(k)))
++		why = ZX279133_L2BR_PUNT_DA_MASK;
++	else if (port == in_port)
++		why = ZX279133_L2BR_PUNT_HAIRPIN;
++	else
++		why = ZX279133_L2BR_PUNT_OTHER;
++	atomic64_inc(&eth->l2br_punt[k][why]);
++}
++
++static void zx279133_nppt_l2br_observe(struct zx279133_eth *eth,
++				       struct net_device *dev,
++				       const struct sk_buff *skb, bool rx)
+ {
+ 	struct zte_nppt *np = eth ? READ_ONCE(eth->flow_offload) : NULL;
+ 	struct net_device *pon_ndev, *dev_base = NULL;
+@@ -3478,6 +3559,9 @@ void zx279133_nppt_l2br_observe_skb(struct zx279133_eth *eth,
+ 	bool dev_is_pon = false, dev_is_lan = false, dev_is_wifi = false;
+ 	u8 dev_hw_port = 0, dev_wifi_vp = 0;
+ 	bool dev_wifi_wan = false;
++	bool punt_counted = !rx || !READ_ONCE(l2br_punt_stats);
++	bool punt_foreign = false;
++	u16 in_port = 0, frame_vid = 0;
+ 
+ 	if (!eth || !np || !np->hosts || !dev || !skb || !eth->multi_port_mode ||
+ 	    !READ_ONCE(eth->l2br_active_count) ||
+@@ -3508,6 +3592,18 @@ void zx279133_nppt_l2br_observe_skb(struct zx279133_eth *eth,
+ 		rcu_read_unlock();
+ 		return;
+ 	}
++	/* The NPU port number SDT 9 rows use, as l2br_resolve_port() maps it. */
++	if (dev_is_lan)
++		in_port = dev_hw_port == ZX279133_L2BR_FTTR_SLOT_BIT ?
++			  ZX279133_ZX201_FTTR_UNI_PORT :
++			  (eth->zx201_tagging &&
++			   (dev_base == eth->ndev ||
++			    dev_base == rcu_access_pointer(eth->companion_lan_ndev))) ?
++			  ZX279133_ZX201_UNI_PORT : dev_hw_port;
++	else if (dev_is_wifi)
++		in_port = dev_wifi_vp;
++	if (!punt_counted)
++		frame_vid = zx279133_l2br_frame_vid(skb);
+ 
+ 	for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
+ 		struct zx279133_l2br_slot snap;
+@@ -3533,6 +3629,17 @@ void zx279133_nppt_l2br_observe_skb(struct zx279133_eth *eth,
+ 		br_dev = dev_get_by_index_rcu(&init_net, snap.br_ifindex);
+ 		if (!br_dev || !netif_running(br_dev))
+ 			continue;
++		if (!punt_counted) {
++			if (zx279133_l2br_frame_in_slot(&snap, dev_is_pon,
++							dev_is_lan, dev_hw_port,
++							frame_vid)) {
++				zx279133_l2br_punt_classify(eth, np, k, br_dev,
++							    skb, in_port);
++				punt_counted = true;
++			} else {
++				punt_foreign = true;
++			}
++		}
+ 
+ 		for (a = 0; a < ARRAY_SIZE(addrs); a++) {
+ 			struct zx279133_l2br_obs_ent *ent;
+@@ -3633,10 +3740,27 @@ void zx279133_nppt_l2br_observe_skb(struct zx279133_eth *eth,
+ 			}
+ 		}
+ 	}
++	if (!punt_counted && punt_foreign)
++		atomic64_inc(&eth->l2br_punt_foreign);
+ 	rcu_read_unlock();
+ }
++
++void zx279133_nppt_l2br_observe_skb(struct zx279133_eth *eth,
++				    struct net_device *dev,
++				    const struct sk_buff *skb)
++{
++	zx279133_nppt_l2br_observe(eth, dev, skb, false);
++}
+ EXPORT_SYMBOL_GPL(zx279133_nppt_l2br_observe_skb);
+ 
++/* As above for a frame the IDM handed to the CPU: also books its punt reason. */
++void zx279133_nppt_l2br_observe_rx_skb(struct zx279133_eth *eth,
++				       struct net_device *dev,
++				       const struct sk_buff *skb)
++{
++	zx279133_nppt_l2br_observe(eth, dev, skb, true);
++}
++
+ void zx279133_nppt_l2br_fdb_stats(struct zx279133_eth *eth,
+ 				  u16 *cache_used, u16 *hw_programmed,
+ 				  u16 slot_learned[ZX279133_MAX_L2_PON_BRIDGES],
+@@ -5009,6 +5133,19 @@ bool zte_nppt_is_companion_lan_fttr(struct zte_nppt *np,
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_is_companion_lan_fttr);
+ 
++/*
++ * FTTR is switched on and shares the companion SSCH port with the RJ45 port,
++ * the same test as zx279133_companion_fttr_paced().
++ */
++bool zte_nppt_companion_fttr_active(struct zte_nppt *np)
++{
++	struct zx279133_eth *eth = np ? np->eth : NULL;
++
++	return eth && eth->zx201_tagging && eth->companion_fttr &&
++	       READ_ONCE(eth->fttr_enabled);
++}
++EXPORT_SYMBOL_GPL(zte_nppt_companion_fttr_active);
++
+ u64 zte_nppt_sqm_port_hits(struct zte_nppt *np)
+ {
+ 	return np && np->eth ? atomic64_read(&np->eth->rx_sqm_port_hints) : 0ULL;
+--- a/drivers/net/ethernet/zte/zx279133-offload-debug.h
++++ b/drivers/net/ethernet/zte/zx279133-offload-debug.h
+@@ -496,6 +496,15 @@ static ssize_t zx279133_diag_write(struct file *file, const char __user *buf,
+ 				    o->zcam_slots);
+ 	}
+ 		zx279133_diag_print(s, "stat_groups=%u stats_mode=endpoint-shared group_sample_ms=1000 per_connection_bytes=not_attributed\n", o->stat_group_count);
++		zx279133_diag_print(s, "geometry ddr_ways=%u ddr_capacity=%u placement=%s zx279132=%u age_sweep=%u layout_syncs=%u layout_pending=%u\n",
++				    o->ddr_ways,
++				    o->ddr_ways > 1U ?
++				    (unsigned int)ZX279133_DDR_BUCKETS :
++				    (unsigned int)ZX279133_DDR_WAY_BUCKETS,
++				    zx279133_ddr_first(o) ? "ddr-first" :
++				    "zcam-first",
++				    o->is_zx279132, !!o->age_last_gen,
++				    o->geom_syncs, o->geom_pending);
+ 		break;
+ 	case DIAG_LIST:
+ 		bkt = (u32)r.cookie;
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -102,6 +102,12 @@ MODULE_PARM_DESC(tun_4in6_preserve_flowlabel, "Preserve per-flow IPv6 flowlabel
+ static bool multi_port_queues;
+ module_param(multi_port_queues, bool, 0644);
+ MODULE_PARM_DESC(multi_port_queues, "Enable multi-queue SQM hashing on multi-port PON boards (disabled pre-32M; flat Q0)");
++static bool experimental_lan_hairpin;
++module_param(experimental_lan_hairpin, bool, 0644);
++MODULE_PARM_DESC(experimental_lan_hairpin, "Offload untagged LAN-to-LAN flows that leave by their ingress port (NAT loopback); unverified on hardware, default N");
++static bool zcam_first;
++module_param(zcam_first, bool, 0644);
++MODULE_PARM_DESC(zcam_first, "ZX279133 with the 4-Bulk DDR chain: place new flows ZCAM-first (multi/IKEY, then DDR) instead of DDR-first (default N; ZX279132 is always DDR-first)");
+ 
+ static bool zx279133_tun_4in6_enabled(struct zte_nppt *np)
+ {
+@@ -153,6 +159,19 @@ MODULE_PARM_DESC(police_burst_unit, "Experimental bytes per CBS token (hypothesi
+ #define ZX279133_DDR_WAYS_MAX		4U
+ #define ZX279133_DDR_WAY_BUCKETS	(ZX279133_DDR_BUCKETS / \
+ 					 ZX279133_DDR_WAYS_MAX)
++/*
++ * zx279133_se_hash_prepare() programs every DDR bulk with depth 16: 2^16
++ * buckets of 64 B (4 MiB) each.  Without the 4-Bulk miss-chain SDT14 only
++ * looks up bulk 0, so a single-way bucket must stay below 2^16.
++ */
++#define ZX279133_DDR_BULK_DEPTH		16U
++static_assert(ZX279133_DDR_WAY_BUCKETS == BIT(ZX279133_DDR_BULK_DEPTH));
++/* Largest layouts zte_nppt_get_info() may report; bitmaps are sized for them. */
++#define ZX279133_GEOM_IKEY_MAX		ZX279132_FAST_IKEY_DEPTH
++#define ZX279133_GEOM_STAT_MAX		ZX279132_FAST_STAT_DEPTH
++#define ZX279133_GEOM_AGE_MAX		ZX279133_FAST_AGE_DEPTH
++/* Fixed cookie hash size, so a layout change never rehashes live entries. */
++#define ZX279133_COOKIE_HT_BITS		16U
+ #define ZX279133_HASH_CRC32_POLY		0x04c11db7
+ #define ZX279132_HASH_CRC32_POLY1	0xf4acfb13U
+ #define ZX279132_HASH_CRC32_POLY2	0x20044009U
+@@ -191,8 +210,43 @@ struct zx279133_flow_data {
+ 	bool traffic_class_set;
+ 	bool egress_queue_set;
+ 	bool prio_explicit;
++	/* Queue an explicit priority asked for, before the companion mapping. */
++	u8 prio_queue;
++	/* Egress is the companion RJ45 port of an FTTR board (lan1 via ZX201). */
++	bool companion_lan;
+ };
+ 
++/*
++ * FTTR boards: the companion RJ45 port (lan1 behind the ZX201) and the FTTR
++ * GPON share one SSCH port.  The SSCH has only a port and a queue shaping
++ * level (stock np.ko: ssch_set_uni_sharp_fill / ssch_set_uni_que_sharp_fill).
++ * With FTTR on, the port is paced at 5.5G for both, and each queue is paced
++ * at the RJ45 link rate on its own (zx279133_ssch_companion_queue_fill()), so
++ * routed flows spread over Q0..Q7 could together feed the ZX201 several times
++ * what lan1 can send, with any SQM priority as well.  While FTTR is on, every
++ * routed flow to lan1 therefore goes to Q0, where zfp-l2b also puts the
++ * bridged frames (MOVI r16[24:16] <- 0; r16[18:16] is the queue field that
++ * zfp_fttr_tx sets to Q4), so one RJ45-paced queue carries both.  lan1 then
++ * has no SQM priority split.  CPU frames for lan1 use Q1 (TX control
++ * 0x08010000) and the multicast path's queue is not confirmed, so those are
++ * not bound together with Q0.  With FTTR off the port itself is paced at
++ * the RJ45 rate and the flows keep their SQM queue; a hashed Q4 still moves
++ * to Q3, as before, since Q4 is the FTTR queue.
++ */
++#define ZX279133_COMPANION_LAN_QUEUE	0U
++#define ZX279133_COMPANION_FTTR_QUEUE	4U
++
++static u8 zx279133_companion_lan_queue(struct zte_nppt *np,
++				       const struct zx279133_flow_data *data)
++{
++	if (zte_nppt_companion_fttr_active(np))
++		return ZX279133_COMPANION_LAN_QUEUE;
++	if (data->prio_explicit)
++		return data->prio_queue;
++	return data->egress_queue == ZX279133_COMPANION_FTTR_QUEUE ?
++	       3U : data->egress_queue;
++}
++
+ /* Choose a deterministic queue across active qmask (0xff = uniform Q0..Q7). */
+ static u8 zx279133_sqm_queue(const struct zx279133_flow_data *data,
+ 			     bool ipv6, u8 ip_proto, u8 qmask)
+@@ -385,6 +439,14 @@ struct zx279133_flow_offload {
+ 	u32 age_sweep_gen;
+ 	bool age_sweep_valid;
+ 	u8 ddr_ways;
++	bool is_zx279132;
++	/* Supplier offered ZTE_NPPT_CAP_AGE_SWEEP when the layout was taken. */
++	bool age_sweep_cap;
++	/* A new supplier layout waits until no hardware resource is in use. */
++	bool geom_pending;
++	u32 geom_syncs;
++	/* Next retry of quarantined entries while a layout change waits. */
++	unsigned long geom_retry_jiffies;
+ 	u32 ikey_depth;
+ 	u32 stat_depth;
+ 	u32 age_depth;
+@@ -713,7 +775,7 @@ static int zx279133_ddr_alloc(struct zx279133_flow_offload *offload,
+ 		memcpy(hash_input + 1, entry->key, ZX279133_FAST_KEY_SIZE);
+ 		crc = zx279133_crc32(ZX279133_HASH_CRC32_POLY, hash_input,
+ 				     sizeof(hash_input));
+-		entry->ddr_bucket = crc & (ZX279133_DDR_BUCKETS - 1);
++		entry->ddr_bucket = crc & (ZX279133_DDR_WAY_BUCKETS - 1U);
+ 		entry->ddr_way = 0;
+ 		if (test_and_set_bit(entry->ddr_bucket, offload->ddr_used))
+ 			return -ENOSPC;
+@@ -782,6 +844,17 @@ static int zx279133_ddr_alloc(struct zx279133_flow_offload *offload,
+ 	return -ENOSPC;
+ }
+ 
++/*
++ * 4-Bulk DDR placement: DDR-first keeps the whole ZCAM as victim CAM.  On
++ * ZX279133 zcam_first=1 restores the multi/IKEY ZCAM-first order on top of
++ * the four bulks; ZX279132 (4096 ZCAM slots) is always DDR-first.
++ */
++static bool zx279133_ddr_first(const struct zx279133_flow_offload *offload)
++{
++	return offload->ddr_ways > 1U &&
++	       (offload->is_zx279132 || !READ_ONCE(zcam_first));
++}
++
+ static int zx279133_flow_slot_alloc(struct zx279133_flow_offload *offload,
+ 				    struct zx279133_flow_entry *entry,
+ 				    u8 selector)
+@@ -792,8 +865,8 @@ static int zx279133_flow_slot_alloc(struct zx279133_flow_offload *offload,
+ 		(zte_nppt_zcam_used(offload->np) + offload->zcam_reserve <
+ 		 offload->zcam_slots);
+ 
+-	/* On 4-Bulk ZX279132: DDR-first, ZCAM 100% reserved as Victim CAM. */
+-	if (offload->ddr_ways > 1U && entry->full) {
++	/* 4-Bulk DDR-first: ZCAM 100% reserved as Victim CAM. */
++	if (zx279133_ddr_first(offload) && entry->full) {
+ 		ret = zx279133_ddr_alloc(offload, entry, selector);
+ 		if (ret != -ENOSPC)
+ 			return ret;
+@@ -865,7 +938,7 @@ static int zx279133_flow_storage_alloc(struct zx279133_flow_offload *offload,
+ {
+ 	int ret;
+ 
+-	if (offload->ddr_ways > 1U) {
++	if (zx279133_ddr_first(offload)) {
+ 		entry->full = true;
+ 		return zx279133_flow_slot_alloc(offload, entry,
+ 						ZX279133_FAST_FULL_SELECTOR);
+@@ -1778,6 +1851,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 			}
+ 			if (zte_nppt_qos_split_enabled(offload->np)) {
+ 				data->egress_queue = act->priority;
++				data->prio_queue = act->priority;
+ 				data->prio_explicit = true;
+ 				data->egress_queue_set = true;
+ 			}
+@@ -1802,9 +1876,10 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "missing redirect or Ethernet rewrite");
+ 		return -EOPNOTSUPP;
+ 	}
+-	if (!data->prio_explicit && data->egress_queue == 4 &&
+-	    zte_nppt_is_companion_lan_fttr(offload->np, odev))
+-		data->egress_queue = 3;
++	data->companion_lan = zte_nppt_is_companion_lan_fttr(offload->np, odev);
++	if (data->companion_lan)
++		data->egress_queue = zx279133_companion_lan_queue(offload->np,
++								  data);
+ 	/*
+ 	 * When L3 terminates directly on a VLAN-filtering bridge (no br.VID
+ 	 * upper) or another caller omits the switchdev ingress VLAN, an
+@@ -1925,13 +2000,27 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		    ((*egress == ZX279133_FLOW_PORT_LAN ||
+ 		      spec->wan_egress_ssch) && !*gemport) ||
+ 		    (*ingress == ZX279133_FLOW_PORT_WAN &&
+-		     *egress == ZX279133_FLOW_PORT_WAN) ||
+-		    (spec->multi_port && *ingress == ZX279133_FLOW_PORT_LAN &&
+-		     *egress == ZX279133_FLOW_PORT_LAN && igemport == *gemport &&
+-		     !data->vlan.tagged && !data->vlan_push)) {
++		     *egress == ZX279133_FLOW_PORT_WAN)) {
+ 			NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported egress or WAN-to-WAN path");
+ 			return -EOPNOTSUPP;
+ 		}
++		/*
++		 * Untagged LAN-to-LAN routing back out of the ingress port: NAT
++		 * loopback, or two subnets on one port.  Same-port egress is
++		 * admitted, as before, when the frame arrives tagged or the rule
++		 * pushes a VLAN; whether the hardware sends either case back out
++		 * of its ingress port is not established, and the zfp-l2b
++		 * bridge path punts in_port == da_port to the CPU on purpose.
++		 * Keep it in software unless experimental_lan_hairpin is set.
++		 */
++		if (spec->multi_port && *ingress == ZX279133_FLOW_PORT_LAN &&
++		    *egress == ZX279133_FLOW_PORT_LAN && igemport == *gemport &&
++		    !data->vlan.tagged && !data->vlan_push &&
++		    !READ_ONCE(experimental_lan_hairpin)) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "same-port LAN hairpin/NAT loopback kept in software");
++			return -EOPNOTSUPP;
++		}
+ 		/*
+ 		 * zfp-wmm: single-pass multi_port L3 Wi-Fi egress carries SQM hw_q
+ 		 * in SPR[16][18:16] and valid marker in SPR[16][24] (fast[29] BIT(0)).
+@@ -2139,6 +2228,8 @@ static bool zx279133_flow_spec_equal(const struct zx279133_flow_spec *a,
+ 	       a->data.traffic_class_set == b->data.traffic_class_set &&
+ 	       a->data.egress_queue == b->data.egress_queue &&
+ 	       a->data.prio_explicit == b->data.prio_explicit &&
++	       a->data.prio_queue == b->data.prio_queue &&
++	       a->data.companion_lan == b->data.companion_lan &&
+ 	       a->data.pon_tcont == b->data.pon_tcont &&
+ 	       a->data.egress_queue_set == b->data.egress_queue_set &&
+ 	       !memcmp(&a->xlate, &b->xlate, sizeof(a->xlate)) &&
+@@ -2425,6 +2516,181 @@ zx279133_flow_notify_sqm_queue(bool flowtable, unsigned long cookie,
+ 					   spec->data.egress_queue);
+ }
+ 
++/*
++ * The NAT66 and the 4in6 tunnel fields of struct zx279133_flow_spec share one
++ * union.  flow_parse admits a tunnel on IPv4 rules only and NAT66 on IPv6
++ * rules only; a rule with both would program one half with the bytes of the
++ * other, so it is refused here whatever the parser let through.
++ */
++static_assert(offsetof(struct zx279133_flow_spec, tun_sipv6) ==
++	      offsetof(struct zx279133_flow_spec, xlate_src_v6));
++static_assert(offsetofend(struct zx279133_flow_spec, tun_hl) <=
++	      offsetofend(struct zx279133_flow_spec, nat66_dip_adj));
++
++static bool zx279133_flow_union_clash(const struct zx279133_flow_spec *spec)
++{
++	return spec->tun_4in6 &&
++	       (spec->ipv6 ||
++		(spec->nat_users & (ZX279133_WANID_USER_SNAT6 |
++				    ZX279133_WANID_USER_DNAT6)));
++}
++
++/* Layout the supplier reports now, as fnoffload uses it. */
++static u8 zx279133_info_ddr_ways(const struct zte_nppt_info *info)
++{
++	return (info->capabilities & ZTE_NPPT_CAP_4BULK_DDR) &&
++	       info->ddr_ways == ZX279133_DDR_WAYS_MAX ?
++	       ZX279133_DDR_WAYS_MAX : 1U;
++}
++
++static bool zx279133_info_geom_valid(const struct zte_nppt_info *info)
++{
++	return info->ikey_depth && info->ikey_depth <= ZX279133_GEOM_IKEY_MAX &&
++	       info->stat_depth && info->stat_depth <= ZX279133_GEOM_STAT_MAX &&
++	       info->age_depth && info->age_depth <= ZX279133_GEOM_AGE_MAX;
++}
++
++/*
++ * No flow holds a DDR bucket, ZCAM slot, IKEY, stat or age index.  Client
++ * limits hold only NPU host rows and meters, which no layout change moves.
++ */
++static bool zx279133_offload_hw_idle(struct zx279133_flow_offload *o)
++{
++	return !o->ddr_entries && !o->fast_full_zcam_used &&
++	       bitmap_empty(o->ddr_used, ZX279133_DDR_BUCKETS) &&
++	       bitmap_empty(o->ikey_used, ZX279133_GEOM_IKEY_MAX) &&
++	       bitmap_empty(o->stat_used, ZX279133_GEOM_STAT_MAX) &&
++	       bitmap_empty(o->age_used, ZX279133_GEOM_AGE_MAX);
++}
++
++/* Bank0 sweep caches follow age_depth; without them age falls back to RCLR. */
++static void zx279133_offload_age_cache_alloc(struct zx279133_flow_offload *o,
++					     bool sweep)
++{
++	kvfree(o->age_refcnt);
++	kvfree(o->age_last_gen);
++	o->age_refcnt = NULL;
++	o->age_last_gen = NULL;
++	o->age_sweep_valid = false;
++	if (!sweep)
++		return;
++	o->age_refcnt = kvcalloc(o->age_depth, sizeof(*o->age_refcnt),
++				 GFP_KERNEL);
++	o->age_last_gen = kvcalloc(o->age_depth, sizeof(*o->age_last_gen),
++				   GFP_KERNEL);
++	if (!o->age_refcnt || !o->age_last_gen) {
++		kvfree(o->age_refcnt);
++		kvfree(o->age_last_gen);
++		o->age_refcnt = NULL;
++		o->age_last_gen = NULL;
++		dev_warn(o->dev, "Bank0 age sweep cache alloc failed; using 1-bit RCLR\n");
++	} else {
++		o->age_sweep_gen = 1U;
++	}
++}
++
++/*
++ * A quarantined (stale) entry keeps its indices until a delete succeeds,
++ * which nf_flow_table only asks for when the connection ends.  While a new
++ * layout waits for an idle table, retry those deletes at most once a second
++ * (one pass, ending at the first failure),
++ * retiring the entries as a reset does, so they cannot hold every new flow
++ * in software.  A retired entry holds no hardware index.
++ */
++static void zx279133_offload_stale_retry(struct zx279133_flow_offload *o)
++{
++	struct zx279133_flow_entry *entry;
++	struct hlist_node *tmp;
++	u32 bkt;
++
++	if (time_before(jiffies, o->geom_retry_jiffies))
++		return;
++	o->geom_retry_jiffies = jiffies + HZ;
++	/* Stop at the first failure: the hardware is not answering yet. */
++	zx279133_flows_for_each_safe(o, bkt, tmp, entry)
++		if (entry->stale && !entry->retired &&
++		    zx279133_flow_entry_remove(o, entry, entry->cookie, NULL,
++					       true))
++			break;
++}
++
++/*
++ * fnoffload attaches when the module loads, usually before the supplier has
++ * prepared the hardware, when zte_nppt_get_info() still reports the default
++ * layout (one DDR way, default IKEY/stat/age depths).  A reset can also bring
++ * the supplier back with another layout, for example when the 4-Bulk
++ * miss-chain fails to install.  Compare the values on every new rule and
++ * after every reset, and take a new layout over while nothing is allocated
++ * in hardware.  Both callers hold the supplier datapath, so a ready supplier
++ * cannot change its layout under us.
++ *
++ * With the attach-time snapshot, a unit booted the usual way ran one DDR way
++ * with ZCAM-first placement, 4096 IKEYs and 1-bit RCLR age.  Taking the real
++ * layout over is the first time 4-Bulk DDR placement and the Bank0 age sweep
++ * actually run; neither has been run on hardware yet.  DDR-first places
++ * every flow as a full entry, which uses no IKEY; zcam_first=1 brings the
++ * multi/IKEY entries back, now with the supplier's IKEY depth (8192 where it
++ * set that up), still on top of the four DDR ways and the age sweep, so it
++ * is not a full return to the old behaviour either.
++ */
++static void zx279133_offload_geometry_sync(struct zx279133_flow_offload *o)
++{
++	struct zte_nppt_info info;
++	bool sweep;
++	u8 ways;
++
++	lockdep_assert_held(&o->lock);
++	zte_nppt_get_info(o->np, &info);
++	if (!info.ready)
++		return;
++	ways = zx279133_info_ddr_ways(&info);
++	sweep = !!(info.capabilities & ZTE_NPPT_CAP_AGE_SWEEP);
++	if (ways == o->ddr_ways && sweep == o->age_sweep_cap &&
++	    info.ikey_depth == o->ikey_depth &&
++	    info.stat_depth == o->stat_depth &&
++	    info.age_depth == o->age_depth) {
++		o->geom_pending = false;
++		return;
++	}
++	if (zx279133_info_geom_valid(&info) && !zx279133_offload_hw_idle(o))
++		zx279133_offload_stale_retry(o);
++	if (!zx279133_info_geom_valid(&info) ||
++	    !zx279133_offload_hw_idle(o)) {
++		if (!o->geom_pending)
++			dev_warn(o->dev,
++				 "NPU layout changed (ddr_ways %u->%u ikey %u->%u stat %u->%u age %u->%u); new flows stay in software until hardware flows are gone\n",
++				 o->ddr_ways, ways, o->ikey_depth,
++				 info.ikey_depth, o->stat_depth,
++				 info.stat_depth, o->age_depth,
++				 info.age_depth);
++		o->geom_pending = true;
++		return;
++	}
++	if (ways > 1U && !o->ddr_owners) {
++		o->ddr_owners = kvcalloc(ZX279133_DDR_BUCKETS,
++					 sizeof(*o->ddr_owners), GFP_KERNEL);
++		if (!o->ddr_owners)
++			dev_warn(o->dev, "DDR4 Cuckoo owner map alloc failed; using 4-left cascade\n");
++	}
++	o->ddr_ways = ways;
++	o->ikey_depth = info.ikey_depth;
++	o->stat_depth = info.stat_depth;
++	if (sweep != o->age_sweep_cap || info.age_depth != o->age_depth) {
++		o->age_depth = info.age_depth;
++		zx279133_offload_age_cache_alloc(o, sweep);
++	}
++	o->age_sweep_cap = sweep;
++	o->zcam_slots = info.zcam_slots ?: ZTE_NPPT_ZCAM_SLOTS;
++	o->zcam_reserve = info.zcam_reserve;
++	o->geom_pending = false;
++	o->geom_syncs++;
++	dev_info(o->dev,
++		 "NPU layout taken over: ddr_ways=%u placement=%s ikey=%u stat=%u age=%u age_sweep=%u\n",
++		 o->ddr_ways, zx279133_ddr_first(o) ? "ddr-first" :
++		 "zcam-first", o->ikey_depth, o->stat_depth, o->age_depth,
++		 !!o->age_last_gen);
++}
++
+ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 				 struct zx279133_flow_block *block,
+ 				 struct flow_cls_offload *f)
+@@ -2447,6 +2713,12 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 		return ret;
+ 	}
+ 	ret = zx279133_flow_parse(offload, bind_dev, f, &spec);
++	if (!ret && WARN_ONCE(zx279133_flow_union_clash(&spec),
++			      "fnoffload: flow spec union clash: 4in6 tunnel with IPv6/NAT66 refused\n")) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "NPPT 4in6 tunnel cannot share a rule with IPv6/NAT66");
++		ret = -EOPNOTSUPP;
++	}
+ 	if (ret) {
+ 		int remove_ret = 0;
+ 
+@@ -2627,6 +2899,19 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 			goto out_free;
+ 		}
+ 	}
++	/*
++	 * Only now, with an unchanged or QoS-only update of an installed rule
++	 * already handled in place, may a new placement start.  Take a new
++	 * supplier layout over if the table is idle; while it still waits,
++	 * placing with the old layout could use buckets the NPU no longer reads.
++	 */
++	zx279133_offload_geometry_sync(offload);
++	if (offload->geom_pending) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "NPU layout change pending, flow kept in software");
++		ret = -EAGAIN;
++		goto out_free;
++	}
+ 	/*
+ 	 * The hardware adds a PPPoE header only on the way out of the WAN
+ 	 * port: an entry for a session on a LAN port, a second WAN, is never
+@@ -4177,9 +4462,7 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
+ 
+ 	zte_nppt_get_info(np, &info);
+ 	if (info.api_version != ZTE_NPPT_API_VERSION ||
+-	    !info.ikey_depth || info.ikey_depth > ZX279132_FAST_IKEY_DEPTH ||
+-	    !info.stat_depth || info.stat_depth > ZX279132_FAST_STAT_DEPTH ||
+-	    !info.age_depth || info.age_depth > ZX279133_FAST_AGE_DEPTH ||
++	    !zx279133_info_geom_valid(&info) ||
+ 	    info.ddr_bytes != ZTE_NPPT_DDR_BYTES)
+ 		return ERR_PTR(-EPROTONOSUPPORT);
+ 	offload = kzalloc(sizeof(*offload), GFP_KERNEL);
+@@ -4192,14 +4475,15 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
+ 	offload->age_depth = info.age_depth;
+ 	offload->zcam_slots = info.zcam_slots ?: ZTE_NPPT_ZCAM_SLOTS;
+ 	offload->zcam_reserve = info.zcam_reserve;
+-	offload->ddr_ways = (info.capabilities & ZTE_NPPT_CAP_4BULK_DDR) &&
+-			    info.ddr_ways == ZX279133_DDR_WAYS_MAX ?
+-			    ZX279133_DDR_WAYS_MAX : 1U;
++	offload->ddr_ways = zx279133_info_ddr_ways(&info);
++	offload->is_zx279132 = !!(info.capabilities & ZTE_NPPT_CAP_ZX279132);
++	offload->age_sweep_cap = !!(info.capabilities & ZTE_NPPT_CAP_AGE_SWEEP);
+ 	kref_init(&offload->ref);
++	/* Sized for the largest layout: geometry_sync may grow the depths. */
+ 	offload->ddr_used = bitmap_zalloc(ZX279133_DDR_BUCKETS, GFP_KERNEL);
+-	offload->ikey_used = bitmap_zalloc(offload->ikey_depth, GFP_KERNEL);
+-	offload->age_used = bitmap_zalloc(offload->age_depth, GFP_KERNEL);
+-	offload->stat_used = bitmap_zalloc(offload->stat_depth, GFP_KERNEL);
++	offload->ikey_used = bitmap_zalloc(ZX279133_GEOM_IKEY_MAX, GFP_KERNEL);
++	offload->age_used = bitmap_zalloc(ZX279133_GEOM_AGE_MAX, GFP_KERNEL);
++	offload->stat_used = bitmap_zalloc(ZX279133_GEOM_STAT_MAX, GFP_KERNEL);
+ 	if (!offload->ddr_used || !offload->ikey_used ||
+ 	    !offload->age_used || !offload->stat_used) {
+ 		ret = -ENOMEM;
+@@ -4212,23 +4496,7 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
+ 		if (!offload->ddr_owners)
+ 			dev_warn(dev, "DDR4 Cuckoo owner map alloc failed; using 4-left cascade\n");
+ 	}
+-	if (info.capabilities & ZTE_NPPT_CAP_AGE_SWEEP) {
+-		offload->age_refcnt = kvcalloc(offload->age_depth,
+-					       sizeof(*offload->age_refcnt),
+-					       GFP_KERNEL);
+-		offload->age_last_gen = kvcalloc(offload->age_depth,
+-						 sizeof(*offload->age_last_gen),
+-						 GFP_KERNEL);
+-		if (!offload->age_refcnt || !offload->age_last_gen) {
+-			kvfree(offload->age_refcnt);
+-			kvfree(offload->age_last_gen);
+-			offload->age_refcnt = NULL;
+-			offload->age_last_gen = NULL;
+-			dev_warn(dev, "Bank0 age sweep cache alloc failed; using 1-bit RCLR\n");
+-		} else {
+-			offload->age_sweep_gen = 1U;
+-		}
+-	}
++	zx279133_offload_age_cache_alloc(offload, offload->age_sweep_cap);
+ 	if (offload->ddr_ways > 1U || offload->age_last_gen)
+ 		dev_info(dev,
+ 			 "NPU flow scale-up active: ddr_ways=%u cuckoo=%u age_sweep=%u bidir_age=%u entry_sz=%zu\n",
+@@ -4239,7 +4507,7 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
+ 	spin_lock_init(&offload->addr_lock);
+ 	INIT_DELAYED_WORK(&offload->addr_work, zx279133_offload_addr_work);
+ 	INIT_LIST_HEAD(&offload->instance_node);
+-	offload->cookie_ht_bits = (offload->ddr_ways > 1U) ? 16U : 12U;
++	offload->cookie_ht_bits = ZX279133_COOKIE_HT_BITS;
+ 	offload->cookie_ht = kvcalloc(1U << offload->cookie_ht_bits,
+ 				      sizeof(*offload->cookie_ht), GFP_KERNEL);
+ 	if (!offload->cookie_ht) {
+@@ -4300,8 +4568,13 @@ static bool zx279133_offload_active(void *priv)
+ 
+ static int zx279133_offload_reset(void *priv)
+ {
++	struct zx279133_flow_offload *offload = priv;
+ 	int ret = zx279133_flow_entries_clear(priv, true, true);
+ 
++	/* Retired entries hold no hardware index; take a new layout now. */
++	mutex_lock(&offload->lock);
++	zx279133_offload_geometry_sync(offload);
++	mutex_unlock(&offload->lock);
+ 	schedule_work(&zx279133_ft_resync_work);
+ 	return ret;
+ }
+@@ -4387,10 +4660,18 @@ static void zx279133_offload_recalc_queues_locked(
+ 					new_spec.gemport <= 46U && split;
+ 		if (!split || !entry->spec.data.prio_explicit) {
+ 			new_spec.data.prio_explicit = false;
++			new_spec.data.prio_queue = 0;
+ 			new_spec.data.egress_queue = zx279133_sqm_queue(
+ 				&new_spec.data, new_spec.ipv6,
+ 				new_spec.ip_proto, qmask);
+-		}
++		} else if (new_spec.data.companion_lan) {
++			new_spec.data.egress_queue = new_spec.data.prio_queue;
++		}
++		/* Follow the FTTR switch for the companion RJ45 queue choice. */
++		if (new_spec.data.companion_lan)
++			new_spec.data.egress_queue =
++				zx279133_companion_lan_queue(offload->np,
++							     &new_spec.data);
+ 		if (zx279133_flow_spec_equal(&entry->spec, &new_spec))
+ 			continue;
+ 		stat = entry->stat;
+--- a/drivers/net/ethernet/zte/zx279133-tm.c
++++ b/drivers/net/ethernet/zte/zx279133-tm.c
+@@ -908,11 +908,13 @@ u32 zx279133_ssch_companion_fill(struct zx279133_eth *eth)
+ /*
+  * With FTTR active the two ports share the uplink shaper.  CPU frames for FTTR
+  * have ZX279133_FTTR_SSCH_QID to themselves, which is bound by the 2.488G FTTR
+- * downstream.  The other queues carry hardware-forwarded frames for either
+- * port: bridged ones use fixed queues, routed flows are spread over all of
+- * them.  Bound those by the RJ45 link, but never below 1G: that would slow the
+- * FTTR downstream down to the speed of whatever is plugged into the RJ45 port.
+- * A 10M or 100M link is left to the switch then, as it was before.
++ * downstream.  The other queues carry hardware-forwarded frames for the RJ45
++ * port.  Each of them is paced at the RJ45 link rate (92% of a 10M, 100M or
++ * 1G link, 2.2G at 2.5G) with no floor, so no queue feeds the RJ45 port faster
++ * than it can send.  The port runs at 5.5G for both, so the queues alone
++ * bound the RJ45 traffic: while FTTR is on, fnoffload puts every routed flow
++ * for the RJ45 port on Q0, where zfp-l2b puts the bridged frames (CPU frames
++ * for lan1 use Q1).  Only the FTTR queue runs at 2.2G.
+  */
+ u32 zx279133_ssch_companion_queue_fill(struct zx279133_eth *eth, u8 queue)
+ {
+@@ -1538,8 +1540,10 @@ static void zx279133_se_frontend_restore(struct zx279133_eth *eth)
+ }
+ 
+ /*
+- * SDT14's 512-bit table IDs are in bulk 0.  Configure one 16 MiB, depth-18
+- * external hash table; later bulks remain available for independent hashes.
++ * SDT14's 512-bit table IDs are in bulk 0.  Split the 16 MiB window into four
++ * 4 MiB depth-16 bulks (0, 2, 3, 4).  Bulk 0 alone is what SDT14 looks up when
++ * the 4-Bulk miss-chain is not installed, so a single-way DDR flow must stay
++ * within its 65536 buckets (fnoffload ZX279133_DDR_WAY_BUCKETS).
+  */
+ static int zx279133_se_hash_prepare(struct zx279133_eth *eth)
+ {
+@@ -1629,6 +1633,7 @@ static void zx279133_se_hash_restore(struct zx279133_eth *eth)
+ 	       ZX279133_SE_ALG_HASH_DEPTH1);
+ 	memset(eth->se_hash_id_map, 0, sizeof(eth->se_hash_id_map));
+ 	eth->se_multi_idx_map = 0;
++	eth->se_ddr4_sdt_ready = false;
+ 	eth->se_age_done = false;
+ 	eth->se_hash_prepared = false;
+ }
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -962,6 +962,18 @@ struct zx279133_idm_desc {
+ 	__le32 metadata[6];
+ };
+ 
++/*
++ * Optional IDM RX histogram (debugfs zx279133-idm-punt): one slot per
++ * (ingress port, RX queue, metadata[0] trap type/reason) seen on the CPU.
++ */
++#define ZX279133_IDM_PUNT_SLOTS		512U
++#define ZX279133_IDM_PUNT_PROBES	16U
++
++struct zx279133_idm_punt_slot {
++	u32 key;
++	atomic_t count;
++};
++
+ struct zx279133_tx_slot {
+ 	struct sk_buff *skb;
+ 	struct xdp_frame *xdpf;
+@@ -1205,6 +1217,26 @@ struct zx279133_l2br_obs_ent {
+ 	unsigned long stamp;
+ };
+ 
++/*
++ * Why a frame of an armed L2B bridge reached the CPU instead of the zfp-l2b
++ * hardware path, replayed in software from the SDT 9 host rows the driver
++ * wrote (zx279133_nppt_l2br_observe_rx_skb(), IDM RX only), in the order
++ * the microcode checks: length, SMAC, then DMAC.
++ */
++enum zx279133_l2br_punt {
++	ZX279133_L2BR_PUNT_SHORT,	/* < 60 B without FCS (PPU pkt_len < 64) */
++	ZX279133_L2BR_PUNT_SA_MISS,	/* SMAC has no SDT 9 row */
++	ZX279133_L2BR_PUNT_SA_MASK,	/* SMAC row lacks this bridge's bit */
++	ZX279133_L2BR_PUNT_ROAM,	/* SMAC row points at another port */
++	ZX279133_L2BR_PUNT_FLOOD,	/* broadcast or multicast DMAC */
++	ZX279133_L2BR_PUNT_LOCAL,	/* DMAC is the bridge's own address */
++	ZX279133_L2BR_PUNT_DA_MISS,	/* DMAC has no SDT 9 row (unknown UC) */
++	ZX279133_L2BR_PUNT_DA_MASK,	/* DMAC row lacks this bridge's bit */
++	ZX279133_L2BR_PUNT_HAIRPIN,	/* DMAC row is the ingress port */
++	ZX279133_L2BR_PUNT_OTHER,	/* both rows hit: not an L2B decision */
++	ZX279133_L2BR_PUNT_NR,
++};
++
+ struct zx279133_phys_port {
+ 	struct net_device *ndev;
+ 	struct zx279133_netdev_stats stats;
+@@ -1256,6 +1288,9 @@ struct zx279133_eth {
+ 	struct zx279133_l2br_slot l2br_slots[ZX279133_MAX_L2_PON_BRIDGES];
+ 	struct zx279133_l2br_diag l2br_diags[ZX279133_MAX_L2BR_DIAGS];
+ 	struct zx279133_l2br_obs_ent l2br_obs_cache[ZX279133_L2BR_OBS_CACHE_SZ];
++	atomic64_t l2br_punt[ZX279133_MAX_L2_PON_BRIDGES][ZX279133_L2BR_PUNT_NR];
++	/* Punted on a member port with a VLAN of no armed slot: not counted. */
++	atomic64_t l2br_punt_foreign;
+ 	bool pon_o5_active;
+ 	bool primary_link_up;
+ 	bool ipv6_vid_key_active;
+@@ -1379,6 +1414,11 @@ struct zx279133_eth {
+ 	u32 se_hash_alg_crc_saved;
+ 	u32 se_hash_alg_bulk_saved;
+ 	u32 se_hash_alg_depth_saved[2];
++	/*
++	 * SE hash table IDs per key width.  IDs 8..19 (bulks 2, 3 and 4) are
++	 * reserved for the fixed DDR4 SDTs and never handed out dynamically:
++	 * see ZX279133_SE_HASH_DDR4_RSVD_T.
++	 */
+ 	u32 se_hash_id_map[4];
+ 	u32 se_multi_idx_map;
+ 	u32 smct_saved[18];
+@@ -1404,6 +1444,9 @@ struct zx279133_eth {
+ 	dma_addr_t rx_normal_bp_dma;
+ 	dma_addr_t tx_descs_dma;
+ 	u16 rx_cons[ZX279133_IDM_RX_QUEUES];
++	/* NULL unless the IDM RX histogram is switched on in debugfs. */
++	struct zx279133_idm_punt_slot __rcu *idm_punt;
++	atomic_t idm_punt_overflow;
+ 	u16 rx_bp_prod;
+ 	u8 rx_poll_cursor[2];
+ 	u16 rx_refill_pending;
+@@ -1536,6 +1579,10 @@ struct zx279133_eth {
+ 	bool ppu_mcode_prepared;
+ 	bool ppu_prolog_active;
+ 	bool ppu_ddr4_chain_active;
++	/* SDT 0x47/0x48/0x49 exist; the miss-chain is only armed on top of them. */
++	bool se_ddr4_sdt_ready;
++	/* Last 4-Bulk setup error (0 = none); fnoffload then runs single-way. */
++	int ppu_ddr4_chain_err;
+ 	u8 age_rclr128_mode;
+ 	bool ppu_usb_d22_loaded;
+ 	u32 ppu_firmware_crc32;
+@@ -1856,6 +1903,9 @@ bool zx279133_dev_terminates_l3_rcu(struct net_device *dev);
+ void zx279133_nppt_l2br_observe_skb(struct zx279133_eth *eth,
+ 				    struct net_device *dev,
+ 				    const struct sk_buff *skb);
++void zx279133_nppt_l2br_observe_rx_skb(struct zx279133_eth *eth,
++				       struct net_device *dev,
++				       const struct sk_buff *skb);
+ int zx279133_np_tun_runtime_sync(struct zx279133_eth *eth);
+ bool zx279133_np_tun_classify_enabled(const struct zx279133_eth *eth);
+ int zx279133_tun_apply_cmd(struct zx279133_eth *eth, const char *buf,
+@@ -1904,6 +1954,8 @@ int zx279133_wanid_get(struct zx279133_eth *eth, bool downstream,
+ void zx279133_wanid_put(struct zx279133_eth *eth, u8 wanid, u8 nat_users);
+ #ifdef CONFIG_DEBUG_FS
+ int zx279133_wanid_debugfs_init(struct zx279133_eth *eth);
++extern const struct file_operations zx279133_idm_punt_fops;
++void zx279133_idm_punt_free(void *data);
+ #else
+ static inline int zx279133_wanid_debugfs_init(struct zx279133_eth *eth)
+ {
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -65,6 +65,8 @@ struct seq_file;
+ #define ZTE_NPPT_CAP_USB_OFFLOAD	BIT_ULL(14)
+ #define ZTE_NPPT_CAP_4BULK_DDR		BIT_ULL(15)
+ #define ZTE_NPPT_CAP_AGE_SWEEP		BIT_ULL(16)
++/* Supplier is a ZX279132 (4096-slot ZCAM); fnoffload is always DDR-first there. */
++#define ZTE_NPPT_CAP_ZX279132		BIT_ULL(17)
+ 
+ enum zx279133_flow_port {
+ 	ZX279133_FLOW_PORT_NONE,
+@@ -218,6 +220,7 @@ bool zte_nppt_qos_split_enabled(struct zte_nppt *np);
+ u8 zte_nppt_qos_default_qmask(struct zte_nppt *np);
+ void zte_nppt_fttr_touch_mac(struct zte_nppt *np, const u8 *mac);
+ bool zte_nppt_is_companion_lan_fttr(struct zte_nppt *np, const struct net_device *dev);
++bool zte_nppt_companion_fttr_active(struct zte_nppt *np);
+ u64 zte_nppt_sqm_port_hits(struct zte_nppt *np);
+ bool zte_nppt_wan_mac_admitted(struct zte_nppt *np, const u8 *mac);
+ 

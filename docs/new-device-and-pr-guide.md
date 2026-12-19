@@ -347,5 +347,5 @@ Commit 标题建议采用清晰模块前缀，例如：
 ### 实机验证输出（请粘贴代码块）
 1. `cat /etc/os-release` 与 `cat /proc/mtd`：
 2. `zwrt-ppu-selftest --all` 与 `zwrt-ppu-selftest --all --json` 输出：
-3. （PON / Wi-Fi 机型选附）`zte-ponctl status`、`zte-ponctl ddm` 或 `/sys/kernel/debug/zx279133-wifi/status`：
+3. （PON / Wi-Fi 机型选附）`zte-ponctl status`、`zte-ponctl ddm` 或 `cat /sys/kernel/debug/zx279133_wifi`（单文件）：
 ```

@@ -703,7 +703,10 @@ function describeOafDb(cfg) {
 
 /* ds_bt_mode values the backend reads as "software" (mode 2) */
 function isDsBtSoftware(v) {
-	return v === 'software' || v === 'SOFTWARE' || v === 'Software' || v === '2';
+	if (v == null) return false;
+	v = String(v);
+	/* parse_ds_bt_mode_str(): strcasecmp(s, "software") || strcmp(s, "2") */
+	return v.toLowerCase() === 'software' || v === '2';
 }
 
 function describeDsBtStatus(cfg, queueSplit) {
@@ -4320,6 +4323,7 @@ return view.extend({
 		if (isDsBtSoftware(uci.get('sqm-npu', 'wan', 'ds_bt_mode')))
 			o.value(uci.get('sqm-npu', 'wan', 'ds_bt_mode'), _('[Not hardware] Downstream BT in a CPU software queue (legacy setting, not recommended)'));
 		o.default = 'auto';
+		self.dsBtOption = o;
 
 		/* --- Tab 2: Autorate --- */
 		o = s.taboption('autorate', form.Flag, 'autorate', _('Enable Load-Aware NPU Autorate'),
@@ -4441,13 +4445,38 @@ return view.extend({
 		});
 	},
 
+	/* Asked before anything is staged: a cancelled save leaves no pending
+	 * change behind that the header "Apply" could still push out. */
+	confirmDsBtMode: function() {
+		var opt = this.dsBtOption, v;
+
+		try {
+			v = (opt && typeof opt.formvalue === 'function') ? opt.formvalue('wan') : null;
+		} catch (e) {
+			v = null;
+		}
+		if (v == null)
+			v = uci.get('sqm-npu', 'wan', 'ds_bt_mode');
+		if (!isDsBtSoftware(v))
+			return true;
+		return window.confirm(_('Downstream BT suppression is set to the software queue: downstream BT traffic leaves the NPU and is shaped by the CPU. Keep this non-hardware setting?'));
+	},
+
+	handleSave: function(ev) {
+		if (!this.confirmDsBtMode()) {
+			ui.addNotification(null, E('p', {},
+				[_('Not applied: choose a hardware downstream BT mode first.')]), 'warning');
+			var err = new Error(_('Not applied: choose a hardware downstream BT mode first.'));
+			err.dsBtCancelled = true;
+			return Promise.reject(err);
+		}
+		return this.super('handleSave', [ev]);
+	},
+
 	handleSaveApply: function(ev, mode) {
 		var self = this;
-		self.weightDraft = null;
 		return this.handleSave(ev).then(function() {
-			if (isDsBtSoftware(uci.get('sqm-npu', 'wan', 'ds_bt_mode')) &&
-			    !window.confirm(_('Downstream BT suppression is set to the software queue: downstream BT traffic leaves the NPU and is shaped by the CPU. Keep this non-hardware setting?')))
-				throw new Error(_('Not applied: choose a hardware downstream BT mode first.'));
+			self.weightDraft = null;
 			if (uci.get('sqm-npu', 'wan', 'oaf_mode') != null)
 				uci.unset('sqm-npu', 'wan', 'oaf_mode');
 			if (uci.get('sqm-npu', 'wan', 'enable_oaf_sigs') != null)
@@ -4464,6 +4493,8 @@ return view.extend({
 			}
 			return self.fetchPanelData();
 		}).catch(function(err) {
+			if (err && err.dsBtCancelled)
+				return;
 			ui.addNotification(null, E('p', {},
 				['保存或应用配置失败：' + (err && err.message ? err.message : String(err))]), 'danger');
 		});

@@ -55,7 +55,10 @@ static bool write_sysfs_str(const char *path, const char *val)
  *    row; then it stays off until the FTTR configuration is loaded again.
  * The marker goes away once the unit has run with the feature for
  * FTTR_UP_HW_SETTLE_MS (that also clears the count), on a clean stop of an
- * armed daemon, and when the configuration is loaded again. The count of all
+ * armed daemon, and when the configuration is loaded again (any zte.fttr
+ * reload, as before: a held unit is released and tries at once). A clean
+ * reboot inside FTTR_UP_HW_SETTLE_MS of a try is a clean stop, so it clears
+ * the count too; only a start that never stops cleanly counts. The count of all
  * bad starts and the time of the last one are kept in FTTR_UP_HW_HISTORY,
  * which is written only when a bad start is found.
  */
@@ -257,7 +260,6 @@ static void up_hw_check_marker(struct fttr_ctx *ctx, const char *now)
 	size_t vlen;
 
 	ctx->up_hw_checked = true;
-	up_hw_load_history(ctx);
 	if (read_small_file(FTTR_UP_HW_MARKER, text, sizeof(text)) < 0)
 		return;
 
@@ -1209,6 +1211,8 @@ int main(int argc, char **argv)
 	 */
 	uloop_init();
 	load_uci_config(&g_ctx);
+	/* Trip history for ubus status, whatever hw_upstream is set to */
+	up_hw_load_history(&g_ctx);
 	fttr_sync_datapath_sysfs(&g_ctx, true);
 
 	int omci_rc = omci_olt_open(&g_ctx);

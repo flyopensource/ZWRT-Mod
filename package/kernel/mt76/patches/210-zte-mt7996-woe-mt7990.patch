@@ -18,44 +18,53 @@ G100P firmware (mtk_pci.ko / mt_wifi.ko / np.ko, woe cfg chip_id=0):
   CPU path. RX header translation is kept on while WOE is active.
 - flowtable forward path DEV_PATH_IEEE80211 when WOE is active.
 
-Gated on CONFIG_MT7996E plus CONFIG_ZTE_ZX279133_ETH in the kernel
-config, MT7990, single HIF, no WED/NPU, and zte_woe_available().
+Built only when the package passes CONFIG_MT7996_ZTE_WOE=y (TARGET_zte,
+together with DEPENDS on kmod-zte-npu: mt7996e then links against npu.ko)
+and the kernel has CONFIG_ZTE_ZX279133_ETH. At run time it needs MT7990,
+a single HIF, no WED/NPU and zte_woe_available() (WOE DT node enabled).
 mt7996e.zte_woe_en=0 turns it off at load time.
 
-The PPU side (mcode_mtk7992 RX overlay for connac3 RXD) is in kernel
-patch 755; without it WOE0 RX punts everything.
+The PPU side (mcode_mtk7992 RX overlay for the connac3 RXD) comes with
+kernel patch 755 and the np.c selection; the G100P DT must not enable
+the WOE node before that, or the MT7916 RX overlay would run.
 
 Signed-off-by: vhu231
 ---
 diff --git a/Makefile b/Makefile
-index f1ba6de..c132a31 100644
+index f1ba6de..d96357b 100644
 --- a/Makefile
 +++ b/Makefile
-@@ -1,6 +1,14 @@
+@@ -1,6 +1,18 @@
  # SPDX-License-Identifier: BSD-3-Clause-Clear
  EXTRA_CFLAGS += -Werror -DCONFIG_MT76_LEDS
  obj-m := mt76.o
 +
 +# ZTE ZX279133 hardware WOE for mt7996e (MT7993): the core needs the same
 +# struct mt76_dev layout and dma.c hooks as mt7996e, so set it for every dir.
++# The package sets CONFIG_MT7996_ZTE_WOE=y on TARGET_zte (with the
++# kmod-zte-npu dependency); the kernel must have the ZX279133 driver.
 +ifneq ($(CONFIG_MT7996E),)
++ifneq ($(CONFIG_MT7996_ZTE_WOE),)
 +ifneq ($(CONFIG_ZTE_ZX279133_ETH),)
 +subdir-ccflags-y += -DCONFIG_MT7915_ZTE_WOE -DCONFIG_MT7996_ZTE_WOE
++endif
 +endif
 +endif
  obj-$(CONFIG_MT76_USB) += mt76-usb.o
  obj-$(CONFIG_MT76_SDIO) += mt76-sdio.o
  obj-$(CONFIG_MT76x02_LIB) += mt76x02-lib.o
 diff --git a/mt7996/Makefile b/mt7996/Makefile
-index 69d2d4b..12a1e42 100644
+index 69d2d4b..c5fa56d 100644
 --- a/mt7996/Makefile
 +++ b/mt7996/Makefile
-@@ -7,3 +7,6 @@ mt7996e-y := pci.o init.o dma.o eeprom.o main.o mcu.o mac.o \
+@@ -7,3 +7,8 @@ mt7996e-y := pci.o init.o dma.o eeprom.o main.o mcu.o mac.o \
  
  mt7996e-$(CONFIG_MT7996_NPU) += npu.o
  mt7996e-$(CONFIG_DEV_COREDUMP) += coredump.o
++ifneq ($(CONFIG_MT7996_ZTE_WOE),)
 +ifneq ($(CONFIG_ZTE_ZX279133_ETH),)
 +mt7996e-y += zte_woe.o
++endif
 +endif
 diff --git a/mt7996/init.c b/mt7996/init.c
 index 6899fb9..4ccabdc 100644
@@ -145,7 +154,7 @@ index f0b9065..ea3d0e9 100644
  	if (!is_mt7996(&dev->mt76) && dev->mt76.hwrro_mode == MT76_HWRRO_V3)
  		mt76_set(dev, MT_RRO_3_0_EMU_CONF, MT_RRO_3_0_EMU_CONF_EN_MASK);
 diff --git a/mt7996/main.c b/mt7996/main.c
-index feafbe0..1f74fec 100644
+index feafbe0..5c817ed 100644
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
 @@ -386,6 +386,10 @@ int mt7996_vif_link_add(struct mt76_phy *mphy, struct ieee80211_vif *vif,
@@ -224,7 +233,7 @@ index feafbe0..1f74fec 100644
  		if (enabled)
  			set_bit(MT_WCID_FLAG_HDR_TRANS,
  				&msta_link->wcid.flags);
-@@ -2302,6 +2329,43 @@ out:
+@@ -2302,6 +2329,42 @@ out:
  	return ret;
  }
  
@@ -243,10 +252,9 @@ index feafbe0..1f74fec 100644
 +	struct wireless_dev *wdev = vif ? ieee80211_vif_to_wdev(vif) : NULL;
 +	struct mt7996_sta_link *msta_link;
 +
-+	if (!vif || (vif->type != NL80211_IFTYPE_AP &&
-+		     vif->type != NL80211_IFTYPE_AP_VLAN &&
-+		     !(vif->type == NL80211_IFTYPE_STATION &&
-+		       wdev && wdev->use_4addr)))
++	/* AP / WDS AP_VLAN only in v1, like mt7996_woe_vif_ndev() */
++	if (!vif || !wdev || (vif->type != NL80211_IFTYPE_AP &&
++			      vif->type != NL80211_IFTYPE_AP_VLAN))
 +		return -EOPNOTSUPP;
 +
 +	msta_link = mt7996_sta_link(msta, msta->deflink_id);
@@ -268,7 +276,7 @@ index feafbe0..1f74fec 100644
  static int
  mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
  			     struct ieee80211_vif *vif,
-@@ -2315,6 +2379,12 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+@@ -2315,6 +2378,12 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
  	struct mt7996_sta_link *msta_link;
  	struct mt7996_vif_link *link;
  
@@ -319,10 +327,10 @@ index 12523dd..6fcd02e 100644
  		goto free_hif2_irq;
 diff --git a/mt7996/zte_woe.c b/mt7996/zte_woe.c
 new file mode 100644
-index 0000000..8bd1b6b
+index 0000000..3f9fe07
 --- /dev/null
 +++ b/mt7996/zte_woe.c
-@@ -0,0 +1,1396 @@
+@@ -0,0 +1,1408 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 hardware WOE adapter for mt76 / mt7996e (MT7993, "MT7990")
@@ -1153,7 +1161,9 @@ index 0000000..8bd1b6b
 +
 +	b->tx_q = tx_q;
 +	tx_q->flags |= MT_QFLAG_ZTE_WOE_TX;
-+	mt7996_woe_op_tx_sync_idx(mdev, tx_q);
++	if (!mt7996_woe_op_tx_sync_idx(mdev, tx_q))
++		dev_warn(mdev->dev, "ZTE WOE%u: TX ring not redirected\n",
++			 b->woe_id);
 +
 +	if (ctx->bar0_pa && !upper_32_bits(ctx->bar0_pa) && tx_q->regs) {
 +		u32 reg_off = (u32)((u8 __iomem *)tx_q->regs -
@@ -1291,6 +1301,17 @@ index 0000000..8bd1b6b
 +		return;
 +	}
 +
++	/*
++	 * CPU tokens [0..1023]; WOE owns Band0 [1024..3071] + Band1
++	 * [4096..8191]. Publish the context before binding the TX rings:
++	 * tx_sync_idx looks the band up through mdev->woe.
++	 */
++	mdev->token_start = 0;
++	mdev->token_size = 1024;
++	mdev->woe_ops = &mt7996_mt76_woe_ops;
++	WRITE_ONCE(ctx->active, true);
++	WRITE_ONCE(mdev->woe, ctx);
++
 +	mt7996_woe_bind_tx(ctx, &ctx->bands[0], dev->mphy.q_tx[0]);
 +	if (mdev->phys[MT_BAND1])
 +		mt7996_woe_bind_tx(ctx, &ctx->bands[1],
@@ -1300,13 +1321,6 @@ index 0000000..8bd1b6b
 +		ctx->trap_cb_registered = true;
 +	if (!zte_woe_tm_red_relax(true))
 +		ctx->red_relaxed = true;
-+
-+	/* CPU tokens [0..1023]; WOE owns Band0 [1024..3071] + Band1 [4096..8191] */
-+	mdev->token_start = 0;
-+	mdev->token_size = 1024;
-+	WRITE_ONCE(ctx->active, true);
-+	mdev->woe = ctx;
-+	mdev->woe_ops = &mt7996_mt76_woe_ops;
 +
 +	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
 +		struct mt7996_woe_band *b = &ctx->bands[i];
@@ -1539,10 +1553,14 @@ index 0000000..8bd1b6b
 +
 +	if (!wdev)
 +		return NULL;
-+	/* AP, 4-addr WDS AP_VLAN and 4-addr STA backhaul; no mesh point */
++	/*
++	 * AP and 4-addr WDS AP_VLAN only. 4-addr STA backhaul and MLD vifs
++	 * stay on the CPU path in v1 (no sta_4addr WLTBL hook yet).
++	 */
 +	if (vif->type != NL80211_IFTYPE_AP &&
-+	    vif->type != NL80211_IFTYPE_AP_VLAN &&
-+	    !(vif->type == NL80211_IFTYPE_STATION && wdev->use_4addr))
++	    vif->type != NL80211_IFTYPE_AP_VLAN)
++		return NULL;
++	if (ieee80211_vif_is_mld(vif))
 +		return NULL;
 +	return wdev->netdev;
 +}
@@ -1717,7 +1735,9 @@ index 0000000..8bd1b6b
 +		spin_unlock_bh(&ctx->refill_q->lock);
 +	}
 +	mt7996_zte_woe_post_rro_start(dev);
++	local_bh_disable();
 +	napi_schedule(&mdev->napi[MT_RXQ_RRO_RXDMAD_C]);
++	local_bh_enable();
 +}
 diff --git a/mt7996/zte_woe.h b/mt7996/zte_woe.h
 new file mode 100644

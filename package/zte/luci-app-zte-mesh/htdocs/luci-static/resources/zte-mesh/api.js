@@ -265,7 +265,7 @@ function ensureCss() {
 	var link = document.createElement('link');
 	link.id = CSS_ID;
 	link.rel = 'stylesheet';
-	link.href = L.resource('zte-mesh/zte-mesh.css') + '?v=3.0.0-r6';
+	link.href = L.resource('zte-mesh/zte-mesh.css') + '?v=3.0.0-r7';
 	document.head.appendChild(link);
 }
 

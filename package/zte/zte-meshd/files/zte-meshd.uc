@@ -4819,6 +4819,17 @@ function assemble_topology_snapshot() {
 		return '';
 	};
 
+	const wired_cli_conflicts_ctrl_fdb = (cm, bh_port, is_wds) => {
+		const wfp = fdb_info.mac_to_port[cm] || '';
+		if (!length(wfp))
+			return false;
+		if (is_wds)
+			return !is_wireless_bridge_port(wfp);
+		if (length(bh_port) && bh_port != 'br-lan')
+			return wfp != bh_port;
+		return false;
+	};
+
 	const resolve_wired_port_speed = (mac_lc, rx_ifname) => {
 		let port = resolve_fdb_port_any(mac_lc);
 		if (!length(port) && length(rx_ifname) && rx_ifname != 'br-lan' && fdb_info.port_speed[rx_ifname])
@@ -4856,6 +4867,8 @@ function assemble_topology_snapshot() {
 
 	const port_node_count = {};
 	for (let n in nodes) {
+		let agent_bh_port = '';
+		let agent_is_wds = false;
 		if (n.role == 'agent') {
 			const pmac = lc('' + (n.br_mac || n.al_mac || ''));
 			const ps = resolve_wired_port_speed(pmac, n.rx_ifname || '');
@@ -4880,14 +4893,23 @@ function assemble_topology_snapshot() {
 				}
 				port_node_count[ps.port] = (port_node_count[ps.port] || 0) + 1;
 			}
+			agent_bh_port = n.backhaul_port || ps.port || '';
+			agent_is_wds = (n.backhaul_type == 'wds') ||
+				       (length(agent_bh_port) > 0 && is_wireless_bridge_port(agent_bh_port));
 		}
+		const kept_clis = [];
 		for (let c in (n.clients || [])) {
 			const cm = lc('' + (c.mac || ''));
 			const hm = lan_meta[cm];
 			if (hm?.ip && !c.ip) c.ip = hm.ip;
 			if (hm?.hostname && !c.hostname) c.hostname = hm.hostname;
 			if (!c.conn_type) c.conn_type = 'wifi';
+			if (n.role == 'agent' && c.conn_type == 'wired' &&
+			    wired_cli_conflicts_ctrl_fdb(cm, agent_bh_port, agent_is_wds))
+				continue;
+			push(kept_clis, c);
 		}
+		n.clients = kept_clis;
 	}
 
 	const objs = bus_list();
@@ -5066,11 +5088,8 @@ function assemble_topology_snapshot() {
 					for (let wc in tp_info.wired_clients) {
 						const cm = wc.mac;
 						if (seen_cli[cm] || is_mesh_infra_mac(cm)) continue;
-						/* PH-03d: Cross-verify FDB port when hosts_info omits parent_mac */
-						if (!wc.has_parent_mac && !is_wds_bh && length(ps.port)) {
-							const wfp = resolve_fdb_port_any(cm);
-							if (length(wfp) && wfp != ps.port) continue;
-						}
+						/* Always cross-verify controller exact FDB port even when TPDS stamps parent_mac */
+						if (wired_cli_conflicts_ctrl_fdb(cm, ps.port, is_wds_bh)) continue;
 						seen_cli[cm] = true;
 						const hm = lan_meta[cm] || {};
 						push(clis, {
@@ -5083,6 +5102,7 @@ function assemble_topology_snapshot() {
 					for (let ws in p.wired_stas) {
 						const cm = lc('' + (ws?.mac || ''));
 						if (!length(cm) || seen_cli[cm] || is_mesh_infra_mac(cm)) continue;
+						if (wired_cli_conflicts_ctrl_fdb(cm, ps.port, is_wds_bh)) continue;
 						seen_cli[cm] = true;
 						const hm = lan_meta[cm] || {};
 						push(clis, {

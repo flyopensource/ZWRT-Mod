@@ -302,7 +302,9 @@ function run_read_cmd(cmd) {
 		return { code: 1, stdout: '', stderr: 'popen failed' };
 	const out = fd.read('all') || '';
 	const rc = fd.close();
-	return { code: (type(rc) == 'int') ? rc : 0, stdout: out, stderr: '' };
+	if (type(rc) != 'int')
+		return { code: 1, stdout: '', stderr: 'command wait failed' };
+	return { code: rc, stdout: out, stderr: '' };
 }
 
 function run_mgr_subcmd(subcmd, payload) {
@@ -853,31 +855,47 @@ function build_status_json() {
 		};
 	}
 
-	const r = run_read_cmd(`${PONCTL} status-json`);
-	if (r.code != 0)
-		return r;
+	let last_err = 'zte-ponctl status-json returned empty or invalid JSON';
+	let last_code = 1;
 
-	const trimmed = trim(r.stdout);
-	if (!length(trimmed))
-		return r;
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const r = run_read_cmd(`${PONCTL} status-json`);
+		if (r.code != 0) {
+			last_code = r.code;
+			last_err = length(trim(r.stderr || '')) ? trim(r.stderr) : `zte-ponctl status-json exited with code ${r.code}`;
+			continue;
+		}
 
-	const slave_json = sprintf('%J', slave);
-	const extra_caps = (index(trimmed, '"capabilities":') >= 0) ? '' : `,"capabilities":${sprintf('%J', caps)}`;
-	const extra_slave = (index(trimmed, '"fttr_slave":') >= 0) ? '' : `,"fttr_slave":${slave_json}`;
+		const trimmed = trim(r.stdout || '');
+		if (!length(trimmed)) {
+			last_code = 1;
+			last_err = 'zte-ponctl status-json returned empty output';
+			continue;
+		}
 
-	if (!length(extra_caps) && !length(extra_slave)) {
-		r.stdout = `${trimmed}\n`;
-		return r;
+		let parsed = null;
+		try {
+			parsed = json(trimmed);
+		} catch (e) {
+			parsed = null;
+		}
+		if (type(parsed) != 'object') {
+			last_code = 1;
+			last_err = 'zte-ponctl status-json returned invalid JSON';
+			continue;
+		}
+
+		if (parsed.capabilities == null || parsed.fttr_slave == null) {
+			if (parsed.capabilities == null)
+				parsed.capabilities = caps;
+			if (parsed.fttr_slave == null)
+				parsed.fttr_slave = slave;
+			return { code: 0, stdout: sprintf('%J\n', parsed), stderr: '' };
+		}
+		return { code: 0, stdout: `${trimmed}\n`, stderr: '' };
 	}
-	if (trimmed == '{}') {
-		r.stdout = `{"capabilities":${sprintf('%J', caps)},"fttr_slave":${slave_json}}\n`;
-		return r;
-	}
-	if (substr(trimmed, 0, 1) == '{' && substr(trimmed, -1) == '}') {
-		r.stdout = `${substr(trimmed, 0, length(trimmed) - 1)}${extra_caps}${extra_slave}}\n`;
-		return r;
-	}
-	return r;
+
+	return { code: last_code, stdout: '', stderr: last_err };
 }
 
 function build_hw_regs() {

@@ -36,7 +36,8 @@ inside it.
 
 4. G24: FTTR FDB 512 -> 1024 entries; a learn refused on a full table
    (fdb_full) and a SDT 0x0c row that does not fit (zcam_fail, retried every
-   10 s by the next learn) are counted in debugfs fttr. FTTR priority queue:
+   10 s by the next learn) are counted in debugfs fttr; debugfs fttr-fdb
+   lists the entries (mac, vid, gem, onu, age, hw). FTTR priority queue:
    Q5 of the companion port runs strict priority with a 50 Mb/s cap and Q4
    gives up the Q5 and Q7 rates (Q4 2.134G + Q5 50M + Q7 16M = the 2.2G
    FTTR pacing). CPU frames to fttr0 with skb->priority >= 5, PCP >= 5 or
@@ -294,7 +295,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		   READ_ONCE(eth->fttr_enabled) ? 1U : 0U,
  		   READ_ONCE(eth->zfp_fttr_active) ? 1U : 0U,
  		   ZX279133_ZX201_FTTR_UNI_PORT, eth->miniolt_hash_table_id,
-@@ -1485,7 +1602,15 @@ static int zx279133_fttr_debugfs_show(struct seq_file *s, void *unused)
+@@ -1485,10 +1602,43 @@ static int zx279133_fttr_debugfs_show(struct seq_file *s, void *unused)
  		   READ_ONCE(eth->fttr_up_hw) ? 1U : 0U,
  		   READ_ONCE(eth->fttr_up_hw_active) ? 1U : 0U,
  		   READ_ONCE(eth->fttr_up_gem_ok) ? 1U : 0U,
@@ -311,7 +312,43 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	return 0;
  }
  DEFINE_SHOW_ATTRIBUTE(zx279133_fttr_debugfs);
-@@ -1538,6 +1663,8 @@ int zx279133_fttr_init(struct zx279133_eth *eth)
++
++/*
++ * One line per FDB entry, for the management pages (which client sits behind
++ * which slave): "<mac> vid=<n> gem=0x<gem> onu=<id> age=<s> hw=<0|1>".
++ */
++static int zx279133_fttr_fdb_debugfs_show(struct seq_file *s, void *unused)
++{
++	struct zx279133_eth *eth = s->private;
++	struct zx279133_fttr_fdb_entry *e;
++	unsigned long now = jiffies;
++	unsigned int bkt;
++
++	rcu_read_lock();
++	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
++		hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[bkt], hnode)
++			seq_printf(s, "%pM vid=%u gem=0x%04x onu=%u age=%u hw=%u\n",
++				   e->addr, READ_ONCE(e->vid),
++				   READ_ONCE(e->gemport), READ_ONCE(e->onu_id),
++				   jiffies_to_msecs(now - READ_ONCE(e->updated)) / 1000U,
++				   READ_ONCE(e->zrow.words) ? 1U : 0U);
++	}
++	rcu_read_unlock();
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(zx279133_fttr_fdb_debugfs);
+ #endif
+ 
+ static void zx279133_fttr_cleanup(void *data)
+@@ -1523,6 +1673,7 @@ static void zx279133_fttr_cleanup(void *data)
+ #ifdef CONFIG_DEBUG_FS
+ 	debugfs_remove(eth->fttr_debugfs);
+ 	eth->fttr_debugfs = NULL;
++	debugfs_lookup_and_remove("zx279133-fttr-fdb", NULL);
+ #endif
+ }
+ 
+@@ -1538,6 +1689,8 @@ int zx279133_fttr_init(struct zx279133_eth *eth)
  		INIT_HLIST_HEAD(&eth->fttr_fdb_ht[i]);
  	eth->fttr_hairpin_en = true;
  	eth->fttr_client_isolate = false;
@@ -320,6 +357,15 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	atomic64_set(&eth->fttr_isolate_tx_drops, 0);
  	atomic64_set(&eth->fttr_isolate_rx_drops, 0);
  	atomic64_set(&eth->fttr_rx_no_gem, 0);
+@@ -1622,6 +1775,8 @@ int zx279133_companion_fttr_register(struct zx279133_eth *eth)
+ 	eth->fttr_debugfs = debugfs_create_file("zx279133-fttr", 0400, NULL,
+ 						eth,
+ 						&zx279133_fttr_debugfs_fops);
++	debugfs_create_file("zx279133-fttr-fdb", 0400, NULL, eth,
++			    &zx279133_fttr_fdb_debugfs_fops);
+ #endif
+ 	dev_info(eth->dev,
+ 		 "%s: companion FTTR downlink port registered (UNI56, 0x0702/SDT0x0c, ZFP %u..%u)\n",
 --- a/drivers/net/ethernet/zte/zx279133-host.c
 +++ b/drivers/net/ethernet/zte/zx279133-host.c
 @@ -96,9 +96,15 @@ struct zx279133_host_manager {

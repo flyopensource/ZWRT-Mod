@@ -62,6 +62,7 @@ return view.extend({
 			'bwmap_not_ready': '带宽图引擎未就绪',
 			'start_failed': '硬件 DBA 启动失败',
 			'no_grants': '没有从光猫能发上行',
+			'no_grants_provisional': '在线从光猫同时静默（暂定：约 1 分钟内没有从光猫回来就重新启用硬件 DBA）',
 			'sn_window_stuck': '注册窗口发不出去',
 			'table_write_timeout': 'T-CONT 表写入无应答',
 			'engine_stalled': '带宽图引擎停止',

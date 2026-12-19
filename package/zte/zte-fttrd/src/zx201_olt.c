@@ -141,6 +141,7 @@ static int zx201_urx_read(struct fttr_ctx *ctx, uint32_t mem_id, uint32_t addr,
 static int zx201_dba_init_maps(struct fttr_ctx *ctx, uint32_t id, bool *ready);
 static int zx201_dba_start(struct fttr_ctx *ctx, uint32_t id);
 static void zx201_dba_leftover(struct fttr_ctx *ctx);
+static int zx201_dba_static_start(struct fttr_ctx *ctx, uint32_t id);
 
 static int zx201_send_ploamd_checked(struct fttr_ctx *ctx, uint8_t onu_id,
 				     uint8_t msg_id, const uint8_t payload[10],
@@ -872,18 +873,8 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 		if (drc < 0)
 			goto fail_wedge;
 	}
-	if (!ctx->dba_hw) {
-		/* static: this daemon writes the bandwidth map itself, so the
-		 * hardware DBA clock stays off (what stock Sub_DbaManagerDisable
-		 * does; stock itself never runs without it). While it runs, the
-		 * chip keeps replacing the steady map with its own.
-		 */
-		zx201_dba_leftover(ctx);
-		if (zx201_dba_init_maps(ctx, id, NULL) < 0 ||
-		    zx201_write_checked(ctx, ZX201_REG_DBA_PLOAM_CTRL, 0x00000011U, id, "dba_ploam_ctrl") < 0 ||
-		    zx201_write_checked(ctx, ZX201_REG_DBA_TMCTRL, 0x00020000U, id, "dba_tmctrl_off") < 0)
-			goto fail_wedge;
-	}
+	if (!ctx->dba_hw && zx201_dba_static_start(ctx, id) < 0)
+		goto fail_wedge;
 
 	/* Broadcast ITU-T G.984.3 Upstream_Overhead (0x01) + Extended_Burst_Length (0x14):
 	 * [0]=guard(0x20), [1]=type1(0), [2]=type2(0), [3]=type3_pat(0xaa),
@@ -1494,6 +1485,7 @@ const char *zx201_dba_reason_name(uint8_t reason)
 	case FTTR_DBA_R_CBARDY: return "bwmap_not_ready";
 	case FTTR_DBA_R_INIT: return "start_failed";
 	case FTTR_DBA_R_NO_GRANTS: return "no_grants";
+	case FTTR_DBA_R_NO_GRANTS_PROV: return "no_grants_provisional";
 	case FTTR_DBA_R_SN_WINDOW: return "sn_window_stuck";
 	case FTTR_DBA_R_TABLE: return "table_write_timeout";
 	case FTTR_DBA_R_STALLED: return "engine_stalled";
@@ -1772,6 +1764,23 @@ static void zx201_dba_leftover(struct fttr_ctx *ctx)
 }
 
 /*
+ * static: this daemon writes the bandwidth map itself, so the hardware DBA
+ * clock stays off (what stock Sub_DbaManagerDisable does; stock itself
+ * never runs without it). While it runs, the chip keeps replacing the
+ * steady map with its own. The daemon start and a re-arm that did not get
+ * hw DBA going (zx201_dba_rearm) end here.
+ */
+static int zx201_dba_static_start(struct fttr_ctx *ctx, uint32_t id)
+{
+	zx201_dba_leftover(ctx);
+	if (zx201_dba_init_maps(ctx, id, NULL) < 0 ||
+	    zx201_write_checked(ctx, ZX201_REG_DBA_PLOAM_CTRL, 0x00000011U, id, "dba_ploam_ctrl") < 0 ||
+	    zx201_write_checked(ctx, ZX201_REG_DBA_TMCTRL, 0x00020000U, id, "dba_tmctrl_off") < 0)
+		return -EIO;
+	return 0;
+}
+
+/*
  * Stock Sub_DbaManagerEnable @0x21ed00, after Sub_InitDbaManagerByLink:
  * DbaSetDefaultCfg, Drv_Tcont_FuncSet(1), BwMapInitToHW, DbaClockEnable,
  * Drv_CbaModeSet(1). Registers that stock writes field by field over what it
@@ -1914,8 +1923,12 @@ static int zx201_dba_start(struct fttr_ctx *ctx, uint32_t id)
 }
 
 /* Back to the static map, at run time. Slaves in O5 stay online, but the
- * watchdog judges a lone slave only by registrations that never got through
- * (FTTR_DBA_FRESH_STRIKES), so that one was dropped before it came to this.
+ * watchdog judges newly ranged slaves only by registrations that never got
+ * through (FTTR_DBA_FRESH_STRIKES), so those were dropped before it came to
+ * this. FTTR_DBA_R_NO_GRANTS_PROV (established slaves silent together) is
+ * provisional: the caller sets dba_provisional, zx201_dba_provisional()
+ * confirms it or re-arms hw DBA. Every other reason is final until the
+ * daemon starts again.
  */
 static void zx201_dba_fallback(struct fttr_ctx *ctx, uint8_t reason)
 {
@@ -1926,6 +1939,7 @@ static void zx201_dba_fallback(struct fttr_ctx *ctx, uint8_t reason)
 	zx201_dba_teardown(ctx, false);
 	ctx->dba_hw = false;
 	ctx->dba_reason = reason;
+	ctx->dba_provisional = false;
 	ctx->dba_test_block = false;
 	if (ctx->dba_fallbacks < UINT32_MAX)
 		ctx->dba_fallbacks++;
@@ -2113,15 +2127,22 @@ stuck:
  * that showed life after its OMCC T-CONT was written and then fell silent may
  * have been unplugged (it stays in O5 until FTTR_ONU_STALE_SEC).
  * Evidence is either
- *  - a newly ranged slave that has shown no life at all since its OMCC
- *    T-CONT was written, while every established slave fell silent too; or,
- *    with no established slave at all, FTTR_DBA_FRESH_STRIKES registrations
- *    like that (of one slave in turn or of several at once) with no slave
- *    heard in between. One such registration alone may be a receive
- *    problem of that slave (phase, EqD): it is dropped and ranges again.
- *    A lone slave that never gets through for good still falls back on
- *    the third, as the hw DBA cannot be told apart from it then; or
- *  - two or more established slaves that all fell silent together.
+ *  - newly ranged slaves that have shown no life at all since their OMCC
+ *    T-CONT was written, while no other slave is heard: one strike per
+ *    registration (dba.fresh_strikes), FTTR_DBA_FRESH_STRIKES of them with
+ *    no slave heard in between fall back, for good (no_grants). Several
+ *    slaves never heard at once add up at once (a master start with three
+ *    of them ranging falls back on the first judgement, two need one more).
+ *    One such registration alone may be a receive problem of that slave
+ *    (phase, EqD): it is dropped and ranges again. Established slaves that
+ *    are silent too do not make it more: they may just have been unplugged
+ *    (a lone slave that never gets through for good still falls back on the
+ *    third, as the hw DBA cannot be told apart from it then); or
+ *  - two or more established slaves that all fell silent together. They may
+ *    as well have lost power together or the master's fibre may have been
+ *    pulled, so this fallback is provisional (no_grants_provisional, see
+ *    zx201_dba_provisional): fast, as an engine that stopped granting must
+ *    not cost a long outage, but undone if no slave is heard under static.
  * Life is a counted burst (the poll's burst_det_delta, which needs the URX
  * indirect read) or a PLOAMu or OMCI frame (last_seen_mono, which needs
  * neither). Each slave is judged over FTTR_DBA_WD_SEC only when its bursts
@@ -2129,8 +2150,6 @@ stuck:
  * FTTR_DBA_WD_NOBURST_SEC, and then only if it is asked over OMCI every poll.
  * Slaves that were online while the laser was off are judged only once
  * heard after it.
- * Known limit: the master's fibre pulled with two or more slaves online
- * looks like no grants and falls back.
  */
 static void zx201_dba_watchdog(struct fttr_ctx *ctx, int64_t now)
 {
@@ -2207,51 +2226,152 @@ static void zx201_dba_watchdog(struct fttr_ctx *ctx, int64_t now)
 		}
 		return;
 	}
-	if (fresh && !n_est) {
-		/* Nothing to compare with: one strike per registration, so
-		 * several slaves never heard at once (a master start with all
-		 * of them ranging) add up at once
+	if (n_due) {
+		/* No other slave heard (any established ones are silent too):
+		 * one strike per registration, so several slaves never heard
+		 * at once (a master start with all of them ranging) add up at
+		 * once
 		 */
-		if (!n_due)
-			return;
 		for (unsigned int k = 0; k < n_due; k++) {
 			due[k]->dba_wd_struck = true;
 			if (ctx->dba_fresh_strikes < UINT8_MAX)
 				ctx->dba_fresh_strikes++;
 		}
 		fresh = due[n_due - 1];
-		if (ctx->dba_fresh_strikes < FTTR_DBA_FRESH_STRIKES) {
-			fprintf(stderr, "zte-fttrd: hardware DBA watchdog: onu=%u SN=%s sent nothing in %llds after its T-CONT was written and no established slave to compare with (%u/%u registrations in a row): left to register again\n",
+		if (ctx->dba_fresh_strikes >= FTTR_DBA_FRESH_STRIKES) {
+			fprintf(stderr, "zte-fttrd: hardware DBA watchdog: onu=%u SN=%s sent nothing in %llds after its T-CONT was written (%u slave(s) in this check, %u established, silent), registration %u in a row that never got through\n",
 				fresh->onu_id, fresh->sn, (long long)(now - fresh->dba_omcc_mono),
-				ctx->dba_fresh_strikes, FTTR_DBA_FRESH_STRIKES);
+				n_due, n_est, ctx->dba_fresh_strikes);
+			zx201_dba_fallback(ctx, FTTR_DBA_R_NO_GRANTS);
 			return;
 		}
-		fprintf(stderr, "zte-fttrd: hardware DBA watchdog: onu=%u SN=%s sent nothing in %llds after its T-CONT was written (%u slave(s) in this check), registration %u in a row that never got through\n",
+		fprintf(stderr, "zte-fttrd: hardware DBA watchdog: onu=%u SN=%s sent nothing in %llds after its T-CONT was written and no other slave is heard (%s; %u/%u registrations in a row): left to register again\n",
 			fresh->onu_id, fresh->sn, (long long)(now - fresh->dba_omcc_mono),
-			n_due, ctx->dba_fresh_strikes);
-		zx201_dba_fallback(ctx, FTTR_DBA_R_NO_GRANTS);
-		return;
-	}
-	if (fresh) {
-		fprintf(stderr, "zte-fttrd: hardware DBA watchdog: onu=%u SN=%s sent nothing in %llds after its T-CONT was written, and no other slave gets through (%u established)\n",
-			fresh->onu_id, fresh->sn, (long long)(now - fresh->dba_omcc_mono), n_est);
-		zx201_dba_fallback(ctx, FTTR_DBA_R_NO_GRANTS);
-		return;
+			n_est ? "the established ones are silent too, maybe unplugged" :
+			"no established slave to compare with",
+			ctx->dba_fresh_strikes, FTTR_DBA_FRESH_STRIKES);
 	}
 	if (n_est >= 2U && hi - lo <= FTTR_DBA_WD_SPREAD_SEC) {
-		fprintf(stderr, "zte-fttrd: hardware DBA watchdog: all %u slaves fell silent together\n",
-			n_est);
-		zx201_dba_fallback(ctx, FTTR_DBA_R_NO_GRANTS);
+		if (ctx->dba_rearms >= FTTR_DBA_REARM_MAX) {
+			fprintf(stderr, "zte-fttrd: hardware DBA watchdog: all %u slaves fell silent together, %u re-arms used: static until restart\n",
+				n_est, ctx->dba_rearms);
+			zx201_dba_fallback(ctx, FTTR_DBA_R_NO_GRANTS);
+			return;
+		}
+		fprintf(stderr, "zte-fttrd: hardware DBA watchdog: all %u slaves fell silent together (or lost power, or the fibre): static for now, hw again unless a slave is heard within %llds\n",
+			n_est, (long long)FTTR_DBA_CONFIRM_SEC);
+		zx201_dba_fallback(ctx, FTTR_DBA_R_NO_GRANTS_PROV);
+		ctx->dba_provisional = true;
+		ctx->dba_rearm_wait_logged = false;
+		ctx->dba_prov_mono = now;
 	}
 }
 
+/*
+ * hw DBA again after a provisional fallback that no slave confirmed,
+ * through the same start as the daemon's (zx201_dba_start): the start
+ * guard counts it like any start and is cleared again once it finished,
+ * the register copy is taken anew (teardown removed the last one). Only
+ * when no slave is online or registering: the caller checks it, at the end
+ * of a poll, so no discovery or ranging window is open either. If the start
+ * does not get hw DBA going, the static start follows, as at the daemon
+ * start, and static stays (for good: the start says why).
+ */
+static void zx201_dba_rearm(struct fttr_ctx *ctx, int64_t now)
+{
+	int drc;
+
+	ctx->dba_provisional = false;
+	if (ctx->dba_rearms < UINT32_MAX)
+		ctx->dba_rearms++;
+	fprintf(stderr, "zte-fttrd: hardware DBA: no slave heard in %llds since the no_grants_provisional fallback, they were gone, not the grants: hardware DBA again (re-arm %u/%u)\n",
+		(long long)(now - ctx->dba_prov_mono), ctx->dba_rearms, FTTR_DBA_REARM_MAX);
+	drc = zx201_dba_start(ctx, ctx->chip_id);
+	if (!drc) {
+		/* Bursts per frame differ between the two: start the BIP watch over */
+		ctx->bip_watch_valid = false;
+		return;
+	}
+	if (drc < 0) {
+		/* Stopped half way: the start guard stays counted, the
+		 * register copy puts back what it changed
+		 */
+		fprintf(stderr, "zte-fttrd: hardware DBA re-arm failed (%d), static map\n", drc);
+		ctx->dba_reason = FTTR_DBA_R_INIT;
+	}
+	ctx->dba_hw = false;
+	(void)zx201_dba_static_start(ctx, ctx->chip_id);
+	ctx->bip_watch_valid = false;
+	zx201_dba_static_map(ctx);
+}
+
+/*
+ * After a no_grants_provisional fallback, once per poll (static mode, with
+ * the laser on). A slave heard under the static map since then, after it
+ * reached O5 (a ranging answer alone does not count: ranging windows need no
+ * grants), confirms it: no_grants, static until the daemon starts again.
+ * Power back within the window looks the same, so that confirms it too.
+ * Otherwise, FTTR_DBA_CONFIRM_SEC after it, the slaves were gone: re-arm
+ * as soon as no slave is online or registering. The laser off in between
+ * starts the window over, the slaves could not answer then.
+ */
+static void zx201_dba_provisional(struct fttr_ctx *ctx, int64_t now)
+{
+	const char *busy = NULL;
+
+	if (!ctx->dba_provisional || ctx->dba_hw)
+		return;
+	if (ctx->dba_dark) {
+		ctx->dba_dark = false;
+		ctx->dba_prov_mono = now;
+	}
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		const struct fttr_onu *o = &ctx->onus[i];
+		int64_t t = 0;
+
+		if (!o->present || o->blocked)
+			continue;
+		if (o->online) {
+			if (o->burst_valid && o->burst_det_delta)
+				t = now;
+			if (o->last_seen_mono > t)
+				t = o->last_seen_mono;
+			if (t > ctx->dba_prov_mono && t > o->online_since_mono) {
+				ctx->dba_provisional = false;
+				ctx->dba_reason = FTTR_DBA_R_NO_GRANTS;
+				fprintf(stderr, "zte-fttrd: hardware DBA: onu=%u SN=%s heard under the static map %llds after the no_grants_provisional fallback: confirmed, static until restart\n",
+					o->onu_id, o->sn, (long long)(now - ctx->dba_prov_mono));
+				return;
+			}
+			busy = "online";
+		} else if (o->state != ONU_STATE_OFFLINE && !busy) {
+			busy = "registering";
+		}
+	}
+	if (now - ctx->dba_prov_mono < FTTR_DBA_CONFIRM_SEC)
+		return;
+	if (ctx->relight_pending || !ctx->laser_on)
+		busy = "laser restart";
+	if (busy) {
+		if (!ctx->dba_rearm_wait_logged) {
+			ctx->dba_rearm_wait_logged = true;
+			fprintf(stderr, "zte-fttrd: hardware DBA: re-arm due, waiting (a slave %s)\n",
+				busy);
+		}
+		return;
+	}
+	zx201_dba_rearm(ctx, now);
+}
+
 /* Poll, hw mode: table retry, global registers, per-T-CONT counters, the
- * map counter and the watchdog
+ * map counter and the watchdog. In static mode only the provisional
+ * fallback, which may start hw mode again.
  */
 static void zx201_dba_poll(struct fttr_ctx *ctx, int64_t now)
 {
 	bool ok = true;
 
+	zx201_dba_provisional(ctx, now);
 	if (!ctx->dba_hw)
 		return;
 	(void)zx201_dba_sync(ctx);
@@ -2316,9 +2436,17 @@ void zx201_dba_cfg_changed(struct fttr_ctx *ctx)
 		(void)zx201_dba_sync(ctx);
 }
 
-/* ubus action dba_static: back to the static map now, until a restart */
+/* ubus action dba_static: back to the static map now, until a restart.
+ * After a provisional fallback: static for good, no re-arm.
+ */
 int zx201_dba_manual_static(struct fttr_ctx *ctx)
 {
+	if (ctx->hw_ready && !ctx->dba_hw && ctx->dba_provisional) {
+		ctx->dba_provisional = false;
+		ctx->dba_reason = FTTR_DBA_R_MANUAL;
+		fprintf(stderr, "zte-fttrd: hardware DBA: provisional fallback kept by hand, static until restart\n");
+		return 0;
+	}
 	if (!ctx->hw_ready || !ctx->dba_hw)
 		return -EALREADY;
 	zx201_dba_fallback(ctx, FTTR_DBA_R_MANUAL);

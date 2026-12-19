@@ -99,13 +99,24 @@
 #define FTTR_DBA_WD_SEC		4LL
 #define FTTR_DBA_WD_NOBURST_SEC	10LL	/* without URX burst counts: OMCI only */
 #define FTTR_DBA_WD_SPREAD_SEC	3LL
-/* With no established slave to compare with, a newly ranged slave never
- * heard after its T-CONT was written is a strike, not yet a fallback: a
- * receive problem of that slave (phase, EqD) looks the same. This many
- * such registrations (one per slave, several slaves at once add up), with
- * no slave heard in between, fall back.
+/* With no other slave heard, a newly ranged slave never heard after its
+ * T-CONT was written is a strike, not yet a fallback: a receive problem of
+ * that slave (phase, EqD) looks the same, and an established slave that is
+ * silent too may just have been unplugged. This many such registrations
+ * (one per slave, several slaves at once add up), with no slave heard in
+ * between, fall back.
  */
 #define FTTR_DBA_FRESH_STRIKES	3U
+/* Established slaves falling silent together may as well have lost power
+ * (one power strip, an outage with the master on a UPS) or the master's
+ * fibre: that fallback is provisional. If no slave is heard under the
+ * static map within FTTR_DBA_CONFIRM_SEC, the slaves were gone, not the
+ * grants, and hw DBA starts again once no slave is online or registering,
+ * at most FTTR_DBA_REARM_MAX times per daemon run. A slave heard under
+ * static first confirms the fallback.
+ */
+#define FTTR_DBA_CONFIRM_SEC	60LL
+#define FTTR_DBA_REARM_MAX	3U
 /* hw SN / ranging window: how long the second reset lead stays on after the
  * engine took the window (sn_start cleared, polled every 100 us). The window
  * goes out in a map built ahead of its 500 us of frames; the answer comes in
@@ -708,6 +719,7 @@ enum fttr_dba_reason {
 	FTTR_DBA_R_CBARDY,	/* BWmap engine never ready (stock: Err 3) */
 	FTTR_DBA_R_INIT,	/* register access failed during the hw start */
 	FTTR_DBA_R_NO_GRANTS,	/* watchdog: no slave gets through */
+	FTTR_DBA_R_NO_GRANTS_PROV,	/* established slaves silent together, unconfirmed */
 	FTTR_DBA_R_SN_WINDOW,	/* the engine does not take discovery windows */
 	FTTR_DBA_R_TABLE,	/* T-CONT table writes not acknowledged */
 	FTTR_DBA_R_STALLED,	/* the engine stopped sending maps */
@@ -822,7 +834,9 @@ struct fttr_ctx {
 	uint32_t urx_ctr_raw[ZX201_URX_CTR_REGS];
 	uint32_t urx_ctr_delta[ZX201_URX_CTR_FIELDS];
 	/* Hardware DBA (zx201_olt.c). Only a hw start sets dba_hw; it goes
-	 * back to static at run time (zx201_dba_fallback), never the other way.
+	 * back to static at run time (zx201_dba_fallback). The other way only
+	 * after a provisional fallback (dba_provisional) that no slave
+	 * confirmed: zx201_dba_rearm, a hw start again.
 	 */
 	uint32_t chip_id;	/* as read by zx201_olt_hw_init, for write checks */
 	bool dba_hw;
@@ -838,6 +852,10 @@ struct fttr_ctx {
 	uint8_t dba_tbl_fail_streak;
 	uint8_t dba_sn_fail_streak;
 	uint8_t dba_fresh_strikes;	/* registrations in a row never heard */
+	bool dba_provisional;	/* static after no_grants_provisional, may re-arm */
+	bool dba_rearm_wait_logged;
+	int64_t dba_prov_mono;	/* start of the confirmation window, seconds */
+	uint32_t dba_rearms;	/* hw starts again after such a fallback, this run */
 	bool dba_eom_seen;	/* the map counter moved at least once in hw mode */
 	bool dba_eom_have;
 	uint8_t dba_eom_still;

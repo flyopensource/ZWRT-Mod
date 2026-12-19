@@ -1680,6 +1680,7 @@ static void zx201_dba_forget(struct fttr_ctx *ctx)
 	ctx->dba_eom_still = 0;
 	ctx->dba_tbl_fail_streak = 0;
 	ctx->dba_sn_fail_streak = 0;
+	ctx->dba_fresh_strikes = 0;
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
 		struct fttr_onu *o = &ctx->onus[i];
 
@@ -1687,10 +1688,31 @@ static void zx201_dba_forget(struct fttr_ctx *ctx)
 		o->dba_alive = false;
 		o->dba_wd_logged = false;
 		o->dba_wd_hold = false;
+		o->dba_wd_struck = false;
 		o->dba_alive_mono = 0;
 		o->dba_ctr_valid = false;
 		o->dba_tbl_valid = false;
 	}
+}
+
+/* The registers of the hw start that differ from the copy written back;
+ * returns how many
+ */
+static unsigned int zx201_dba_restore_saved(struct fttr_ctx *ctx,
+					    const uint32_t v[ZX201_DBA_NSAVED])
+{
+	unsigned int n = 0;
+
+	for (unsigned int i = 0; i < ZX201_DBA_NSAVED; i++) {
+		uint32_t cur = 0;
+
+		if (zx201_reg_read(ctx, zx201_dba_saved_regs[i], &cur) == 0 &&
+		    cur == v[i])
+			continue;
+		(void)zx201_reg_write(ctx, zx201_dba_saved_regs[i], v[i]);
+		n++;
+	}
+	return n;
 }
 
 /*
@@ -1709,14 +1731,7 @@ static void zx201_dba_teardown(struct fttr_ctx *ctx, bool all)
 	}
 	(void)zx201_reg_write(ctx, ZX201_REG_DBA_TMCTRL, 0x00020000U);
 	if (zx201_dba_load_saved(v)) {
-		for (unsigned int i = 0; i < ZX201_DBA_NSAVED; i++) {
-			uint32_t cur = 0;
-
-			if (zx201_reg_read(ctx, zx201_dba_saved_regs[i], &cur) == 0 &&
-			    cur == v[i])
-				continue;
-			(void)zx201_reg_write(ctx, zx201_dba_saved_regs[i], v[i]);
-		}
+		(void)zx201_dba_restore_saved(ctx, v);
 		unlink(ZX201_DBA_SAVE);
 	} else {
 		/* No copy (should not happen): at least the T-CONT function off */
@@ -1726,10 +1741,13 @@ static void zx201_dba_teardown(struct fttr_ctx *ctx, bool all)
 }
 
 /*
- * Static start. Writes nothing unless a hw run of this daemon left the
- * engine on (procd respawn after a crash does not reset the mini-OLT): its
- * register copy is there and the T-CONT function is still on. A copy with
- * the function off is from before a power cycle and only goes.
+ * Static start. Touches nothing without the register copy of a hw start.
+ * With it and the T-CONT function still on, a hw run of this daemon left the
+ * engine on (procd respawn after a crash does not reset the mini-OLT): all
+ * off. With the function off, either the mini-OLT was power cycled since
+ * (every register as the copy has it, nothing to do) or a hw start stopped
+ * before it switched the function on, with some registers already changed:
+ * those go back to the copy.
  */
 static void zx201_dba_leftover(struct fttr_ctx *ctx)
 {
@@ -1738,6 +1756,14 @@ static void zx201_dba_leftover(struct fttr_ctx *ctx)
 	if (access(ZX201_DBA_SAVE, F_OK) != 0)
 		return;
 	if (zx201_reg_read(ctx, ZX201_REG_DBA_TCONT_EN, &ten) == 0 && !(ten & 1U)) {
+		uint32_t v[ZX201_DBA_NSAVED];
+		unsigned int n = 0;
+
+		if (zx201_dba_load_saved(v))
+			n = zx201_dba_restore_saved(ctx, v);
+		if (n)
+			fprintf(stderr, "zte-fttrd: hardware DBA start left unfinished, %u DBA registers put back for the static map\n",
+				n);
 		unlink(ZX201_DBA_SAVE);
 		return;
 	}
@@ -1760,6 +1786,7 @@ static int zx201_dba_start(struct fttr_ctx *ctx, uint32_t id)
 	const unsigned int starts = zx201_dba_guard_read();
 	const int64_t t0 = fttr_mono_ms();
 	unsigned int dyn_fail = 0;
+	uint32_t tm = 0;
 	bool ready = false;
 	int rc;
 
@@ -1810,11 +1837,13 @@ static int zx201_dba_start(struct fttr_ctx *ctx, uint32_t id)
 		rc = zx201_rmw_checked(ctx, ZX201_REG_DBA_SU_CFG1, (0x1fffU << 8) | 0xffU,
 				       (FTTR_DBA_NONE << 8) | (FTTR_DBA_RND << 4) | FTTR_DBA_RND,
 				       id, "dba_su_cfg1");
-	/* br_cfg0 fact and br_cfg1 th1: stock values, also the reset values */
+	/* br_cfg0 fact 1 (cfg+0x29) and br_cfg1 cfg_br1_coef1 3 (cfg+0x28),
+	 * the fields stock writes; both are also the reset values
+	 */
 	if (!rc)
 		rc = zx201_rmw_checked(ctx, ZX201_REG_DBA_BR_CFG0, 0xfU, 1U, id, "dba_br_cfg0");
 	if (!rc)
-		rc = zx201_rmw_checked(ctx, ZX201_REG_DBA_BR_CFG1, 0x7fU << 25, 0x32U << 25,
+		rc = zx201_rmw_checked(ctx, ZX201_REG_DBA_BR_CFG1, 0x7U << 6, 3U << 6,
 				       id, "dba_br_cfg1");
 	/* sym_gpon_cfg: stock passes 0, symmetric slaves or not (@0x26b0ac) */
 	if (!rc)
@@ -1853,9 +1882,16 @@ static int zx201_dba_start(struct fttr_ctx *ctx, uint32_t id)
 		zx201_dba_guard_reset();
 		return 1;
 	}
-	/* DbaClockEnable (Drv_G_DbaClockStart @0x269d28): tmren 0, then 1 */
-	if (zx201_rmw_checked(ctx, ZX201_REG_DBA_TMCTRL, 1U, 0U, id, "dba_tmren_0") < 0 ||
-	    zx201_rmw_checked(ctx, ZX201_REG_DBA_TMCTRL, 1U, 1U, id, "dba_tmren_1") < 0 ||
+	/* DbaClockEnable (Drv_G_DbaClockStart @0x269d28): tmren 0, then 1.
+	 * Stock set_tdmdba_tmctrl @0x270a20 writes the whole register with
+	 * timer_cnt 0 and tmrsel as read, so 0x00000001 here too, not the
+	 * timer_cnt 1 a static start or fallback leaves (0x00020000).
+	 */
+	if (zx201_reg_read(ctx, ZX201_REG_DBA_TMCTRL, &tm) < 0)
+		return -EIO;
+	tm &= 2U;
+	if (zx201_write_checked(ctx, ZX201_REG_DBA_TMCTRL, tm, id, "dba_tmren_0") < 0 ||
+	    zx201_write_checked(ctx, ZX201_REG_DBA_TMCTRL, tm | 1U, id, "dba_tmren_1") < 0 ||
 	    /* Drv_CbaModeSet(1) */
 	    zx201_rmw_checked(ctx, ZX201_REG_DBA_CBAC, 1U, 1U, id, "dba_cbae") < 0)
 		return -EIO;
@@ -1877,7 +1913,10 @@ static int zx201_dba_start(struct fttr_ctx *ctx, uint32_t id)
 	return 0;
 }
 
-/* Back to the static map, at run time; the slaves stay online */
+/* Back to the static map, at run time. Slaves in O5 stay online, but the
+ * watchdog judges a lone slave only by registrations that never got through
+ * (FTTR_DBA_FRESH_STRIKES), so that one was dropped before it came to this.
+ */
 static void zx201_dba_fallback(struct fttr_ctx *ctx, uint8_t reason)
 {
 	if (!ctx->dba_hw)
@@ -1928,6 +1967,7 @@ static int zx201_dba_sync(struct fttr_ctx *ctx)
 			ctx->onus[i].dba_alive = false;
 			ctx->onus[i].dba_wd_logged = false;
 			ctx->onus[i].dba_wd_hold = false;
+			ctx->onus[i].dba_wd_struck = false;
 			ctx->onus[i].dba_alive_mono = 0;
 			continue;
 		}
@@ -2073,22 +2113,24 @@ stuck:
  * that showed life after its OMCC T-CONT was written and then fell silent may
  * have been unplugged (it stays in O5 until FTTR_ONU_STALE_SEC).
  * Evidence is either
- *  - a slave that has shown no life at all FTTR_DBA_WD_SEC after its OMCC
- *    T-CONT was written (it had just answered ranging), while no other slave
- *    gets through either; or
+ *  - a newly ranged slave that has shown no life at all since its OMCC
+ *    T-CONT was written, while every established slave fell silent too; or,
+ *    with no established slave at all, FTTR_DBA_FRESH_STRIKES registrations
+ *    in a row like that with no slave heard in between (one such slave may
+ *    have a receive problem of its own: it is dropped and ranges again); or
  *  - two or more established slaves that all fell silent together.
  * Life is a counted burst (the poll's burst_det_delta, which needs the URX
  * indirect read) or a PLOAMu or OMCI frame (last_seen_mono, which needs
- * neither). Without burst counts only slaves that are asked over OMCI every
- * poll are judged as established, over FTTR_DBA_WD_NOBURST_SEC. Slaves that
- * were online while the laser was off are judged only once heard after it.
+ * neither). Each slave is judged over FTTR_DBA_WD_SEC only when its bursts
+ * are counted (this O5; a newly ranged one if 1.244G), else over
+ * FTTR_DBA_WD_NOBURST_SEC, and then only if it is asked over OMCI every poll.
+ * Slaves that were online while the laser was off are judged only once
+ * heard after it.
  * Known limit: the master's fibre pulled with two or more slaves online
  * looks like no grants and falls back.
  */
 static void zx201_dba_watchdog(struct fttr_ctx *ctx, int64_t now)
 {
-	/* Without burst counts life is only OMCI (asked every 2 s poll) */
-	const int64_t wd = ctx->drift_ind_ok ? FTTR_DBA_WD_SEC : FTTR_DBA_WD_NOBURST_SEC;
 	struct fttr_onu *fresh = NULL;
 	unsigned int n_est = 0, n_alive = 0;
 	int64_t lo = INT64_MAX, hi = 0;
@@ -2109,7 +2151,9 @@ static void zx201_dba_watchdog(struct fttr_ctx *ctx, int64_t now)
 	}
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
 		struct fttr_onu *o = &ctx->onus[i];
-		int64_t t = 0;
+		/* Bursts counted for it in this O5: its counter works */
+		const bool counted = ctx->drift_ind_ok && o->burst_valid && o->burst_det_o5;
+		int64_t wd, t = 0;
 
 		if (!o->present || !o->online || o->blocked || !o->dba_omcc_mono)
 			continue;
@@ -2124,16 +2168,22 @@ static void zx201_dba_watchdog(struct fttr_ctx *ctx, int64_t now)
 		}
 		if (t) {
 			o->dba_alive = true;
-			if (t > o->dba_alive_mono)
+			if (t > o->dba_alive_mono) {
+				/* Heard anew: grants get through */
+				ctx->dba_fresh_strikes = 0;
 				o->dba_alive_mono = t;
+			}
 		}
 		if (!o->dba_alive) {
+			wd = ctx->drift_ind_ok && o->rate == FTTR_RATE_GPON ?
+			     FTTR_DBA_WD_SEC : FTTR_DBA_WD_NOBURST_SEC;
 			if (now - o->dba_omcc_mono >= wd)
 				fresh = o;
 			continue;
 		}
-		if (!o->burst_valid && !fttr_onu_service_open(ctx, o))
+		if (!counted && !fttr_onu_service_open(ctx, o))
 			continue;
+		wd = counted ? FTTR_DBA_WD_SEC : FTTR_DBA_WD_NOBURST_SEC;
 		n_est++;
 		if (now - o->dba_alive_mono < wd)
 			n_alive++;
@@ -2148,6 +2198,25 @@ static void zx201_dba_watchdog(struct fttr_ctx *ctx, int64_t now)
 			fprintf(stderr, "zte-fttrd: onu=%u SN=%s nothing from it since its T-CONT was written, but other slaves get through: not the DBA\n",
 				fresh->onu_id, fresh->sn);
 		}
+		return;
+	}
+	if (fresh && !n_est) {
+		/* Nothing to compare with: one strike per registration */
+		if (fresh->dba_wd_struck)
+			return;
+		fresh->dba_wd_struck = true;
+		if (ctx->dba_fresh_strikes < UINT8_MAX)
+			ctx->dba_fresh_strikes++;
+		if (ctx->dba_fresh_strikes < FTTR_DBA_FRESH_STRIKES) {
+			fprintf(stderr, "zte-fttrd: hardware DBA watchdog: onu=%u SN=%s sent nothing in %llds after its T-CONT was written and no other slave is online (%u/%u in a row): left to register again\n",
+				fresh->onu_id, fresh->sn, (long long)(now - fresh->dba_omcc_mono),
+				ctx->dba_fresh_strikes, FTTR_DBA_FRESH_STRIKES);
+			return;
+		}
+		fprintf(stderr, "zte-fttrd: hardware DBA watchdog: onu=%u SN=%s sent nothing in %llds after its T-CONT was written, registration %u in a row that never got through\n",
+			fresh->onu_id, fresh->sn, (long long)(now - fresh->dba_omcc_mono),
+			ctx->dba_fresh_strikes);
+		zx201_dba_fallback(ctx, FTTR_DBA_R_NO_GRANTS);
 		return;
 	}
 	if (fresh) {
@@ -2310,7 +2379,8 @@ static void zx201_dba_open_quiet_window(struct fttr_ctx *ctx, uint16_t alloc_id,
 		if (alt)
 			zx201_urx_set_lead(ctx, ZX201_LEAD_ALT);
 		zx201_dba_sn_window(ctx, qwin, 4U);
-		usleep(500);
+		/* The answer comes about 1.1 ms after the engine took it */
+		usleep(FTTR_DBA_SN_LEAD_US);
 		if (alt)
 			zx201_urx_set_lead(ctx, ZX201_LEAD_STEADY);
 		usleep(3500);

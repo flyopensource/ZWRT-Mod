@@ -756,6 +756,8 @@ static void fttr_status_dba(struct blob_buf *b)
 	blobmsg_add_u32(b, "sn_timeouts", g_ctx.dba_sn_timeouts);
 	blobmsg_add_u8(b, "test_block", g_ctx.dba_test_block);
 	if (g_ctx.dba_hw) {
+		/* Lone-slave registrations in a row never heard (watchdog) */
+		blobmsg_add_u32(b, "fresh_strikes", g_ctx.dba_fresh_strikes);
 		char hex[12];
 
 		blobmsg_add_u32(b, "tcont_entries", g_ctx.dba_gap_num);

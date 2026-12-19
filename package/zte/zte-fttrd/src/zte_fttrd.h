@@ -92,10 +92,27 @@
 /* Watchdog: a slave is silent after this long without a counted burst,
  * PLOAMu or OMCI; several established slaves count as going silent together
  * when their last signs of life lie at most FTTR_DBA_WD_SPREAD_SEC apart.
+ * FTTR_DBA_WD_SEC only for a slave whose bursts this O5 were counted (or,
+ * newly ranged, a 1.244G one: counting is only checked at 1.244G); the rest
+ * are judged by PLOAMu and OMCI over FTTR_DBA_WD_NOBURST_SEC.
  */
 #define FTTR_DBA_WD_SEC		4LL
 #define FTTR_DBA_WD_NOBURST_SEC	10LL	/* without URX burst counts: OMCI only */
 #define FTTR_DBA_WD_SPREAD_SEC	3LL
+/* With no established slave to compare with, a newly ranged slave never
+ * heard after its T-CONT was written is a strike, not yet a fallback: a
+ * receive problem of that slave (phase, EqD) looks the same. This many
+ * registrations in a row, with no slave heard in between, fall back.
+ */
+#define FTTR_DBA_FRESH_STRIKES	3U
+/* hw SN / ranging window: how long the second reset lead stays on after the
+ * engine took the window (sn_start cleared, polled every 100 us). The window
+ * goes out in a map built ahead of its 500 us of frames; the answer comes in
+ * frame 2 (+125 us) at 14201 bytes (+91 us), Teqd (2 frames, 250 us) and up
+ * to 48 us random delay later: about 1.1 ms at most, with margin, and never
+ * shorter than the 1500 us of the static window.
+ */
+#define FTTR_DBA_SN_LEAD_US	2000U
 #define FTTR_DBA_TBL_FAIL_MAX	5U	/* table writes in a row without tbl_ack */
 #define FTTR_DBA_SN_FAIL_MAX	3U	/* windows in a row the engine did not take */
 #define FTTR_DBA_EOM_STILL_MAX	2U	/* polls in a row the map counter stood still */
@@ -310,7 +327,7 @@ enum fttr_lease_state {
 #define ZX201_REG_DBA_SU_CFG2		0x030ac8U /* BIT21=bmax_breaken BIT20=sleft_allocen [19:0]=tcont_sleft0 */
 #define ZX201_REG_DBA_SU_CFG3		0x030ac9U /* BIT20=sn_insert, [19:0]=tcont_sleft1 */
 #define ZX201_REG_DBA_BR_CFG0		0x030acbU /* [3:0]=fact */
-#define ZX201_REG_DBA_BR_CFG1		0x030accU /* [31:25]=cfg_br_th1 ... */
+#define ZX201_REG_DBA_BR_CFG1		0x030accU /* [31:25]=cfg_br_th1 [8:6]=cfg_br1_coef1 ... */
 #define ZX201_REG_DBA_NEW_HEADER	0x030acfU /* [28:16]=guba_new_head, [12:0]=suba_new_head */
 #define ZX201_REG_DBA_TCONT_EN		0x030ad3U /* BIT2=tdm_add_en BIT1=last_gapmode1_cut BIT0=tcont_func_en */
 #define ZX201_REG_DBA_CTRL_STA1		0x030b01U /* BIT8=overtime_warning */
@@ -325,7 +342,7 @@ enum fttr_lease_state {
 #define ZX201_REG_DBA_CYCMAPA_G		0x030a40U /* dba_cycmapa_g: [27:16]=cycctr, [11:0]=cyccon */
 #define ZX201_REG_DBA_CYCMAPB_G		0x030a42U /* dba_cycmapb_g: [27:16]=cycctr, [11:0]=cyccon */
 #define ZX201_REG_DBA_CBAC		0x030a44U /* dba_cbac: BIT16=cbardy_g,BIT8=swovr,BIT0=cbae */
-#define ZX201_REG_DBA_TMCTRL		0x030a45U /* dba_tmctrl: BIT1=tmrsel,BIT0=tmren */
+#define ZX201_REG_DBA_TMCTRL		0x030a45U /* dba_tmctrl: [31:17]=timer_cnt,BIT1=tmrsel,BIT0=tmren */
 #define ZX201_REG_DBA_CBAS		0x030a80U /* dba_cbas: BIT16=actmap (0=mapA,1=mapB) */
 #define ZX201_REG_DBA_CPU_CTRL		0x030acaU /* dba_cpu_ctrl: BIT4=sn_start,BIT1=req_bwm,BIT0=force_bwm */
 #define ZX201_REG_DBA_PLOAM_CTRL	0x030ad2U /* dba_ploam_ctrl: BIT5=qsta,BIT4=ploam_en,[3:0]=time */
@@ -555,6 +572,7 @@ struct fttr_onu {
 	bool dba_alive;
 	bool dba_wd_logged;
 	bool dba_wd_hold;	/* online across a laser-off: judged once heard again */
+	bool dba_wd_struck;	/* counted in dba_fresh_strikes */
 	int64_t dba_alive_mono;
 	/* Per-T-CONT counters read by the poll in hw mode (raw, see ubus) */
 	bool dba_ctr_valid;
@@ -818,6 +836,7 @@ struct fttr_ctx {
 	uint32_t dba_sn_timeouts;
 	uint8_t dba_tbl_fail_streak;
 	uint8_t dba_sn_fail_streak;
+	uint8_t dba_fresh_strikes;	/* registrations in a row never heard */
 	bool dba_eom_seen;	/* the map counter moved at least once in hw mode */
 	bool dba_eom_have;
 	uint8_t dba_eom_still;

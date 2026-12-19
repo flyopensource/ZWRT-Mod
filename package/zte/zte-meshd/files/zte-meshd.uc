@@ -2898,6 +2898,19 @@ function compute_agent_fallback_ll_ip(mac_str) {
 	return sprintf('169.254.%d.%d', 1 + (a % 254), 1 + (b % 254));
 }
 
+/* The PON driver keeps a port without VLAN rules on the CPU path, which is
+ * right behind an operator OLT. Behind a ZWRT FTTR master the bridged bare
+ * pon is the LAN uplink and should be forwarded by the NPU. The parameter is
+ * runtime only, so it has to be set again after every boot. */
+function set_pon_l2br_offload(on) {
+	const p = '/sys/module/npu_pon/parameters/l2br_gpon_untagged';
+	if (!access(p))
+		return;
+	const want = on ? 'Y' : 'N';
+	if (trim(readfile(p) || '') != want)
+		writefile(p, want + '\n');
+}
+
 function maintain_agent_rescue_and_fibre_prio() {
 	const want_ll = (state.role == 'agent' && state.lan_proto == 'dhcp' &&
 			 !access(NET_PENDING_SENTINEL));
@@ -2916,6 +2929,9 @@ function maintain_agent_rescue_and_fibre_prio() {
 		if (cur_prio != '16')
 			writefile('/sys/class/net/pon/brport/priority', '16\n');
 	}
+	/* fttr_ready may come before netifd has put pon back into br-lan */
+	if (state.fttr_pon_olt_ready && access('/sys/class/net/br-lan/brif/pon'))
+		set_pon_l2br_offload(true);
 
 	const now = mono_time();
 	const addr = compute_agent_fallback_ll_ip(state.br_mac);
@@ -7526,6 +7542,8 @@ const ubus_methods = {
 			const olt = '' + (req.args?.olt_equipment_id || '');
 			if (act == 'fttr_ready' && index(olt, 'ZWRT-FTTR') == 0) {
 				state.fttr_pon_olt_ready = true;
+				if (access('/sys/class/net/br-lan/brif/pon'))
+					set_pon_l2br_offload(true);
 				/* If fiber moved to another master OLT, allow immediate migration on next wired_ctrl_announce */
 				if (state.role == 'agent') {
 					state.last_ctrl_seen_ts = 0;
@@ -7550,6 +7568,11 @@ const ubus_methods = {
 				state.fttr_pon_olt_ready = false;
 				sync_transport_config();
 				return { ok: true, state: 'down' };
+			}
+			if (act == 'fttr_ready') {
+				/* Not a ZWRT master: keep the PON port on the CPU path */
+				state.fttr_pon_olt_ready = false;
+				set_pon_l2br_offload(false);
 			}
 			return { ok: true, ignored: true };
 		}
@@ -7608,6 +7631,22 @@ if (state.cfg.enabled && (state.role == 'controller' || state.role == 'master'))
  * VAPs. Later starts find the managed sections and skip this. */
 if (state.cfg.enabled && state.role == 'controller' && controller_wireless_unmanaged())
 	bootstrap_local_controller('controller', false);
+/* zte-pond can reach O5 behind a ZWRT master before this daemon is on ubus;
+ * its fttr_ready hotplug event is then dropped. Pick that state up once. */
+if (access('/usr/bin/pondctl')) {
+	const pp = popen('pondctl status --json 2>/dev/null', 'r');
+	const raw = pp ? pp.read('all') : null;
+	if (pp)
+		pp.close();
+	let ps = null;
+	try { ps = raw ? json(raw) : null; } catch (e) { ps = null; }
+	if (type(ps) == 'object' && ps.backend_state == 'ready' &&
+	    index('' + (ps.olt_equipment_id || ''), 'ZWRT-FTTR') == 0) {
+		state.fttr_pon_olt_ready = true;
+		if (access('/sys/class/net/br-lan/brif/pon'))
+			set_pon_l2br_offload(true);
+	}
+}
 if (_ubus_conn) {
 	_ubus_conn.publish('zte.mesh', ubus_methods);
 	_ubus_conn.listener('wps_credentials', (ev, msg) => {

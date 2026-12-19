@@ -23,7 +23,7 @@ diff --git a/drivers/mfd/zx279201.c b/drivers/mfd/zx279201.c
 index 3dd6f7a..0586af9 100644
 --- a/drivers/mfd/zx279201.c
 +++ b/drivers/mfd/zx279201.c
-@@ -1191,6 +1191,32 @@ static int zx201_gpio_set(struct gpio_chip *gc, unsigned int offset, int value)
+@@ -1758,6 +1758,32 @@ static int zx201_gpio_set(struct gpio_chip *gc, unsigned int offset, int value)
  	return zx201_gpio_direction_output(gc, offset, value);
  }
  
@@ -56,7 +56,7 @@ index 3dd6f7a..0586af9 100644
  static int zx201_gpio_register(struct device *dev, struct regmap *map)
  {
  	struct zx201_gpio *zg;
-@@ -1291,6 +1317,8 @@ static int zx201_probe(struct spi_device *spi)
+@@ -2027,6 +2053,8 @@ static int zx201_probe(struct spi_device *spi)
  	}
  	mutex_unlock(&zx201_miniolt_lock);
  

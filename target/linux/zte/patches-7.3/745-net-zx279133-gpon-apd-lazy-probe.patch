@@ -132,7 +132,7 @@ Extend the same safe lazy probe to GPON mode (mode=6):
  		}
  	}
  }
-@@ -3176,6 +3214,8 @@
+@@ -3184,6 +3222,8 @@
  		pon->sn_burst_tx_cnt = 0;
  		pon->key_ctrl_rx_cnt = 0;
  		pon->key_report_tx_cnt = 0;
@@ -141,7 +141,7 @@ Extend the same safe lazy probe to GPON mode (mode=6):
  		if (mode != ZTE_PON_MODE_XGPON &&
  		    mode != ZTE_PON_MODE_XGSPON)
  			pon->keys_derived = false;
-@@ -5977,8 +6017,14 @@
+@@ -5994,8 +6034,14 @@
  		if (!gpon_sync) {
  			if (pon->pon_onu_state > 1 && !pon->emergency_stop)
  				zx279133_pon_reset_activation(pon);

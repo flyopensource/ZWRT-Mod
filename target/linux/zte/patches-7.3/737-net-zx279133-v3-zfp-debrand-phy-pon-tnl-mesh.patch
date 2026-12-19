@@ -8408,7 +8408,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  bool zte_woe_get_reorder_ddr(phys_addr_t *pa, size_t *sz);
 --- a/drivers/net/ethernet/zte/zx279133-woe.c
 +++ b/drivers/net/ethernet/zte/zx279133-woe.c
-@@ -475,7 +475,7 @@ static void zte_woe_133_program_mt7916_fmt(struct zte_woe_dev *w)
+@@ -483,7 +483,7 @@ static void zte_woe_133_program_mt7916_fmt(struct zte_woe_dev *w)
  	/*
  	 * OEM np.ko:woeRxSetupMT7915 (0x1c0dc): keep BIT(1) rxd_swap_en |
  	 * BIT(0) dmad_swap_en enabled so RXQM byte-swaps MT7916 LE 16B RXDMAD

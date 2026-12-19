@@ -211,9 +211,20 @@ static bool omci_cfg_step(const struct fttr_onu *onu, unsigned int step,
 			  struct omci_req *r)
 {
 	/* Downstream-only GEMs shared by all ONUs, as used by fttr0 in the kernel:
-	 * 0x0ffe carries broadcast and unknown unicast, 0x0ffd multicast.
+	 * 0x0ffe carries broadcast and unknown unicast, 0x0ffd multicast from
+	 * the CPU, 0x0fff the hardware multicast copies (fttr_mc_gem, default
+	 * 0x0fff). 0x0fff is the stock master's multicast GEM (GetMulticast-
+	 * GemPortId; ME 268/281/47 created by omciCreateDefaultMulticastOfOnt);
+	 * a slave that refuses it still works on 0x0ffe/0x0ffd.
 	 */
-	static const uint16_t shared_gem[] = { 0x0ffeU, 0x0ffdU };
+	static const struct {
+		uint16_t gem;
+		bool must;
+	} shared_gem[] = {
+		{ 0x0ffeU, true },
+		{ 0x0ffdU, true },
+		{ 0x0fffU, false },
+	};
 	unsigned int n = 0;
 
 	memset(r, 0, sizeof(*r));
@@ -329,26 +340,26 @@ static bool omci_cfg_step(const struct fttr_onu *onu, unsigned int step,
 	for (unsigned int i = 0; i < sizeof(shared_gem) / sizeof(shared_gem[0]); i++) {
 		if (step == n++) {
 			r->me_class = 268U;
-			r->me_inst = shared_gem[i];
-			put16(&r->c[0], shared_gem[i]);
+			r->me_inst = shared_gem[i].gem;
+			put16(&r->c[0], shared_gem[i].gem);
 			r->c[4] = 2U; /* ANI-to-UNI, no T-CONT */
 			put16(&r->c[9], onu->omci_ds_queue);
-			r->must = true;
+			r->must = shared_gem[i].must;
 			return true;
 		}
 		if (step == n++) {
 			r->me_class = 281U;
-			r->me_inst = shared_gem[i];
-			put16(&r->c[0], shared_gem[i]);
+			r->me_inst = shared_gem[i].gem;
+			put16(&r->c[0], shared_gem[i].gem);
 			r->c[2] = 1U;
 			put16(&r->c[3], OMCI_BRIDGE);
 			put16(&r->c[7], OMCI_BRIDGE);
-			r->must = true;
+			r->must = shared_gem[i].must;
 			return true;
 		}
 		if (step == n++) {
 			omci_bridge_port(r, (uint16_t)(OMCI_BP_ANI + 1U + i),
-					 (uint8_t)(0x41U + i), 6U, shared_gem[i]);
+					 (uint8_t)(0x41U + i), 6U, shared_gem[i].gem);
 			return true;
 		}
 	}

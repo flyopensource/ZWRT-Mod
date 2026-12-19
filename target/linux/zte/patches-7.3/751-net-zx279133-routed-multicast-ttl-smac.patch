@@ -1,0 +1,1068 @@
+From: ZWRT Engineering <dev@zwrt.local>
+Subject: [PATCH] net: ethernet: zte: offload routed IPv4 multicast with SMAC/TTL rewrite
+
+Routed IPv4 multicast (ipmr, e.g. zte-iptv-omcproxy) through the native
+multicast pipeline of patches 740/750, with what the unicast fast path
+does to a routed frame done to every copy.
+
+EXPERIMENTAL, default OFF: stock firmware has no routed-multicast offload
+(its igmp_proxy/mld_proxy use the software MFC only, no stock module
+touches ipmr, and its multicast egress ACL cannot rewrite SMAC or TTL).
+This is own design and not bench-verified. With module parameter
+mcast_route_hw=0 (the default) nothing is loaded or hooked in the PPU
+(PC 11360..11383 stay reserved and idle), the ipmr notifier is not even
+registered (no MFC is tracked or referenced) and routed multicast stays
+on the CPU exactly as without this patch. Enable with: echo 1 > /sys/module/npu/parameters/mcast_route_hw
+
+1. zfp-mcast-route at Zone E2A PC 11360..11383, inside the multicast
+   block 11352..11383. The native replication sends every copy through
+   OEM PC 1662 (first member, r15 from the full MOV at 1654) or 1837 (DUP
+   copy, full MOV at 1833; only multicast DA copies get past 1836), both
+   `MOV r25[1+:6]=r15[0]` with r15 the SDT 0x03 member word. While routed
+   groups exist both PCs jump to a stub that copies r15[31] to r2[0] and
+   clears r15[31] (the Wi-Fi path keys SDT 0x6f with all of r15): a
+   bridged copy runs the original instruction three cycles later; a
+   routed copy gets the router MAC as SMAC and the IPv4 TTL decrement
+   with the header checksum update, using the fast path's own
+   instructions from OEM PC 187/188 and 235..242. A copy with TTL <= 1
+   takes the OEM exception exit at PC 4226 (counter 0x13), where the fast
+   path takes its slow path for the same test. No OEM instruction reads
+   r2, or r15/r32 above bit 26 between the MOVs and the hooks (PC 1795
+   tests the fresh r32 of the DUP issue at 1794); r3 and r25 are dead at
+   both hook points (the ACL key built after them masks only r3[1..6]).
+   The third way into 1662, the port default group (1714 -> 1715/1720),
+   writes only r15[0+:6]; while hooked 1714 runs with clr=1, so a stale
+   bit 31 cannot pass for a routed copy. The hooks go in only after the
+   stub and the MAC are written and 1662/1714/1837 were checked to hold
+   the OEM instructions; they come out after the last routed group is
+   gone and on every microcode reset.
+2. ipmr FIB notifier (RTNL_FAMILY_IPMR, default table), registered by
+   the sync work while mcast_route_hw is on and unregistered after the
+   last routed group is gone when it goes off: every resolved
+   (S,G) MFC whose input VIF is a WAN/PON netdev that is no bridge port,
+   whose output VIFs all have TTL threshold 1 and the same MAC, and whose
+   outputs are bridges (members from the MDB, querier required, no host
+   join, no source filter) or LAN/Wi-Fi ports becomes a hardware (S,G)
+   group keyed on the PON wire VID, member words flagged with bit 31.
+   A stream also bridged in the same VLAN stays bridged. A second local
+   listener on the input interface (msd, udpxy) keeps the route on the
+   CPU. The PPU holds one router MAC; routes leaving through another MAC
+   stay on the CPU, as do IPv6 (ip6mr) routes.
+3. While a route is in hardware its MFC gets MFC_OFFLOAD, its lastuse is
+   refreshed and its packet counter advances by one per 2 s audit, so
+   zte-iptv-omcproxy's 300 s SIOCGETSGCNT idle check does not delete a
+   route whose stream no longer reaches ipmr.
+
+debugfs mcast shows route=, hooked=, events=, skipped_route= and marks
+routed groups. zte-iptv-omcproxy already turns on snooping on its
+downstream bridges (snooping_guard), which this needs.
+
+Signed-off-by: ZWRT Engineering <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-mcast.c
++++ b/drivers/net/ethernet/zte/zx279133-mcast.c
+@@ -40,6 +40,12 @@
+ #include <linux/unaligned.h>
+ #include <linux/workqueue.h>
+ #include <linux/zte_nppt_offload.h>
++#if IS_ENABLED(CONFIG_IP_MROUTE)
++#include <linux/igmp.h>
++#include <linux/mroute.h>
++#include <linux/mroute_base.h>
++#include <net/fib_notifier.h>
++#endif
+ #include <net/addrconf.h>
+ #include <net/ip.h>
+ #include <net/ipv6.h>
+@@ -87,6 +93,9 @@ struct zx279133_mcast_target {
+ };
+ 
+ #define ZX279133_MCAST_PORT(member)	((u8)((member) & 0xffU))
++/* member word flag of a routed group: zfp-mcast-route rewrites and clears it */
++#define ZX279133_MCAST_ROUTED		BIT(31)
++#define ZX279133_MCAST_MAX_ROUTES	64U
+ /* SDT 0x03 member that hands one copy to the CPU (stock devname "CPU") */
+ #define ZX279133_MCAST_CPU_PORT		15U
+ #define ZX279133_MCAST_MAX_SOFT		8U
+@@ -109,6 +118,7 @@ struct zx279133_mcast_desired {
+ 	u8 soft_count;
+ 	int in_ifindex;	/* real netdev the group enters on */
+ 	struct zx279133_mcast_soft_member soft[ZX279133_MCAST_MAX_SOFT];
++	bool routed;	/* ipmr route: member words carry ZX279133_MCAST_ROUTED */
+ };
+ 
+ struct zx279133_mcast_acl_entry {
+@@ -135,6 +145,17 @@ struct zx279133_mcast_hw_group {
+ 	u8 soft_count;
+ 	int in_ifindex;	/* real netdev the group enters on */
+ 	struct zx279133_mcast_soft_member soft[ZX279133_MCAST_MAX_SOFT];
++	bool routed;
++};
++
++/* One resolved MFC of the default ipmr table */
++struct zx279133_mcast_route {
++	struct mr_mfc *mfc;	/* held while listed */
++	__be32 grp;
++	__be32 src;
++	u16 iif;		/* input VIF */
++	u32 oifs;		/* output VIFs with TTL threshold 1 */
++	bool threshold_bad;	/* an output VIF with threshold > 1 */
+ };
+ 
+ /* RCU snapshot of the installed groups that carry a CPU member */
+@@ -181,6 +202,16 @@ struct zx279133_mcast_manager {
+ 	 * without a bridge/switchdev event (querier, WOE mode): keep polling
+ 	 */
+ 	bool retry_pending;
++#if IS_ENABLED(CONFIG_IP_MROUTE)
++	struct notifier_block mr_nb;
++	bool mr_registered;
++	spinlock_t mr_lock;		/* routes[], mr_vif[] */
++	struct zx279133_mcast_route routes[ZX279133_MCAST_MAX_ROUTES];
++	int mr_vif[MAXVIFS];		/* VIF -> ifindex */
++	u64 route_events;
++	u64 skipped_route;
++	u64 route_hw_errors;
++#endif
+ };
+ 
+ static bool mcast_offload = true;
+@@ -247,6 +278,22 @@ module_param_cb(mcast_cpu_copy, &zx279133_mcast_param_ops, &zx279133_mcast_cpu_c
+ MODULE_PARM_DESC(mcast_cpu_copy,
+ 		 "Offload groups with non-hardware members via one CPU copy (default 1)");
+ 
++/*
++ * EXPERIMENTAL, default off. Routed IPv4 multicast (ipmr MFCs of the
++ * default table, e.g. from zte-iptv-omcproxy) in hardware, with the
++ * SMAC/TTL rewrite of zfp-mcast-route on every copy.
++ * Stock firmware has no routed-multicast offload (its igmp_proxy and
++ * mld_proxy use the software MFC only); this is own design and not
++ * bench-verified. With 0 nothing is loaded or hooked in the PPU and
++ * routed multicast stays on the CPU. Enable with
++ *   echo 1 > /sys/module/npu/parameters/mcast_route_hw
++ */
++static bool zx279133_mcast_route;
++module_param_cb(mcast_route_hw, &zx279133_mcast_param_ops, &zx279133_mcast_route, 0644);
++MODULE_PARM_DESC(mcast_route_hw,
++		 "Experimental, not bench-verified: offload routed IPv4 multicast with SMAC/TTL rewrite (default 0)");
++
++
+ static struct zx279133_mcast_rx_tbl __rcu *zx279133_mcast_rx_tbl;
+ bool zx279133_mcast_rx_on;
+ static atomic64_t zx279133_mcast_rx_hits = ATOMIC64_INIT(0);
+@@ -300,6 +347,7 @@ static void zx279133_mcast_set_soft(struct zx279133_mcast_hw_group *g,
+ {
+ 	g->soft_count = d->soft_count;
+ 	g->in_ifindex = d->in_ifindex;
++	g->routed = d->routed;
+ 	memcpy(g->soft, d->soft, d->soft_count * sizeof(g->soft[0]));
+ }
+ 
+@@ -1419,6 +1467,443 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
+ 	}
+ }
+ 
++#if IS_ENABLED(CONFIG_IP_MROUTE)
++/*
++ * Routed IPv4 multicast. Every resolved (S,G) MFC of the default ipmr
++ * table whose input VIF is a WAN/PON netdev (not a bridge port) and whose
++ * output VIFs are bridges (members from their MDB) or LAN ports becomes a
++ * hardware group like a bridged one. Its member words carry
++ * ZX279133_MCAST_ROUTED, so zfp-mcast-route writes the router MAC as SMAC
++ * and decrements the TTL of every copy. The PPU holds one router MAC, so
++ * all routed groups must leave through interfaces with the same MAC;
++ * others stay on the CPU, as do IPv6 (ip6mr) routes for now.
++ */
++static void zx279133_mcast_mr_flush_all(struct zx279133_mcast_manager *mcast)
++{
++	struct mr_mfc *put[ZX279133_MCAST_MAX_ROUTES];
++	unsigned int i, n = 0;
++
++	spin_lock_bh(&mcast->mr_lock);
++	for (i = 0; i < ZX279133_MCAST_MAX_ROUTES; i++) {
++		if (mcast->routes[i].mfc)
++			put[n++] = mcast->routes[i].mfc;
++		memset(&mcast->routes[i], 0, sizeof(mcast->routes[i]));
++	}
++	memset(mcast->mr_vif, 0, sizeof(mcast->mr_vif));
++	spin_unlock_bh(&mcast->mr_lock);
++	for (i = 0; i < n; i++)
++		mr_cache_put(put[i]);
++}
++
++/* register_fib_notifier() retry: forget the partial dump */
++static void zx279133_mcast_mr_flush_cb(struct notifier_block *nb)
++{
++	zx279133_mcast_mr_flush_all(container_of(nb, struct zx279133_mcast_manager,
++						 mr_nb));
++}
++
++static void zx279133_mcast_mr_entry(struct zx279133_mcast_manager *mcast,
++				    struct mr_mfc *mfc, bool del)
++{
++	struct mfc_cache *c = container_of(mfc, struct mfc_cache, _c);
++	struct zx279133_mcast_route *r = NULL;
++	struct mr_mfc *put = NULL;
++	bool threshold_bad = false;
++	u32 oifs = 0;
++	int v, i, free_slot = -1;
++
++	if (!del)
++		for (v = mfc->mfc_un.res.minvif;
++		     v < mfc->mfc_un.res.maxvif && v < MAXVIFS; v++) {
++			u8 ttl = mfc->mfc_un.res.ttls[v];
++
++			if (ttl == 1)
++				oifs |= BIT(v);
++			else if (ttl && ttl < 255)
++				threshold_bad = true;	/* the PPU tests TTL > 1 only */
++		}
++
++	spin_lock_bh(&mcast->mr_lock);
++	for (i = 0; i < ZX279133_MCAST_MAX_ROUTES; i++) {
++		struct zx279133_mcast_route *e = &mcast->routes[i];
++
++		if (!e->mfc) {
++			if (free_slot < 0)
++				free_slot = i;
++			continue;
++		}
++		if (e->grp == c->mfc_mcastgrp && e->src == c->mfc_origin) {
++			r = e;
++			break;
++		}
++	}
++	if (del) {
++		if (r && r->mfc == mfc) {
++			put = r->mfc;
++			memset(r, 0, sizeof(*r));
++		}
++	} else {
++		if (!r && free_slot >= 0) {
++			r = &mcast->routes[free_slot];
++			r->grp = c->mfc_mcastgrp;
++			r->src = c->mfc_origin;
++		}
++		if (r) {
++			if (r->mfc != mfc) {
++				put = r->mfc;
++				mr_cache_hold(mfc);
++				r->mfc = mfc;
++			}
++			r->iif = mfc->mfc_parent;
++			r->oifs = oifs;
++			r->threshold_bad = threshold_bad;
++		}
++	}
++	mcast->route_events++;
++	spin_unlock_bh(&mcast->mr_lock);
++	if (put)
++		mr_cache_put(put);
++}
++
++static int zx279133_mcast_mr_event(struct notifier_block *nb,
++				   unsigned long event, void *ptr)
++{
++	struct zx279133_mcast_manager *mcast =
++		container_of(nb, struct zx279133_mcast_manager, mr_nb);
++	struct fib_notifier_info *info = ptr;
++
++	if (info->family != RTNL_FAMILY_IPMR)
++		return NOTIFY_DONE;
++
++	switch (event) {
++	case FIB_EVENT_ENTRY_ADD:
++	case FIB_EVENT_ENTRY_REPLACE:
++	case FIB_EVENT_ENTRY_DEL: {
++		struct mfc_entry_notifier_info *men =
++			container_of(info, struct mfc_entry_notifier_info, info);
++
++		if (men->tb_id != RT_TABLE_DEFAULT)
++			return NOTIFY_DONE;
++		zx279133_mcast_mr_entry(mcast, men->mfc,
++					event == FIB_EVENT_ENTRY_DEL);
++		break;
++	}
++	case FIB_EVENT_VIF_ADD:
++	case FIB_EVENT_VIF_DEL: {
++		struct vif_entry_notifier_info *ven =
++			container_of(info, struct vif_entry_notifier_info, info);
++
++		if (ven->tb_id != RT_TABLE_DEFAULT || ven->vif_index >= MAXVIFS)
++			return NOTIFY_DONE;
++		spin_lock_bh(&mcast->mr_lock);
++		mcast->mr_vif[ven->vif_index] =
++			event == FIB_EVENT_VIF_ADD && ven->dev &&
++			!(ven->vif_flags & (VIFF_REGISTER | VIFF_TUNNEL)) ?
++			ven->dev->ifindex : 0;
++		spin_unlock_bh(&mcast->mr_lock);
++		break;
++	}
++	default:
++		return NOTIFY_DONE;
++	}
++	zx279133_mcast_schedule_sync(mcast);
++	return NOTIFY_DONE;
++}
++
++/* Another socket on the input interface wants G too (msd, udpxy) */
++static bool zx279133_mcast_mr_local_listener(struct net_device *dev, __be32 grp)
++{
++	struct in_device *in_dev = __in_dev_get_rtnl(dev);
++	struct ip_mc_list *im;
++
++	if (!in_dev)
++		return false;
++	for (im = rtnl_dereference(in_dev->mc_list); im;
++	     im = rtnl_dereference(im->next_rcu))
++		if (im->multiaddr == grp)
++			return im->users > 1;	/* the proxy's own upstream join is one */
++	return false;
++}
++
++/* One output port of a routed group: 0 added or ignored, < 0 not offloadable */
++static int zx279133_mcast_mr_member(struct zx279133_eth *eth,
++				    const struct zx279133_mcast_desired *desired,
++				    unsigned int desired_cnt,
++				    struct zx279133_mcast_desired *cand,
++				    struct net_device *pdev, const u8 *sta_mac)
++{
++	struct net_device *base_dev = NULL;
++	bool is_wan = false, is_pon = false;
++	u8 wired_port = 0;
++	u16 out_vid = 0;
++	u32 member;
++	unsigned int k;
++
++	if (!netif_running(pdev))
++		return -ENETDOWN;
++	if (!zx279133_mcast_classify_netdev(eth, pdev, &wired_port, &is_wan,
++					    &is_pon, &base_dev)) {
++		if (is_wan || is_pon)
++			return -EINVAL;
++		member = wired_port;
++		if (is_vlan_dev(pdev)) {
++			if (vlan_dev_vlan_proto(pdev) != htons(ETH_P_8021Q))
++				return -EINVAL;
++			out_vid = vlan_dev_vlan_id(pdev);
++			if (out_vid < 1 || out_vid >= VLAN_VID_MASK)
++				return -EINVAL;
++		}
++	} else {
++		int wret;
++
++		if (!sta_mac)
++			return -EOPNOTSUPP;
++		wret = zx279133_mcast_wifi_member(eth, pdev, sta_mac, &member);
++		if (wret == -ENOENT)
++			return 0;	/* left the VAP, MDB entry not aged out yet */
++		if (wret)
++			return wret;
++	}
++	member |= ZX279133_MCAST_ROUTED;
++	for (k = 0; k < cand->port_count; k++)
++		if (cand->targets[k].hw_port == member)
++			return cand->targets[k].out_vid == out_vid ? 0 : -EINVAL;
++	if (cand->port_count >= ZX279133_MCAST_MAX_PORTS)
++		return -ENOSPC;
++	if (zx279133_mcast_acl_conflicts_desired(desired, desired_cnt,
++						 ZX279133_MCAST_PORT(member),
++						 cand->key.in_vid, out_vid))
++		return -EBUSY;
++	cand->targets[cand->port_count].hw_port = member;
++	cand->targets[cand->port_count].out_vid = out_vid;
++	cand->port_count++;
++	return 0;
++}
++
++/* Members of output bridge br for (src, grp), from its MDB */
++static int zx279133_mcast_mr_bridge(struct zx279133_mcast_manager *mcast,
++				    struct zx279133_eth *eth,
++				    const struct zx279133_mcast_desired *desired,
++				    unsigned int desired_cnt,
++				    struct zx279133_mcast_desired *cand,
++				    struct net_device *br, __be32 src, __be32 grp,
++				    struct br_mdb_snapshot_entry *snap)
++{
++	u8 mc_mac[ETH_ALEN];
++	int cnt, idx, ret;
++	unsigned int p;
++
++	if (!br_multicast_enabled(br) || br_vlan_enabled(br))
++		return -EOPNOTSUPP;
++	ip_eth_mc_map(grp, mc_mac);
++	if (zx279133_mcast_dev_has_mc(br, mc_mac))
++		return -EOPNOTSUPP;	/* a local socket on the bridge */
++	cnt = br_mdb_snapshot(br, snap, ZX279133_MCAST_MAX_GROUPS);
++	if (cnt < 0)
++		return cnt;
++	for (idx = 0; idx < cnt; idx++) {
++		const struct br_mdb_snapshot_entry *e = &snap[idx];
++
++		if (e->addr.proto != htons(ETH_P_IP) || e->addr.dst.ip4 != grp ||
++		    (e->addr.src.ip4 && e->addr.src.ip4 != src))
++			continue;
++		if (e->host_joined || e->has_src_filter || e->port_overflow)
++			return -EOPNOTSUPP;
++		for (p = 0; p < e->port_count; p++) {
++			struct net_device *pdev =
++				__dev_get_by_index(&init_net, e->port_ifindexes[p]);
++
++			if (!pdev || br_port_flag_is_set(pdev, BR_ISOLATED) ||
++			    br_port_get_stp_state(pdev) != BR_STATE_FORWARDING)
++				return -EINVAL;
++			/*
++			 * Without a querier the bridge floods the routed stream to
++			 * every port; the hardware would copy to MDB members only.
++			 */
++			if (!br_multicast_has_querier_anywhere(pdev, ETH_P_IP)) {
++				mcast->retry_pending = true;
++				return -EAGAIN;
++			}
++			ret = zx279133_mcast_mr_member(eth, desired, desired_cnt,
++						       cand, pdev, e->port_eth_addr[p]);
++			if (ret < 0) {
++				if (ret == -EOPNOTSUPP && zx279133_wifi_dev_owned(eth, pdev))
++					mcast->retry_pending = true;
++				return ret;
++			}
++		}
++	}
++	return 0;
++}
++
++static void zx279133_mcast_collect_routes_rtnl(struct zx279133_mcast_manager *mcast,
++					       struct zx279133_eth *eth,
++					       struct br_mdb_snapshot_entry *snap,
++					       struct zx279133_mcast_desired *desired,
++					       unsigned int *desired_cnt,
++					       u8 *mac, bool *have_mac)
++{
++	struct zx279133_mcast_route *routes;
++	int vif[MAXVIFS];
++	unsigned int i;
++
++	routes = kmalloc_array(ZX279133_MCAST_MAX_ROUTES, sizeof(*routes),
++			       GFP_KERNEL);
++	if (!routes)
++		return;
++	spin_lock_bh(&mcast->mr_lock);
++	memcpy(routes, mcast->routes, ZX279133_MCAST_MAX_ROUTES * sizeof(*routes));
++	memcpy(vif, mcast->mr_vif, sizeof(vif));
++	spin_unlock_bh(&mcast->mr_lock);
++
++	for (i = 0; i < ZX279133_MCAST_MAX_ROUTES; i++) {
++		const struct zx279133_mcast_route *r = &routes[i];
++		struct zx279133_mcast_desired cand = {};
++		struct net_device *idev, *base_dev = NULL;
++		bool is_wan = false, is_pon = false, bad = false;
++		const u8 *gmac = NULL;
++		u16 host_vid = 0;
++		u8 hw_port = 0;
++		int v;
++
++		if (!r->mfc || !r->oifs)
++			continue;
++		if (*desired_cnt >= ZX279133_MCAST_MAX_GROUPS || r->threshold_bad ||
++		    r->iif >= MAXVIFS || !vif[r->iif] || !r->src ||
++		    !zx279133_mcast_v4_allowed(r->grp))
++			goto skip;
++		idev = __dev_get_by_index(&init_net, vif[r->iif]);
++		if (!idev || !netif_running(idev) || netif_is_bridge_port(idev) ||
++		    zx279133_mcast_classify_netdev(eth, idev, &hw_port, &is_wan,
++						   &is_pon, &base_dev) || !is_wan)
++			goto skip;
++		if (is_vlan_dev(idev)) {
++			if (vlan_dev_vlan_proto(idev) != htons(ETH_P_8021Q))
++				goto skip;
++			host_vid = vlan_dev_vlan_id(idev);
++			if (host_vid < 1 || host_vid >= VLAN_VID_MASK)
++				goto skip;
++		}
++		if (zx279133_mcast_mr_local_listener(idev, r->grp))
++			goto skip;
++
++		cand.routed = true;
++		cand.in_ifindex = idev->ifindex;
++		cand.key.in_vid = is_pon ?
++			zx279133_mcast_pon_wire_vid(idev, host_vid, NULL) : host_vid;
++		cand.key.is_ipv6 = false;
++		cand.key.dst.ip4 = r->grp;
++		cand.key.is_sg = true;
++		cand.key.src.ip4 = r->src;
++		/* the same stream bridged in the same VLAN: the bridge has it */
++		if (zx279133_mcast_desired_exists(desired, *desired_cnt, &cand.key))
++			goto skip;
++
++		for (v = 0; v < MAXVIFS && !bad; v++) {
++			struct net_device *odev;
++
++			if (!(r->oifs & BIT(v)))
++				continue;
++			odev = vif[v] ? __dev_get_by_index(&init_net, vif[v]) : NULL;
++			if (!odev || !netif_running(odev) || odev == idev ||
++			    (gmac && !ether_addr_equal(gmac, odev->dev_addr))) {
++				bad = true;
++				break;
++			}
++			gmac = odev->dev_addr;
++			if (netif_is_bridge_master(odev))
++				bad = zx279133_mcast_mr_bridge(mcast, eth, desired,
++							       *desired_cnt, &cand, odev,
++							       r->src, r->grp, snap) < 0;
++			else
++				bad = zx279133_mcast_mr_member(eth, desired, *desired_cnt,
++							       &cand, odev, NULL) < 0;
++		}
++		/* no member yet: leave the stream to ipmr, it costs nothing */
++		if (bad || !gmac || !cand.port_count)
++			goto skip;
++		if (*have_mac && !ether_addr_equal(mac, gmac))
++			goto skip;	/* the PPU holds one router MAC */
++		if (!*have_mac) {
++			ether_addr_copy(mac, gmac);
++			*have_mac = true;
++		}
++		sort(cand.targets, cand.port_count, sizeof(cand.targets[0]),
++		     zx279133_mcast_target_cmp, NULL);
++		desired[(*desired_cnt)++] = cand;
++		continue;
++skip:
++		mcast->skipped_route++;
++	}
++	kfree(routes);
++}
++
++/*
++ * The hardware takes the stream away from ipmr: tell userspace the route
++ * is alive. MFC_OFFLOAD shows in `ip mroute` as "offload"; lastuse and one
++ * packet per audit pass (there is no per-group hardware counter) keep
++ * zte-iptv-omcproxy's 300 s SIOCGETSGCNT idle check from deleting a route
++ * that is in use. A route whose source stopped sending is kept until its
++ * members leave, as the bridged groups are.
++ */
++static void zx279133_mcast_mr_refresh(struct zx279133_mcast_manager *mcast)
++{
++	unsigned int i, j;
++
++	spin_lock_bh(&mcast->mr_lock);
++	for (i = 0; i < ZX279133_MCAST_MAX_ROUTES; i++) {
++		struct zx279133_mcast_route *r = &mcast->routes[i];
++		bool hw = false;
++
++		if (!r->mfc)
++			continue;
++		for (j = 0; j < ZX279133_MCAST_MAX_GROUPS && !hw; j++) {
++			const struct zx279133_mcast_hw_group *g = &mcast->groups[j];
++
++			hw = g->active && g->routed && g->key.is_sg &&
++			     g->key.dst.ip4 == r->grp && g->key.src.ip4 == r->src;
++		}
++		if (hw) {
++			r->mfc->mfc_flags |= MFC_OFFLOAD;
++			WRITE_ONCE(r->mfc->mfc_un.res.lastuse, jiffies);
++			atomic_long_inc(&r->mfc->mfc_un.res.pkt);
++		} else if (r->mfc->mfc_flags & MFC_OFFLOAD) {
++			r->mfc->mfc_flags &= ~MFC_OFFLOAD;
++		}
++	}
++	spin_unlock_bh(&mcast->mr_lock);
++}
++#endif /* CONFIG_IP_MROUTE */
++
++#if IS_ENABLED(CONFIG_IP_MROUTE)
++/*
++ * The ipmr notifier is registered only while mcast_route_hw is on, so with
++ * the default 0 no MFC is tracked or referenced and ipmr runs exactly as
++ * without this driver. Called by the sync work only (quiesce unregisters
++ * after cancelling it): early registers, late unregisters, after the
++ * routed groups are gone and their MFC_OFFLOAD flags cleared.
++ */
++static void zx279133_mcast_mr_track(struct zx279133_mcast_manager *mcast,
++				    bool late)
++{
++	bool want = READ_ONCE(zx279133_mcast_route) &&
++		    !READ_ONCE(mcast->stopping);
++
++	if (!late && want && !mcast->mr_registered) {
++		if (!register_fib_notifier(&init_net, &mcast->mr_nb,
++					   zx279133_mcast_mr_flush_cb, NULL))
++			mcast->mr_registered = true;
++		else
++			dev_warn_ratelimited(mcast->dev,
++					     "ipmr notifier not registered: routed multicast stays on the CPU\n");
++	} else if (late && !want && mcast->mr_registered) {
++		unregister_fib_notifier(&init_net, &mcast->mr_nb);
++		mcast->mr_registered = false;
++		zx279133_mcast_mr_flush_all(mcast);
++	}
++}
++#endif
++
+ static void zx279133_mcast_sync_work(struct work_struct *work)
+ {
+ 	struct zx279133_mcast_manager *mcast =
+@@ -1429,9 +1914,14 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
+ 	unsigned int desired_cnt = 0;
+ 	unsigned int i, j;
+ 	bool enabled;
++	u8 route_mac[ETH_ALEN] = {};
++	bool have_route = false;
+ 
+ 	if (READ_ONCE(mcast->stopping))
+ 		return;
++#if IS_ENABLED(CONFIG_IP_MROUTE)
++	zx279133_mcast_mr_track(mcast, false);
++#endif
+ 
+ 	enabled = READ_ONCE(mcast_offload);
+ 
+@@ -1461,6 +1951,12 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
+ 								   snap, desired,
+ 								   &desired_cnt);
+ 			}
++#if IS_ENABLED(CONFIG_IP_MROUTE)
++			if (READ_ONCE(zx279133_mcast_route) && mcast->mr_registered)
++				zx279133_mcast_collect_routes_rtnl(mcast, eth, snap,
++								   desired, &desired_cnt,
++								   route_mac, &have_route);
++#endif
+ 		}
+ 		rtnl_unlock();
+ 	}
+@@ -1476,6 +1972,31 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
+ 	if (READ_ONCE(mcast->stopping) || !READ_ONCE(mcast_offload))
+ 		desired_cnt = 0;
+ 
++#if IS_ENABLED(CONFIG_IP_MROUTE)
++	/*
++	 * Routed groups go in only with zfp-mcast-route hooked and holding
++	 * their MAC: a MAC change unhooks first, so drop every installed
++	 * routed group before that (they come back below).
++	 */
++	have_route = have_route && desired_cnt;
++	if (have_route && eth->mroute_hooked &&
++	    !ether_addr_equal(route_mac, eth->mroute_mac))
++		for (i = 0; i < ZX279133_MCAST_MAX_GROUPS; i++)
++			if (mcast->groups[i].active && mcast->groups[i].routed)
++				zx279133_mcast_remove_group_locked(mcast, eth, i, true);
++	if (have_route && zx279133_np_mcast_route_set_locked(eth, route_mac)) {
++		mcast->route_hw_errors++;
++		have_route = false;
++	}
++	if (!have_route) {
++		/* no routed group without the rewrite in place */
++		for (i = 0, j = 0; i < desired_cnt; i++)
++			if (!desired[i].routed)
++				desired[j++] = desired[i];
++		desired_cnt = j;
++	}
++#endif
++
+ 	/* Take groups that are about to change off the CPU-copy RX table */
+ 	if (rcu_access_pointer(zx279133_mcast_rx_tbl))
+ 		zx279133_mcast_rx_publish(mcast, desired, desired_cnt, true);
+@@ -1530,6 +2051,21 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
+ 	/* Hardware is final now: hand the CPU copies to the soft members */
+ 	zx279133_mcast_rx_publish(mcast, NULL, 0, false);
+ 
++#if IS_ENABLED(CONFIG_IP_MROUTE)
++	if (!have_route) {
++		bool routed_left = false;
++
++		for (i = 0; i < ZX279133_MCAST_MAX_GROUPS; i++)
++			routed_left |= mcast->groups[i].active &&
++				       mcast->groups[i].routed;
++		if (!routed_left &&
++		    zx279133_np_mcast_route_set_locked(eth, NULL))
++			mcast->route_hw_errors++;
++	}
++	zx279133_mcast_mr_refresh(mcast);
++	zx279133_mcast_mr_track(mcast, true);
++#endif
++
+ 	/*
+ 	 * While groups are offloaded in hardware, periodically re-audit dev->mc
+ 	 * on ingress interfaces so a local zte-iptv-msd/udpxy socket joining
+@@ -1583,6 +2119,11 @@ int zx279133_mcast_reap_locked(struct zx279133_mcast_manager *mcast, bool ready)
+ 	eth = zx279133_nppt_eth(mcast->np);
+ 	for (i = 0; i < ZX279133_MCAST_MAX_GROUPS; i++)
+ 		zx279133_mcast_remove_group_locked(mcast, eth, i, true);
++#if IS_ENABLED(CONFIG_IP_MROUTE)
++	if (eth)
++		(void)zx279133_np_mcast_route_set_locked(eth, NULL);
++	zx279133_mcast_mr_refresh(mcast);
++#endif
+ 	mutex_unlock(&mcast->lock);
+ 	return 0;
+ }
+@@ -1671,6 +2212,10 @@ zx279133_mcast_create(struct zte_nppt *np, struct device *dev)
+ 	INIT_DELAYED_WORK(&mcast->sync_work, zx279133_mcast_sync_work);
+ 	mcast->switchdev_nb.notifier_call = zx279133_mcast_switchdev_event;
+ 	mcast->netdev_nb.notifier_call = zx279133_mcast_netdev_event;
++#if IS_ENABLED(CONFIG_IP_MROUTE)
++	spin_lock_init(&mcast->mr_lock);
++	mcast->mr_nb.notifier_call = zx279133_mcast_mr_event;
++#endif
+ 	return mcast;
+ }
+ 
+@@ -1711,6 +2256,13 @@ void zx279133_mcast_quiesce(struct zx279133_mcast_manager *mcast)
+ 		mcast->registered = false;
+ 	}
+ 	cancel_delayed_work_sync(&mcast->sync_work);
++#if IS_ENABLED(CONFIG_IP_MROUTE)
++	/* only the sync work registers it, and it is gone now */
++	if (mcast->mr_registered) {
++		unregister_fib_notifier(&init_net, &mcast->mr_nb);
++		mcast->mr_registered = false;
++	}
++#endif
+ 	if (!zte_nppt_begin(mcast->np)) {
+ 		zx279133_mcast_reap_locked(mcast, true);
+ 		zte_nppt_end(mcast->np);
+@@ -1724,6 +2276,9 @@ void zx279133_mcast_destroy(struct zx279133_mcast_manager *mcast)
+ 	if (!mcast)
+ 		return;
+ 	zx279133_mcast_rx_clear();
++#if IS_ENABLED(CONFIG_IP_MROUTE)
++	zx279133_mcast_mr_flush_all(mcast);
++#endif
+ 	mutex_destroy(&mcast->lock);
+ 	kfree(mcast);
+ }
+@@ -1755,6 +2310,18 @@ void zx279133_mcast_show(struct zx279133_mcast_manager *mcast, struct seq_file *
+ 		   atomic64_read(&zx279133_mcast_rx_hits),
+ 		   atomic64_read(&zx279133_mcast_rx_tx),
+ 		   atomic64_read(&zx279133_mcast_rx_other_dev));
++#if IS_ENABLED(CONFIG_IP_MROUTE)
++	{
++		struct zx279133_eth *eth = zx279133_nppt_eth(mcast->np);
++
++		seq_printf(s, "route=%u notifier=%u hooked=%u events=%llu skipped_route=%llu route_errors=%llu\n",
++			   READ_ONCE(zx279133_mcast_route) ? 1U : 0U,
++			   mcast->mr_registered ? 1U : 0U,
++			   eth && READ_ONCE(eth->mroute_hooked) ? 1U : 0U,
++			   mcast->route_events, mcast->skipped_route,
++			   mcast->route_hw_errors);
++	}
++#endif
+ 
+ 	for (i = 0; i < ZX279133_MCAST_MAX_GROUPS; i++) {
+ 		const struct zx279133_mcast_hw_group *g = &mcast->groups[i];
+@@ -1776,11 +2343,12 @@ void zx279133_mcast_show(struct zx279133_mcast_manager *mcast, struct seq_file *
+ 				seq_printf(s, "  [%02u] ipv6 (*,%pI6c)",
+ 					   i, &g->key.dst.ip6);
+ 		}
+-		seq_printf(s, " in_vid=%u gid=%u cnt=%u zcam=(%u,%u,%u) ports=[",
++		seq_printf(s, "%s in_vid=%u gid=%u cnt=%u zcam=(%u,%u,%u) ports=[",
++			   g->routed ? " routed" : "",
+ 			   g->key.in_vid, g->group_id_start, g->port_count,
+ 			   g->zblock, g->zcell, g->zaddr);
+ 		for (j = 0; j < g->port_count; j++) {
+-			u32 m = g->targets[j].hw_port;
++			u32 m = g->targets[j].hw_port & ~ZX279133_MCAST_ROUTED;
+ 
+ 			if (ZX279133_MCAST_PORT(m) >= ZX279133_WIFI_VPORT_BASE)
+ 				/* Wi-Fi station: <vport>w<wcid> */
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -5356,6 +5356,8 @@ static_assert(ZFP_WOE_HIGH_OVERLAY_PC + ZFP_WOE_HIGH_OVERLAY_WORDS == ZFP_L2B_WI
+ 	      (ZFP_FTTR_MCGEM_WORDS % 4U) == 0U &&
+ 	      ZFP_FTTR_MCGEM_PC >= ZFP_MCAST_BLOCK_PC &&
+ 	      ZFP_FTTR_MCGEM_PC + ZFP_FTTR_MCGEM_WORDS <= ZFP_MCAST_BLOCK_END &&
++	      (ZFP_MCAST_ROUTE_PC % 4U) == 0U &&
++	      ZFP_MCAST_ROUTE_PC + ZFP_MCAST_ROUTE_WORDS <= ZFP_MCAST_BLOCK_END &&
+ 	      ZFP_MCAST_BLOCK_END <= ZFP_ZONE_E2A_END);
+ static_assert(ZFP_ZONE_E2A_END == ZFP_ZONE_E2B_START &&
+ 	      ZFP_TUN_PC == ZFP_ZONE_E2B_START &&
+@@ -8655,6 +8657,226 @@ int zx279133_fttr_mc_gem_sync(struct zx279133_eth *eth)
+ 	return ret;
+ }
+ 
++/*
++ * zfp-mcast-route @ Zone E2A PC 11360..11383: what the unicast fast path
++ * does to a routed frame, done to each copy of a routed IPv4 multicast
++ * group. The native replication sends every copy through OEM PC 1662
++ * (the first member, after `MOV r15[0+:32]=r32` at 1654) or 1837 (each
++ * DUP copy, after the same MOV at 1833; only multicast DA copies get past
++ * 1836), both `MOV r25[1+:6]=r15[0]` with r15 the SDT 0x03 member word.
++ * Routed groups carry BIT(31) in their member words; no OEM instruction
++ * reads r15 or the looked-up r32 above bit 26 between those MOVs and the
++ * hooks (PC 1795 tests the fresh r32 of the DUP issue at 1794). The stubs
++ * copy r15[31] to r2[0] (read by no OEM instruction) and clear it, since
++ * the Wi-Fi path keys SDT 0x6f with all of r15 at PC 4876. The third way
++ * into 1662, the port default group (1714 -> 1715/1720), writes only
++ * r15[0+:6]; while hooked, 1714 also clears the rest of r15, so a stale
++ * bit 31 cannot pass as a routed copy. A routed copy then gets the router
++ * MAC as SMAC and the TTL decrement with the IPv4 checksum update of the
++ * fast path (OEM PC 187/188 and 235..242: r25 = {0, checksum}, r3 = L3
++ * bytes 8..11). r3 and r25 are dead at both hook points: the ACL key built
++ * after them masks only r3[1..6] and the VID. A copy with TTL <= 1 takes
++ * the OEM exception exit at PC 4226 (counter 0x13), where the fast path
++ * takes its slow path for the same test. Bridged copies run the original
++ * instruction three cycles later.
++ */
++#define ZFP_MCAST_ROUTE_FLAG_MOV	0x0500807fc0008520ULL /* r2[0] <- r15[31], clr=1 */
++#define ZFP_MCAST_ROUTE_ORIG_INSN	0x0506427800008525ULL /* MOV r25[1+:6]=r15[0] */
++#define ZFP_MCAST_ROUTE_HOOK_A_OEM	1662U
++#define ZFP_MCAST_ROUTE_HOOK_B_OEM	1837U
++#define ZFP_MCAST_ROUTE_DEF_OEM		1714U
++#define ZFP_MCAST_ROUTE_DEF_ORIG	0x0503c10000000525ULL /* MOV r15[0+:6]=r32[0] */
++#define ZFP_MCAST_ROUTE_DEF_CLR		0x0503c10000008525ULL /* the same, clr=1 */
++#define ZFP_MCAST_ROUTE_A_PC		ZFP_MCAST_ROUTE_PC
++#define ZFP_MCAST_ROUTE_B_PC		(ZFP_MCAST_ROUTE_PC + 5U)
++#define ZFP_MCAST_ROUTE_BMARK_PC	(ZFP_MCAST_ROUTE_PC + 10U)
++#define ZFP_MCAST_ROUTE_BODY_PC		(ZFP_MCAST_ROUTE_PC + 11U)
++#define ZFP_MCAST_ROUTE_SMAC_PC		ZFP_MCAST_ROUTE_BODY_PC
++#define ZFP_MCAST_ROUTE_EXC_PC		4226U
++/* st_pkt16 [h1+off] <- imm16 (zfp-fttr form: imm << 19, (off / 2) << 6 | 9) */
++#define ZFP_ST_PKT16_IMM_INSN(off, imm) \
++	(0x0300000000000009ULL | ((u64)((imm) & 0xffffU) << 19) | \
++	 ((u64)(((off) >> 1) & 7U) << 6))
++static_assert(ZFP_ST_PKT16_IMM_INSN(12U, 0x0702U) == 0x0300000038100189ULL);
++static_assert(ZFP_ST_PKT16_IMM_INSN(14U, ZX279133_ZX201_FTTR_BC_GEM) ==
++	      0x030000007ff001c9ULL);
++/* OEM PC 237: TTL check of the fast path (target 1579 there) */
++static_assert(ZFP_CBR_CMP_INSN(1579U, 3U, 8U, 8U, 1U, 7U) == 0x0298301a00057c27ULL);
++
++static const u64 zx279133_zfp_mcast_route_prog[ZFP_MCAST_ROUTE_WORDS] = {
++	/* +0  stub A (from PC 1662); clr=1 leaves r2[1] = 0 */
++	ZFP_MCAST_ROUTE_FLAG_MOV,
++	ZFP_MOVI_INSN(15U, 31U, 1U, 0U),		/* drop the flag; RAW guard */
++	ZX279133_PPU_BR_INSN(ZFP_MCAST_ROUTE_BODY_PC, ZFP_MCAST_ROUTE_A_PC + 3U, 0x1000U),
++	ZFP_MCAST_ROUTE_ORIG_INSN,
++	ZX279133_PPU_JMP_INSN(ZFP_MCAST_ROUTE_HOOK_A_OEM + 1U, ZFP_MCAST_ROUTE_A_PC + 4U),
++	/* +5  stub B (from PC 1837) */
++	ZFP_MCAST_ROUTE_FLAG_MOV,
++	ZFP_MOVI_INSN(15U, 31U, 1U, 0U),		/* drop the flag; RAW guard */
++	ZX279133_PPU_BR_INSN(ZFP_MCAST_ROUTE_BMARK_PC, ZFP_MCAST_ROUTE_B_PC + 3U, 0x1000U),
++	ZFP_MCAST_ROUTE_ORIG_INSN,
++	ZX279133_PPU_JMP_INSN(ZFP_MCAST_ROUTE_HOOK_B_OEM + 1U, ZFP_MCAST_ROUTE_B_PC + 4U),
++	/* +10 routed copy from B: r2[1] = 1, then the body */
++	ZFP_MOVI_INSN(2U, 1U, 1U, 1U),
++	/* +11 body */
++	ZFP_ST_PKT16_IMM_INSN(6U, 0U),			/* SMAC, written at runtime */
++	ZFP_ST_PKT16_IMM_INSN(8U, 0U),
++	ZFP_ST_PKT16_IMM_INSN(10U, 0U),
++	0x0700d00028108520ULL,				/* LD r3 <- L3[8..11] (PC 235) */
++	0x0706400028140521ULL,				/* LD r25 <- checksum (PC 187) */
++	0x0706600000000521ULL,				/* r25 high half = 0 (PC 188) */
++	ZFP_CBR_CMP_INSN(ZFP_MCAST_ROUTE_EXC_PC, 3U, 8U, 8U, 1U, 7U), /* TTL <= 1 */
++	0x0210f01a000040e7ULL,				/* TTL - 1 (PC 238) */
++	0x0000000000000000ULL,				/* (PC 239) */
++	0x068640c80304000fULL,				/* checksum update (PC 240) */
++	0x0400001e00010108ULL,				/* store TTL from r3 (PC 241) */
++	0x040000c800010149ULL,				/* store checksum from r25 (PC 242) */
++	ZX279133_PPU_BR_INSN(ZFP_MCAST_ROUTE_B_PC + 3U, ZFP_MCAST_ROUTE_A_PC + 3U, 0x1020U),
++};
++static_assert(ARRAY_SIZE(zx279133_zfp_mcast_route_prog) == ZFP_MCAST_ROUTE_WORDS);
++
++static int zx279133_mcast_route_hooks_locked(struct zx279133_eth *eth, bool on)
++{
++	u64 a = on ? ZX279133_PPU_JMP_INSN(ZFP_MCAST_ROUTE_A_PC, ZFP_MCAST_ROUTE_HOOK_A_OEM) :
++		     ZFP_MCAST_ROUTE_ORIG_INSN;
++	u64 b = on ? ZX279133_PPU_JMP_INSN(ZFP_MCAST_ROUTE_B_PC, ZFP_MCAST_ROUTE_HOOK_B_OEM) :
++		     ZFP_MCAST_ROUTE_ORIG_INSN;
++
++	u64 d = on ? ZFP_MCAST_ROUTE_DEF_CLR : ZFP_MCAST_ROUTE_DEF_ORIG;
++	int ret = 0;
++
++	/* in: the default-group MOV first; out: the hooks first */
++	if (on)
++		ret = zx279133_ppu_patch_slot_locked(eth, ZFP_MCAST_ROUTE_DEF_OEM & ~3U,
++						     ZFP_MCAST_ROUTE_DEF_OEM & 3U, d);
++	if (!ret)
++		ret = zx279133_ppu_patch_slot_locked(eth, ZFP_MCAST_ROUTE_HOOK_A_OEM & ~3U,
++						     ZFP_MCAST_ROUTE_HOOK_A_OEM & 3U, a);
++	if (!ret)
++		ret = zx279133_ppu_patch_slot_locked(eth, ZFP_MCAST_ROUTE_HOOK_B_OEM & ~3U,
++						     ZFP_MCAST_ROUTE_HOOK_B_OEM & 3U, b);
++	if (!ret && !on) {
++		usleep_range(10, 20);
++		ret = zx279133_ppu_patch_slot_locked(eth, ZFP_MCAST_ROUTE_DEF_OEM & ~3U,
++						     ZFP_MCAST_ROUTE_DEF_OEM & 3U, d);
++	}
++	return ret;
++}
++
++/* The patched PCs must still hold the OEM instruction (or our own patch) */
++static bool zx279133_mcast_route_oem_ok(struct zx279133_eth *eth)
++{
++	static const u16 pcs[2] = { ZFP_MCAST_ROUTE_HOOK_A_OEM, ZFP_MCAST_ROUTE_HOOK_B_OEM };
++	static const u32 stubs[2] = { ZFP_MCAST_ROUTE_A_PC, ZFP_MCAST_ROUTE_B_PC };
++	unsigned int i;
++
++	u64 blk[4];
++
++	for (i = 0; i < 2; i++) {
++		if (zx279133_ppu_instruction_read(eth, pcs[i] & ~3U, blk))
++			return false;
++		if (blk[pcs[i] & 3U] != ZFP_MCAST_ROUTE_ORIG_INSN &&
++		    blk[pcs[i] & 3U] != ZX279133_PPU_JMP_INSN(stubs[i], pcs[i]))
++			return false;
++	}
++	if (zx279133_ppu_instruction_read(eth, ZFP_MCAST_ROUTE_DEF_OEM & ~3U, blk))
++		return false;
++	return blk[ZFP_MCAST_ROUTE_DEF_OEM & 3U] == ZFP_MCAST_ROUTE_DEF_ORIG ||
++	       blk[ZFP_MCAST_ROUTE_DEF_OEM & 3U] == ZFP_MCAST_ROUTE_DEF_CLR;
++}
++
++/* The live slots are still IDLE (another lane may load code there) */
++static bool zx279133_mcast_route_idle(struct zx279133_eth *eth)
++{
++	unsigned int i, j;
++
++	for (i = 0; i < ZFP_MCAST_ROUTE_WORDS; i += 4) {
++		u64 blk[4];
++
++		if (zx279133_ppu_instruction_read(eth, ZFP_MCAST_ROUTE_PC + i, blk))
++			return false;
++		for (j = 0; j < 4; j++)
++			if (blk[j] != ZX279133_PPU_IDLE_INSN)
++				return false;
++	}
++	return true;
++}
++
++/*
++ * Load and hook zfp-mcast-route with router MAC mac, or unhook it (mac
++ * NULL). The caller holds eth->datapath_lock. Routed groups are installed
++ * only after this returns 0 with a MAC, and removed before it is called
++ * with NULL, so no copy carries BIT(31) past an unhooked PC 1662/1837.
++ */
++int zx279133_np_mcast_route_set_locked(struct zx279133_eth *eth, const u8 *mac)
++{
++	unsigned int i;
++	u32 gate;
++	int ret = 0;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (!mac && !eth->mroute_hooked)
++		return 0;
++	if (mac && eth->mroute_hooked && ether_addr_equal(mac, eth->mroute_mac))
++		return 0;
++	if (mac && (eth->is_zx279132 || !eth->ppu_mcode_prepared))
++		return -EOPNOTSUPP;
++
++	mutex_lock(&eth->np_ind_lock);
++	gate = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
++	if (eth->mroute_hooked) {
++		ret = zx279133_mcast_route_hooks_locked(eth, false);
++		if (!ret) {
++			eth->mroute_hooked = false;
++			usleep_range(10, 20);
++		}
++	}
++	if (ret || !mac)
++		goto out;
++	if (!zx279133_mcast_route_oem_ok(eth)) {
++		dev_warn(eth->dev, "PC %u/%u/%u not the expected OEM code: routed multicast stays on the CPU\n",
++			 ZFP_MCAST_ROUTE_DEF_OEM, ZFP_MCAST_ROUTE_HOOK_A_OEM,
++			 ZFP_MCAST_ROUTE_HOOK_B_OEM);
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++	if (!eth->mroute_loaded) {
++		if (!zx279133_mcast_route_idle(eth)) {
++			dev_warn(eth->dev, "PC %u..%u not idle: routed multicast stays on the CPU\n",
++				 ZFP_MCAST_ROUTE_PC,
++				 ZFP_MCAST_ROUTE_PC + ZFP_MCAST_ROUTE_WORDS - 1U);
++			ret = -EBUSY;
++			goto out;
++		}
++		for (i = 0; !ret && i < ZFP_MCAST_ROUTE_WORDS; i += 4)
++			ret = zx279133_ppu_hash_write(eth, ZFP_MCAST_ROUTE_PC + i,
++						      &zx279133_zfp_mcast_route_prog[i]);
++		if (ret)
++			goto out;
++		eth->mroute_loaded = true;
++	}
++	for (i = 0; !ret && i < 3; i++) {
++		u32 pc = ZFP_MCAST_ROUTE_SMAC_PC + i;
++
++		ret = zx279133_ppu_patch_slot_locked(eth, pc & ~3U, pc & 3U,
++						     ZFP_ST_PKT16_IMM_INSN(6U + 2U * i,
++							get_unaligned_be16(mac + 2 * i)));
++	}
++	if (!ret)
++		ret = zx279133_mcast_route_hooks_locked(eth, true);
++	if (!ret) {
++		eth->mroute_hooked = true;
++		ether_addr_copy(eth->mroute_mac, mac);
++	}
++out:
++	zx279133_pps_agclk_put(eth, gate);
++	mutex_unlock(&eth->np_ind_lock);
++	if (!ret)
++		dev_info(eth->dev, "routed multicast rewrite %s\n",
++			 mac ? "armed" : "off");
++	return ret;
++}
++
+ int zx279133_fttr_up_hw_sync(struct zx279133_eth *eth)
+ {
+ 	int ret = 0;
+@@ -10493,6 +10715,20 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+ 		}
+ 		zx279133_pps_agclk_put(eth, fttr_gate);
+ 	}
++	if (eth->mroute_hooked || eth->mroute_loaded) {
++		u32 gate = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
++
++		if (eth->mroute_hooked) {
++			(void)zx279133_mcast_route_hooks_locked(eth, false);
++			usleep_range(10, 20);
++		}
++		if (eth->mroute_loaded)
++			(void)zx279133_ppu_scrub_idle_range(eth, ZFP_MCAST_ROUTE_PC,
++							    ZFP_MCAST_ROUTE_WORDS);
++		eth->mroute_hooked = false;
++		eth->mroute_loaded = false;
++		zx279133_pps_agclk_put(eth, gate);
++	}
+ 	zx279133_ppu_ddr4_chain_restore(eth);
+ 	eth->ppu_prolog_active = false;
+ 	eth->ppu_usb_d22_loaded = false;
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -49,7 +49,9 @@
+  * Round 2026-12 allocation of Zone E2A 11336..11799 (4-aligned, one block per
+  * lane): kernel L2B stats 11336..11351, multicast 11352..11383
+  * (zfp-fttr-mcgem @ 11352..11359, JMP from the zfp-fttr MISS store at PC
+- * 11325 while fttr_mc_gem is on; 11360..11383 reserved for multicast),
++ * 11325 while fttr_mc_gem is on; zfp-mcast-route @ 11360..11383, reserved
++ * even while unarmed: loaded only with mcast_route_hw=1 and a routed group,
++ * JMP from OEM PC 1662/1837 and OEM PC 1714 with clr=1 while hooked),
+  * fttr-olt-hw 11384..11447, tunnel-hw 11448..11575, wired-wan-hw
+  * 11576..11607, av5-wifi-mesh 11608..11671, reserve 11672..11799.
+  */
+@@ -168,6 +170,9 @@
+ #define ZFP_MCAST_BLOCK_END			11384U
+ #define ZFP_FTTR_MCGEM_PC			ZFP_MCAST_BLOCK_PC
+ #define ZFP_FTTR_MCGEM_WORDS			8U
++/* zfp-mcast-route (experimental, mcast_route_hw): routed IPv4 multicast copies */
++#define ZFP_MCAST_ROUTE_PC			(ZFP_FTTR_MCGEM_PC + ZFP_FTTR_MCGEM_WORDS)
++#define ZFP_MCAST_ROUTE_WORDS			24U
+ /* FTTR GEM CPU tail, entered from the zfp-rss RX hash exits at PC 8891/8903 */
+ #define ZFP_FTTR_GEM_TAIL_PC			11328U
+ #define ZFP_FTTR_GEM_TAIL_WORDS			8U
+@@ -1335,6 +1340,10 @@ struct zx279133_eth {
+ 	u16 fttr_mcgem_active;
+ 	bool fttr_mcgem_loaded;
+ 	bool fttr_mc_gem_init;	/* boot default applied once */
++	/* zfp-mcast-route (routed multicast SMAC/TTL rewrite) */
++	bool mroute_loaded;
++	bool mroute_hooked;
++	u8 mroute_mac[ETH_ALEN];
+ 	u32 fttr_tag_map_addr;
+ 	atomic64_t fttr_rx_no_gem;
+ 	atomic64_t fttr_isolate_tx_drops;
+@@ -2104,6 +2113,7 @@ void zx279133_fttr_touch_mac(struct zx279133_eth *eth, const u8 *mac);
+ u16 zx279133_fttr_rx_no_gem(struct zx279133_eth *eth, const u8 *sa, u16 vid);
+ int zx279133_fttr_up_hw_sync(struct zx279133_eth *eth);
+ int zx279133_fttr_mc_gem_sync(struct zx279133_eth *eth);
++int zx279133_np_mcast_route_set_locked(struct zx279133_eth *eth, const u8 *mac);
+ void zx279133_fttr_flush_onu(struct zx279133_eth *eth, u8 onu_id);
+ u32 zx279133_fttr_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
+ 				 u16 vid, bool all_backhaul);

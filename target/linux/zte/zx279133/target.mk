@@ -25,6 +25,7 @@ DEFAULT_PACKAGES += \
 	zte-core \
 	zte-client-limits \
 	zte-wan-ports \
+	zte-mcast-offload \
 	kmod-nf-flow \
 	kmod-nft-offload \
 	kmod-nft-compat \

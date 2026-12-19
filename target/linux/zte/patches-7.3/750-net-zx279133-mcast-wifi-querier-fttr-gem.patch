@@ -40,7 +40,7 @@ Extend the native multicast offload of patch 740:
    the same image, or the ONUs drop the copies. fttr_mc_gem_boot=0 keeps
    0x0ffe.
 
-5. Optional CPU member (module parameter mcast_cpu_copy, default 0): a
+5. CPU member (module parameter mcast_cpu_copy, default 1): a
    group with members the hardware cannot reach (Wi-Fi without WOE or
    multicast_to_unicast, USB, veth; at most 8) is still offloaded for its
    wired and FTTR members, plus SDT 0x03 member 15, the CPU port stock
@@ -251,7 +251,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static const struct kernel_param_ops zx279133_mcast_param_ops = {
  	.set = zx279133_mcast_param_set,
  	.get = param_get_bool,
-@@ -164,6 +224,33 @@ MODULE_PARM_DESC(mcast_fttr,
+@@ -164,6 +224,34 @@ MODULE_PARM_DESC(mcast_fttr,
  
  bool zx279133_mcast_x2g5 = true;
  module_param_cb(mcast_x2g5, &zx279133_mcast_param_ops, &zx279133_mcast_x2g5, 0644);
@@ -270,12 +270,13 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +/*
 + * Groups with members the hardware cannot reach: replicate the wired/FTTR
 + * part in hardware plus one copy to the CPU (member 15), which the driver
-+ * hands only to those members instead of the bridge.
++ * hands only to those members instead of the bridge. On by default (user
++ * decision 2026-12-19); 0 keeps such groups entirely on the CPU.
 + */
-+static bool zx279133_mcast_cpu_copy;
++static bool zx279133_mcast_cpu_copy = true;
 +module_param_cb(mcast_cpu_copy, &zx279133_mcast_param_ops, &zx279133_mcast_cpu_copy, 0644);
 +MODULE_PARM_DESC(mcast_cpu_copy,
-+		 "Offload groups with non-hardware members via one CPU copy (default 0)");
++		 "Offload groups with non-hardware members via one CPU copy (default 1)");
 +
 +static struct zx279133_mcast_rx_tbl __rcu *zx279133_mcast_rx_tbl;
 +bool zx279133_mcast_rx_on;
@@ -285,7 +286,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  MODULE_PARM_DESC(mcast_x2g5,
  		 "Include the companion LAN port (UNI 57) in hardware multicast replication (default: 1)");
  
-@@ -199,6 +286,197 @@ static bool zx279133_mcast_targets_equal(const struct zx279133_mcast_hw_group *g
+@@ -199,6 +287,197 @@ static bool zx279133_mcast_targets_equal(const struct zx279133_mcast_hw_group *g
  		      g->port_count * sizeof(g->targets[0])) == 0;
  }
  
@@ -483,7 +484,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static bool zx279133_mcast_v4_allowed(__be32 dip)
  {
  	if (!ipv4_is_multicast(dip))
-@@ -495,7 +773,7 @@ static void zx279133_mcast_remove_group_locked(struct zx279133_mcast_manager *mc
+@@ -495,7 +774,7 @@ static void zx279133_mcast_remove_group_locked(struct zx279133_mcast_manager *mc
  	}
  	zte_nppt_zcam_release(mcast->np, g->zblock, g->zcell, g->zaddr);
  	for (i = 0; i < g->port_count; i++)
@@ -492,7 +493,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  					      g->key.in_vid, hw_ready);
  	memset(g, 0, sizeof(*g));
  	if (mcast->active_groups > 0)
-@@ -528,7 +806,7 @@ static int zx279133_mcast_install_group_locked(struct zx279133_mcast_manager *mc
+@@ -528,7 +807,7 @@ static int zx279133_mcast_install_group_locked(struct zx279133_mcast_manager *mc
  	for (i = 0; i < d->port_count; i++) {
  		struct zx279133_mcast_acl_entry *acl;
  
@@ -501,7 +502,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  						    d->key.in_vid,
  						    d->targets[i].out_vid);
  		if (IS_ERR(acl)) {
-@@ -566,6 +844,7 @@ static int zx279133_mcast_install_group_locked(struct zx279133_mcast_manager *mc
+@@ -566,6 +845,7 @@ static int zx279133_mcast_install_group_locked(struct zx279133_mcast_manager *mc
  	g->key = d->key;
  	g->port_count = d->port_count;
  	memcpy(g->targets, d->targets, d->port_count * sizeof(g->targets[0]));
@@ -509,7 +510,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	g->bank = 0;
  	g->group_id_start = gid_start;
  	g->zblock = zb;
-@@ -589,7 +868,7 @@ static int zx279133_mcast_install_group_locked(struct zx279133_mcast_manager *mc
+@@ -589,7 +869,7 @@ static int zx279133_mcast_install_group_locked(struct zx279133_mcast_manager *mc
  	(void)zx279133_np_mcast_group_clear(eth, gid_start);
  err_acls:
  	while (acl_ok--)
@@ -518,7 +519,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  					      d->key.in_vid, true);
  	return ret;
  }
-@@ -614,7 +893,7 @@ static int zx279133_mcast_update_group_locked(struct zx279133_mcast_manager *mca
+@@ -614,7 +894,7 @@ static int zx279133_mcast_update_group_locked(struct zx279133_mcast_manager *mca
  	for (i = 0; i < d->port_count; i++) {
  		struct zx279133_mcast_acl_entry *acl;
  
@@ -527,7 +528,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  						    d->key.in_vid,
  						    d->targets[i].out_vid);
  		if (IS_ERR(acl)) {
-@@ -648,14 +927,14 @@ static int zx279133_mcast_update_group_locked(struct zx279133_mcast_manager *mca
+@@ -648,14 +928,14 @@ static int zx279133_mcast_update_group_locked(struct zx279133_mcast_manager *mca
  	usleep_range(10, 20);
  	(void)zx279133_np_mcast_group_clear(eth, old_gid);
  	for (i = 0; i < old_cnt; i++)
@@ -544,7 +545,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  					      d->key.in_vid, true);
  	return ret;
  }
-@@ -684,7 +963,7 @@ static bool zx279133_mcast_acl_conflicts_desired(const struct zx279133_mcast_des
+@@ -684,7 +964,7 @@ static bool zx279133_mcast_acl_conflicts_desired(const struct zx279133_mcast_des
  		if (list[i].key.in_vid != in_vid)
  			continue;
  		for (j = 0; j < list[i].port_count; j++) {
@@ -553,7 +554,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			    list[i].targets[j].out_vid != out_vid)
  				return true;
  		}
-@@ -692,6 +971,85 @@ static bool zx279133_mcast_acl_conflicts_desired(const struct zx279133_mcast_des
+@@ -692,6 +972,85 @@ static bool zx279133_mcast_acl_conflicts_desired(const struct zx279133_mcast_des
  	return false;
  }
  
@@ -639,7 +640,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mcast,
  					       struct zx279133_eth *eth,
  					       struct net_device *br,
-@@ -705,7 +1063,7 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
+@@ -705,7 +1064,7 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
  	bool uc_wan_is_pon = false, mc_wan_is_pon = false, ingress_is_pon;
  	u16 uc_wan_vid = 0, mc_wan_vid = 0, unfiltered_in_vid;
  	unsigned int uc_wan_cnt = 0, mc_wan_cnt = 0;
@@ -648,7 +649,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	int snap_cnt, idx;
  
  	if (!netif_running(br) || !br_multicast_enabled(br))
-@@ -790,6 +1148,17 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
+@@ -790,6 +1149,17 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
  	if (snap_cnt <= 0)
  		return;
  
@@ -666,7 +667,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	for (idx = 0; idx < snap_cnt && *desired_cnt < ZX279133_MCAST_MAX_GROUPS; idx++) {
  		const struct br_mdb_snapshot_entry *e = &snap[idx];
  		struct zx279133_mcast_desired cand = {};
-@@ -803,8 +1172,13 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
+@@ -803,8 +1173,13 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
  				mcast->skipped_ctrl++;
  				continue;
  			}
@@ -682,7 +683,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  				continue;
  			}
  			cand.key.is_ipv6 = false;
-@@ -821,8 +1195,13 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
+@@ -821,8 +1196,13 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
  				mcast->skipped_ctrl++;
  				continue;
  			}
@@ -698,7 +699,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  				continue;
  			}
  			cand.key.is_ipv6 = true;
-@@ -891,7 +1270,8 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
+@@ -891,7 +1271,8 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
  			struct net_device *pdev = __dev_get_by_index(&init_net,
  								     e->port_ifindexes[p]);
  			struct net_device *base_dev = NULL;
@@ -708,7 +709,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			bool is_wan = false, is_pon = false;
  			u16 out_vid = 0;
  			bool dup = false;
-@@ -905,12 +1285,42 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
+@@ -905,12 +1286,42 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
  				bad = true;
  				break;
  			}
@@ -757,7 +758,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			}
  			if (is_wan || is_pon) {
  				/* Do not hairpin back to another WAN/PON port */
-@@ -940,6 +1350,14 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
+@@ -940,6 +1351,14 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
  				}
  			}
  
@@ -772,7 +773,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			for (k = 0; k < cand.port_count; k++) {
  				if (cand.targets[k].hw_port == hw_port) {
  					if (cand.targets[k].out_vid != out_vid)
-@@ -954,7 +1372,8 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
+@@ -954,7 +1373,8 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
  				continue;
  
  			if (zx279133_mcast_acl_conflicts_desired(desired, *desired_cnt,
@@ -782,7 +783,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  								 out_vid)) {
  				bad = true;
  				break;
-@@ -965,6 +1384,29 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
+@@ -965,6 +1385,29 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
  			cand.port_count++;
  		}
  
@@ -812,7 +813,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		if (bad || cand.port_count == 0) {
  			mcast->skipped_topo++;
  			continue;
-@@ -1006,6 +1448,7 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
+@@ -1006,6 +1449,7 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
  		 * np->access / eth->datapath_lock never nest.
  		 */
  		rtnl_lock();
@@ -820,7 +821,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		eth = zx279133_nppt_eth(mcast->np);
  		if (eth && READ_ONCE(eth->hardware_prepared)) {
  			struct net_device *dev;
-@@ -1032,6 +1475,10 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
+@@ -1032,6 +1476,10 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
  	if (READ_ONCE(mcast->stopping) || !READ_ONCE(mcast_offload))
  		desired_cnt = 0;
  
@@ -831,7 +832,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	/* 2a. Remove obsolete groups first to free ZCAM/ACL slots */
  	for (i = 0; i < ZX279133_MCAST_MAX_GROUPS; i++) {
  		bool keep = false;
-@@ -1070,12 +1517,18 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
+@@ -1070,12 +1518,18 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
  					zx279133_mcast_remove_group_locked(mcast, eth,
  									   match, true);
  			}
@@ -850,7 +851,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	/*
  	 * While groups are offloaded in hardware, periodically re-audit dev->mc
  	 * on ingress interfaces so a local zte-iptv-msd/udpxy socket joining
-@@ -1084,6 +1537,11 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
+@@ -1084,6 +1538,11 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
  	if (mcast->active_groups > 0 && !READ_ONCE(mcast->stopping))
  		mod_delayed_work(system_wq, &mcast->sync_work,
  				 msecs_to_jiffies(ZX279133_MCAST_AUDIT_DELAY_MS));
@@ -862,7 +863,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  	mutex_unlock(&mcast->lock);
  	zte_nppt_end(mcast->np);
-@@ -1109,6 +1567,12 @@ int zx279133_mcast_reap_locked(struct zx279133_mcast_manager *mcast, bool ready)
+@@ -1109,6 +1568,12 @@ int zx279133_mcast_reap_locked(struct zx279133_mcast_manager *mcast, bool ready)
  	if (!mcast)
  		return 0;
  	mutex_lock(&mcast->lock);
@@ -875,7 +876,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	if (!ready) {
  		int ret = mcast->active_groups ? -EBUSY : 0;
  
-@@ -1258,6 +1722,7 @@ void zx279133_mcast_destroy(struct zx279133_mcast_manager *mcast)
+@@ -1258,6 +1723,7 @@ void zx279133_mcast_destroy(struct zx279133_mcast_manager *mcast)
  {
  	if (!mcast)
  		return;
@@ -883,7 +884,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	mutex_destroy(&mcast->lock);
  	kfree(mcast);
  }
-@@ -1278,8 +1743,17 @@ void zx279133_mcast_show(struct zx279133_mcast_manager *mcast, struct seq_file *
+@@ -1278,8 +1744,17 @@ void zx279133_mcast_show(struct zx279133_mcast_manager *mcast, struct seq_file *
  	seq_printf(s, "syncs=%llu installs=%llu updates=%llu removals=%llu errors=%llu\n",
  		   mcast->sync_runs, mcast->installs, mcast->updates,
  		   mcast->removals, mcast->hw_errors);
@@ -903,7 +904,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  	for (i = 0; i < ZX279133_MCAST_MAX_GROUPS; i++) {
  		const struct zx279133_mcast_hw_group *g = &mcast->groups[i];
-@@ -1304,9 +1778,18 @@ void zx279133_mcast_show(struct zx279133_mcast_manager *mcast, struct seq_file *
+@@ -1304,9 +1779,18 @@ void zx279133_mcast_show(struct zx279133_mcast_manager *mcast, struct seq_file *
  		seq_printf(s, " in_vid=%u gid=%u cnt=%u zcam=(%u,%u,%u) ports=[",
  			   g->key.in_vid, g->group_id_start, g->port_count,
  			   g->zblock, g->zcell, g->zaddr);

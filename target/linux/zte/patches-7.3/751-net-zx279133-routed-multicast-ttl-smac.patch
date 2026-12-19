@@ -127,9 +127,9 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  };
  
  static bool mcast_offload = true;
-@@ -246,6 +277,21 @@ module_param_cb(mcast_cpu_copy, &zx279133_mcast_param_ops, &zx279133_mcast_cpu_c
+@@ -247,6 +278,22 @@ module_param_cb(mcast_cpu_copy, &zx279133_mcast_param_ops, &zx279133_mcast_cpu_c
  MODULE_PARM_DESC(mcast_cpu_copy,
- 		 "Offload groups with non-hardware members via one CPU copy (default 0)");
+ 		 "Offload groups with non-hardware members via one CPU copy (default 1)");
  
 +/*
 + * EXPERIMENTAL, default off. Routed IPv4 multicast (ipmr MFCs of the
@@ -146,10 +146,11 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +MODULE_PARM_DESC(mcast_route_hw,
 +		 "Experimental, not bench-verified: offload routed IPv4 multicast with SMAC/TTL rewrite (default 0)");
 +
++
  static struct zx279133_mcast_rx_tbl __rcu *zx279133_mcast_rx_tbl;
  bool zx279133_mcast_rx_on;
  static atomic64_t zx279133_mcast_rx_hits = ATOMIC64_INIT(0);
-@@ -299,6 +345,7 @@ static void zx279133_mcast_set_soft(struct zx279133_mcast_hw_group *g,
+@@ -300,6 +347,7 @@ static void zx279133_mcast_set_soft(struct zx279133_mcast_hw_group *g,
  {
  	g->soft_count = d->soft_count;
  	g->in_ifindex = d->in_ifindex;
@@ -157,7 +158,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	memcpy(g->soft, d->soft, d->soft_count * sizeof(g->soft[0]));
  }
  
-@@ -1418,6 +1465,443 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
+@@ -1419,6 +1467,443 @@ static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mc
  	}
  }
  
@@ -601,7 +602,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static void zx279133_mcast_sync_work(struct work_struct *work)
  {
  	struct zx279133_mcast_manager *mcast =
-@@ -1428,9 +1912,14 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
+@@ -1429,9 +1914,14 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
  	unsigned int desired_cnt = 0;
  	unsigned int i, j;
  	bool enabled;
@@ -616,7 +617,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  	enabled = READ_ONCE(mcast_offload);
  
-@@ -1460,6 +1949,12 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
+@@ -1461,6 +1951,12 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
  								   snap, desired,
  								   &desired_cnt);
  			}
@@ -629,7 +630,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		}
  		rtnl_unlock();
  	}
-@@ -1475,6 +1970,31 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
+@@ -1476,6 +1972,31 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
  	if (READ_ONCE(mcast->stopping) || !READ_ONCE(mcast_offload))
  		desired_cnt = 0;
  
@@ -661,7 +662,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	/* Take groups that are about to change off the CPU-copy RX table */
  	if (rcu_access_pointer(zx279133_mcast_rx_tbl))
  		zx279133_mcast_rx_publish(mcast, desired, desired_cnt, true);
-@@ -1529,6 +2049,21 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
+@@ -1530,6 +2051,21 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
  	/* Hardware is final now: hand the CPU copies to the soft members */
  	zx279133_mcast_rx_publish(mcast, NULL, 0, false);
  
@@ -683,7 +684,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	/*
  	 * While groups are offloaded in hardware, periodically re-audit dev->mc
  	 * on ingress interfaces so a local zte-iptv-msd/udpxy socket joining
-@@ -1582,6 +2117,11 @@ int zx279133_mcast_reap_locked(struct zx279133_mcast_manager *mcast, bool ready)
+@@ -1583,6 +2119,11 @@ int zx279133_mcast_reap_locked(struct zx279133_mcast_manager *mcast, bool ready)
  	eth = zx279133_nppt_eth(mcast->np);
  	for (i = 0; i < ZX279133_MCAST_MAX_GROUPS; i++)
  		zx279133_mcast_remove_group_locked(mcast, eth, i, true);
@@ -695,7 +696,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	mutex_unlock(&mcast->lock);
  	return 0;
  }
-@@ -1670,6 +2210,10 @@ zx279133_mcast_create(struct zte_nppt *np, struct device *dev)
+@@ -1671,6 +2212,10 @@ zx279133_mcast_create(struct zte_nppt *np, struct device *dev)
  	INIT_DELAYED_WORK(&mcast->sync_work, zx279133_mcast_sync_work);
  	mcast->switchdev_nb.notifier_call = zx279133_mcast_switchdev_event;
  	mcast->netdev_nb.notifier_call = zx279133_mcast_netdev_event;
@@ -706,7 +707,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	return mcast;
  }
  
-@@ -1710,6 +2254,13 @@ void zx279133_mcast_quiesce(struct zx279133_mcast_manager *mcast)
+@@ -1711,6 +2256,13 @@ void zx279133_mcast_quiesce(struct zx279133_mcast_manager *mcast)
  		mcast->registered = false;
  	}
  	cancel_delayed_work_sync(&mcast->sync_work);
@@ -720,7 +721,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	if (!zte_nppt_begin(mcast->np)) {
  		zx279133_mcast_reap_locked(mcast, true);
  		zte_nppt_end(mcast->np);
-@@ -1723,6 +2274,9 @@ void zx279133_mcast_destroy(struct zx279133_mcast_manager *mcast)
+@@ -1724,6 +2276,9 @@ void zx279133_mcast_destroy(struct zx279133_mcast_manager *mcast)
  	if (!mcast)
  		return;
  	zx279133_mcast_rx_clear();
@@ -730,7 +731,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	mutex_destroy(&mcast->lock);
  	kfree(mcast);
  }
-@@ -1754,6 +2308,18 @@ void zx279133_mcast_show(struct zx279133_mcast_manager *mcast, struct seq_file *
+@@ -1755,6 +2310,18 @@ void zx279133_mcast_show(struct zx279133_mcast_manager *mcast, struct seq_file *
  		   atomic64_read(&zx279133_mcast_rx_hits),
  		   atomic64_read(&zx279133_mcast_rx_tx),
  		   atomic64_read(&zx279133_mcast_rx_other_dev));
@@ -749,7 +750,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  	for (i = 0; i < ZX279133_MCAST_MAX_GROUPS; i++) {
  		const struct zx279133_mcast_hw_group *g = &mcast->groups[i];
-@@ -1775,11 +2341,12 @@ void zx279133_mcast_show(struct zx279133_mcast_manager *mcast, struct seq_file *
+@@ -1776,11 +2343,12 @@ void zx279133_mcast_show(struct zx279133_mcast_manager *mcast, struct seq_file *
  				seq_printf(s, "  [%02u] ipv6 (*,%pI6c)",
  					   i, &g->key.dst.ip6);
  		}

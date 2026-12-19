@@ -204,7 +204,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  #include <linux/bitfield.h>
  #include <linux/capability.h>
  #include <linux/compat.h>
-@@ -11,13 +12,16 @@
+@@ -11,8 +12,11 @@
  #include <linux/miscdevice.h>
  #include <linux/module.h>
  #include <linux/mutex.h>
@@ -216,11 +216,6 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  #include <linux/regmap.h>
  #include <linux/spi/spi.h>
  #include <linux/uaccess.h>
- #include <linux/unaligned.h>
- #include <linux/workqueue.h>
- 
- #define ZX201_GPIO_OUT_REG		0x000038
- #define ZX201_GPIO_IN_REG		0x00003c
 @@ -35,9 +39,26 @@
  #define ZX201_RJ45_MII_CTRL	0x1fc0000
  #define ZX201_RJ45_PMA_CTRL	0x1840000
@@ -1028,7 +1023,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	u32 frame_gap_us;
  	bool split_write;
  };
-@@ -1252,8 +1818,152 @@
+@@ -1252,26 +1818,180 @@
  	return devm_gpiochip_add_data(dev, &zg->gc, zg);
  }
  
@@ -1181,7 +1176,11 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	struct zx201_bus *bus;
  	struct regmap *regmap;
  	unsigned int id;
-@@ -1264,6 +1974,8 @@
+-	bool dt_miniolt, en_serdes, en_compat;
++	bool dt_miniolt, miniolt_only, en_serdes, en_compat;
+ 	int ret;
+ 
+ 	bus = devm_kzalloc(&spi->dev, sizeof(*bus), GFP_KERNEL);
  	if (!bus)
  		return -ENOMEM;
  	bus->spi = spi;
@@ -1190,7 +1189,15 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	bus->split_write = of_property_read_bool(spi->dev.of_node, "zte,split-write");
  	of_property_read_u32(spi->dev.of_node, "zte,frame-gap-us", &bus->frame_gap_us);
  	if (bus->frame_gap_us > 1000)
-@@ -1272,6 +1984,7 @@
+ 		bus->frame_gap_us = 1000;
+ 
++	dt_miniolt = of_property_read_bool(spi->dev.of_node, "zte,miniolt-enable");
++	miniolt_only = of_property_read_bool(spi->dev.of_node, "zte,miniolt-only");
++	if (miniolt_only &&
++	    (of_property_present(spi->dev.of_node, "phy-handle") || !dt_miniolt))
++		return dev_err_probe(&spi->dev, -EINVAL,
++				     "zte,miniolt-only requires zte,miniolt-enable and no phy-handle\n");
++
  	regmap = devm_regmap_init(&spi->dev, NULL, bus, &zx201_regmap_config);
  	if (IS_ERR(regmap))
  		return dev_err_probe(&spi->dev, PTR_ERR(regmap), "regmap setup failed\n");
@@ -1198,57 +1205,71 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	ret = regmap_read(regmap, ZX201_ID_REG, &id);
  	if (ret)
  		return dev_err_probe(&spi->dev, ret, "chip ID read failed\n");
-@@ -1286,9 +1999,10 @@
+@@ -1286,9 +2006,12 @@
  		dev_info(&spi->dev, "ZX279201 management interface, chip ID %08x\n", id);
  	}
  
 -	ret = zx201_configure_rj45_phy(&spi->dev);
 -	if (ret)
 -		return dev_err_probe(&spi->dev, ret, "RJ45 PHY 2500BASE-X setup failed\n");
-+	rj45_iface = zx201_get_rj45_phy_mode(&spi->dev);
-+	ret = zx201_configure_rj45_phy(&spi->dev, rj45_iface);
-+	if (ret)
-+		return dev_err_probe(&spi->dev, ret, "RJ45 2.5G/GE PHY setup failed\n");
++	if (!miniolt_only) {
++		rj45_iface = zx201_get_rj45_phy_mode(&spi->dev);
++		ret = zx201_configure_rj45_phy(&spi->dev, rj45_iface);
++		if (ret)
++			return dev_err_probe(&spi->dev, ret, "RJ45 2.5G/GE PHY setup failed\n");
++	}
  	ret = devm_add_action_or_reset(&spi->dev, zx201_disable_ports, regmap);
  	if (ret)
  		return ret;
-@@ -1296,11 +2010,32 @@
+@@ -1296,15 +2019,40 @@
  	ret = zx201_configure_cpu_port(regmap);
  	if (ret)
  		return dev_err_probe(&spi->dev, ret, "XMAC0 innerport 10GBASE-R setup failed\n");
 -	ret = zx201_configure_rj45_port(regmap);
 -	if (ret)
 -		return dev_err_probe(&spi->dev, ret, "XMAC3 2500BASE-X setup failed\n");
-+	bus->rj45_cur_iface = rj45_iface;
-+	bus->rj45_cur_speed = (rj45_iface == PHY_INTERFACE_MODE_2500BASEX) ?
-+			      SPEED_2500 : SPEED_1000;
-+	bus->rj45_cur_duplex = DUPLEX_FULL;
-+	bus->rj45_cur_sgmii_an = (rj45_iface == PHY_INTERFACE_MODE_SGMII);
-+	atomic_set(&bus->rj45_link_dropped, 0);
-+	ret = zx201_configure_rj45_port(&spi->dev, regmap, bus->rj45_cur_iface,
-+					bus->rj45_cur_speed,
-+					bus->rj45_cur_duplex,
-+					bus->rj45_cur_sgmii_an, false);
-+	if (ret)
-+		return dev_err_probe(&spi->dev, ret, "XMAC3 %s setup failed\n",
-+				     phy_modes(rj45_iface));
-+	bus->rj45_phy_np = zx201_parse_rj45_phy_node(&spi->dev);
-+	if (bus->rj45_phy_np) {
-+		bus->netdev_nb.notifier_call = zx201_netdev_event;
-+		if (register_netdevice_notifier(&bus->netdev_nb))
-+			bus->netdev_nb.notifier_call = NULL;
-+	}
-+	ret = devm_add_action_or_reset(&spi->dev, zx201_cleanup_rj45_notifier,
-+				       bus);
-+	if (ret)
-+		return ret;
- 	if (!regmap_read(regmap, ZX201_UNI_RX_STATUS, &id))
+-	if (!regmap_read(regmap, ZX201_UNI_RX_STATUS, &id))
 -		dev_info(&spi->dev, "XMAC0 innerport 10GBASE-R and XMAC3 2500BASE-X configured, CPU CDR %s\n",
-+		dev_info(&spi->dev, "XMAC0 innerport 10GBASE-R and XMAC3 %s configured, CPU CDR %s\n",
-+			 phy_modes(rj45_iface),
++	if (!miniolt_only) {
++		bus->rj45_cur_iface = rj45_iface;
++		bus->rj45_cur_speed = (rj45_iface == PHY_INTERFACE_MODE_2500BASEX) ?
++				      SPEED_2500 : SPEED_1000;
++		bus->rj45_cur_duplex = DUPLEX_FULL;
++		bus->rj45_cur_sgmii_an = (rj45_iface == PHY_INTERFACE_MODE_SGMII);
++		atomic_set(&bus->rj45_link_dropped, 0);
++		ret = zx201_configure_rj45_port(&spi->dev, regmap, bus->rj45_cur_iface,
++						bus->rj45_cur_speed,
++						bus->rj45_cur_duplex,
++						bus->rj45_cur_sgmii_an, false);
++		if (ret)
++			return dev_err_probe(&spi->dev, ret, "XMAC3 %s setup failed\n",
++					     phy_modes(rj45_iface));
++		bus->rj45_phy_np = zx201_parse_rj45_phy_node(&spi->dev);
++		if (bus->rj45_phy_np) {
++			bus->netdev_nb.notifier_call = zx201_netdev_event;
++			if (register_netdevice_notifier(&bus->netdev_nb))
++				bus->netdev_nb.notifier_call = NULL;
++		}
++		ret = devm_add_action_or_reset(&spi->dev, zx201_cleanup_rj45_notifier,
++					       bus);
++		if (ret)
++			return ret;
++		if (!regmap_read(regmap, ZX201_UNI_RX_STATUS, &id))
++			dev_info(&spi->dev, "XMAC0 innerport 10GBASE-R and XMAC3 %s configured, CPU CDR %s\n",
++				 phy_modes(rj45_iface),
++				 id & ZX201_UNI_CDR_LOCK ? "locked" : "unlocked");
++	} else if (!regmap_read(regmap, ZX201_UNI_RX_STATUS, &id)) {
++		dev_info(&spi->dev, "mini-OLT only: XMAC0 innerport 10GBASE-R configured, CPU CDR %s\n",
  			 id & ZX201_UNI_CDR_LOCK ? "locked" : "unlocked");
+-
+-	dt_miniolt = of_property_read_bool(spi->dev.of_node, "zte,miniolt-enable");
+-	en_serdes = miniolt_serdes > 0;
++	}
++
++	en_serdes = miniolt_serdes > 0 && !miniolt_only;
+ 	en_compat = miniolt_compat >= 0 ? !!miniolt_compat : dt_miniolt;
  
- 	dt_miniolt = of_property_read_bool(spi->dev.of_node, "zte,miniolt-enable");
+ 	spi_set_drvdata(spi, regmap);
 --- a/drivers/net/ethernet/zte/zx279133-ge.c
 +++ b/drivers/net/ethernet/zte/zx279133-ge.c
 @@ -1,6 +1,6 @@

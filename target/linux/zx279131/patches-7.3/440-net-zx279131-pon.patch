@@ -2591,7 +2591,7 @@ and binds PON RX directly through zx279131_pon.h.
 +static ssize_t bosa_ddm_show(struct device *dev, struct device_attribute *attr,
 +			     char *buf)
 +{
-+	struct zx279131_pon *pon = netdev_priv(to_net_dev(dev));
++	struct zx279131_pon *pon = zx131_from_dev(dev);
 +	u16 addr = pon->bosa_i2c_addr ?: ZX131_BOSA_I2C_ADDR_DEFAULT;
 +	struct i2c_adapter *adap;
 +	u8 page = 0, a2[ZX131_BOSA_DDM_LEN] = { 0 };

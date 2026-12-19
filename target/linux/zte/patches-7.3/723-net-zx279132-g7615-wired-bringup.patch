@@ -193,7 +193,7 @@ zero behavioral impact on ZX279133; Wi-Fi/PCIe/WOE/PON/offload untouched):
  		of_node_put(phy_np);
 --- a/drivers/clk/clk-zx279133.c
 +++ b/drivers/clk/clk-zx279133.c
-@@ -1075,9 +1075,15 @@
+@@ -1224,9 +1224,15 @@
  								 &zx279133_topcrm_lock);
  		} else {
  			struct clk_hw *parent = priv->parents[desc->parent];

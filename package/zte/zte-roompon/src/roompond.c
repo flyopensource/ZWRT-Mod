@@ -102,6 +102,8 @@ static struct rp_cfg {
 
 static const char *cfg_path = "zte_roompon";
 static const char *ubus_path;
+/* Slave table kept across daemon restarts (own design, see state_save). */
+static const char *state_path = "/var/run/zte-roompon.json";
 
 /* ------------------------------------------------------------------ */
 /* state                                                               */
@@ -342,6 +344,23 @@ static struct rp_slave *slave_find(const uint8_t mac[6])
 	return NULL;
 }
 
+/*
+ * STA_INFO names the station in MAC and the slave in ParentMac. The
+ * G1615 fills ParentMac from its own MAC, but the format is unverified:
+ * fall back to the slave that owns the TCP peer address.
+ */
+static struct rp_slave *slave_find_ip(struct in_addr ip)
+{
+	struct rp_slave *s;
+
+	if (!ip.s_addr)
+		return NULL;
+	list_for_each_entry(s, &slaves, list)
+		if (s->ip.s_addr == ip.s_addr || s->peer.s_addr == ip.s_addr)
+			return s;
+	return NULL;
+}
+
 static void slave_reg_cb(struct uloop_timeout *t);
 
 static struct rp_slave *slave_get(const char *mac_str)
@@ -444,6 +463,7 @@ static void out_parse_reply(struct rp_out *o)
 	struct rp_frame f;
 	int n;
 
+	rp_log_hex("reply on 23002", o->rbuf, o->rlen);
 	while (off < o->rlen) {
 		n = rp_frame_parse(o->rbuf + off, o->rlen - off, RP_MAX_FRAME, &f);
 		if (n <= 0)
@@ -829,6 +849,87 @@ static void touch_slave(struct rp_slave *s, struct in_addr peer, struct in_addr 
 	}
 }
 
+/*
+ * The G1615 reports BR0_ADDRESS only when its LAN route comes up
+ * (Roompon_Slave_Handle_UpMsg, fttr sub_2F388), so a restarted daemon
+ * would not know its slaves until they reboot. Keep the registration
+ * (MAC, addresses, capabilities, report without secrets) in a tmpfs file.
+ * Own design: the stock master never restarts its daemon on a save.
+ */
+static void state_save(void)
+{
+	json_object *arr = json_object_new_array();
+	struct rp_slave *s;
+	char tmp[256], ip[INET_ADDRSTRLEN];
+
+	list_for_each_entry(s, &slaves, list) {
+		json_object *e;
+
+		if (!s->registered)
+			continue;
+		e = json_object_new_object();
+		json_object_object_add(e, "mac", json_object_new_string(s->mac_str));
+		json_object_object_add(e, "ip", json_object_new_string(
+			inet_ntop(AF_INET, &s->ip, ip, sizeof(ip)) ? ip : ""));
+		json_object_object_add(e, "local", json_object_new_string(
+			inet_ntop(AF_INET, &s->local, ip, sizeof(ip)) ? ip : ""));
+		json_object_object_add(e, "reg_time", json_object_new_int64((int64_t)s->reg_time));
+		if (s->cap_slave)
+			json_object_object_add(e, "cap_slave", json_object_get(s->cap_slave));
+		if (s->cap_bin)
+			json_object_object_add(e, "cap_bin", json_object_get(s->cap_bin));
+		if (s->br0)
+			json_object_object_add(e, "br0", json_object_get(s->br0));
+		json_object_array_add(arr, e);
+	}
+	snprintf(tmp, sizeof(tmp), "%s.tmp", state_path);
+	if (json_object_to_file_ext(tmp, arr, JSON_C_TO_STRING_PLAIN) == 0)
+		rename(tmp, state_path);
+	else
+		unlink(tmp);
+	json_object_put(arr);
+}
+
+static void state_load(void)
+{
+	json_object *arr = json_object_from_file(state_path);
+	size_t i, n;
+
+	if (!arr)
+		return;
+	if (!json_object_is_type(arr, json_type_array)) {
+		json_object_put(arr);
+		return;
+	}
+	n = json_object_array_length(arr);
+	for (i = 0; i < n; i++) {
+		json_object *e = json_object_array_get_idx(arr, i), *v;
+		const char *mac = jstr(e, "mac"), *ip = jstr(e, "ip"), *lo = jstr(e, "local");
+		struct rp_slave *s;
+
+		if (!mac || !ip || !(s = slave_get(mac)))
+			continue;
+		if (inet_pton(AF_INET, ip, &s->ip) != 1)
+			continue;
+		if (lo)
+			(void)inet_pton(AF_INET, lo, &s->local);
+		if (json_object_object_get_ex(e, "reg_time", &v))
+			s->reg_time = (time_t)json_object_get_int64(v);
+		if (json_object_object_get_ex(e, "cap_slave", &v))
+			jset(&s->cap_slave, json_object_get(v));
+		if (json_object_object_get_ex(e, "cap_bin", &v))
+			jset(&s->cap_bin, json_object_get(v));
+		if (json_object_object_get_ex(e, "br0", &v) &&
+		    json_object_is_type(v, json_type_object))
+			jset(&s->br0, json_object_get(v));
+		/* registered, offline until the slave talks or answers again */
+		s->registered = true;
+		s->last_push = time(NULL);
+		rp_log(LOG_NOTICE, "restored stock slave %s at %s", s->mac_str, ip);
+	}
+	json_object_put(arr);
+}
+
 static json_object *build_cap_reply(void)
 {
 	json_object *root = json_object_new_object();
@@ -900,6 +1001,8 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 				jset(&s->cap_slave, json_object_get(v));
 			if (json_object_object_get_ex(p, "BinaryCmptlist", &v))
 				jset(&s->cap_bin, json_object_get(v));
+			if (s->registered)
+				state_save();
 		}
 		resp = build_cap_reply();
 	} else if (!strcmp(cmd, "ROOMPON_SLAVE_REPORT_BR0_ADDRESS")) {
@@ -925,6 +1028,7 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 				rp_log(LOG_NOTICE, "stock slave %s registered at %s", s->mac_str,
 				       inet_ntop(AF_INET, &s->ip, ipbuf, sizeof(ipbuf)));
 			}
+			state_save();
 			/* Stock runs the pushes per report; rate-limit to 10 s. */
 			if (time(NULL) - s->last_push >= 10)
 				uloop_timeout_set(&s->reg_timer, 300);
@@ -944,6 +1048,8 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 
 		if (parent && !rp_mac_parse(parent, pm))
 			s = slave_find(pm);
+		if (!s)
+			s = slave_find_ip(peer);
 		if (s && mac && !rp_mac_parse(mac, sm)) {
 			touch_slave(s, peer, local);
 			rp_mac_fmt17(sm, key);
@@ -1404,6 +1510,14 @@ static void upg_accept_cb(struct uloop_fd *u, unsigned int events)
 	}
 	pid = fork();
 	if (pid == 0) {
+		struct rp_conn *c;
+
+		/* The child only streams the file: drop the daemon's sockets. */
+		if (listen_fd.fd >= 0)
+			close(listen_fd.fd);
+		close(upg.lfd.fd);
+		list_for_each_entry(c, &conns, list)
+			close(c->fd.fd);
 		upg_serve(fd, sa.sin_addr);
 		_exit(0);
 	}
@@ -1412,7 +1526,44 @@ static void upg_accept_cb(struct uloop_fd *u, unsigned int events)
 		rp_log(LOG_NOTICE, "serving upgrade image to %s", inet_ntoa(sa.sin_addr));
 }
 
-static int upg_start(const char *path, struct in_addr allow)
+/*
+ * Model token the image must name: the slave's own DeviceType (IGD
+ * ModelName, G1615 fttr sub_1BAD8), e.g. "G1615" out of "ZXHN G1615",
+ * else the configured upgrade_model. The header cannot tell a CMCC image
+ * from a UNI one; matching the variant is left to the user.
+ */
+static void slave_model(const struct rp_slave *s, char *out, size_t cap)
+{
+	const char *dt = s ? jstr(s->br0, "DeviceType") : NULL;
+	const char *tok = NULL, *p;
+
+	snprintf(out, cap, "%s", cfg.upgrade_model);
+	if (!dt || !*dt)
+		return;
+	for (p = dt; *p; ) {
+		const char *e = p;
+		bool digit = false;
+
+		while (*e && *e != ' ') {
+			if (*e >= '0' && *e <= '9')
+				digit = true;
+			e++;
+		}
+		if (digit && e - p >= 3 && !tok)
+			tok = p;
+		p = *e ? e + 1 : e;
+	}
+	if (tok) {
+		size_t n = strcspn(tok, " ");
+
+		if (n >= cap)
+			n = cap - 1;
+		memcpy(out, tok, n);
+		out[n] = '\0';
+	}
+}
+
+static int upg_start(const char *path, struct in_addr allow, const char *model)
 {
 	struct sockaddr_in sa;
 	struct stat st;
@@ -1428,7 +1579,7 @@ static int upg_start(const char *path, struct in_addr allow)
 		return -ENOENT;
 	i = (int)read(fd, hdr, sizeof(hdr));
 	close(fd);
-	if (i != (int)sizeof(hdr) || rp_check_stock_image(hdr, sizeof(hdr), cfg.upgrade_model))
+	if (i != (int)sizeof(hdr) || rp_check_stock_image(hdr, sizeof(hdr), model))
 		return -EINVAL;
 
 	upg_stop();
@@ -1835,7 +1986,7 @@ static int u_upgrade(struct ubus_context *ctx, struct ubus_object *obj,
 	struct blob_attr *tb[__A_MAX];
 	struct rp_slave *s;
 	json_object *params;
-	char url[300], ip[INET_ADDRSTRLEN];
+	char url[300], ip[INET_ADDRSTRLEN], model[32];
 	struct in_addr local;
 	int ret;
 
@@ -1846,7 +1997,8 @@ static int u_upgrade(struct ubus_context *ctx, struct ubus_object *obj,
 		return UBUS_STATUS_NOT_FOUND;
 	if (!tb[A_PATH])
 		return UBUS_STATUS_INVALID_ARGUMENT;
-	ret = upg_start(blobmsg_get_string(tb[A_PATH]), s->ip);
+	slave_model(s, model, sizeof(model));
+	ret = upg_start(blobmsg_get_string(tb[A_PATH]), s->ip, model);
 	if (ret == -EINVAL)
 		return UBUS_STATUS_INVALID_ARGUMENT;
 	if (ret)
@@ -1916,6 +2068,7 @@ static int u_push(struct ubus_context *ctx, struct ubus_object *obj,
 	struct rp_slave *s;
 	uint8_t *body = NULL;
 	size_t blen = 0;
+	uint32_t ev;
 	int ret;
 
 	(void)ctx; (void)obj; (void)req; (void)method;
@@ -1925,6 +2078,7 @@ static int u_push(struct ubus_context *ctx, struct ubus_object *obj,
 		return UBUS_STATUS_NOT_FOUND;
 	if (!tb[A_EVENT])
 		return UBUS_STATUS_INVALID_ARGUMENT;
+	ev = blobmsg_get_u32(tb[A_EVENT]);
 	if (tb[A_HEX]) {
 		body = rp_hex_decode(blobmsg_get_string(tb[A_HEX]), &blen);
 		if (!body || blen > RP_MAX_FRAME - 16) {
@@ -1932,7 +2086,7 @@ static int u_push(struct ubus_context *ctx, struct ubus_object *obj,
 			return UBUS_STATUS_INVALID_ARGUMENT;
 		}
 	}
-	ret = send_event(s, blobmsg_get_u32(tb[A_EVENT]), body, blen);
+	ret = send_event(s, ev, body, blen);
 	free(body);
 	return ret ? UBUS_STATUS_UNKNOWN_ERROR : 0;
 }
@@ -2010,6 +2164,7 @@ static int u_forget(struct ubus_context *ctx, struct ubus_object *obj,
 	if (!s)
 		return UBUS_STATUS_NOT_FOUND;
 	slave_free(s);
+	state_save();
 	return 0;
 }
 
@@ -2149,7 +2304,7 @@ int main(int argc, char **argv)
 {
 	int ch, fg = 0;
 
-	while ((ch = getopt(argc, argv, "c:s:f")) != -1) {
+	while ((ch = getopt(argc, argv, "c:s:S:f")) != -1) {
 		switch (ch) {
 		case 'c':
 			cfg_path = optarg;
@@ -2157,11 +2312,15 @@ int main(int argc, char **argv)
 		case 's':
 			ubus_path = optarg;
 			break;
+		case 'S':
+			state_path = optarg;
+			break;
 		case 'f':
 			fg = 1;
 			break;
 		default:
-			fprintf(stderr, "usage: %s [-c uci-config] [-s ubus-socket] [-f]\n", argv[0]);
+			fprintf(stderr, "usage: %s [-c uci-config] [-s ubus-socket] [-S state-file] [-f]\n",
+				argv[0]);
 			return 1;
 		}
 	}
@@ -2172,6 +2331,7 @@ int main(int argc, char **argv)
 	uloop_init();
 	if (open_listener())
 		return 1;
+	state_load();
 	ubus_retry.cb = ubus_connect_cb;
 	ubus_connect_cb(&ubus_retry);
 	wan_timer.cb = wan_timer_cb;

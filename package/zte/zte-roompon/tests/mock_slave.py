@@ -179,10 +179,16 @@ def main():
         os.unlink(SOCK)
     procs.append(subprocess.Popen(q(os.path.join(QROOT, "sbin/ubusd"), "-s", SOCK)))
     time.sleep(1)
+    state = os.path.join(WORK, "state.json")
+    if os.path.exists(state):
+        os.unlink(state)
     log = open(os.path.join(WORK, "roompond.log"), "w")
-    procs.append(subprocess.Popen(q(os.path.join(QROOT, "zte-roompond"), "-f", "-c", conf,
-                                    "-s", SOCK), stderr=log, stdout=log))
-    time.sleep(1.5)
+
+    def start_daemon():
+        procs.append(subprocess.Popen(q(os.path.join(QROOT, "zte-roompond"), "-f", "-c", conf,
+                                        "-s", SOCK, "-S", state), stderr=log, stdout=log))
+        time.sleep(1.5)
+    start_daemon()
 
     srv = SlaveServer()
     srv.start()
@@ -251,6 +257,13 @@ def main():
     sl = (lst or {}).get("slaves", [])
     check(rc == 0 and len(sl) == 1 and sl[0]["mac"] == SLAVE_MAC17 and sl[0]["registered"]
           and sl[0]["clients"] == 1 and sl[0].get("SN") == "ZTEGFAKE0001", "ubus list shows the slave")
+    sta2 = json.loads(json.dumps(sta))
+    sta2["parameter"]["MAC"] = "b1b2b3b4b5b6"
+    sta2["parameter"]["ParentMac"] = ""
+    post_json(sta2)
+    rc, lst, _ = ubus("list")
+    sl = (lst or {}).get("slaves", [])
+    check(rc == 0 and sl and sl[0]["clients"] == 2, "STA without ParentMac matched by peer address")
     rc, info, _ = ubus("info", {"mac": SLAVE_MAC17})
     check(rc == 0 and "VrDat" not in json.dumps(info), "VrDat not kept in info")
 
@@ -302,6 +315,14 @@ def main():
         f.write(b"\0" * 1024)
     rc, _, _ = ubus("upgrade", {"mac": SLAVE_MAC17, "path": bad})
     check(rc != 0, "upgrade refuses a non-stock image")
+    other = os.path.join(WORK, "other.bin")
+    ohdr = bytearray(0x240)
+    ohdr[0:12] = bytes.fromhex("999999994444444455555555")
+    ohdr[0x180:0x180 + 26] = b"ZXHN G7615 V5 V3.0.6P3N3 "
+    with open(other, "wb") as f:
+        f.write(bytes(ohdr) + b"\0" * 64)
+    rc, _, _ = ubus("upgrade", {"mac": SLAVE_MAC17, "path": other})
+    check(rc != 0, "upgrade refuses an image of another model than the slave's DeviceType")
     img = os.path.join(WORK, "fw.bin")
     hdr = bytearray(0x240)
     hdr[0:12] = bytes.fromhex("999999994444444455555555")
@@ -378,7 +399,20 @@ def main():
     check(rc == 0 and st["frames_bad"] >= 3 and st["slaves"] == 1,
           "daemon alive after bad input, bad=%s" % (st or {}).get("frames_bad"))
 
-    # 11. resync re-sends the pushes, forget removes the slave
+    # 11. daemon restart keeps the registration (state file)
+    d = procs.pop()
+    d.terminate()
+    d.wait(5)
+    start_daemon()
+    rc, lst, _ = ubus("list")
+    sl = (lst or {}).get("slaves", [])
+    check(rc == 0 and len(sl) == 1 and sl[0]["mac"] == SLAVE_MAC17 and sl[0]["registered"]
+          and sl[0].get("SN") == "ZTEGFAKE0001", "slave restored after a daemon restart")
+    st_text = open(state).read()
+    check("VrDat" not in st_text and "should-not-be-stored" not in st_text,
+          "state file has no secrets")
+
+    # 12. resync re-sends the pushes, forget removes the slave
     n0 = len(srv.events)
     ubus("resync", {"mac": SLAVE_MAC17})
     evs = srv.wait(n0 + 4)
@@ -386,6 +420,7 @@ def main():
     rc, _, _ = ubus("forget", {"mac": SLAVE_MAC17})
     rc2, lst, _ = ubus("list")
     check(rc == 0 and lst["slaves"] == [], "forget removes the slave")
+    check(json.load(open(state)) == [], "forget clears the state file")
 
 
 try:

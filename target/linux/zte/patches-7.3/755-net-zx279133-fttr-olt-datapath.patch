@@ -24,8 +24,11 @@ inside it.
    UNI 56 -> UNI 56 flow on the CPU, tagged or pushed or not (a client
    behind a slave to that slave's management address on fttr0.<vid>, or
    two subnets behind slaves), whatever fnoffload lan_hairpin says, with
-   its own refusal reason; same-port routing on UNI 57 (lan1 behind the
-   ZX201) stays on the CPU too. Every frame zfp-fttr-hp sees from in-port 56
+   its own refusal reason. UNI 57 (lan1 behind the ZX201) is a wired port:
+   its same-port routes follow lan_hairpin like the other wired ports (row
+   57 of SDT 6 has no own bit; the frame goes NPU -> ZX201 uplink -> UNI
+   57, so the ZX201 never sends it out of its ingress port; to be checked
+   on the bench, B5). Every frame zfp-fttr-hp sees from in-port 56
    is then bridged; routed flows from WAN, lan1 or Wi-Fi to a slave never
    match its in-port 56 compares. Without idle space for the
    blocks the old behaviour stays. debugfs fttr: hp, l2hp_hooked, l2hp_armed,
@@ -1068,6 +1071,15 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	return np ? READ_ONCE(np->eth) : NULL;
 --- a/drivers/net/ethernet/zte/zx279133-offload.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -110,7 +110,7 @@ MODULE_PARM_DESC(multi_port_queues, "Enable multi-queue SQM hashing on multi-por
+  */
+ static bool lan_hairpin = true;
+ module_param(lan_hairpin, bool, 0644);
+-MODULE_PARM_DESC(lan_hairpin, "Offload wired LAN routing that leaves by its ingress port (NAT loopback, two subnets or VLANs on one port), tagged or untagged; own design, not stock; Wi-Fi same-VAP and ZX201 UNI flows always stay on the CPU; new flows only (default Y)");
++MODULE_PARM_DESC(lan_hairpin, "Offload wired LAN routing that leaves by its ingress port (NAT loopback, two subnets or VLANs on one port), tagged or untagged; own design, not stock; Wi-Fi same-VAP and FTTR UNI 56 flows always stay on the CPU; new flows only (default Y)");
+ module_param_named(experimental_lan_hairpin, lan_hairpin, bool, 0644);
+ MODULE_PARM_DESC(experimental_lan_hairpin, "Old name of lan_hairpin");
+ static bool zcam_first;
 @@ -356,6 +356,22 @@ struct zx279133_flow_spec {
  	bool wifi_sqm_qos;
  };
@@ -1091,36 +1103,40 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  struct zx279133_stat_group;
  
  struct zx279133_flow_entry {
-@@ -2074,6 +2090,12 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+@@ -2073,7 +2089,16 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		 *    upstream WANID with its own SNAT source (LAN IP one way,
  		 *    WAN IP the other, both with the LAN MAC), or it stays in
  		 *    software with "cannot allocate NPPT WAN profile".
- 		 *  - Any other port (ZX201 UNI, vport): software.
+-		 *  - Any other port (ZX201 UNI, vport): software.
++		 *  - Any other port (vport): software.
 +		 *  - UNI 56 (fttr0), tagged or pushed or not, whatever
 +		 *    lan_hairpin says: zfp-fttr-hp drops 56 -> 56 frames back
 +		 *    into their ingress GEM (all with client isolation), routed
 +		 *    or bridged alike.
-+		 *  - UNI 57 (lan1 behind the ZX201): row 57 has no own bit, but
-+		 *    the ZX201 sending a frame back out of UNI 57 is unproven.
++		 *  - UNI 57 (lan1 behind the ZX201) is a wired port and follows
++		 *    lan_hairpin: row 57 has no own bit, and the frame goes
++		 *    UNI 57 -> ZX201 uplink -> NPU -> ZX201 uplink -> UNI 57, so
++		 *    the ZX201 never sends it out of its own ingress port.  That
++		 *    is reasoning, to be checked on the bench (B5).
  		 */
  		if (*ingress == ZX279133_FLOW_PORT_LAN &&
  		    *egress == ZX279133_FLOW_PORT_LAN && igemport == *gemport &&
-@@ -2084,6 +2106,16 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+@@ -2084,7 +2109,14 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
  		}
  		if (spec->multi_port && *ingress == ZX279133_FLOW_PORT_LAN &&
  		    *egress == ZX279133_FLOW_PORT_LAN && igemport == *gemport) {
+-			if (*gemport >= 16U) {
 +			if (*gemport == ZTE_NPPT_ZX201_FTTR_PORT) {
 +				NL_SET_ERR_MSG_MOD(f->common.extack,
 +						   "FTTR UNI 56 same-port route kept in software");
 +				return -EOPNOTSUPP;
 +			}
-+			if (*gemport == ZTE_NPPT_ZX201_LAN_PORT) {
-+				NL_SET_ERR_MSG_MOD(f->common.extack,
-+						   "ZX201 UNI 57 same-port route kept in software");
-+				return -EOPNOTSUPP;
-+			}
- 			if (*gemport >= 16U) {
++			/* UNI 57 is wired: lan_hairpin below */
++			if (*gemport >= 16U &&
++			    *gemport != ZTE_NPPT_ZX201_LAN_PORT) {
  				NL_SET_ERR_MSG_MOD(f->common.extack,
  						   "non-wired same-port route kept in software");
+ 				return -EOPNOTSUPP;
 @@ -2105,6 +2137,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
  				      spec->wan_egress_ssch) &&
  				     *gemport >= 16U && *gemport <= 46U &&

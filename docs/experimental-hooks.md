@@ -163,16 +163,16 @@
 
 - **做什么**：从同一个有线 LAN 口进出的 LAN↔LAN 路由流（NAT loopback 的 SNAT + DNAT 双改写，或同一个口上的两个子网 / 两个 VLAN 之间的路由），带不带 VLAN 都下发硬件。只对多口机型（`multi_port`）的有线 LAN 口生效；非多口机型的有线同口行为不变。
 - **原厂**：**偏离原厂，自研设计**。原厂 `switch.ko` 的 `chip_tm_init` 给每个有线口的 PORTOUT 置自身位，路由 HIT 路径经过 PORTOUT 检查（intel `PC 849 → 2634`，mtk `900 → 2272`，丢弃计入 `isolate_drop`），所以原厂硬件从不把有线帧从进来的口路由回去。ZWRT 的有线 SDT 6 行不置自身位，所以硬件能放行。这条路径没有原厂可对照，只能靠统一验收证明。
+- **ZX201 伴随口 UNI 57（AV5 / G7715V5 的 2.5G `lan1`）**：有线口，同口路由和其它有线口一样跟 `lan_hairpin` 走（以前单独留在 CPU，原因是 `fnoffload: ZX201 UNI 57 same-port route kept in software`，这条拒绝已删除）。SDT 6 第 57 行不置自身位；帧的路径是 NPU → ZX201 上联 → UNI 57，ZX201 从上联收、从 UNI 57 发，不会从帧进来的口发回去。这是推理，要在台架 B5 确认。
 - **始终留在 CPU 的情况**（各有独立的拒绝原因，见 `/proc/net/nf_flowtable_hw`）：
   - Wi-Fi 同 VAP 路由：`fnoffload: Wi-Fi same-VAP route kept in software (SDT 6)`。Wi-Fi 的 SDT 6 行置了自身位，进硬件会被 `PC 849 → 2634` 静默丢掉，所以所有机型都留在 CPU（修掉了以前打开 `experimental_lan_hairpin` 时 Wi-Fi 同 VAP 被黑洞的问题）；
   - FTTR 主猫 UNI 56（`fttr0`）同口路由：`fnoffload: FTTR UNI 56 same-port route kept in software`（`zfp-fttr-hp` 分不清路由帧和桥接帧，例如从猫下的客户端访问从猫管理地址 `fttr0.4000`）；
-  - ZX201 伴随口 UNI 57（lan1）同口路由：`fnoffload: ZX201 UNI 57 same-port route kept in software`；
   - 其它非有线口：`fnoffload: non-wired same-port route kept in software`；
   - VID 0、QinQ、802.1ad 本来就在更早的位置被拒。
 - **关闭**：`echo 0 > /sys/module/fnoffload/parameters/lan_hairpin`（或旧名 `experimental_lan_hairpin`），只影响之后新下发的流，已在硬件里的流要等重新建连或 `conntrack -F`。关闭后有线同口流全部留在软件，原因是 `fnoffload: lan_hairpin=0: same-port LAN route in software`；**带 VLAN 的同口流也一起回到 CPU**（以前它们总是下发硬件）。这是模块参数，重启后回到默认 Y。
 - **已知限制**：NAT loopback 的两个方向都是上行、都做源地址改写（一个方向是 LAN IP，另一个是 WAN IP），每个 LAN 三层接口最多多占 16 个上行 WANID 中的 2 个（不经 NAT 的单口多子网只占 1 个）；没有空闲 WANID 时这条流留在软件，原因是 `fnoffload: cannot allocate NPPT WAN profile`，已有流不受影响。没有接口能直接读 STAT `0x27` `isolate_drop`，只能用收发包数和硬件流计数间接核对。
 - **PPU 槽位**：无。不改 PPU 程序，只是让这类流进硬件流表。
-- **验收**：B1 NAT loopback、B2 单口两个子网、B3 带标签同口、B4 Wi-Fi 同 VAP（必须留在 CPU）、B5 FTTR UNI 56 / ZX201 UNI 57、B6 无反射风暴和隔离丢包、B7 `lan_hairpin=0` 恢复软件，外加 WANID 用完的场景。
+- **验收**：B1 NAT loopback、B2 单口两个子网、B3 带标签同口、B4 Wi-Fi 同 VAP（必须留在 CPU）、B5 FTTR UNI 56（必须留在 CPU）/ ZX201 UNI 57 `lan1`（NAT loopback 和单口两个子网进硬件，`isolate_drop` 不涨，按已知限制里的办法间接核对）、B6 无反射风暴和隔离丢包、B7 `lan_hairpin=0` 恢复软件，外加 WANID 用完的场景。
 
 ### 带标签 LAN/PON 转无标签 Wi-Fi（`npu.wifi_d21_tagged`，默认 Y）
 

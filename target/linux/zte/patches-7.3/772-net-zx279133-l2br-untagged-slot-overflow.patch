@@ -325,6 +325,28 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	}
  
  out_gate:
+@@ -9749,6 +9905,10 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ 	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
+ 	WRITE_ONCE(eth->ppu_tun_classify_active, false);
+ 	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
++	/* a microcode load scrubs zfp-l2b-ut-ovf to IDLE: free to claim again */
++	eth->ppu_l2br_ovf_active = false;
++	memset(eth->ppu_l2br_ovf_prog, 0, sizeof(eth->ppu_l2br_ovf_prog));
++	eth->l2br_ut_ovf_busy = false;
+ 	memset(eth->ppu_l2br_d13_prog, 0, sizeof(eth->ppu_l2br_d13_prog));
+ 	WRITE_ONCE(eth->ppu_l2br_d13u_active, false);
+ 	memset(eth->ppu_l2br_d13u_prog, 0, sizeof(eth->ppu_l2br_d13u_prog));
+@@ -10148,6 +10308,10 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+ 	WRITE_ONCE(eth->ppu_tun_classify_active, false);
+ 	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
+ 	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
++	/* a microcode load scrubs zfp-l2b-ut-ovf to IDLE: free to claim again */
++	eth->ppu_l2br_ovf_active = false;
++	memset(eth->ppu_l2br_ovf_prog, 0, sizeof(eth->ppu_l2br_ovf_prog));
++	eth->l2br_ut_ovf_busy = false;
+ 	memset(eth->ppu_l2br_d13_prog, 0, sizeof(eth->ppu_l2br_d13_prog));
+ 	WRITE_ONCE(eth->ppu_l2br_d13u_active, false);
+ 	memset(eth->ppu_l2br_d13u_prog, 0, sizeof(eth->ppu_l2br_d13u_prog));
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
 @@ -158,6 +158,15 @@

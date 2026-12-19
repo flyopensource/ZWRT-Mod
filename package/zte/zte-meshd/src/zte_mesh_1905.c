@@ -372,6 +372,7 @@ void i1905_init(struct i1905_ctx *ctx, const uint8_t al_mac[6],
 	ctx->uplink_speed_mbps = 1000U;
 	ctx->ieee80211k = true;
 	ctx->ieee80211v = true;
+	ctx->ieee80211r = true;
 	ctx->smart_connect = true;
 	ctx->band_steer = true;
 	ctx->roam_rssi_2g = -78;
@@ -563,7 +564,8 @@ static bool tlv_put_zte_dev_iden_ext_peer(const struct i1905_ctx *ctx,
 	uint8_t vbuf[256];
 	size_t voff = 0;
 	const char *model = ctx->model[0] ? ctx->model : "ZXSLC SR1010";
-	const char *msign = ctx->market_sign[0] ? ctx->market_sign : "8000";
+	const char *msign = (peer && peer->market_sign[0]) ? peer->market_sign :
+			    (ctx->market_sign[0] ? ctx->market_sign : "8000");
 	size_t mlen = strlen(model);
 	size_t slen = strlen(msign);
 
@@ -804,7 +806,7 @@ static void parse_zte_vendor_tlv(struct i1905_peer *peer, const uint8_t *v, size
 					snprintf(peer->product_name, sizeof(peer->product_name), "%s", pname);
 			}
 			size_t q = 128U;
-			char s1[68] = { 0 }, s2[68] = { 0 };
+			char s1[68] = { 0 }, s2[68] = { 0 }, s3[16] = { 0 };
 			for (unsigned int idx = 0; idx < 4U && q < sl; idx++) {
 				uint8_t n = sv[q++];
 				if (q + n > sl)
@@ -813,8 +815,18 @@ static void parse_zte_vendor_tlv(struct i1905_peer *peer, const uint8_t *v, size
 					sanitize_json_str(sv + q, n, s1, sizeof(s1));
 				else if (idx == 2U && n > 0U)
 					sanitize_json_str(sv + q, n, s2, sizeof(s2));
+				else if (idx == 3U && n > 0U)
+					sanitize_json_str(sv + q, n, s3, sizeof(s3));
 				q += n;
 			}
+			/*
+			 * A stock ZTE agent with "Marketed products enable" drops
+			 * every 1905 frame whose 0x40 MarketSign differs from its
+			 * own (G1615 multiapd baseInterComm sub_554CC, reason 2).
+			 * Remember its sign and send it back to it.
+			 */
+			if (peer->is_zte_oem && s3[0])
+				snprintf(peer->market_sign, sizeof(peer->market_sign), "%s", s3);
 			const char *m_cand = NULL;
 			if (strcasecmp(s1, "ZTE") == 0) {
 				snprintf(peer->vendor, sizeof(peer->vendor), "ZTE");
@@ -2153,10 +2165,13 @@ static void handle_controller_wsc_m1(struct i1905_ctx *ctx, int rx_ifindex,
 		    !peer->is_enrolled && !peer->wsc_provisioned) {
 			send_wsc_m2d(ctx, rx_ifindex, src_mac, rx_mid, &m1);
 			if (ctx->ev_cb) {
-				char bjson[160];
+				char bjson[192];
 				snprintf(bjson, sizeof(bjson),
-					 "{\"vendor\":\"%.*s\",\"model\":\"%.*s\"}",
-					 40, peer->vendor, 40, peer->model);
+					 "{\"vendor\":\"%.*s\",\"model\":\"%.*s\","
+					 "\"src\":\"%02x:%02x:%02x:%02x:%02x:%02x\"}",
+					 40, peer->vendor, 40, peer->model,
+					 src_mac[0], src_mac[1], src_mac[2],
+					 src_mac[3], src_mac[4], src_mac[5]);
 				ctx->ev_cb(ctx->cb_priv, "wsc_m1_blocked", peer_al, rx_ifname, bjson);
 			}
 			return;
@@ -2216,22 +2231,47 @@ static void handle_controller_wsc_m1(struct i1905_ctx *ctx, int rx_ifindex,
 			      opt_ruid ? opt_ruid : peer_al, 6U);
 	}
 
-	for (uint8_t i = 0; i < ctx->bss_count && i < I1905_MAX_BSS_SLOTS; i++) {
-		size_t m2_len = 0;
-		if (!ctx->bss[i].enabled || !(ctx->bss[i].band_mask & target_band_mask))
-			continue;
-		bool combined_fh_bh = (!has_split_bh_on_band && !assigned_combined_bh &&
-				       !ctx->bss[i].is_backhaul && (!peer || !peer->is_zte_oem));
-		if (build_single_wsc_m2(ctx, m1_raw, m1_len, &m1, peer, peer_al, pub_r, dhkey,
-					&ctx->bss[i], combined_fh_bh, false, single_m2_for_8step,
-					m2_buf, sizeof(m2_buf), &m2_len,
-					(built == 0) ? sess : NULL) &&
-		    tlv_put(tlvs, sizeof(tlvs), &off, TLV_WSC, m2_buf, (uint16_t)m2_len)) {
-			built++;
-			if (combined_fh_bh)
-				assigned_combined_bh = true;
-			if (single_m2_for_8step)
-				break;
+	/*
+	 * ZTE OEM agents (stock G1615 multiapd): the ACD "SSID index" of a
+	 * later vendor query is the ordinal of the WSC TLV in this M2, and a
+	 * backhaul-only M2 needs a local backhaul slot (sub_5FA90). Send the
+	 * fronthaul BSS first and the backhaul BSS after them, and remember
+	 * the order per band for the vendor replies.
+	 */
+	bool zte_order = (peer && peer->is_zte_oem);
+	uint8_t m2_bidx = (target_band_mask & 0x01U) ? 0U : ((target_band_mask & 0x02U) ? 1U : 2U);
+	bool m2_done = false;
+
+	if (peer) {
+		peer->m2_bss_cnt[m2_bidx] = 0U;
+		peer->m2_bss_valid[m2_bidx] = true;
+	}
+	for (uint8_t pass = 0; pass < 2U && !m2_done; pass++) {
+		if (pass == 1U && !zte_order)
+			break;
+		for (uint8_t i = 0; i < ctx->bss_count && i < I1905_MAX_BSS_SLOTS; i++) {
+			size_t m2_len = 0;
+			if (!ctx->bss[i].enabled || !(ctx->bss[i].band_mask & target_band_mask))
+				continue;
+			if (zte_order && (pass == 0U) == ctx->bss[i].is_backhaul)
+				continue;
+			bool combined_fh_bh = (!has_split_bh_on_band && !assigned_combined_bh &&
+					       !ctx->bss[i].is_backhaul && (!peer || !peer->is_zte_oem));
+			if (build_single_wsc_m2(ctx, m1_raw, m1_len, &m1, peer, peer_al, pub_r, dhkey,
+						&ctx->bss[i], combined_fh_bh, false, single_m2_for_8step,
+						m2_buf, sizeof(m2_buf), &m2_len,
+						(built == 0) ? sess : NULL) &&
+			    tlv_put(tlvs, sizeof(tlvs), &off, TLV_WSC, m2_buf, (uint16_t)m2_len)) {
+				built++;
+				if (peer && peer->m2_bss_cnt[m2_bidx] < I1905_MAX_BSS_SLOTS)
+					peer->m2_bss[m2_bidx][peer->m2_bss_cnt[m2_bidx]++] = i;
+				if (combined_fh_bh)
+					assigned_combined_bh = true;
+				if (single_m2_for_8step) {
+					m2_done = true;
+					break;
+				}
+			}
 		}
 	}
 
@@ -2278,6 +2318,82 @@ static void handle_controller_wsc_m1(struct i1905_ctx *ctx, int rx_ifindex,
 		if (!single_m2_for_8step)
 			(void)i1905_send_policy_config(ctx, peer_al);
 	}
+}
+
+/*
+ * ZTE ACD vendor msgtype 2 (ACL) reply, stock layout (AV5 acdsGetAclConf
+ * sub_65A60): repeated {0x14 SSID index (1), 0x15 name (str), 0x16 MAC (6)}
+ * split over at most 4 vendor TLVs of at most 0x3CA bytes, each starting with
+ * the query's 6-byte header. The G1615 (acdcSetAclConf sub_648B0) replaces
+ * the band's ACL with this list, so an empty reply clears it; that is also
+ * what a stock master with no ACL sends. Entries go to every fronthaul SSID
+ * index of the band, up to the stock limit of 64.
+ */
+static void zte_acd_send_acl(struct i1905_ctx *ctx, const struct i1905_peer *peer,
+			     int rx_ifindex, const uint8_t src_mac[6], uint16_t mid,
+			     const uint8_t hdr6[6], uint8_t qband)
+{
+	enum { ACL_TLV_MAX = 0x3CA, ACL_TLVS = 4 };
+	uint8_t slots[I1905_MAX_BSS_SLOTS];
+	uint8_t nslots = 0, qbidx = (qband <= 1U) ? qband : 2U;
+	uint8_t bmask = (qband == 0U) ? 0x01U : ((qband == 1U) ? 0x02U : 0x04U);
+	uint8_t vpay[ACL_TLV_MAX], rtlv[ACL_TLVS * (3 + ACL_TLV_MAX)];
+	size_t voff = 6U, roff = 0;
+	unsigned int entries = 0, ntlv = 0;
+
+	if (peer && peer->m2_bss_valid[qbidx]) {
+		for (uint8_t k = 0; k < peer->m2_bss_cnt[qbidx]; k++) {
+			uint8_t bi = peer->m2_bss[qbidx][k];
+			if (bi < ctx->bss_count && !ctx->bss[bi].is_backhaul)
+				slots[nslots++] = k;
+		}
+	} else {
+		for (uint8_t bi = 0; bi < ctx->bss_count && bi < I1905_MAX_BSS_SLOTS; bi++)
+			if (ctx->bss[bi].enabled && !ctx->bss[bi].is_backhaul &&
+			    (ctx->bss[bi].band_mask & bmask)) {
+				slots[nslots] = nslots;
+				nslots++;
+			}
+	}
+
+	memcpy(vpay, hdr6, 6U);
+	if (ctx->acl_policy != 0U) {
+		for (uint8_t si = 0; si < nslots; si++) {
+			for (uint8_t mi = 0; mi < ctx->acl_mac_cnt; mi++) {
+				char name[18];
+				const uint8_t *m = ctx->acl_macs[mi];
+				size_t need = 4U + 3U + 17U + 9U;
+
+				if (entries >= I1905_MAX_ACL)
+					goto done;
+				if (voff + need > sizeof(vpay)) {
+					if (ntlv + 1U >= ACL_TLVS ||
+					    !tlv_put(rtlv, sizeof(rtlv), &roff, TLV_VENDOR_SPECIFIC,
+						     vpay, (uint16_t)voff))
+						goto done;
+					ntlv++;
+					voff = 6U;
+				}
+				snprintf(name, sizeof(name), "%02x:%02x:%02x:%02x:%02x:%02x",
+					 m[0], m[1], m[2], m[3], m[4], m[5]);
+				vpay[voff++] = 0x14U;
+				wr_be16(vpay + voff, 1U); voff += 2U;
+				vpay[voff++] = slots[si];
+				vpay[voff++] = 0x15U;
+				wr_be16(vpay + voff, 17U); voff += 2U;
+				memcpy(vpay + voff, name, 17U); voff += 17U;
+				vpay[voff++] = 0x16U;
+				wr_be16(vpay + voff, 6U); voff += 2U;
+				memcpy(vpay + voff, m, 6U); voff += 6U;
+				entries++;
+			}
+		}
+	}
+done:
+	if (!tlv_put(rtlv, sizeof(rtlv), &roff, TLV_VENDOR_SPECIFIC, vpay, (uint16_t)voff))
+		return;
+	(void)send_cmdu_tlvs(ctx, rx_ifindex, src_mac, CMDU_VENDOR_SPECIFIC, mid,
+			     false, rtlv, roff);
 }
 
 /*
@@ -3615,7 +3731,7 @@ int i1905_send_policy_config(struct i1905_ctx *ctx, const uint8_t dst_al_mac[6])
 	/*
 	 * ZTE OEM 00:19:C6 Policy sub-TLVs (FEATURE_MAP.md §1-§3 verified):
 	 *   0x4A[12]: RoamRssiLmt(2.4/5/6G RCPI) + LoadLmt(80,80,80) + AssocStart(10) + Refuse(0) + Age(BE32 300)
-	 *   0x4C[2] = 00 01, 0x5A[1] = EnBtmKickoff(roam_force), 0x4D[1] = 01, 0x60[2] = [mesh_v2, 01]
+	 *   0x4C[1] = 11r enable, 0x5A[1] = EnBtmKickoff(roam_force), 0x4D[1] = 01, 0x60[2] = [mesh_v2, 01]
 	 */
 	if (peer_wants_zte_oem_ext(ctx, peer)) {
 		size_t zoff = 0;
@@ -3629,8 +3745,9 @@ int i1905_send_policy_config(struct i1905_ctx *ctx, const uint8_t dst_al_mac[6])
 		zpol[zoff++] = 10U;   zpol[zoff++] = 0U;
 		wr_be32(zpol + zoff, 300U); zoff += 4U;
 
-		zpol[zoff++] = 0x4CU; wr_be16(zpol + zoff, 2U); zoff += 2U;
-		zpol[zoff++] = 0x00U; zpol[zoff++] = 0x01U;
+		/* 11r enable, 1 byte (AV5 sub_3351C; G1615 sub_435A8 reads byte 0) */
+		zpol[zoff++] = 0x4CU; wr_be16(zpol + zoff, 1U); zoff += 2U;
+		zpol[zoff++] = ctx->ieee80211r ? 0x01U : 0x00U;
 
 		zpol[zoff++] = 0x5AU; wr_be16(zpol + zoff, 1U); zoff += 2U;
 		zpol[zoff++] = ctx->roam_force ? 0x01U : 0x00U;
@@ -8311,8 +8428,13 @@ static void dispatch_complete_cmdu(struct i1905_ctx *ctx, int rx_ifindex,
 			} else if (t == TLV_VENDOR_SPECIFIC && l >= 6U &&
 				   memcmp(v, ZTE_1905_OUI, 3) == 0 && v[3] == 0x01U &&
 				   v[5] <= 0x02U &&
-				   ctx->is_controller && ctx->enabled &&
-				   ctx->proto_mode != PROTO_MODE_EASYMESH_STD) {
+				   ctx->is_controller && ctx->enabled) {
+				/*
+				 * ZTE ACD vendor phase. Answered in every protocol
+				 * mode: our M2 always says Manufacturer "ZTE", and a
+				 * stock agent that gets no reply re-onboards every
+				 * ~30 s (G1615 multiapd sub_5A484).
+				 */
 				uint8_t vpay[640], rtlv[680];
 				size_t voff = 6U, roff = 0;
 				uint8_t qband = v[4];
@@ -8341,17 +8463,28 @@ static void dispatch_complete_cmdu(struct i1905_ctx *ctx, int rx_ifindex,
 						s += 3U + sl;
 					}
 					uint8_t bmask = (qband == 0U) ? 0x01U : ((qband == 1U) ? 0x02U : 0x04U);
+					uint8_t qbidx = (qband <= 1U) ? qband : 2U;
 					uint8_t band_fh_cnt = 0U;
 					const struct i1905_bss_cfg *matched_bss = NULL;
-					for (uint8_t bi = 0; bi < ctx->bss_count && bi < I1905_MAX_BSS_SLOTS; bi++) {
-						if (ctx->bss[bi].enabled && !ctx->bss[bi].is_backhaul &&
-						    (ctx->bss[bi].band_mask & bmask)) {
-							if (band_fh_cnt == ssid_idx)
-								matched_bss = &ctx->bss[bi];
-							band_fh_cnt++;
+					uint8_t ssid_en;
+
+					if (peer && peer->m2_bss_valid[qbidx]) {
+						/* Index = ordinal in the M2 we sent (stock-derived). */
+						if (ssid_idx < peer->m2_bss_cnt[qbidx] &&
+						    peer->m2_bss[qbidx][ssid_idx] < ctx->bss_count)
+							matched_bss = &ctx->bss[peer->m2_bss[qbidx][ssid_idx]];
+						ssid_en = (matched_bss && matched_bss->enabled) ? 1U : 0U;
+					} else {
+						for (uint8_t bi = 0; bi < ctx->bss_count && bi < I1905_MAX_BSS_SLOTS; bi++) {
+							if (ctx->bss[bi].enabled && !ctx->bss[bi].is_backhaul &&
+							    (ctx->bss[bi].band_mask & bmask)) {
+								if (band_fh_cnt == ssid_idx)
+									matched_bss = &ctx->bss[bi];
+								band_fh_cnt++;
+							}
 						}
+						ssid_en = (ssid_idx < band_fh_cnt) ? 1U : 0U;
 					}
-					uint8_t ssid_en = (ssid_idx < band_fh_cnt) ? 1U : 0U;
 					uint8_t hide_ssid = (matched_bss && matched_bss->hidden) ? 1U : 0U;
 					vpay[voff++] = 0x0BU;
 					wr_be16(vpay + voff, 1U); voff += 2U;
@@ -8363,20 +8496,30 @@ static void dispatch_complete_cmdu(struct i1905_ctx *ctx, int rx_ifindex,
 					vpay[voff++] = 0x46U;
 					wr_be16(vpay + voff, 4U); voff += 2U;
 					wr_be32(vpay + voff, ctx->wifi5_compat ? 1U : 0U); voff += 4U;
-					/* Sub-TLV 0x11 (4B BE32): ACLPolicy (0=off, 1=allow, 2=deny) */
+					/*
+					 * Sub-TLV 0x11 (4B BE32): ACLPolicy (0=off, 1=allow,
+					 * 2=deny). Off while the list is empty, as on the
+					 * master (macfilter only with a list): an allow
+					 * policy with the empty list of msgtype 2 would lock
+					 * every client out of the agent.
+					 */
 					vpay[voff++] = 0x11U;
 					wr_be16(vpay + voff, 4U); voff += 2U;
-					wr_be32(vpay + voff, (uint32_t)ctx->acl_policy); voff += 4U;
+					wr_be32(vpay + voff, ctx->acl_mac_cnt ? (uint32_t)ctx->acl_policy : 0U);
+					voff += 4U;
 					/* Sub-TLV 0x0D (1B): HideSSID */
 					vpay[voff++] = 0x0DU;
 					wr_be16(vpay + voff, 1U); voff += 2U;
 					vpay[voff++] = hide_ssid;
 				}
-				if (tlv_put(rtlv, sizeof(rtlv), &roff, TLV_VENDOR_SPECIFIC,
-					    vpay, (uint16_t)voff))
+				if (qtype == 0x02U) {
+					zte_acd_send_acl(ctx, peer, rx_ifindex, src_mac, mid, v, qband);
+				} else if (tlv_put(rtlv, sizeof(rtlv), &roff, TLV_VENDOR_SPECIFIC,
+						   vpay, (uint16_t)voff)) {
 					(void)send_cmdu_tlvs(ctx, rx_ifindex, src_mac,
 							     CMDU_VENDOR_SPECIFIC, mid,
 							     false, rtlv, roff);
+				}
 			} else if (t == TLV_VENDOR_SPECIFIC && l >= 9 &&
 				   memcmp(v, ZTE_1905_OUI, 3) == 0 && v[3] == 0x02) {
 				if (peer && !peer->is_zwrt)

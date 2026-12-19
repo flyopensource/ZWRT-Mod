@@ -1331,6 +1331,8 @@ enum {
 	CFG_WIFI5_COMPAT,
 	CFG_LOCAL_LED_ON,
 	CFG_ACL_POLICY,
+	CFG_ACL_MACS,
+	CFG_IEEE80211R,
 	CFG_BSTA_MAC,
 	CFG_BSTA_BAND,
 	CFG_UPLINK_MBPS,
@@ -1446,6 +1448,8 @@ static const struct blobmsg_policy cfg_pol[__CFG_MAX] = {
 	[CFG_WIFI5_COMPAT]     = { .name = "wifi5_compat",          .type = BLOBMSG_TYPE_BOOL },
 	[CFG_LOCAL_LED_ON]     = { .name = "local_led_on",          .type = BLOBMSG_TYPE_BOOL },
 	[CFG_ACL_POLICY]       = { .name = "acl_policy",            .type = BLOBMSG_TYPE_INT32 },
+	[CFG_ACL_MACS]         = { .name = "acl_macs",              .type = BLOBMSG_TYPE_ARRAY },
+	[CFG_IEEE80211R]       = { .name = "ieee80211r",            .type = BLOBMSG_TYPE_BOOL },
 	[CFG_BSTA_MAC]         = { .name = "bsta_mac",              .type = BLOBMSG_TYPE_STRING },
 	[CFG_BSTA_BAND]        = { .name = "bsta_band",             .type = BLOBMSG_TYPE_INT32 },
 	[CFG_UPLINK_MBPS]      = { .name = "uplink_speed_mbps",     .type = BLOBMSG_TYPE_INT32 },
@@ -1636,6 +1640,23 @@ static int net_configure(struct ubus_context *ctx, struct ubus_object *obj,
 		uint32_t ap = blobmsg_get_u32(tb[CFG_ACL_POLICY]);
 		g_i1905.acl_policy = (uint8_t)(ap <= 2U ? ap : 0U);
 	}
+	if (tb[CFG_ACL_MACS]) {
+		struct blob_attr *cur;
+		size_t rem;
+		uint8_t n = 0;
+
+		blobmsg_for_each_attr(cur, tb[CFG_ACL_MACS], rem) {
+			uint8_t am[6];
+
+			if (n >= I1905_MAX_ACL || blobmsg_type(cur) != BLOBMSG_TYPE_STRING)
+				continue;
+			if (parse_unicast_mac(blobmsg_get_string(cur), am))
+				memcpy(g_i1905.acl_macs[n++], am, 6U);
+		}
+		g_i1905.acl_mac_cnt = n;
+	}
+	if (tb[CFG_IEEE80211R])
+		g_i1905.ieee80211r = blobmsg_get_bool(tb[CFG_IEEE80211R]);
 	if (tb[CFG_BSTA_MAC]) {
 		uint8_t bm[6];
 		const char *bs = blobmsg_get_string(tb[CFG_BSTA_MAC]);

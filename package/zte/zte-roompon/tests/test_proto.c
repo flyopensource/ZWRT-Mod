@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Host unit test for rp_proto.c. Build:
+ *   cc -Wall -Wextra -Werror -I../src test_proto.c ../src/rp_proto.c -lz
+ * Expected bytes follow the stock layouts cited in rp_proto.h.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <zlib.h>
+
+#include "rp_proto.h"
+
+static int fails;
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", \
+	__FILE__, __LINE__, #c); fails++; } } while (0)
+
+static void t_names(void)
+{
+	CHECK(!strcmp(rp_event_name(5), "ID_FTTR_WANLEDSTATUS_MASTER_TO_SLAVE"));
+	CHECK(!strcmp(rp_event_name(31), "ID_FTTR_MF_CMDREQ_M_TO_S"));
+	CHECK(rp_event_name(24) == NULL);
+	CHECK(rp_event_name(99) == NULL);
+	CHECK(rp_event_by_name("32/ID_FTTR_MF_CMDRESP_S_TO_M") == 32);
+	CHECK(rp_event_by_name("ID_FTTR_SEND_ROOMPON_MASTEROUI_ANDSN") == 13);
+	/* AV5 P3N3 numbers this 38; the name decides, not the number. */
+	CHECK(rp_event_by_name("38/ID_FTTR_SLAVE_UPLINKTYPE_MASTER_TO_SLAVE") == -1);
+	CHECK(rp_binary_cmpt_default_len == 29);
+}
+
+static void t_frame(void)
+{
+	static const char js[] = "{\"a\":1}";
+	uint8_t buf[64];
+	struct rp_frame f;
+
+	rp_frame_header(buf, RP_TYPE_JSON, strlen(js));
+	memcpy(buf + 5, js, strlen(js));
+	/* u32 BE length counts the type byte (AV5 lm_Post_resp 0x186ec). */
+	CHECK(buf[0] == 0 && buf[1] == 0 && buf[2] == 0 && buf[3] == 8);
+	CHECK(buf[4] == 1);
+	CHECK(rp_frame_parse(buf, 4, RP_MAX_FRAME, &f) == 0);
+	CHECK(rp_frame_parse(buf, 11, RP_MAX_FRAME, &f) == 0);
+	CHECK(rp_frame_parse(buf, 12, RP_MAX_FRAME, &f) == 12);
+	CHECK(f.type == 1 && f.len == 7 && !memcmp(f.payload, js, 7));
+	buf[0] = 0x7f;
+	CHECK(rp_frame_parse(buf, 12, RP_MAX_FRAME, &f) == -1);
+	memset(buf, 0, 5);
+	CHECK(rp_frame_parse(buf, 5, RP_MAX_FRAME, &f) == -1);
+}
+
+static void t_zlib(void)
+{
+	static const char js[] =
+		"{\"rpcMethod\":\"Post\",\"parameter\":{\"CmdType\":"
+		"\"ROOMPON_SLAVE_REPORT_CAP\",\"MAC\":\"001122334455\"}}";
+	uint8_t z[512];
+	uLongf zl = sizeof(z);
+	size_t ol;
+	char *out;
+	uint8_t *d;
+	size_t dl;
+
+	/* Stock: compress2(level 9) of strlen + 1 (fttr_fill_compressed_json_buf). */
+	CHECK(compress2(z, &zl, (const Bytef *)js, sizeof(js), 9) == Z_OK);
+	out = rp_inflate(z, zl, RP_MAX_INFLATE, &ol);
+	CHECK(out && ol == strlen(js) && !strcmp(out, js));
+	free(out);
+	CHECK(rp_inflate(z, zl, 16, &ol) == NULL);	/* over the cap */
+	CHECK(rp_inflate(z, zl / 2, RP_MAX_INFLATE, &ol) == NULL); /* truncated */
+	d = rp_deflate(js, &dl);
+	CHECK(d != NULL);
+	out = rp_inflate(d, dl, RP_MAX_INFLATE, &ol);
+	CHECK(out && !strcmp(out, js));
+	free(out);
+	free(d);
+}
+
+static void t_bomb(void)
+{
+	size_t n = 4 * 1024 * 1024, ol;
+	char *big = malloc(n + 1);
+	uint8_t *d;
+	size_t dl;
+
+	memset(big, 'a', n);
+	big[n] = '\0';
+	d = rp_deflate(big, &dl);
+	CHECK(d && dl < 64 * 1024);
+	CHECK(rp_inflate(d, dl, RP_MAX_INFLATE, &ol) == NULL);
+	free(d);
+	free(big);
+}
+
+static void t_events(void)
+{
+	static const uint8_t sev[] = {
+		0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x00, 0x00, 0x00, 0x20, '{', '}',
+	};
+	struct rp_sevent ev;
+	uint8_t led[4], *m;
+	size_t ml, bl;
+	uint32_t e;
+	const uint8_t *b;
+	uint16_t seq;
+
+	CHECK(rp_sevent_parse(sev, sizeof(sev), &ev) == 0);
+	CHECK(ev.mac[5] == 0x55 && ev.event == 32 && ev.len == 2);
+	CHECK(rp_sevent_parse(sev, 9, &ev) == -1);
+
+	rp_build_wanled(led, 1);
+	m = rp_mevent_build(5, led, 4, 0x0102, &ml);
+	/* u32 BE event + body + u16 BE seq (AV5 FTTR_Binary_Msg_Send). */
+	{
+		static const uint8_t want[] = {
+			0, 0, 0, 5, 1, 0, 0, 0, 0x01, 0x02,
+		};
+		CHECK(ml == sizeof(want) && !memcmp(m, want, ml));
+	}
+	CHECK(rp_mevent_parse(m, ml, &e, &b, &bl, &seq) == 0);
+	CHECK(e == 5 && bl == 4 && b[0] == 1 && seq == 0x0102);
+	free(m);
+}
+
+static void t_pushes(void)
+{
+	uint8_t mesh[RP_MESHCFG_LEN], ouisn[RP_OUISN_LEN], li[RP_LINKINFO_LEN];
+
+	rp_build_meshcfg(mesh, 1);
+	CHECK(mesh[2] == 1 && mesh[0] == 0 && mesh[1] == 0 && mesh[3] == 0);
+	CHECK(!memcmp(mesh + 28, "OBJ_MESHCFG_ID", 14) && mesh[42] == 0);
+	CHECK(mesh[124] == 1);
+	rp_build_meshcfg(mesh, 0);
+	CHECK(mesh[124] == 0);
+
+	rp_build_ouisn(ouisn, "AABBCC", "SN0123456789");
+	CHECK(!strcmp((char *)ouisn, "AABBCC"));
+	CHECK(!strcmp((char *)ouisn + 9, "SN0123456789"));
+	rp_build_ouisn(ouisn, "123456789ABC", NULL);
+	CHECK(ouisn[8] == 0 && ouisn[9] == 0);
+
+	rp_build_linkinfo(li);
+	CHECK(!memcmp(li, "1;\0", 3) && li[31] == 0);
+}
+
+static void t_mac_hex(void)
+{
+	uint8_t mac[6], *h;
+	char s12[13], s17[18];
+	size_t hl;
+
+	CHECK(rp_mac_parse("a0B1c2D3e4F5", mac) == 0);
+	rp_mac_fmt12(mac, s12);
+	rp_mac_fmt17(mac, s17);
+	CHECK(!strcmp(s12, "A0B1C2D3E4F5") && !strcmp(s17, "a0:b1:c2:d3:e4:f5"));
+	CHECK(rp_mac_parse("a0:b1:c2:d3:e4:f5", mac) == 0);
+	CHECK(rp_mac_parse("a0-b1-c2-d3-e4", mac) == -1);
+	CHECK(rp_mac_parse("a0b1c2d3e4f5aa", mac) == -1);
+	CHECK(rp_mac_parse("zz0000000000", mac) == -1);
+	h = rp_hex_decode("01 02:ff", &hl);
+	CHECK(h && hl == 3 && h[2] == 0xff);
+	free(h);
+	CHECK(rp_hex_decode("0", &hl) == NULL);
+}
+
+static void t_mask(void)
+{
+	char js[] = "{\"SSID\":\"home\",\"PWD\": \"secret\\\"x\",\"VrDat\":\"abc\",\"Key\":1}";
+
+	rp_mask_secrets(js);
+	CHECK(strstr(js, "secret") == NULL && strstr(js, "abc") == NULL);
+	CHECK(strstr(js, "\"home\"") != NULL);
+	CHECK(strstr(js, "\"Key\":1") != NULL);
+}
+
+static void t_image(void)
+{
+	uint8_t h[0x240];
+
+	memset(h, 0, sizeof(h));
+	memcpy(h, "\x99\x99\x99\x99\x44\x44\x44\x44\x55\x55\x55\x55", 12);
+	strcpy((char *)h + 0x180, "ZXHN G1615 UNI V3.0.6P4N2");
+	CHECK(rp_check_stock_image(h, sizeof(h), "G1615") == 0);
+	CHECK(rp_check_stock_image(h, sizeof(h), "G7615") == -2);
+	CHECK(rp_check_stock_image(h, 0x100, "G1615") == -1);
+	h[0] = 0;
+	CHECK(rp_check_stock_image(h, sizeof(h), "G1615") == -1);
+}
+
+int main(void)
+{
+	t_names();
+	t_frame();
+	t_zlib();
+	t_bomb();
+	t_events();
+	t_pushes();
+	t_mac_hex();
+	t_mask();
+	t_image();
+	if (fails) {
+		fprintf(stderr, "%d failure(s)\n", fails);
+		return 1;
+	}
+	printf("test_proto: all passed\n");
+	return 0;
+}

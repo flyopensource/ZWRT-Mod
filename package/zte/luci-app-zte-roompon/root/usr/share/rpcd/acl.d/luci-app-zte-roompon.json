@@ -1,0 +1,22 @@
+{
+	"luci-app-zte-roompon": {
+		"description": "Stock ZTE FTTR slaves (G1615 family) behind the ZWRT FTTR master over RoomPON",
+		"read": {
+			"uci": [ "zte_roompon" ],
+			"ubus": {
+				"zte.roompon": [ "status", "list", "info" ],
+				"zte.fttr": [ "status" ]
+			}
+		},
+		"write": {
+			"uci": [ "zte_roompon" ],
+			"file": {
+				"/tmp/zte_roompon_fw.bin": [ "write" ]
+			},
+			"ubus": {
+				"zte.roompon": [ "sfu_info", "clients", "wifi", "radio", "mf",
+					"reboot", "upgrade", "wanled", "resync", "forget" ]
+			}
+		}
+	}
+}

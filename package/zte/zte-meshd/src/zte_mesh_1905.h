@@ -13,6 +13,7 @@
 #define I1905_FRAG_PAYLOAD_MAX	1440U
 #define I1905_MAX_PEERS		24U
 #define I1905_MAX_BSS_SLOTS	6U
+#define I1905_MAX_ACL		64U	/* stock ACD ACL limit (0x1B = 64) */
 #define I1905_MAX_STAS_PER_PEER	64U
 #define I1905_MAX_RADIOS	3U
 #define I1905_MAX_PEER_BSSIDS	8U
@@ -297,6 +298,8 @@ struct i1905_peer {
 	char vendor[68];
 	char model[68];
 	char product_name[68];
+	/* MarketSign (str3) of the peer's own ZTE 0x40, echoed back to it */
+	char market_sign[16];
 	char hostname[68];
 	char fw_ver[48];
 	char hw_ver[32];
@@ -326,6 +329,14 @@ struct i1905_peer {
 	int64_t last_seen_mono;
 	int64_t last_m1_mono[3];
 	uint8_t last_m1_ruid[3][6];
+	/*
+	 * Order of the BSS (ctx->bss index) sent in the last M2 per band:
+	 * the ZTE ACD "SSID index" is the ordinal of the WSC TLV in that M2
+	 * (stock G1615 multiapd sub_5DFAC, AV5 server sub_58690).
+	 */
+	bool m2_bss_valid[3];
+	uint8_t m2_bss_cnt[3];
+	uint8_t m2_bss[3][I1905_MAX_BSS_SLOTS];
 	/* TP-Link EasyMesh (00:0A:EB) pairwise session (sub 0x53..0x56) & TPDS telemetry */
 	bool tp_pw_ready;
 	bool tp_topo_synced;
@@ -442,6 +453,9 @@ struct i1905_ctx {
 	bool wifi5_compat;
 	bool local_led_on;
 	uint8_t acl_policy;	/* 0 = disabled, 1 = allow, 2 = deny */
+	uint8_t acl_mac_cnt;
+	uint8_t acl_macs[I1905_MAX_ACL][6];
+	bool ieee80211r;
 	uint16_t beacon_int_ms;
 	uint16_t uplink_speed_mbps;
 	uint16_t primary_vid;

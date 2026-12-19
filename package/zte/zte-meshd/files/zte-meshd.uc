@@ -1767,6 +1767,8 @@ function sync_transport_config(extra) {
 		wifi5_compat: !!state.cfg.wifi5_compat,
 		local_led_on: !!state.panel_led_enabled,
 		acl_policy: (state.cfg.acl_mode == 'allow') ? 1 : ((state.cfg.acl_mode == 'deny') ? 2 : 0),
+		acl_macs: is_ctrl ? (state.cfg.acl_macs || []) : [],
+		ieee80211r: !!state.cfg.ieee80211r,
 		enrolled_macs: is_ctrl ? build_enrolled_mac_list() : [],
 		tp_enrolled_macs: is_ctrl ? build_tp_enrolled_mac_list() : [],
 		beacon_int: +(state.cfg.beacon_interval || 100),
@@ -1958,6 +1960,7 @@ function load_config() {
 		fttr_cascade: uci_bool(g.fttr_cascade, false),
 		oem_direct_pair: uci_bool(g.oem_direct_pair, true),
 		wps_gate_1905: uci_bool(g.wps_gate_1905, true),
+		fttr_auto_enroll: uci_bool(g.fttr_auto_enroll, true),
 		ssid: g.ssid || 'ZWRT',
 		key: g.key || '',
 		encryption: g.encryption || 'sae-mixed',
@@ -2958,8 +2961,15 @@ function apply_agent_network(bundle, ctrl_mac, rx_ifname) {
 		/* Allow bare 'pon' for native FTTR slave onboarding while still rejecting 'pon.<vid>' */
 		if (length(merge_port) > 0 && (merge_port == 'pon' || index(merge_port, 'pon') != 0)) {
 			if (merge_port == 'pon') {
+				/*
+				 * pon_mgmt (device pon.<vid>, option zte_pon_mgmt '1') is the
+				 * management VLAN host zte-pond runs towards a ZWRT FTTR master;
+				 * it must stay up beside the fibre bridge, so leave it alone.
+				 */
 				uci.foreach('network', 'interface', (s) => {
 					const dev = '' + (s.device || s.ifname || '');
+					if (s.zte_pon_mgmt == '1')
+						return;
 					if (dev == 'pon' || index(dev, 'pon.') == 0)
 						uci.set('network', s['.name'], 'auto', '0');
 				});
@@ -6496,8 +6506,32 @@ const ubus_methods = {
 						state.cfg.enrolled[rnid].token_ssid = pkt.token_ssid;
 				}
 			} else if (ev == 'wsc_m1_blocked') {
-				record_pair_progress(-1, pkt.vendor || '1905', smac, 'wsc_blocked',
-					sprintf('配对窗口未开启，已忽略未授权设备 (%s) 的配网请求', smac));
+				/*
+				 * A stock ZTE FTTR master answers the M1 of every agent
+				 * (AV5 multiapd acdsRcvApAutoConfigSearch sub_5754C, no
+				 * pairing gate), and a stock G1615 on the fibre keeps
+				 * sending M1 until it is configured. An agent learned on
+				 * our own FTTR port already passed ONU registration on
+				 * this master's fibre: enroll it, the next M1 (10-20 s)
+				 * gets M2. Agents on LAN or Wi-Fi keep the pairing gate.
+				 */
+				const fdb_m = state.cfg.fttr_auto_enroll && is_local_fttr_olt_enabled()
+					? read_bridge_fdb_info().mac_to_port : {};
+				if (fdb_m[lc(smac)] == 'fttr0' ||
+				    (is_valid_mac_colon(pkt.src || '') && fdb_m[lc(pkt.src)] == 'fttr0')) {
+					persist_enrolled_peer(smac, pkt.vendor || 'ZTE', null, pkt.model || '');
+					const am = lc('' + smac);
+					const am_mask = is_valid_mac_colon(am) ? `${substr(am, 0, 8)}:xx:xx:${substr(am, 15, 2)}` : '?';
+					const avnd = replace('' + (pkt.vendor || '1905'), /[^A-Za-z0-9 ._-]/g, '');
+					const lgp = popen(`logger -t zte-meshd -p daemon.notice 'fttr auto-enroll: 1905 agent ${am_mask} (${avnd}) learned on fttr0'`, 'r');
+					if (lgp)
+						lgp.close();
+					record_pair_progress(1, pkt.vendor || '1905', smac, 'fttr_auto_enroll',
+						sprintf('光纤下挂设备 (%s) 已自动加入管理列表，等待其下一次配网请求', smac));
+				} else {
+					record_pair_progress(-1, pkt.vendor || '1905', smac, 'wsc_blocked',
+						sprintf('配对窗口未开启，已忽略未授权设备 (%s) 的配网请求', smac));
+				}
 			} else if (ev == 'rogue_dhcp_detected') {
 				if (pkt.kind != 'dhcp_offer' && state.cfg?.enrolled?.[sanitize_hex_mac(smac)]) {
 					/* Paired EasyMesh RE stopped dhcps; ignore fallback-IP ARP probe replies */

@@ -216,10 +216,11 @@ static void peers_merge(struct peer_db *db, const struct zte_pon_peers *k,
 			   llabs(r->first - first) > PEERS_CLOCK_STEP_S) {
 			/* First seen in this epoch, before the clock was set */
 			r->first = first;
-			db->dirty = true;
+			db->dirty_minor = true;
 		}
 		peer_set_id(db, r, p->pon_mode, p->onu_id);
-		if (r->regs_cur != p->reg_cnt || llabs(r->last - last) > 1)
+		if (r->regs_cur != p->reg_cnt ||
+		    llabs(r->last - last) > PEERS_CLOCK_STEP_S)
 			db->dirty_minor = true;
 		r->regs_cur = p->reg_cnt;
 		r->last = last > r->first ? last : r->first;

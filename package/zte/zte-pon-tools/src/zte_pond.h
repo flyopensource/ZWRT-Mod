@@ -328,6 +328,7 @@ struct zte_uci_cfg {
 	uint8_t ge_ports;
 	uint8_t mcast_gem; /* enum zte_mcast_gem */
 	bool olt_time; /* set the clock from the OLT */
+	bool olt_time_utc; /* interpret OLT Synchronize Time as UTC */
 	/* The LOID reported to a ZWRT FTTR master instead of the carrier one
 	 * (pon.main.fttr_loid / fttr_loid_password)
 	 */

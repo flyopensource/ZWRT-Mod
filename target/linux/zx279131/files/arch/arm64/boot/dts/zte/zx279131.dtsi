@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * ZTE ZX279131 SoC Device Tree Include
+ *
+ * Dual-core Cortex-A53 (up to 1.2 GHz, fixed 0.9V rail), standalone
+ * direct-PP/SW Ethernet + XPON architecture (no NPPT/NPU block).
+ *
+ * Board DTS files should #include "zx279131.dtsi" and declare only
+ * board-specific memory/reserved-memory, flash partitions, Ethernet
+ * port/PHY mappings, optical BOSA GPIOs/I2C settings, LEDs, and keys.
+ */
+
+#include <dt-bindings/clock/zte,zx279133-lsp.h>
+#include <dt-bindings/clock/zte,zx279133-topcrm.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/reset/zte,zx279133-lsp.h>
+#include <dt-bindings/reset/zte,zx279133-topcrm.h>
+
+/ {
+	compatible = "zte,zx279131";
+	#address-cells = <2>;
+	#size-cells = <2>;
+	interrupt-parent = <&gic>;
+
+	osc25m: oscillator-25m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <25000000>;
+	};
+
+	pll_lsp: clock-pll-lsp-2000m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <2000000000>;
+		clock-output-names = "pll_lsp_2000m";
+	};
+
+	pll_1376m: clock-pll-1376m256 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <1376256000>;
+		clock-output-names = "pll_1376m_clk";
+	};
+
+	pll_fpp: clock-pll-fpp-2500m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <2500000000>;
+		clock-output-names = "pll_fpp_2500m_clk";
+	};
+
+	nand_wclk: clock-nand-wclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <25000000>;
+		clock-output-names = "nand_wclk";
+	};
+
+	nand_xclk: clock-nand-xclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <100000000>;
+		clock-output-names = "nand_xclk";
+	};
+
+	nand_ecc_clk: clock-nand-ecc-clk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <100000000>;
+		clock-output-names = "nand_ecc_clk";
+	};
+
+	/* ZX279131 Cortex-A53 cluster is rated up to 1.2 GHz on a fixed 0.9V rail. */
+	cpu_opp_table: opp-table-cpu {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-500000000 {
+			opp-hz = /bits/ 64 <500000000>;
+			clock-latency-ns = <300000>;
+		};
+
+		opp-688128000 {
+			opp-hz = /bits/ 64 <688128000>;
+			clock-latency-ns = <300000>;
+		};
+
+		opp-900000000 {
+			opp-hz = /bits/ 64 <900000000>;
+			clock-latency-ns = <300000>;
+		};
+
+		opp-1000000000 {
+			opp-hz = /bits/ 64 <1000000000>;
+			clock-latency-ns = <300000>;
+		};
+
+		opp-1100000000 {
+			opp-hz = /bits/ 64 <1100000000>;
+			clock-latency-ns = <310000>;
+		};
+
+		opp-1200000000 {
+			opp-hz = /bits/ 64 <1200000000>;
+			clock-latency-ns = <290000>;
+		};
+	};
+
+	cpus {
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		cpu@0 {
+			compatible = "arm,cortex-a53";
+			device_type = "cpu";
+			reg = <0x0 0x0>;
+			clocks = <&topcrm ZX279133_TOPCRM_CLK_A53_MCLK>;
+			operating-points-v2 = <&cpu_opp_table>;
+			enable-method = "psci";
+		};
+
+		cpu@1 {
+			compatible = "arm,cortex-a53";
+			device_type = "cpu";
+			reg = <0x0 0x1>;
+			clocks = <&topcrm ZX279133_TOPCRM_CLK_A53_MCLK>;
+			operating-points-v2 = <&cpu_opp_table>;
+			enable-method = "psci";
+		};
+	};
+
+	psci {
+		compatible = "arm,psci-0.2";
+		method = "smc";
+	};
+
+	gic: interrupt-controller@500000 {
+		compatible = "arm,gic-v3";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		#interrupt-cells = <3>;
+		interrupt-controller;
+		reg = <0x0 0x00500000 0x0 0x10000>,
+		      <0x0 0x00540000 0x0 0x80000>;
+		interrupts = <GIC_PPI 9 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(2) |
+				 IRQ_TYPE_LEVEL_LOW)>,
+			     <GIC_PPI 14 (GIC_CPU_MASK_SIMPLE(2) |
+				 IRQ_TYPE_LEVEL_LOW)>,
+			     <GIC_PPI 11 (GIC_CPU_MASK_SIMPLE(2) |
+				 IRQ_TYPE_LEVEL_LOW)>,
+			     <GIC_PPI 10 (GIC_CPU_MASK_SIMPLE(2) |
+				 IRQ_TYPE_LEVEL_LOW)>;
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		nand: nand-controller@1000000 {
+			compatible = "zxic,zx-denali-nand", "denali,denali-nand-dt";
+			reg = <0x0 0x01000000 0x0 0x80000>,
+			      <0x0 0x01080000 0x0 0x80000>;
+			reg-names = "denali_reg", "nand_data";
+			interrupts = <GIC_SPI 0 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&nand_wclk>, <&nand_xclk>, <&nand_ecc_clk>;
+			clock-names = "nand", "nand_x", "ecc";
+			bbt-use-ram;
+			nand-ecc-strength-mask = <0x300000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		lsp0_clk: clock-controller@10d00000 {
+			compatible = "zte,zx279133-lsp-clk", "syscon";
+			reg = <0x0 0x10d00000 0x0 0x100>;
+			clocks = <&topcrm ZX279133_TOPCRM_CLK_LSP0_PCLK>,
+				 <&topcrm ZX279133_TOPCRM_CLK_LSP0_25M>,
+				 <&topcrm ZX279133_TOPCRM_CLK_LSP0_100M>,
+				 <&topcrm ZX279133_TOPCRM_CLK_SPIFC_WCLK>;
+			clock-names = "pclk", "wclk25", "wclk100", "spifc_wclk";
+			#clock-cells = <1>;
+			#reset-cells = <1>;
+		};
+
+		uart0: serial@10d0d000 {
+			compatible = "zte,zx279133-uart", "arm,pl011",
+				     "arm,primecell";
+			arm,primecell-periphid = <0x001feffe>;
+			reg = <0x0 0x10d0d000 0x0 0x1000>;
+			interrupts = <GIC_SPI 12 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&lsp0_clk ZX279133_LSP_CLK_UART0_WCLK>,
+				 <&lsp0_clk ZX279133_LSP_CLK_UART0_PCLK>;
+			clock-names = "uartclk", "apb_pclk";
+			resets = <&lsp0_clk ZX279133_LSP_RESET_UART0>;
+			assigned-clocks = <&lsp0_clk ZX279133_LSP_CLK_UART0_WCLK>;
+			assigned-clock-parents =
+				<&topcrm ZX279133_TOPCRM_CLK_LSP0_25M>;
+			assigned-clock-rates = <25000000>;
+			status = "disabled";
+		};
+
+		gpio0: gpio@10d10000 {
+			compatible = "zte,zx279133-gpio";
+			reg = <0x0 0x10d10000 0x0 0x40>;
+			interrupts = <GIC_SPI 34 IRQ_TYPE_LEVEL_HIGH>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-ranges = <&pinctrl 0 14 1>, <&pinctrl 1 0 14>,
+				      <&pinctrl 15 15 1>;
+			ngpios = <16>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+		};
+
+		gpio1: gpio@10d10040 {
+			compatible = "zte,zx279133-gpio";
+			reg = <0x0 0x10d10040 0x0 0x40>;
+			interrupts = <GIC_SPI 35 IRQ_TYPE_LEVEL_HIGH>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-ranges = <&pinctrl 0 16 9>, <&pinctrl 9 66 4>,
+				      <&pinctrl 13 25 3>;
+			ngpios = <16>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+		};
+
+		gpio2: gpio@10d10080 {
+			compatible = "zte,zx279133-gpio";
+			reg = <0x0 0x10d10080 0x0 0x40>;
+			interrupts = <GIC_SPI 36 IRQ_TYPE_LEVEL_HIGH>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-ranges = <&pinctrl 0 28 16>;
+			ngpios = <16>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+		};
+
+		/*
+		 * On ZX279131, GIC SPI 37 belongs to the XPON block rather than
+		 * GPIO3. Omit interrupts here so gpio3 stays active as a clean
+		 * gpiolib bank (e.g. for board BOSA tx-power-gpios) without
+		 * colliding with pon@17000000.
+		 */
+		gpio3: gpio@10d100c0 {
+			compatible = "zte,zx279133-gpio";
+			reg = <0x0 0x10d100c0 0x0 0x40>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-ranges = <&pinctrl 0 44 16>;
+			ngpios = <16>;
+		};
+
+		topcrm: clock-controller@10e10000 {
+			compatible = "zte,zx279133-topcrm", "syscon";
+			reg = <0x0 0x10e10000 0x0 0x60>,
+			      <0x0 0x10e10080 0x0 0x10>;
+			reg-names = "topcrm", "cpu-pll";
+			clocks = <&osc25m>, <&pll_lsp>, <&pll_1376m>, <&pll_fpp>;
+			clock-names = "osc25m", "pll-lsp", "pll-1376m",
+				      "pll-fpp";
+			#clock-cells = <1>;
+		};
+
+		top_reset: reset-controller@10e10060 {
+			compatible = "zte,zx296718-reset";
+			reg = <0x0 0x10e10060 0x0 0x4>;
+			#reset-cells = <1>;
+		};
+
+		local_reset: reset-controller@10e10070 {
+			compatible = "zte,zx296718-reset";
+			reg = <0x0 0x10e10070 0x0 0x8>;
+			#reset-cells = <1>;
+		};
+
+		boot_ctrl: syscon@10e10170 {
+			compatible = "zxic,boot-ctrl", "syscon";
+			reg = <0x0 0x10e10170 0x0 0x4>;
+		};
+
+		topcrm_wdt: syscon@10e10208 {
+			compatible = "zte,zx279133-wdt-reset", "syscon";
+			reg = <0x0 0x10e10208 0x0 0x4>;
+		};
+
+		pinctrl: pinctrl@10e20000 {
+			compatible = "zte,zx279133-pinctrl";
+			reg = <0x0 0x10e20000 0x0 0x1000>;
+
+			i2c0_pins: i2c0-pins {
+				function = "i2c0";
+				pins = "p0-6", "p0-7";
+			};
+
+			i2c1_pins: i2c1-pins {
+				function = "i2c1";
+				pins = "p0-8", "p0-9";
+			};
+
+			pon_ben_pins: pon-ben-pins {
+				function = "pon_ben";
+				pins = "p2-2";
+			};
+		};
+
+		lsp1_clk: clock-controller@14f00000 {
+			compatible = "zte,zx279133-lsp1-clk";
+			reg = <0x0 0x14f00000 0x0 0x100>;
+			clocks = <&topcrm ZX279133_TOPCRM_CLK_LSP1_PCLK>,
+				 <&topcrm ZX279133_TOPCRM_CLK_LSP1_32K>,
+				 <&topcrm ZX279133_TOPCRM_CLK_LSP1_25M>,
+				 <&topcrm ZX279133_TOPCRM_CLK_LSP1_100M>;
+			clock-names = "pclk", "wclk32k", "wclk25m", "wclk100m";
+			#clock-cells = <1>;
+			#reset-cells = <1>;
+		};
+
+		i2c0: i2c@14f03000 {
+			compatible = "zte,zx279133-i2c";
+			reg = <0x0 0x14f03000 0x0 0x1000>;
+			interrupts = <GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&lsp1_clk ZX279133_LSP1_CLK_I2C0_PCLK>,
+				 <&lsp1_clk ZX279133_LSP1_CLK_I2C0_WCLK>;
+			clock-names = "pclk", "wclk";
+			resets = <&lsp1_clk ZX279133_LSP1_RESET_I2C0>;
+			assigned-clocks = <&lsp1_clk ZX279133_LSP1_CLK_I2C0_WCLK>;
+			assigned-clock-parents =
+				<&topcrm ZX279133_TOPCRM_CLK_LSP1_25M>;
+			clock-frequency = <100000>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&i2c0_pins>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		watchdog0: watchdog@14f09000 {
+			compatible = "zte,zx279133-watchdog";
+			reg = <0x0 0x14f09000 0x0 0x1000>;
+			clocks = <&lsp1_clk ZX279133_LSP1_CLK_WDT0_PCLK>,
+				 <&lsp1_clk ZX279133_LSP1_CLK_WDT0_WCLK>;
+			clock-names = "pclk", "wdtclk";
+			zte,reset-controller = <&topcrm_wdt>;
+			zte,reset-offset = <0x0>;
+			zte,reset-mask = <0x10>;
+			zte,restart-watchdog;
+			timeout-sec = <10>;
+			status = "disabled";
+		};
+
+		pon: pon@17000000 {
+			compatible = "zte,zx279131-pon";
+			reg = <0x0 0x17000000 0x0 0x1000000>,	/* XMAC / PON */
+			      <0x0 0x10e40000 0x0 0x10000>,	/* SerDes */
+			      <0x0 0x10e10000 0x0 0x10000>,	/* top_crm */
+			      <0x0 0x10e00000 0x0 0x10000>,	/* sys_ctrl */
+			      <0x0 0x10e20000 0x0 0x10000>,	/* pin_mux */
+			      <0x0 0x10e30000 0x0 0x10000>,	/* ncs_pll */
+			      <0x0 0x14f0d000 0x0 0x1000>;	/* efuse */
+			reg-names = "pon", "serdes", "topcrm", "sysctrl",
+				    "pinmux", "ncspll", "efuse";
+			interrupts = <GIC_SPI 37 IRQ_TYPE_LEVEL_HIGH>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&pon_ben_pins>;
+			status = "disabled";
+		};
+
+		eth: ethernet@18000000 {
+			compatible = "zte,zx279131-eth";
+			reg = <0x0 0x18000000 0x0 0x1000000>,	/* PP */
+			      <0x0 0x1a000000 0x0 0x1000000>,	/* SW */
+			      <0x0 0x14f01000 0x0 0x1000>,	/* MDIO */
+			      <0x0 0x10e10000 0x0 0x1000>,	/* topcrm */
+			      <0x0 0x14f0d000 0x0 0x1000>,	/* efuse */
+			      <0x0 0x17000000 0x0 0x300000>;	/* PON window */
+			reg-names = "pp", "sw", "mdio", "topcrm", "efuse", "pon";
+			interrupts = <GIC_SPI 39 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&lsp1_clk ZX279133_LSP1_CLK_MDIO0_WCLK>,
+				 <&lsp1_clk ZX279133_LSP1_CLK_MDIO0_PCLK>;
+			clock-names = "mdio_wclk", "mdio_pclk";
+			status = "disabled";
+		};
+	};
+};

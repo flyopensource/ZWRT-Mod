@@ -484,6 +484,46 @@ static const struct blobmsg_policy act_policy[__ACT_MAX] = {
 	[ACT_VALUE]  = { .name = "value",  .type = BLOBMSG_TYPE_INT32 },
 };
 
+static struct uloop_timeout g_relight_timer;
+
+static void cancel_pending_relight(void)
+{
+	g_ctx.relight_pending = false;
+	uloop_timeout_cancel(&g_relight_timer);
+}
+
+static void relight_timer_cb(struct uloop_timeout *t)
+{
+	(void)t;
+	zx201_olt_relight_complete(&g_ctx);
+	/* Discovery at the fast pace again, so the slave is back in seconds */
+	g_ctx.idle_ticks = 0;
+	fttr_sync_datapath_sysfs(&g_ctx, true);
+	uloop_timeout_set(&g_poll_timer, 500);
+}
+
+void fttr_schedule_relight(struct fttr_ctx *ctx, int delay_ms)
+{
+	if (ctx != &g_ctx)
+		return;
+	g_relight_timer.cb = relight_timer_cb;
+	uloop_timeout_set(&g_relight_timer, delay_ms > 0 ? delay_ms : (int)FTTR_RELOCK_MS);
+}
+
+/* Renews the kernel laser lease; restarts the laser if the kernel forced it off */
+static void lease_timer_cb(struct uloop_timeout *t)
+{
+	zx201_laser_lease_feed(&g_ctx);
+	if (g_ctx.lease_lost) {
+		zx201_olt_laser_lease_lost(&g_ctx);
+		g_ctx.idle_ticks = 0;
+		fttr_sync_datapath_sysfs(&g_ctx, true);
+	}
+	uloop_timeout_set(t, FTTR_LASER_LEASE_FEED_MS);
+}
+
+static struct uloop_timeout g_lease_timer = { .cb = lease_timer_cb };
+
 static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
 			    struct ubus_request_data *req, const char *method,
 			    struct blob_attr *msg)
@@ -500,9 +540,23 @@ static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
 
 	g_ctx.idle_ticks = 0;
 	if (strcmp(cmd, "laser_on") == 0) {
+		bool was_lit = g_ctx.laser_on;
+
+		cancel_pending_relight();
+		/* A UX3326S in an I2C fault cannot be lit now: light it when
+		 * it comes back instead of dropping the request.
+		 */
+		if (g_ctx.bosa.i2c_fault)
+			g_ctx.bosa.i2c_fault_lit = true;
 		rc = zx201_olt_set_laser(&g_ctx, g_ctx.bosa.calibrated);
+		/* Lit from dark: a fresh start, as in ubus_fttr_reload() */
+		if (!was_lit && g_ctx.laser_on)
+			zx201_olt_relock_reset(&g_ctx);
 		uloop_timeout_set(&g_poll_timer, 500);
 	} else if (strcmp(cmd, "laser_off") == 0) {
+		cancel_pending_relight();
+		/* Nor may a UX3326S coming back from an I2C fault light it */
+		g_ctx.bosa.i2c_fault_lit = false;
 		rc = zx201_olt_set_laser(&g_ctx, false);
 	} else if (strcmp(cmd, "rescan") == 0) {
 		(void)zx201_olt_poll_ploam_and_ranging(&g_ctx);
@@ -545,6 +599,7 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 	(void)method;
 	(void)msg;
 	load_uci_config(&g_ctx);
+	cancel_pending_relight();
 	/* Slaves admitted under other LOID rules register again */
 	if (!fttr_loid_policy_equal(&old, &g_ctx.cfg) && g_ctx.hw_ready && g_ctx.cfg.enabled)
 		zx201_olt_auth_policy_changed(&g_ctx);
@@ -556,8 +611,19 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 			g_ctx.onus[i].online = false;
 	}
 	fttr_sync_datapath_sysfs(&g_ctx, true);
-	if (g_ctx.hw_ready)
+	/* The new config decides what a UX3326S back from an I2C fault does */
+	if (g_ctx.bosa.i2c_fault)
+		g_ctx.bosa.i2c_fault_lit = g_ctx.cfg.enabled;
+	if (g_ctx.hw_ready) {
+		bool was_lit = g_ctx.laser_on;
+
 		(void)zx201_olt_set_laser(&g_ctx, g_ctx.cfg.enabled && g_ctx.bosa.calibrated);
+		/* Lit again from dark (or a pending relight cancelled above): a
+		 * fresh start, the relock backoff of the old link does not apply.
+		 */
+		if (!was_lit && g_ctx.laser_on)
+			zx201_olt_relock_reset(&g_ctx);
+	}
 	uloop_timeout_set(&g_poll_timer, 500);
 
 	blob_buf_init(&b, 0);
@@ -589,21 +655,6 @@ static void omci_fd_cb(struct uloop_fd *u, unsigned int events)
 }
 
 
-/* Renews the kernel laser lease; restarts the laser if the kernel forced it off */
-static void lease_timer_cb(struct uloop_timeout *t)
-{
-	zx201_laser_lease_feed(&g_ctx);
-	if (g_ctx.lease_lost) {
-		zx201_olt_laser_lease_lost(&g_ctx);
-		g_ctx.idle_ticks = 0;
-		fttr_sync_datapath_sysfs(&g_ctx, false);
-		uloop_timeout_set(&g_poll_timer, 500);
-	}
-	uloop_timeout_set(t, FTTR_LASER_LEASE_FEED_MS);
-}
-
-static struct uloop_timeout g_lease_timer = { .cb = lease_timer_cb };
-
 /* Stock restarts its one-shot drift timer at the end of every pass */
 static void drift_timer_cb(struct uloop_timeout *t)
 {
@@ -621,6 +672,10 @@ static void poll_timer_cb(struct uloop_timeout *t)
 {
 	int next_ms = 2000;
 
+	if (g_ctx.relight_pending) {
+		uloop_timeout_set(t, 500);
+		return;
+	}
 	if (!g_ctx.cfg.enabled || !g_ctx.laser_on) {
 		ux3326_poll_ddm_and_lut(&g_ctx);
 		zx201_led_update(&g_ctx);
@@ -817,6 +872,8 @@ int main(int argc, char **argv)
 	if (g_ctx.up_hw_armed)
 		unlink(FTTR_UP_HW_MARKER);
 
+	cancel_pending_relight();
+	uloop_timeout_cancel(&g_lease_timer);
 	/* Guaranteed laser safety shutdown (paired with kernel .release fallback) */
 	(void)zx201_olt_set_laser(&g_ctx, false);
 	(void)zx201_reg_write(&g_ctx, ZX201_REG_GPIO_OUT, 0U);

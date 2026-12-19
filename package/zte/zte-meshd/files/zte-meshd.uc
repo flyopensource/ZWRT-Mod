@@ -848,7 +848,7 @@ function peer_claim_outdated(mac, peer_age) {
 	if (!state.local_clients[mac] || since == null)
 		return false;
 	const own_age = mono_time() - since;
-	if (peer_age > 0 ? (own_age < 2 ? peer_age < own_age : peer_age <= own_age + 2) : (own_age >= ROAM_CLAIM_GRACE))
+	if (peer_age > 0 ? (own_age < 2 ? peer_age < own_age : peer_age <= own_age) : (own_age >= ROAM_CLAIM_GRACE))
 		return false;
 	state.roam_stats.ignored_claims++;
 	return true;
@@ -2580,7 +2580,7 @@ function persist_agent_profile_uci(uci, prof, clear_missing_ov) {
 			else
 				v = '' + prof[k];
 			uci.set('zte_mesh', 'global', k, v);
-		} else if (k in [ 'ssid_5g', 'key_5g', 'ssid_5gh', 'key_5gh', 'bh_ssid', 'bh_key', 'bsta_ssid', 'bsta_key' ]) {
+		} else if (k in [ 'ssid_5g', 'key_5g', 'encryption_5g', 'ssid_5gh', 'key_5gh', 'encryption_5gh', 'bh_ssid', 'bh_key', 'bh_enc', 'bsta_ssid', 'bsta_key' ]) {
 			uci.delete('zte_mesh', 'global', k);
 		}
 	}
@@ -2672,11 +2672,13 @@ function apply_agent_network(bundle, ctrl_mac, rx_ifname) {
 	const already_dhcp_rebind = (state.lan_proto == 'dhcp' &&
 		(!rx_ifname || rx_ifname == 'br-lan' || access(`/sys/class/net/br-lan/brif/${rx_ifname}`)));
 	const ctrl_id = sanitize_hex_mac(bundle.controller_id || ctrl_mac);
+	const prev_ctrl_id = state.controller_id || state.cfg.controller_id || '';
 
 	/*
 	 * Non-disruptive in-place bind/rebind when already on FTTR/DHCP LAN
 	 * (e.g. moving from Master A -> Master B): update credentials, clear stale
-	 * per-node overrides, renew DHCP if controller subnet changed, and apply Wi-Fi.
+	 * per-node overrides, renew DHCP if the controller changed or its subnet
+	 * differs, and apply Wi-Fi.
 	 */
 	if (fttr_joined || already_dhcp_rebind) {
 		state.auto_bootstrapped = false;
@@ -2700,7 +2702,12 @@ function apply_agent_network(bundle, ctrl_mac, rx_ifname) {
 			state.rollback_timer.cancel();
 			state.rollback_timer = null;
 		}
+		if (state.net_rollback_timer) {
+			state.net_rollback_timer.cancel();
+			state.net_rollback_timer = null;
+		}
 		unlink(WIRELESS_PENDING_SENTINEL);
+		unlink(NET_PENDING_SENTINEL);
 		state.controller_id = ctrl_id;
 		state.controller_ip = bundle.controller_ip || '';
 		state.last_ctrl_seen_ts = mono_time();
@@ -2712,7 +2719,8 @@ function apply_agent_network(bundle, ctrl_mac, rx_ifname) {
 		state.last_wireless_sig = '';
 
 		const new_cip = state.controller_ip;
-		if (length(new_cip) > 0 && (state.ip == new_cip || ipv4_subnet24(state.ip) != ipv4_subnet24(new_cip)))
+		if ((length(ctrl_id) == 12 && ctrl_id != prev_ctrl_id) ||
+		    (length(new_cip) > 0 && (state.ip == new_cip || ipv4_subnet24(state.ip) != ipv4_subnet24(new_cip))))
 			system('(ubus call network.interface.lan renew || killall -SIGUSR1 udhcpc) >/dev/null 2>&1 &');
 
 		load_config();
@@ -2914,6 +2922,11 @@ function set_pon_l2br_offload(on) {
 function maintain_agent_rescue_and_fibre_prio() {
 	const want_ll = (state.role == 'agent' && state.lan_proto == 'dhcp' &&
 			 !access(NET_PENDING_SENTINEL));
+	/* fttr_ready may come before netifd has put pon back into br-lan.
+	 * Checked for every role, not only a DHCP agent: a bridged bare pon
+	 * behind a ZWRT master belongs on the NPU path whatever the mesh role. */
+	if (state.fttr_pon_olt_ready && access('/sys/class/net/br-lan/brif/pon'))
+		set_pon_l2br_offload(true);
 	if (!want_ll) {
 		if (length(state.fallback_ll_ip) > 0) {
 			system(`ip addr del ${state.fallback_ll_ip}/16 dev br-lan >/dev/null 2>&1`);
@@ -2929,9 +2942,6 @@ function maintain_agent_rescue_and_fibre_prio() {
 		if (cur_prio != '16')
 			writefile('/sys/class/net/pon/brport/priority', '16\n');
 	}
-	/* fttr_ready may come before netifd has put pon back into br-lan */
-	if (state.fttr_pon_olt_ready && access('/sys/class/net/br-lan/brif/pon'))
-		set_pon_l2br_offload(true);
 
 	const now = mono_time();
 	const addr = compute_agent_fallback_ll_ip(state.br_mac);
@@ -6304,7 +6314,7 @@ const ubus_methods = {
 					state.ctrl_ever_seen = true;
 				} else if (length(new_ctrl) == 12 && new_ctrl != state.controller_id) {
 					const manual_pair = (state.pair_mode == 'agent_onboard' || state.pair_mode == 'agent_resync');
-					const ctrl_gone = manual_pair || (!is_bound_controller_alive(15) && detect_controller_wired_port() == null);
+					const ctrl_gone = manual_pair || (!is_bound_controller_alive(45) && detect_controller_wired_port() == null);
 					if (ctrl_gone && (pkt?.auto_wired || manual_pair)) {
 						const uci = cursor();
 						uci.load('zte_mesh');
@@ -6331,20 +6341,30 @@ const ubus_methods = {
 				const rmac = lc('' + (pkt.sta || ''));
 				const peer_nid = sanitize_hex_mac(smac);
 				if (is_valid_mac_colon(rmac) && length(peer_nid) == 12 && peer_nid != state.node_id) {
-					const fdb_i = read_bridge_fdb_info();
-					const pport = fdb_i.mac_to_port[lc(smac)] || req.args?.rx_ifname || '';
-					npu_roam_flush(rmac, pport, false);
-					const old_vap = state.local_client_vap[rmac];
-					if (old_vap) {
-						bus_call(old_vap, 'del_client', { addr: rmac, reason: 1, deauth: false });
-						delete state.local_clients[rmac];
-						delete state.local_client_vap[rmac];
+					const rage = int(pkt.assoc_age || 0);
+					if (!peer_claim_outdated(rmac, rage)) {
+						const fdb_i = read_bridge_fdb_info();
+						const pport = fdb_i.mac_to_port[lc(smac)] || req.args?.rx_ifname || '';
+						npu_roam_flush(rmac, pport, false);
+						const old_vap = state.local_client_vap[rmac];
+						if (old_vap) {
+							bus_call(old_vap, 'del_client', { addr: rmac, reason: 1, deauth: false });
+							delete state.local_clients[rmac];
+							delete state.local_client_vap[rmac];
+							delete state.local_assoc_since[rmac];
+						}
+						const now = mono_time();
+						state.client_owner[rmac] = {
+							node_id: peer_nid,
+							ifname: pkt.bssid || pport,
+							ts: now,
+							since: rage > 0 ? now - rage : now
+						};
 					}
-					state.client_owner[rmac] = { node_id: peer_nid, ifname: pkt.bssid || pport, ts: mono_time() };
 				}
 			} else if (ev == 'wsc_m2_applied' && (state.role == 'agent' || state.pair_mode == 'agent_onboard') && type(pkt) == 'object') {
 				if (state.cfg.onboard_state == 'bound' && state.cfg.arch_mode == 'zwrt_hybrid' &&
-				    length(state.cfg.controller_id || '') == 12 && is_bound_controller_alive(15))
+				    length(state.cfg.controller_id || '') == 12 && is_bound_controller_alive(45))
 					return { ok: true };
 				const uci = cursor();
 				uci.load('zte_mesh');
@@ -6420,7 +6440,11 @@ const ubus_methods = {
 								uci.set('zte_mesh', 'global', 'encryption', pkt.encryption || 'psk2');
 								uci.delete('zte_mesh', 'global', 'ssid_5g');
 								uci.delete('zte_mesh', 'global', 'key_5g');
+								uci.delete('zte_mesh', 'global', 'encryption_5g');
 							}
+							const nsec = `node_${sanitize_uci_sec(state.node_id)}`;
+							if (uci.get('zte_mesh', nsec))
+								uci.delete('zte_mesh', nsec, 'ssid_override');
 						}
 					}
 					uci.commit('zte_mesh');

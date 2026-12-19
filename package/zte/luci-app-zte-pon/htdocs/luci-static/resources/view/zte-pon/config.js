@@ -688,13 +688,34 @@ return view.extend({
 		o.default = '1';
 		o.rmempty = true;
 
-		o = s.taboption('advanced', form.Flag, 'olt_time', _('Sync System Time from OLT'),
+		o = s.taboption('advanced', form.ListValue, 'olt_time', _('Sync System Time from OLT'),
 			_('Allow zte-pond to set system clock from OMCI OLT time announcements when NTP has not yet synchronized.'));
 		o.depends('mode', 'gpon');
 		o.depends('mode', 'xgpon');
 		o.depends('mode', 'xgspon');
+		o.value('1', _('On (OLT Sends Local Time)'));
+		o.value('utc', _('On (OLT Sends UTC)'));
+		o.value('0', _('Disabled'));
 		o.default = '1';
 		o.rmempty = false;
+		/* zte-pond accepts olt_time 0/1/utc, plus olt_time_utc=1 as an alias for utc */
+		o.cfgvalue = function(section_id) {
+			var v = uci.get('pon', section_id, 'olt_time');
+			var u = uci.get('pon', section_id, 'olt_time_utc');
+			if (v == null || v === '')
+				return this.default;
+			v = String(v).toLowerCase();
+			if (v === '0')
+				return '0';
+			if (v === 'utc' || (u != null && u !== '' && String(u) !== '0'))
+				return 'utc';
+			return '1';
+		};
+		o.write = function(section_id, formvalue) {
+			uci.set('pon', section_id, 'olt_time', formvalue);
+			/* olt_time_utc=1 would override a later switch back to local time */
+			uci.unset('pon', section_id, 'olt_time_utc');
+		};
 
 		o = s.taboption('advanced', form.ListValue, 'mcast_gem', _('Multicast GEM Ports'),
 			_('How to admit the multicast GEM ports the OLT provisions. Auto admits a port when a dedicated VLAN sub-interface, the bare PON port, or an active IPTV IGMP group uses it; switch to On when IPTV shares a unicast VLAN without an OLT-provisioned MVLAN.'));

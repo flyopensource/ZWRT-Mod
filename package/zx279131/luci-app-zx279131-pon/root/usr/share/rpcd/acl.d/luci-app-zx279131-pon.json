@@ -1,0 +1,59 @@
+{
+	"luci-app-zx279131-pon": {
+		"description": "ZTE ZX279131 PON link dashboard, optical telemetry, parameters and diagnostics",
+		"read": {
+			"cgi-io": [ "exec", "download" ],
+			"uci": [ "pon", "network" ],
+			"ubus": {
+				"file": [ "exec", "read", "stat" ],
+				"network.interface": [ "dump" ],
+				"uci": [ "get", "changes" ]
+			},
+			"file": {
+				"/usr/sbin/zx279131-pon-mgr status-json": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr events-json": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr events": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr bind-context": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr capture-omci-json": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr hw-regs": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr status": [ "exec" ],
+				"/tmp/zx279131-pon-debug.tar.gz": [ "read", "stat" ],
+				"/tmp/zx279131-pon-mtd-param.bin": [ "read", "stat" ],
+				"/tmp/zx279131-pon-mtd-calib.bin": [ "read", "stat" ]
+			}
+		},
+		"write": {
+			"uci": [ "pon" ],
+			"ubus": {
+				"file": [ "exec", "write", "remove" ],
+				"uci": [ "set", "add", "delete", "apply", "confirm", "rollback", "rename", "order" ]
+			},
+			"file": {
+				"/tmp/.zx279131-pon-bind.req": [ "write", "remove" ],
+				"/usr/sbin/zx279131-pon-mgr apply": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr reinit": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr restart": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr reload": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr kick": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr register": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr stop": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr calibrate": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr sync-factory": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr backup-param": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr backup-calib": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr collect-debug": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr bind-wan": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr bind-wan *": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr bind-iptv": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr bind-iptv *": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr bind-bridge": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr bind-bridge *": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr unbind-bridge": [ "exec" ],
+				"/usr/sbin/zx279131-pon-mgr unbind-bridge *": [ "exec" ],
+				"/tmp/zx279131-pon-debug.tar.gz": [ "remove" ],
+				"/tmp/zx279131-pon-mtd-param.bin": [ "remove" ],
+				"/tmp/zx279131-pon-mtd-calib.bin": [ "remove" ]
+			}
+		}
+	}
+}

@@ -1689,6 +1689,12 @@ msgstr "从 OLT 同步系统时间"
 msgid "Allow zte-pond to set system clock from OMCI OLT time announcements when NTP has not yet synchronized."
 msgstr "允许 zte-pond 在 NTP 尚未同步前，根据 OMCI OLT 下发的时间报文校准系统时钟。"
 
+msgid "On (OLT Sends Local Time)"
+msgstr "开启（OLT 下发本地时间）"
+
+msgid "On (OLT Sends UTC)"
+msgstr "开启（OLT 下发 UTC 时间）"
+
 msgid "FTTR Slave: Joined"
 msgstr "FTTR 从光猫：已接入"
 

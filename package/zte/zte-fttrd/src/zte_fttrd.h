@@ -59,6 +59,19 @@
 #define FTTR_TUNE_BAD_TICKS	3U
 #define FTTR_BIP_BURST_THRESH	4U
 #define FTTR_RELOCK_CLEAN_SEC	60LL
+#define FTTR_RELOCK_MIN_SEC	30LL
+#define FTTR_RELOCK_MAX_SEC	600LL
+/*
+ * Relock backoff is waived for this long after a fresh link-up (first O5 with
+ * no slave online that is not the return of a relocked one): 1-2 relocks in
+ * the first seconds are normal on the bench and must not wait 30-120 s.
+ * Every relock inside the window carries it on from that relock. A slave
+ * back within FTTR_RELOCK_REJOIN_SEC of a relock is that relock's return.
+ * FTTR_MAX_RELOCKS still caps them; a link-up renews that budget only once
+ * the backoff (relock_wait) of the last relock has run out.
+ */
+#define FTTR_RELOCK_BRINGUP_SEC	60LL
+#define FTTR_RELOCK_REJOIN_SEC	60LL
 #define FTTR_LOST_BURST_WEIGHT	8U	/* BIP errors a lost burst counts for */
 #define FTTR_MAX_RELOCKS	3U
 #define FTTR_RELOCK_MS		300U
@@ -77,13 +90,6 @@
 #define FTTR_DRIFT_HOLD_TICKS	3U	/* watch ticks a step may hold back retune/relock */
 #define FTTR_TUNE_MIN_SEC	30LL
 #define FTTR_TUNE_MAX_SEC	600LL
-/* Kernel laser lease (743-mfd-zx279201-laser-failsafe): while the laser is on,
- * the daemon renews it every second and inside long loops; if it stops (hung,
- * SIGSTOP) the kernel turns the laser off when the lease runs out.
- */
-#define FTTR_LASER_LEASE_MS	5000U
-#define FTTR_LASER_LEASE_FEED_MS	1000
-#define FTTR_LASER_LEASE_GAP_MS	250LL	/* renewals closer than this are skipped */
 /* LOID authentication of the slaves (CTC ME 65530 / ITU ONU-G) */
 #define FTTR_LOID_LEN		24U
 #define FTTR_LOID_PW_LEN	12U
@@ -93,11 +99,23 @@
 #define FTTR_CT_FTTR_LOID	"subGateway"	/* loid_profile ct_fttr */
 #define FTTR_CT_FTTR_LOID_PW	"0000000000"
 
+/* Kernel laser lease (433-mfd-zx279201): while the laser is on, renew
+ * periodically so a stuck or stopped daemon triggers kernel shutoff.
+ */
+#define FTTR_LASER_LEASE_MS	5000U
+#define FTTR_LASER_LEASE_FEED_MS	1000
+#define FTTR_LASER_LEASE_GAP_MS	500LL
+
+enum fttr_lease_state {
+	FTTR_LEASE_IDLE = 0,
+	FTTR_LEASE_ARMED,
+	FTTR_LEASE_UNSUPPORTED,
+	FTTR_LEASE_ERROR,
+};
+
 /* ZX279201 /dev/peripheral ioctl ABI (matches drivers/mfd/zx279201.c) */
 #define ZX201_IOC_READ		0x35
 #define ZX201_IOC_WRITE		0x36
-/* 16-byte request, data[] = BE32 lease in ms, 0 = disarm (-ENOTTY: old kernel) */
-#define ZX201_IOC_LASER_LEASE	_IOWR('z', 0x37, uint8_t[16])
 
 /* ZX279201 FPP SPI Word Addresses (verified against g_fpp_reg_info & zx279201.c) */
 #define ZX201_REG_INIT_STA		0x000005U
@@ -360,6 +378,9 @@ struct ux3326_ctx {
 	bool id_ok;		/* UX3326S: page 0x80 0xc4 reads "UX3326S" */
 	bool cal_rejected;	/* file passed its CRC but cannot be used */
 	uint8_t por_hits;	/* UX3326S polls that found the calibration gone */
+	uint8_t i2c_fails;	/* UX3326S polls in a row whose coefficient read failed */
+	bool i2c_fault;		/* UX3326S: laser forced off by I2C failures, reload pending */
+	bool i2c_fault_lit;	/* the laser was on when the I2C fault took it off */
 	uint8_t reloads;	/* UX3326S reloads after it lost the calibration */
 	uint32_t verify_errors;	/* UX3326S bytes that did not read back as written */
 	const char *cal_name;	/* file the calibration came from */
@@ -414,13 +435,6 @@ enum fttr_drift_mode {
 	FTTR_DRIFT_MONITOR,	/* read and log, never move an EqD */
 };
 
-enum fttr_lease_state {
-	FTTR_LEASE_IDLE = 0,		/* laser off, nothing to guard */
-	FTTR_LEASE_ARMED,
-	FTTR_LEASE_ERROR,		/* the kernel refused the lease (lease_err) */
-	FTTR_LEASE_UNSUPPORTED,		/* kernel without the lease ioctl */
-};
-
 struct fttr_ctx {
 	int periph_fd;
 	int omci_sock;
@@ -443,19 +457,25 @@ struct fttr_ctx {
 	bool urx_2x;		/* 1.244G upstream received with 2x oversampling */
 	bool bip_watch_valid;
 	uint32_t bip_watch_prev;
+	uint32_t bip_watch_prev_sop;
+	uint32_t bip_watch_prev_frm;
 	uint32_t bip_watch_last_delta;
 	uint32_t bip_watch_total;
 	uint32_t bip_watch_online;
 	int64_t bip_clean_since_mono;
 	uint8_t us_bad_ticks;	/* consecutive polls with upstream errors */
 	uint8_t relocks;	/* laser restarts in a row without a clean signal */
-	uint8_t lease_state;	/* enum fttr_lease_state */
-	bool lease_lost;	/* the kernel forced the laser off; restart pending */
-	int lease_err;		/* last error of the lease ioctl (negative errno) */
-	int64_t lease_fed_ms;
-	uint32_t lease_forced;	/* times the kernel forced the laser off */
+	int64_t relock_mono;	/* last relock timestamp */
+	int64_t relock_wait;	/* exponential backoff between relocks */
+	int64_t bringup_mono;	/* fresh link-up: backoff waived for FTTR_RELOCK_BRINGUP_SEC */
+	bool relight_pending;	/* non-blocking relock/recovery laser-off window */
 	int64_t tune_mono;	/* last run of the receiver tuning */
 	int64_t tune_wait;	/* seconds before the next one */
+	enum fttr_lease_state lease_state;
+	int64_t lease_fed_ms;
+	int lease_err;
+	bool lease_lost;
+	uint32_t lease_forced;
 	bool drift_disturbed;	/* quiet window, retune or relock since the last tick */
 	bool drift_ind_ok;	/* URX indirect read passed its self-test */
 	int64_t drift_step_mono;	/* last EqD step (or test nudge), seconds */
@@ -543,7 +563,10 @@ int zx201_olt_diag(void);
 int zx201_olt_hw_init(struct fttr_ctx *ctx);
 int zx201_olt_set_laser(struct fttr_ctx *ctx, bool on);
 void zx201_laser_lease_feed(struct fttr_ctx *ctx);
+void zx201_olt_drop_onus(struct fttr_ctx *ctx);
 void zx201_olt_laser_lease_lost(struct fttr_ctx *ctx);
+void zx201_olt_relight_complete(struct fttr_ctx *ctx);
+void zx201_olt_relock_reset(struct fttr_ctx *ctx);
 const char *zx201_laser_lease_name(const struct fttr_ctx *ctx);
 bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx);
 int zx201_olt_isolate_onu(struct fttr_ctx *ctx, uint8_t onu_id, bool isolate);
@@ -568,5 +591,6 @@ void omci_olt_close(struct fttr_ctx *ctx);
 /* zte_fttrd.c */
 void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force);
 void fttr_flush_onu_datapath(uint8_t onu_id);
+void fttr_schedule_relight(struct fttr_ctx *ctx, int delay_ms);
 
 #endif /* ZTE_FTTRD_H */

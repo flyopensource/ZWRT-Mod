@@ -1977,29 +1977,39 @@ static size_t resp_result_only(struct zte_pond_ctx *ctx, uint16_t tci,
 #define OLT_TIME_MIN_STEP_S	2
 
 /*
- * ONU-G Synchronize Time: year (2 bytes), month, day, hour, minute, second in
- * the local time of the OLT, which is taken to be our own time zone. Some OLTs
- * also send it empty, or before their own clock is set.
+ * ONU-G Synchronize Time: year (2 bytes), month, day, hour, minute, second.
+ * ITU-T G.988 §11.2.9.2 leaves local vs UTC unspecified; default to local time
+ * matching carrier OLTs unless olt_time_utc is configured.
  */
-static bool olt_time_parse(const uint8_t *p, size_t len, time_t *out)
+#define OLT_TIME_MAX_BACKWARD_S	(24LL * 3600LL)
+#define OLT_TIME_MAX_FORWARD_S	(5LL * 365LL * 24LL * 3600LL)
+
+static bool olt_time_parse(const uint8_t *p, size_t len, bool utc, time_t *out)
 {
 	struct tm tm = { 0 }, want;
+	uint16_t year;
 
-	if (len < 7U || get_be16(p) < 2026U || get_be16(p) > 2099U)
+	if (len < 7U)
 		return false;
-	tm.tm_year = (int)get_be16(p) - 1900;
+	year = get_be16(p);
+	if (year < 2026U || year > 2037U ||
+	    p[2] < 1U || p[2] > 12U || p[3] < 1U || p[3] > 31U ||
+	    p[4] > 23U || p[5] > 59U || p[6] > 59U)
+		return false;
+	tm.tm_year = (int)year - 1900;
 	tm.tm_mon = (int)p[2] - 1;
 	tm.tm_mday = p[3];
 	tm.tm_hour = p[4];
 	tm.tm_min = p[5];
 	tm.tm_sec = p[6];
-	tm.tm_isdst = -1;
+	tm.tm_isdst = utc ? 0 : -1;
 	want = tm;
-	*out = mktime(&tm);
-	/* mktime() turns 30 February into 2 March instead of failing */
-	return *out != (time_t)-1 && tm.tm_mon == want.tm_mon &&
-	       tm.tm_mday == want.tm_mday && tm.tm_hour == want.tm_hour &&
-	       tm.tm_min == want.tm_min && tm.tm_sec == want.tm_sec;
+	*out = utc ? timegm(&tm) : mktime(&tm);
+	/* mktime()/timegm() normalize 30 February into 2 March instead of failing */
+	return *out != (time_t)-1 && tm.tm_year == want.tm_year &&
+	       tm.tm_mon == want.tm_mon && tm.tm_mday == want.tm_mday &&
+	       tm.tm_hour == want.tm_hour && tm.tm_min == want.tm_min &&
+	       tm.tm_sec == want.tm_sec;
 }
 
 /* There is no RTC, and a bridging ONU may have no route to an NTP server */
@@ -2010,11 +2020,21 @@ static void olt_time_apply(struct zte_pond_ctx *ctx, const uint8_t *p, size_t le
 	time_t olt, now = time(NULL);
 	long long off;
 
-	if (!ctx->cfg.olt_time || !olt_time_parse(p, len, &olt))
+	if (!ctx->cfg.olt_time || !olt_time_parse(p, len, ctx->cfg.olt_time_utc, &olt))
 		return;
 	off = (long long)olt - (long long)now;
 	if (off > -OLT_TIME_MIN_STEP_S && off < OLT_TIME_MIN_STEP_S)
 		return;
+	/*
+	 * Never roll the clock far backward past sysfixtime (breaks TLS/WG/cron)
+	 * nor jump far forward on a misconfigured/rogue OLT.
+	 */
+	if (off < -OLT_TIME_MAX_BACKWARD_S || off > OLT_TIME_MAX_FORWARD_S) {
+		zte_pond_log_event(ctx, "omci",
+				   "Ignoring out-of-range OLT time offset (%lld s)",
+				   off);
+		return;
+	}
 	/* NTP is more precise, and right even when the clock of the OLT is not */
 	if (adjtimex(&tx) >= 0 && !(tx.status & STA_UNSYNC))
 		return;
@@ -2662,7 +2682,7 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 		/* ITU-T G.988 §11.2.9.2: Result (1B) + Success_results (1B = 0x00) */
 		static const uint8_t sync_body[2] = { OMCI_RES_SUCCESS, 0x00U };
 
-		if (class_id == 256U)
+		if (class_id == 256U && entity_id == 0U)
 			olt_time_apply(ctx, payload, payload_len);
 		ctx->last_tx = (struct zte_pond_last_tx){
 			true, tci, class_id, entity_id, action, OMCI_RES_SUCCESS

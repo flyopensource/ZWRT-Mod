@@ -56,6 +56,14 @@
 #define UX3326S_RESET_LOW_MS	200U
 #define UX3326S_RESET_HIGH_MS	50U
 #define UX3326S_MAX_RELOADS	3U
+/*
+ * Polls in a row whose coefficient read fails before the BOSA counts as
+ * faulty. The POR check needs 2 polls; a hung bus may hide one more, not
+ * more. Polls run every 2 s with slaves online (150 ms while one ranges,
+ * 5-10 s when idle or dark), so that is ~6 s, 30 s at worst. One NAK alone
+ * does not cut the link.
+ */
+#define UX3326S_I2C_FAULT_POLLS	3U
 
 static const uint8_t ux3326s_passwd[4] = { 0x66U, 0x99U, 0x55U, 0xaaU };
 
@@ -411,6 +419,9 @@ int ux3326s_init(struct fttr_ctx *ctx, const char *devpath)
 	b->calibrated = false;
 	b->id_ok = false;
 	b->por_hits = 0;
+	b->i2c_fails = 0;
+	b->i2c_fault = false;
+	b->i2c_fault_lit = false;
 	b->reloads = 0;
 	b->rx_power_dbm = -40.0;
 	if (b->cal_loaded) {
@@ -460,46 +471,107 @@ int ux3326s_init(struct fttr_ctx *ctx, const char *devpath)
 }
 
 /*
+ * Laser off, BOSA reset and every table loaded again; the laser comes back
+ * only if that succeeded and relight is set. After UX3326S_MAX_RELOADS the
+ * laser stays off until the daemon is restarted. Returns true once loaded.
+ */
+static bool s_reload(struct fttr_ctx *ctx, bool relight, const char *why)
+{
+	struct ux3326_ctx *b = &ctx->bosa;
+
+	b->por_hits = 0;
+	(void)zx201_olt_set_laser(ctx, false);
+	if (++b->reloads > UX3326S_MAX_RELOADS) {
+		b->calibrated = false;
+		b->i2c_fault = false;
+		fprintf(stderr, "zte-fttrd: ux3326s %s again; laser stays off until restart\n", why);
+		return false;
+	}
+	fprintf(stderr, "zte-fttrd: ux3326s %s; reloading with the laser off (%u)\n",
+		why, b->reloads);
+	s_hw_reset(ctx);
+	if (s_program(ctx) != 0) {
+		fprintf(stderr, "zte-fttrd: ux3326s reload failed; laser stays off\n");
+		return false;
+	}
+	if (relight) {
+		/* The slaves lost the downstream: a fresh start, not a relock */
+		zx201_olt_relock_reset(ctx);
+		(void)zx201_olt_set_laser(ctx, true);
+	}
+	return true;
+}
+
+/*
+ * The BOSA stopped answering: a hung bus can hide a POR, so the laser goes
+ * off now. calibrated = false keeps every other path (relight timer, lease
+ * recovery, ubus, reload) from lighting it; the reset may also release a bus
+ * the BOSA holds. The tables are loaded when it answers again.
+ */
+static void s_i2c_fault(struct fttr_ctx *ctx)
+{
+	struct ux3326_ctx *b = &ctx->bosa;
+
+	b->i2c_fault = true;
+	b->i2c_fault_lit = ctx->laser_on;
+	b->calibrated = false;
+	b->por_hits = 0;
+	/* Dark for as long as the fault lasts, and a dark poll ages no ONU
+	 * out: drop them now, as zx201_olt_laser_lease_lost() does, so the
+	 * datapath and status do not keep them online.
+	 */
+	zx201_olt_drop_onus(ctx);
+	(void)zx201_olt_set_laser(ctx, false);
+	fttr_sync_datapath_sysfs(ctx, true);
+	fprintf(stderr, "zte-fttrd: ux3326s: no I2C answer in %u polls in a row; BoB fault, "
+		"laser off until it answers and is loaded again\n", b->i2c_fails);
+	s_hw_reset(ctx);
+}
+
+/*
  * A reset or brown-out clears the coefficients (they read 0 again). Seen on
  * two polls in a row, the laser goes off, the tables are loaded again and the
- * laser is restored only if that succeeded. After UX3326S_MAX_RELOADS the
- * laser stays off until the daemon is restarted.
+ * laser is restored only if that succeeded.
+ *
+ * A failed read proves nothing either way, so it keeps the POR evidence.
+ * UX3326S_I2C_FAULT_POLLS failed polls in a row are a BoB fault: laser off,
+ * logged once, and the BOSA is polled on; the first read that succeeds loads
+ * it through the same reload as a POR. Any successful read clears the count.
  */
 void ux3326s_poll(struct fttr_ctx *ctx)
 {
 	struct ux3326_ctx *b = &ctx->bosa;
 	uint8_t coeff[UX3326S_COEFF_LEN];
-	bool was_on;
 
 	if (b->i2c_fd < 0)
 		return;
 	ux3326s_sample_ddm(b);
-	if (!b->calibrated)
+	if (!b->calibrated && !b->i2c_fault)
 		return;
-	if (s_read(b->i2c_fd, UX3326S_REG_COEFF, coeff, sizeof(coeff)) != 0 ||
-	    !s_all(coeff, sizeof(coeff), 0)) {
+	if (s_read(b->i2c_fd, UX3326S_REG_COEFF, coeff, sizeof(coeff)) != 0) {
+		if (b->i2c_fault || ++b->i2c_fails < UX3326S_I2C_FAULT_POLLS)
+			return;
+		s_i2c_fault(ctx);
+		return;
+	}
+	b->i2c_fails = 0;
+	if (b->i2c_fault) {
+		b->i2c_fault = false;
+		fprintf(stderr, "zte-fttrd: ux3326s answers on I2C again\n");
+		/* Lit again only if it was lit and still should be */
+		if (!s_reload(ctx, b->i2c_fault_lit && ctx->hw_ready && ctx->cfg.enabled,
+			      "came back from an I2C fault") &&
+		    b->reloads <= UX3326S_MAX_RELOADS)
+			b->i2c_fault = true;	/* try again at the next answer */
+		return;
+	}
+	if (!s_all(coeff, sizeof(coeff), 0)) {
 		b->por_hits = 0;
 		return;
 	}
 	if (++b->por_hits < 2U)
 		return;
-	b->por_hits = 0;
-	was_on = ctx->laser_on;
-	(void)zx201_olt_set_laser(ctx, false);
-	if (++b->reloads > UX3326S_MAX_RELOADS) {
-		b->calibrated = false;
-		fprintf(stderr, "zte-fttrd: ux3326s lost its calibration again; laser stays off until restart\n");
-		return;
-	}
-	fprintf(stderr, "zte-fttrd: ux3326s lost its calibration; reloading with the laser off (%u)\n",
-		b->reloads);
-	s_hw_reset(ctx);
-	if (s_program(ctx) == 0) {
-		if (was_on)
-			(void)zx201_olt_set_laser(ctx, true);
-	} else {
-		fprintf(stderr, "zte-fttrd: ux3326s reload failed; laser stays off\n");
-	}
+	(void)s_reload(ctx, ctx->laser_on, "lost its calibration");
 }
 
 /* Read-only: never writes the password or the page register */

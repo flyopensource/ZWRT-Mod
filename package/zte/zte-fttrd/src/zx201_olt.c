@@ -18,6 +18,8 @@ struct zx201_kreq {
 	uint32_t result_le;
 };
 
+#define ZX201_IOC_LASER_LEASE	_IOWR('z', 0x37, struct zx201_kreq)
+
 static void put_be32(uint8_t *p, uint32_t v)
 {
 	p[0] = (uint8_t)(v >> 24);
@@ -625,7 +627,7 @@ static bool zx201_lease_unsupported(struct fttr_ctx *ctx, int rc)
 	if (rc != -ENOTTY)
 		return false;
 	ctx->lease_state = FTTR_LEASE_UNSUPPORTED;
-	fprintf(stderr, "zte-fttrd: kernel has no laser lease (zx279201 driver without the failsafe patch); "
+	fprintf(stderr, "zte-fttrd: kernel has no laser lease (zx279201 driver without failsafe); "
 		"the laser is only switched off when this process exits\n");
 	return true;
 }
@@ -643,9 +645,6 @@ static void zx201_lease_result(struct fttr_ctx *ctx, int rc)
 	if (zx201_lease_unsupported(ctx, rc))
 		return;
 	if (rc == -ETIMEDOUT) {
-		/* Lease ran out while we were stopped or stuck, or another
-		 * program switched the laser on and exited: it is dark now.
-		 */
 		if (!ctx->lease_lost) {
 			ctx->lease_lost = true;
 			ctx->lease_forced++;
@@ -675,15 +674,11 @@ static void zx201_lease_disarm(struct fttr_ctx *ctx)
 	rc = zx201_lease_ioctl(ctx, 0U);
 	if (zx201_lease_unsupported(ctx, rc))
 		return;
-	/* The laser was just switched off: whatever the kernel says, there is
-	 * nothing left to guard or to restart.
-	 */
 	ctx->lease_state = FTTR_LEASE_IDLE;
 	ctx->lease_err = 0;
 	ctx->lease_lost = false;
 }
 
-/* Renew the lease; cheap enough to call from any loop that may run long. */
 void zx201_laser_lease_feed(struct fttr_ctx *ctx)
 {
 	int64_t now;
@@ -724,8 +719,8 @@ int zx201_olt_set_laser(struct fttr_ctx *ctx, bool on)
 	if (rc < 0) {
 		if (on)
 			return rc;
-		/* Switching off must not depend on a read: the kernel's TX_DIS
-		 * write only updates BIT(0), so a plain 1 is safe.
+		/* Switching off must not depend on a read: kernel TX_DIS write
+		 * masks to BIT(0) only, so writing 1 is safe.
 		 */
 		cur = 0;
 	}
@@ -748,18 +743,16 @@ int zx201_olt_set_laser(struct fttr_ctx *ctx, bool on)
 		dtx_next = on ? ((dtx | 0x36U) & ~0x09U) : ((dtx & ~0x02U) | 0x01U);
 		if (dtx_next != dtx)
 			(void)zx201_reg_write(ctx, ZX201_REG_DTX_TX_CFG, dtx_next);
+	} else if (!on) {
+		(void)zx201_reg_write(ctx, ZX201_REG_DTX_TX_CFG, 0x01U);
 	}
 
 	ctx->laser_on = on;
 	if (on) {
 		zx201_lease_arm(ctx);
 	} else if (rc < 0) {
-		/* The off request may not have reached the chip. Stop feeding
-		 * but leave the kernel lease armed, so it expires and forces
-		 * both disable bits off on its own.
-		 */
 		fprintf(stderr, "zte-fttrd: laser off: register access failed (%d); "
-			"leaving the kernel lease to expire\n", rc);
+			"leaving kernel lease to expire\n", rc);
 		zx201_led_update(ctx);
 		return rc;
 	} else {
@@ -1254,9 +1247,10 @@ static uint32_t zx201_upstream_errors(struct fttr_ctx *ctx, uint32_t ms)
 	uint32_t want, got, lost;
 
 	/* The frame counter is read inside the span of the others, so a delay
-	 * between two reads cannot look like a lost burst.
+	 * between two reads cannot look like a lost burst. Renew the kernel
+	 * laser lease around the sample sleep so long tuning never starves it.
 	 */
-	zx201_laser_lease_feed(ctx);	/* zx201_tune_onu() runs ~4.5 s per ONU */
+	zx201_laser_lease_feed(ctx);
 	(void)zx201_reg_read(ctx, ZX201_REG_URX_BIP_ERR, &bip[0]);
 	(void)zx201_reg_read(ctx, ZX201_REG_UGTC_BURST_CNT, &sop[0]);
 	(void)zx201_reg_read(ctx, ZX201_REG_DTX_SUPERCNT, &frm[0]);
@@ -1264,6 +1258,7 @@ static uint32_t zx201_upstream_errors(struct fttr_ctx *ctx, uint32_t ms)
 	(void)zx201_reg_read(ctx, ZX201_REG_DTX_SUPERCNT, &frm[1]);
 	(void)zx201_reg_read(ctx, ZX201_REG_UGTC_BURST_CNT, &sop[1]);
 	(void)zx201_reg_read(ctx, ZX201_REG_URX_BIP_ERR, &bip[1]);
+	zx201_laser_lease_feed(ctx);
 
 	want = (frm[1] - frm[0]) * n;
 	got = ((sop[1] >> 16) - (sop[0] >> 16)) & 0xffffU;
@@ -1289,7 +1284,11 @@ static bool zx201_tune_onu(struct fttr_ctx *ctx, struct fttr_onu *o)
 
 	if (!ctx->urx_2x)
 		return true;
+	if (ctx->lease_lost)
+		return false;
 	before = zx201_upstream_errors(ctx, FTTR_TUNE_VERIFY_MS);
+	if (ctx->lease_lost)
+		return false;
 	if (before <= FTTR_TUNE_MAX_ERRORS)
 		return true;
 	/* set[] moves 2x sample phases; a 2.488G burst is not decimated. The
@@ -1309,6 +1308,8 @@ static bool zx201_tune_onu(struct fttr_ctx *ctx, struct fttr_onu *o)
 	for (size_t i = 0; i < sizeof(set) / sizeof(set[0]) && best; i++) {
 		uint32_t err;
 
+		if (ctx->lease_lost)
+			return false;
 		if (o->t3_ranged == set[i].t3 && o->eqd_adj == set[i].adj)
 			continue;
 		o->t3_ranged = set[i].t3;
@@ -1317,8 +1318,10 @@ static bool zx201_tune_onu(struct fttr_ctx *ctx, struct fttr_onu *o)
 		zx201_send_ranging_time(ctx, o);
 		usleep(5000);
 		err = zx201_upstream_errors(ctx, FTTR_TUNE_SAMPLE_MS);
-		if (!err)
+		if (!err && !ctx->lease_lost)
 			err = zx201_upstream_errors(ctx, FTTR_TUNE_VERIFY_MS);
+		if (ctx->lease_lost)
+			return false;
 		if (err < best) {
 			best = err;
 			t3 = o->t3_ranged;
@@ -1337,23 +1340,68 @@ static bool zx201_tune_onu(struct fttr_ctx *ctx, struct fttr_onu *o)
 static void zx201_onu_offline(struct fttr_ctx *ctx, struct fttr_onu *o);
 
 /*
+ * A fresh start of the laser: forget the relock and retune history of the old
+ * link, so its backoff cannot hold up the first recovery. Called where the
+ * laser comes on from dark other than through a relock (ubus, reload, lease
+ * recovery, UX3326S reload). The first O5 after it opens the bring-up window.
+ */
+void zx201_olt_relock_reset(struct fttr_ctx *ctx)
+{
+	ctx->relocks = 0;
+	ctx->relock_mono = 0;
+	ctx->relock_wait = 0;
+	ctx->bringup_mono = 0;
+	ctx->tune_mono = 0;
+	ctx->tune_wait = 0;
+}
+
+static bool zx201_relock_bringup(const struct fttr_ctx *ctx, int64_t mono_now)
+{
+	return ctx->bringup_mono > 0 &&
+	       mono_now - ctx->bringup_mono < FTTR_RELOCK_BRINGUP_SEC;
+}
+
+/*
  * No setting is clean. Losing the downstream makes the ONU lock again, most
  * likely with a better phase. Only done when no other ONU would be cut off.
+ * Uses non-blocking uloop timer (fttr_schedule_relight) instead of usleep().
  */
-static bool zx201_relock(struct fttr_ctx *ctx, struct fttr_onu *o)
+static bool zx201_relock(struct fttr_ctx *ctx, struct fttr_onu *o,
+			 int64_t mono_now, bool check_backoff)
 {
+	int64_t wait;
+	bool bringup = zx201_relock_bringup(ctx, mono_now);
+
 	/* For the 2x sample phase of 1.244G bursts only */
 	if (zx201_online_count(ctx) != 1 || ctx->relocks >= FTTR_MAX_RELOCKS ||
-	    o->rate != FTTR_RATE_GPON)
+	    o->rate != FTTR_RATE_GPON || ctx->relight_pending)
+		return false;
+	if (check_backoff && !bringup && ctx->relock_mono > 0 &&
+	    mono_now - ctx->relock_mono < ctx->relock_wait)
 		return false;
 	ctx->relocks++;
+	ctx->relock_mono = mono_now;
+	wait = ctx->relock_wait > 0 ? ctx->relock_wait * 2 : FTTR_RELOCK_MIN_SEC;
+	if (wait < FTTR_RELOCK_MIN_SEC)
+		wait = FTTR_RELOCK_MIN_SEC;
+	if (wait > FTTR_RELOCK_MAX_SEC)
+		wait = FTTR_RELOCK_MAX_SEC;
+	ctx->relock_wait = wait;
+	/* A bring-up relock carries the window on from now: the slave comes
+	 * back as a rejoin, which does not open it again, and the next relock
+	 * of the same bring-up chain must not wait out the backoff either.
+	 * FTTR_MAX_RELOCKS still bounds the chain.
+	 */
+	if (bringup)
+		ctx->bringup_mono = mono_now;
 	ctx->drift_disturbed = true;
-	fprintf(stderr, "zte-fttrd: onu=%u SN=%s no clean receiver setting, restarting laser (%u/%u)\n",
-		o->onu_id, o->sn, ctx->relocks, FTTR_MAX_RELOCKS);
+	fprintf(stderr, "zte-fttrd: onu=%u SN=%s no clean receiver setting, restarting laser (%u/%u, next backoff %llds%s)\n",
+		o->onu_id, o->sn, ctx->relocks, FTTR_MAX_RELOCKS, (long long)wait,
+		bringup ? ", waived during bring-up" : "");
 	zx201_onu_offline(ctx, o);
 	(void)zx201_olt_set_laser(ctx, false);
-	usleep(FTTR_RELOCK_MS * 1000U);
-	(void)zx201_olt_set_laser(ctx, true);
+	ctx->relight_pending = true;
+	fttr_schedule_relight(ctx, (int)FTTR_RELOCK_MS);
 	return true;
 }
 
@@ -1502,31 +1550,74 @@ int zx201_olt_eqd_nudge(struct fttr_ctx *ctx, int onu_id, int bits)
 	return 0;
 }
 
+void zx201_olt_relight_complete(struct fttr_ctx *ctx)
+{
+	if (!ctx->relight_pending)
+		return;
+	ctx->relight_pending = false;
+	if (!ctx->hw_ready || !ctx->cfg.enabled || !ctx->bosa.calibrated)
+		return;
+	(void)zx201_olt_set_laser(ctx, true);
+}
+
 /*
- * Continuous 100%-duty-cycle BIP counter delta monitor.
- * Clean 2x-oversampled phases produce 0 BIP errors even at 1 Gbps load;
- * marginal clock phases accumulate BIP errors under traffic and cannot always
- * be fixed by (t3, eqd_adj) alone. Escalate persistent or recurring errors to
- * zx201_relock() when a single ONU is online so it re-locks on a clean phase.
+ * The kernel switched the laser off behind our back: the lease ran out while
+ * this process was stopped or stuck, or another program switched the laser on
+ * and exited. The ONUs have lost the downstream, so drop them and switch the
+ * laser on again the way zx201_relock() does. zx201_olt_drop_onus() is the
+ * drop part alone, also used when a UX3326S I2C fault takes the laser off.
+ */
+void zx201_olt_drop_onus(struct fttr_ctx *ctx)
+{
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		if (ctx->onus[i].online)
+			zx201_onu_offline(ctx, &ctx->onus[i]);
+	}
+}
+
+void zx201_olt_laser_lease_lost(struct fttr_ctx *ctx)
+{
+	bool relight = ctx->laser_on;
+
+	zx201_olt_drop_onus(ctx);
+	(void)zx201_olt_set_laser(ctx, false);
+	if (!relight || !ctx->hw_ready || !ctx->cfg.enabled || !ctx->bosa.calibrated)
+		return;
+	fprintf(stderr, "zte-fttrd: switching the 1490nm laser on again\n");
+	/* Every slave registers again: a fresh start, not a relock */
+	zx201_olt_relock_reset(ctx);
+	ctx->relight_pending = true;
+	fttr_schedule_relight(ctx, (int)FTTR_RELOCK_MS);
+}
+
+/*
+ * Continuous 100%-duty-cycle BIP counter delta monitor with burst-loss guard
+ * and exponential relock backoff.
  */
 static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now)
 {
 	uint32_t online = (uint32_t)zx201_online_count(ctx);
-	uint32_t bip = 0, delta;
+	uint32_t bip = 0, sop = 0, frm = 0, delta;
+	uint32_t frm_delta, want, got;
 	struct fttr_onu *single = NULL;
+	int64_t clean_need;
 	bool ok = true;
 
-	if (!ctx->urx_2x || !online) {
+	if (!ctx->urx_2x || !online || ctx->relight_pending) {
 		ctx->bip_watch_valid = false;
 		ctx->bip_watch_online = 0;
 		ctx->us_bad_ticks = 0;
 		return;
 	}
-	if (zx201_reg_read(ctx, ZX201_REG_URX_BIP_ERR, &bip) != 0)
+	if (zx201_reg_read(ctx, ZX201_REG_URX_BIP_ERR, &bip) != 0 ||
+	    zx201_reg_read(ctx, ZX201_REG_UGTC_BURST_CNT, &sop) != 0 ||
+	    zx201_reg_read(ctx, ZX201_REG_DTX_SUPERCNT, &frm) != 0)
 		return;
 
 	if (!ctx->bip_watch_valid || ctx->bip_watch_online != online) {
 		ctx->bip_watch_prev = bip;
+		ctx->bip_watch_prev_sop = sop;
+		ctx->bip_watch_prev_frm = frm;
 		ctx->bip_watch_online = online;
 		ctx->bip_watch_valid = true;
 		ctx->bip_watch_last_delta = 0;
@@ -1537,16 +1628,32 @@ static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now)
 	}
 
 	delta = (bip - ctx->bip_watch_prev) & 0xffffffU;
+	frm_delta = frm - ctx->bip_watch_prev_frm;
+	want = frm_delta * online;
+	got = ((sop >> 16) - (ctx->bip_watch_prev_sop >> 16)) & 0xffffU;
 	ctx->bip_watch_prev = bip;
+	ctx->bip_watch_prev_sop = sop;
+	ctx->bip_watch_prev_frm = frm;
 	ctx->bip_watch_last_delta = delta;
 	ctx->bip_watch_total += delta;
+
+	/* Hardly a burst from the ONU(s): gone/unplugged, not marginal clock phase */
+	if (frm_delta < 0x10000U && want > 0U && want < 0xe000U &&
+	    got <= want / 8U) {
+		ctx->us_bad_ticks = 0;
+		return;
+	}
 
 	if (delta == 0U) {
 		ctx->us_bad_ticks = 0;
 		ctx->drift_hold_ticks = 0;
+		clean_need = ctx->relock_wait > FTTR_RELOCK_CLEAN_SEC ?
+			     ctx->relock_wait : FTTR_RELOCK_CLEAN_SEC;
 		if (ctx->relocks > 0 && ctx->bip_clean_since_mono > 0 &&
-		    (mono_now - ctx->bip_clean_since_mono) >= FTTR_RELOCK_CLEAN_SEC)
+		    (mono_now - ctx->bip_clean_since_mono) >= clean_need) {
 			ctx->relocks = 0;
+			ctx->relock_wait = FTTR_RELOCK_MIN_SEC;
+		}
 		return;
 	}
 
@@ -1577,15 +1684,14 @@ static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now)
 		}
 	}
 
-	/* Errors returning soon after a runtime retune indicate a bad sub-bit
-	 * clock phase rather than a preamble issue: relock immediately when
-	 * only one ONU is attached.
+	/* Recurring errors soon after a runtime retune indicate a bad sub-bit
+	 * clock phase: relock (subject to exponential backoff) for a single ONU.
 	 */
 	if (online == 1U && single && ctx->tune_mono > 0 &&
 	    (mono_now - ctx->tune_mono) <= FTTR_RELOCK_CLEAN_SEC) {
 		fprintf(stderr, "zte-fttrd: onu=%u SN=%s BIP errors recurred (%u) after retune, relocking\n",
 			single->onu_id, single->sn, delta);
-		if (zx201_relock(ctx, single)) {
+		if (zx201_relock(ctx, single, mono_now, true)) {
 			ctx->bip_watch_valid = false;
 			ctx->us_bad_ticks = 0;
 			ctx->tune_mono = mono_now;
@@ -1597,14 +1703,14 @@ static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now)
 		return;
 
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
-		zx201_laser_lease_feed(ctx);
 		if (ctx->onus[i].online)
 			ok = zx201_tune_onu(ctx, &ctx->onus[i]) && ok;
 	}
 	ctx->bip_watch_valid = false;
 	ctx->us_bad_ticks = 0;
 	ctx->tune_mono = mono_now;
-	if (!ok && online == 1U && single && zx201_relock(ctx, single))
+	if (!ok && online == 1U && single &&
+	    zx201_relock(ctx, single, mono_now, true))
 		return;
 	ctx->tune_wait = ok ? FTTR_TUNE_MIN_SEC : ctx->tune_wait * 2;
 	if (ctx->tune_wait < FTTR_TUNE_MIN_SEC)
@@ -1775,6 +1881,23 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			o->distance_m = (eqd < FTTR_EQD_AT_ZERO_M) ?
 					((double)(FTTR_EQD_AT_ZERO_M - eqd) * 0.0804) : 0.0;
 			o->last_seen_mono = mono_now;
+			/* First slave of a fresh link-up, not a relocked one
+			 * coming back: relocks in the next
+			 * FTTR_RELOCK_BRINGUP_SEC skip the backoff. The
+			 * FTTR_MAX_RELOCKS budget is renewed too, but only
+			 * once the backoff of the last relock has run out:
+			 * relock_wait is kept, so a slave that keeps dropping
+			 * out by itself gets a new budget at most every
+			 * 30, 60, ... 600 s, never a relock storm.
+			 */
+			if (!zx201_online_count(ctx) &&
+			    (ctx->relock_mono <= 0 ||
+			     mono_now - ctx->relock_mono > FTTR_RELOCK_REJOIN_SEC)) {
+				ctx->bringup_mono = mono_now;
+				if (ctx->relocks > 0 &&
+				    mono_now - ctx->relock_mono >= ctx->relock_wait)
+					ctx->relocks = 0;
+			}
 			if (!o->online)
 				o->online_since_mono = mono_now;
 			o->online = true;
@@ -1826,7 +1949,7 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			zx201_dba_rebuild_steady_map(ctx);
 			usleep(20000);
 			if (!zx201_tune_onu(ctx, o)) {
-				if (zx201_relock(ctx, o)) {
+				if (zx201_relock(ctx, o, mono_now, false)) {
 					*mask_changed = true;
 					return true;
 				}
@@ -1851,28 +1974,6 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 		}
 	}
 	return got_any;
-}
-
-/*
- * The kernel switched the laser off behind our back: the lease ran out while
- * this process was stopped or stuck, or another program switched the laser on
- * and exited. The ONUs have lost the downstream, so drop them and switch the
- * laser on again the way zx201_relock() does.
- */
-void zx201_olt_laser_lease_lost(struct fttr_ctx *ctx)
-{
-	bool relight = ctx->laser_on;
-
-	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
-		if (ctx->onus[i].online)
-			zx201_onu_offline(ctx, &ctx->onus[i]);
-	}
-	(void)zx201_olt_set_laser(ctx, false);
-	if (!relight || !ctx->hw_ready || !ctx->cfg.enabled || !ctx->bosa.calibrated)
-		return;
-	fprintf(stderr, "zte-fttrd: switching the 1490nm laser on again\n");
-	usleep(FTTR_RELOCK_MS * 1000U);
-	(void)zx201_olt_set_laser(ctx, true);
 }
 
 static void zx201_onu_offline(struct fttr_ctx *ctx, struct fttr_onu *o)

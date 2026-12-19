@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Star-Net Ruijie T60G (ZTE ZX279131, 512 MiB DDR3, 256 MiB NAND, 4GE + XG-PON)
+ *
+ * Canonical ZX279131 board DTS template:
+ *   - Inherits all SoC peripherals (CPUs, GIC, UART0@SPI12, clocks, pinctrl,
+ *     GPIO0..3, I2C0, WDT, NAND, PP/SW Ethernet, XPON) from zx279131.dtsi.
+ *   - Declares only board-specific memory/reserved-memory, flash partitions,
+ *     Ethernet port/PHY map, and optical BOSA (GN28L95) wiring.
+ */
+
+/dts-v1/;
+#include "zx279131.dtsi"
+
+/ {
+	model = "Ruijie T60G";
+	compatible = "ruijie,t60g", "zte,zx279131";
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x20000000>; /* 512 MiB */
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* PP buffer pool and descriptor rings matching stock 512 MiB layout */
+		pp_pool: pp-pool@9cc00000 {
+			reg = <0x0 0x9cc00000 0x0 0x1900000>;
+		};
+
+		pp_rings: pp-rings@9e500000 {
+			reg = <0x0 0x9e500000 0x0 0x300000>;
+			no-map;
+		};
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&watchdog0 {
+	timeout-sec = <60>;
+	status = "okay";
+};
+
+/*
+ * BOSA (GN28L95 @ 0x51) management bus. T60G routes I2C0 through a shared
+ * interrupt line where status bit 6 can remain asserted, so enable polled
+ * transfer mode.
+ */
+&i2c0 {
+	zte,poll-mode;
+	status = "okay";
+};
+
+&eth {
+	memory-region = <&pp_pool>, <&pp_rings>;
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			label = "lan1";
+			phy-addr = <0xa>;
+		};
+
+		port@1 {
+			reg = <1>;
+			label = "lan2";
+			phy-addr = <0xb>;
+		};
+
+		port@2 {
+			reg = <2>;
+			label = "lan3";
+			phy-addr = <0xc>;
+		};
+
+		port@3 {
+			reg = <3>;
+			label = "lan4";
+			phy-addr = <0xd>;
+		};
+	};
+};
+
+&pon {
+	tx-power-gpios = <&gpio3 0 GPIO_ACTIVE_LOW>;
+	bosa-i2c-bus = <&i2c0>;
+	bosa-i2c-addr = <0x51>;
+	status = "okay";
+};
+
+/*
+ * Keep NAND disabled while T60G boots from an initramfs FIT image.
+ * All 14 stock partitions (256 MiB, 128 KiB erase block) are recorded
+ * read-only until Denali NAND write/ECC is verified on real hardware.
+ */
+&nand {
+	status = "disabled";
+	#address-cells = <1>;
+	#size-cells = <1>;
+
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		partition@0 {
+			label = "u-boot";
+			reg = <0x00000000 0x00200000>;
+			read-only;
+		};
+
+		partition@200000 {
+			label = "parameter tags";
+			reg = <0x00200000 0x00400000>;
+			read-only;
+		};
+
+		partition@600000 {
+			label = "kernel0";
+			reg = <0x00600000 0x02000000>;
+			read-only;
+		};
+
+		partition@2600000 {
+			label = "middleware";
+			reg = <0x02600000 0x00400000>;
+			read-only;
+		};
+
+		partition@2a00000 {
+			label = "usercfg";
+			reg = <0x02a00000 0x00800000>;
+			read-only;
+		};
+
+		partition@3200000 {
+			label = "kernel1";
+			reg = <0x03200000 0x02000000>;
+			read-only;
+		};
+
+		partition@5200000 {
+			label = "others";
+			reg = <0x05200000 0x00600000>;
+			read-only;
+		};
+
+		partition@5800000 {
+			label = "wlan";
+			reg = <0x05800000 0x00400000>;
+			read-only;
+		};
+
+		partition@5c00000 {
+			label = "phoneapp";
+			reg = <0x05c00000 0x00200000>;
+			read-only;
+		};
+
+		partition@5e00000 {
+			label = "osgi";
+			reg = <0x05e00000 0x01e00000>;
+			read-only;
+		};
+
+		partition@7c00000 {
+			label = "plugin_data";
+			reg = <0x07c00000 0x06300000>;
+			read-only;
+		};
+
+		partition@df00000 {
+			label = "osgi1";
+			reg = <0x0df00000 0x01e00000>;
+			read-only;
+		};
+
+		partition@fd00000 {
+			label = "phoneapp1";
+			reg = <0x0fd00000 0x00200000>;
+			read-only;
+		};
+
+		partition@ff00000 {
+			label = "GN25L95_datas";
+			reg = <0x0ff00000 0x00100000>;
+			read-only;
+		};
+	};
+};

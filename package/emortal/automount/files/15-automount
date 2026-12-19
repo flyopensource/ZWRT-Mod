@@ -22,7 +22,7 @@ if [ "$basename" != "block" ] && [ -z "${device##sd*}" ]; then
 		remove)
 			# Once the device is removed, the /dev entry disappear. We need mountpoint
 			mountpoint=`mount |grep /dev/$device | sed 's/.* on \(.*\) type.*/\1/'`
-			[ -n "$mountpoint" ] && umount -l $mountpoint
+			[ -n "$mountpoint" ] && umount -l "$mountpoint"
 			;;
 	esac
 fi

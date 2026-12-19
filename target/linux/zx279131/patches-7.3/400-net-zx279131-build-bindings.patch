@@ -1,0 +1,72 @@
+From: ZWRT <zwrt@local>
+Subject: [PATCH] net: zte: add ZX279131 Ethernet/XPON Kconfig, Makefile and shared header
+
+Wire standalone ZX279131 Ethernet and XPON drivers directly against
+upstream Linux 7.3 drivers/net/ethernet/zte/{Kconfig,Makefile} with no
+ZX279133/NPPT dependencies, and provide the shared zx279131_pon.h API.
+---
+--- a/drivers/net/ethernet/zte/Kconfig
++++ b/drivers/net/ethernet/zte/Kconfig
+@@ -17,4 +17,18 @@
+ 
+ source "drivers/net/ethernet/zte/dinghai/Kconfig"
+ 
++config ZTE_ZX279131_ETH
++	tristate "ZTE ZX279131 PP/SW GE Ethernet support"
++	depends on OF && HAS_IOMEM && HAS_DMA
++	help
++	  Direct PP/SW Gigabit Ethernet driver for ZTE ZX279131 SoCs
++	  (standalone non-NPU datapath with up to 4 internal GE PHYs).
++
++config ZTE_ZX279131_PON
++	tristate "ZTE ZX279131 standalone XPON support"
++	depends on OF && HAS_IOMEM && I2C
++	help
++	  Standalone XPON driver (top_crm PLL, SerDes, XMAC XG-PON, PLOAM
++	  state machine and PON netdev) for ZTE ZX279131 SoCs without NPPT/NPU.
++
+ endif # NET_VENDOR_ZTE
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -4,3 +4,5 @@
+ #
+ 
+ obj-$(CONFIG_DINGHAI) += dinghai/
++obj-$(CONFIG_ZTE_ZX279131_ETH) += zx279131-eth.o
++obj-$(CONFIG_ZTE_ZX279131_PON) += zx279131-pon.o
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279131_pon.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _ZTE_ZX279131_PON_H
++#define _ZTE_ZX279131_PON_H
++
++#include <linux/errno.h>
++#include <linux/types.h>
++
++struct sk_buff;
++
++typedef void (*zx279131_pon_rx_fn)(const void *data, u32 len, int qidx,
++				   u32 w0, u32 w1, u32 w3, void *ctx);
++typedef void (*zx279131_pon_tx_fn)(struct sk_buff *skb);
++typedef void (*zx279131_pon_omci_rx_fn)(const void *data, u32 len,
++					u32 w0, u32 w1, u32 w3);
++
++#if IS_REACHABLE(CONFIG_ZTE_ZX279131_ETH)
++int zx279131_eth_register_pon_rx(zx279131_pon_rx_fn fn, void *ctx);
++#else
++static inline int zx279131_eth_register_pon_rx(zx279131_pon_rx_fn fn, void *ctx)
++{
++	return -ENODEV;
++}
++#endif
++
++int zx279131_pon_register_omci_rx(zx279131_pon_omci_rx_fn fn);
++int zx279131_pon_register_tx(zx279131_pon_tx_fn fn);
++int zx279131_pon_find_tcont_slot(u16 alloc_id);
++int zx279131_pon_first_data_tcont(void);
++int zx279131_pon_ensure_tcont(u16 alloc_id);
++int zx279131_pon_add_gem(u16 gemid, bool up, bool down);
++int zx279131_pon_del_gem(u16 gemid);
++
++#endif /* _ZTE_ZX279131_PON_H */

@@ -32,5 +32,33 @@ case "$ACTION:$OLT_EQUIPMENT_ID" in
 		;;
 esac
 
-ubus -S list zte.mesh >/dev/null 2>&1 || exit 0
+if ! ubus -S list zte.mesh >/dev/null 2>&1; then
+	# zte-meshd is off (for example after an FTTR unbind, which keeps pon in
+	# br-lan) and nothing else sets the NPU bridge offload for the bridged
+	# bare pon. The parameter is runtime only and resets on every boot, so
+	# do what zte-meshd's fttr_pon_event would do: offload behind a ZWRT
+	# master, CPU path behind any other OLT.
+	L2BR=/sys/module/npu_pon/parameters/l2br_gpon_untagged
+	[ -e "$L2BR" ] || exit 0
+	case "$ACTION:$OLT_EQUIPMENT_ID" in
+		fttr_ready:ZWRT-FTTR*)
+			# netifd may add pon to br-lan after O5
+			(
+				i=0
+				while [ "$i" -lt 30 ]; do
+					if [ -e /sys/class/net/br-lan/brif/pon ]; then
+						[ "$(cat "$L2BR")" = "Y" ] || echo Y > "$L2BR"
+						break
+					fi
+					sleep 2
+					i=$((i + 1))
+				done
+			) </dev/null >/dev/null 2>&1 &
+			;;
+		fttr_ready:*)
+			[ "$(cat "$L2BR")" = "N" ] || echo N > "$L2BR"
+			;;
+	esac
+	exit 0
+fi
 ubus -t 2 call zte.mesh fttr_pon_event "{\"action\":\"$ACTION\",\"ifname\":\"${IFNAME:-pon}\",\"olt_equipment_id\":\"$OLT_EQUIPMENT_ID\",\"pon_mode\":\"$PON_MODE\"}" >/dev/null 2>&1 &

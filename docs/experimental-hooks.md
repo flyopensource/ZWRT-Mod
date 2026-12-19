@@ -5,7 +5,7 @@
 规则（用户 2026-12-19 定）：原厂固件里没有对应硬件路径的自研功能，代码照常编译进固件，但默认不武装：
 
 - 不手动打开就不生效；
-- 关闭时不往 PPU 写任何东西（个别例外在条目里写明）；
+- 关闭时不往 PPU 写任何东西（771 在部分板子上的例外见该条目）；
 - 槽位照样登记保留，以后有人要用可以自己接着做。
 
 这些口子都**没有上台架验证**。验收只检查一件事：**关闭状态下没有任何效果**（PPU 镜像、流表行为、计数都和没有这个补丁时一样）。验收时不会打开它们。
@@ -85,7 +85,7 @@
 - **打开后写什么**：USB WAN 流的硬件表项以 vport 47 为出口；`zfp-usb` 程序和 `PC 5317` 槽见上。
 - **已知限制**：
   - 直出没有环回，也就没有 940 Mbit/s 上限，但也没有端口 0 的硬件整形，改由 USB 网卡的软件 qdisc 管速率。
-  - **关闭时是否写 PPU**：771 把 D22 程序的装载条件从"SMAC0 空闲"放宽成"板子支持 USB 卸载"。所以没有空闲 SMAC0 的板子（G100P）即使在默认 `loop` 下，也可能写 `11136..11163` 和 `PC 5317` 槽。只有 vport 类型 6 的帧会走到这里，实际不生效，但 PPU 镜像和不打这个补丁时不同。这一点是否在本轮收紧、验收表怎么写，以集成说明为准。
+  - **关闭时是否写 PPU**：771 把 D22 程序的装载条件从"SMAC0 空闲"放宽成"板子支持 USB 卸载"。所以没有空闲 SMAC0 的板子（G100P）即使在默认 `loop` 下，也可能写 `11136..11163` 和 `PC 5317` 槽。只有 vport 类型 6 的帧会走到这里，实际不生效，但 PPU 镜像和不打这个补丁时不同。如果 771 仍按"板子支持 USB 卸载"装载 D22，则在这类板子上，"关闭 = 无影响"的检查要把这两处排除在外，或者把装载条件收紧为"SMAC0 空闲，或模式为 `auto` / `direct`"。
 - **状态**：未实机验证，默认不启用，仅展示接口。
 
 ## 780 `wifi_d21_tagged`：带标签入口转无标签 Wi-Fi
@@ -117,7 +117,7 @@
 - **开 / 关**：`echo 1 > /sys/module/fnoffload/parameters/experimental_lan_hairpin` 打开，写 0 关闭（只影响之后新下发的流）。
 - **PPU 槽位**：无。
 - **打开后写什么**：不改 PPU 程序，只是让这类流的表项进硬件流表。
-- **已知限制**：FTTR 主猫上，从猫 A 进、又回到从猫 A 的路由流，入口和出口都是 UNI 56。按当前集成头的代码，这种帧进硬件后可能被 `zfp-fttr-hp` 的反射丢弃规则丢掉（开了从猫隔离时，回到任意从猫的都可能被丢），所以不要在 FTTR 主猫上打开它。
+- **已知限制**：FTTR 主猫上，从猫 A 进、又回到从猫 A 的路由流，入口和出口都是 UNI 56。如果 `zfp-fttr-hp` 的反射丢弃仍作用于路由流，则这种帧进硬件后会被丢掉（开了从猫隔离时，回到任意从猫的也会被丢），所以不要在 FTTR 主猫上打开它。
 - **状态**：未实机验证，默认不启用，仅展示接口。
 
 ## 755 / G12：mini-OLT 工作守恒 DBA（只有设计方向）
@@ -136,8 +136,8 @@
 
 | 开关 | 补丁 / 来源 | 为什么不算口子 |
 |---|---|---|
-| `fnoffload.experimental_nat66`、`fnoffload.experimental_police`、`fnoffload.experimental_mac_limits`、`npu.experimental_sqm` | 380 / 360（上游早期） | 上游早期引入的可选功能。`experimental_sqm` 由 `sqm-npu-policy` 按 SQM 配置打开，`experimental_mac_limits` 由 `zte-core` 客户端限速按需打开；另两个没有软件包去设，默认 N。不是本轮的口子 |
-| `npu.tun_classify`（`zfp-tun-class`，Zone E2B `11868..11879`） | 737（上游早期） | 上游早期的 TUN 旁路预分类，权限 0444，只能在加载时设置，默认关闭；不是本轮的口子 |
+| `fnoffload.experimental_nat66`、`fnoffload.experimental_police`、`fnoffload.experimental_mac_limits`、`npu.experimental_sqm` | 380 / 360（本轮之前已有） | 本轮之前就有的可选功能，模块参数默认 N。SQM 和客户端限速由 `sqm-npu-policy`、`zte-core` 在用户启用功能时经 NPU ioctl 打开对应的标志（`ZTE_NPU_QOS_F_SQM_ENABLED`、`ZTE_NPU_QOS_F_MAC_LIMIT_ENABLED`）；`experimental_nat66`、`experimental_police` 没有软件包去设。不是本轮的口子 |
+| `npu.tun_classify`（`zfp-tun-class`，Zone E2B `11868..11879`） | 737（本轮之前已有） | 本轮之前就有的 TUN 旁路预分类，权限 0444，只能在加载时设置，默认关闭；不是本轮的口子 |
 | `police_burst_unit`、`experimental_vid_key`、`experimental_vlan`、`experimental_4in6_pppoe` | 380 / 340 / 737 | 一个是限速令牌单位的取值参数，其余是旧名字的兼容别名，不是独立功能 |
 | `fnoffload.zcam_first` | 746 | 4-Bulk 放置顺序（ZCAM 先 / DDR 先）的 A/B 开关，用于验收对比，不是新硬件路径 |
 | `npu.l2br_punt_stats` | 746 | L2B 上送原因计数，纯驱动侧诊断，不占 PPU 槽位 |

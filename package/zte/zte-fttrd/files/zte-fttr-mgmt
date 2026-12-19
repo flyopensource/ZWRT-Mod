@@ -6,7 +6,10 @@
 #  - netifd interface fttr_mgmtdn on fttr0.<vid> (8021q), static address
 #  - dnsmasq pool dhcp.fttr_mgmtdn (.100-.199, 12h)
 #  - firewall zone fttr_mgmtdn: DHCP, DNS and ping in, nothing forwarded out;
-#    lan -> fttr_mgmtdn (masqueraded) with lan_access '1'
+#    lan -> fttr_mgmtdn (masqueraded) with lan_access '1'; a client behind
+#    a slave reaching a slave's address is routed fttr0 -> fttr0.<vid>, which
+#    the NPU keeps on the CPU (755: zfp-fttr-hp drops 56 -> 56 back into the
+#    ingress GEM); from lan1 or Wi-Fi the flow can be offloaded as usual
 #  - nftables table bridge zte_fttr_mgmt: frames with VID <vid> are not bridged
 #    to or from fttr0 (fttr0.<vid> takes the slaves' frames before the bridge)
 # Every UCI section written here carries option zte_fttr_mgmt '1'; sections

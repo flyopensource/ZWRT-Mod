@@ -298,6 +298,8 @@ struct i1905_peer {
 	char vendor[68];
 	char model[68];
 	char product_name[68];
+	/* MarketSign (str3) of the peer's own ZTE 0x40, echoed back to it */
+	char market_sign[16];
 	char hostname[68];
 	char fw_ver[48];
 	char hw_ver[32];

@@ -564,7 +564,8 @@ static bool tlv_put_zte_dev_iden_ext_peer(const struct i1905_ctx *ctx,
 	uint8_t vbuf[256];
 	size_t voff = 0;
 	const char *model = ctx->model[0] ? ctx->model : "ZXSLC SR1010";
-	const char *msign = ctx->market_sign[0] ? ctx->market_sign : "8000";
+	const char *msign = (peer && peer->market_sign[0]) ? peer->market_sign :
+			    (ctx->market_sign[0] ? ctx->market_sign : "8000");
 	size_t mlen = strlen(model);
 	size_t slen = strlen(msign);
 
@@ -805,7 +806,7 @@ static void parse_zte_vendor_tlv(struct i1905_peer *peer, const uint8_t *v, size
 					snprintf(peer->product_name, sizeof(peer->product_name), "%s", pname);
 			}
 			size_t q = 128U;
-			char s1[68] = { 0 }, s2[68] = { 0 };
+			char s1[68] = { 0 }, s2[68] = { 0 }, s3[16] = { 0 };
 			for (unsigned int idx = 0; idx < 4U && q < sl; idx++) {
 				uint8_t n = sv[q++];
 				if (q + n > sl)
@@ -814,8 +815,18 @@ static void parse_zte_vendor_tlv(struct i1905_peer *peer, const uint8_t *v, size
 					sanitize_json_str(sv + q, n, s1, sizeof(s1));
 				else if (idx == 2U && n > 0U)
 					sanitize_json_str(sv + q, n, s2, sizeof(s2));
+				else if (idx == 3U && n > 0U)
+					sanitize_json_str(sv + q, n, s3, sizeof(s3));
 				q += n;
 			}
+			/*
+			 * A stock ZTE agent with "Marketed products enable" drops
+			 * every 1905 frame whose 0x40 MarketSign differs from its
+			 * own (G1615 multiapd baseInterComm sub_554CC, reason 2).
+			 * Remember its sign and send it back to it.
+			 */
+			if (peer->is_zte_oem && s3[0])
+				snprintf(peer->market_sign, sizeof(peer->market_sign), "%s", s3);
 			const char *m_cand = NULL;
 			if (strcasecmp(s1, "ZTE") == 0) {
 				snprintf(peer->vendor, sizeof(peer->vendor), "ZTE");

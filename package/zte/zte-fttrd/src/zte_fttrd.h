@@ -29,9 +29,19 @@
  */
 #define FTTR_BURST_GAP		0x90U
 #define FTTR_QWIN_CYCLES	4U	/* quiet windows played per discovery, 250 us each */
-/* Type 3 preamble in bytes (Extended_Burst_Length): before and after ranging */
+/* Type 3 preamble in bytes (Extended_Burst_Length): before and after ranging.
+ * uci t3_preranged / t3_ranged replace them on a 1.244G native receiver only.
+ */
 #define FTTR_T3_PRERANGED	0x28U
 #define FTTR_T3_RANGED		0x20U
+/* An ONU in O5 whose bursts the receiver does not count: warn after this long,
+ * and on a native 1.244G receiver deactivate it after the second one (only if
+ * no PLOAMu or OMCI came from it either, so it only comes before the 30 s
+ * FTTR_ONU_STALE_SEC timeout).
+ */
+#define FTTR_O5_NOBURST_WARN_SEC	5LL
+#define FTTR_O5_NOBURST_DEACT_SEC	10LL
+#define FTTR_DEBUG_GARBLED_MAX	16U	/* garbled PLOAMu logged per drain in debug mode */
 /* Bits added to the calculated EqD when the receiver oversamples twice: it moves
  * bursts that would sit on the edge between two samples.
  */
@@ -149,6 +159,7 @@ enum fttr_lease_state {
 #define ZX201_URX_INFO_BURST		0x0cU	/* [31:16]=burst_detect [15:0]=burst_lost */
 #define ZX201_URX_INFO_BIP		0x0dU
 #define ZX201_URX_ALARM_DOWI		(1U << 2)
+#define ZX201_REG_URX_HUNT_TIME		0x03021bU /* urxr2urc_hunt_time: setidle_use_en, sn_delwin_en, eop_pre_time */
 #define ZX201_REG_URX_TRDIS		0x030220U /* logic distance: [31:16]=bytes, [3:0]=frames */
 #define ZX201_REG_URX_RXCFG		0x030221U /* rxcfg: BIT7=rx_bit_order_cfg */
 #define ZX201_REG_URX_DEL_CFG0		0x030223U /* delcfg (mod=5 raw=0x1088c) */
@@ -171,6 +182,12 @@ enum fttr_lease_state {
 #define ZX201_REG_URX_BIP_ERR		0x030270U /* bip_err_cnt, 24 bits */
 #define ZX201_REG_UGTC_BURST_CNT	0x0302a0U /* [31:16]=burst_sop_cnt, [15:0]=burst_eop_cnt */
 #define ZX201_REG_UGTC_PLOAM_CNT	0x0302a2U /* ugtc_ploam_cnt */
+/* Global URX counters read by zx201_urx_counters_read() (P1 diagnostics).
+ * All of them are RO (type 1 in g_ponmac_gpon_urx_*_reg) and run free, so a
+ * poll takes the difference per field, modulo its width.
+ */
+#define ZX201_URX_CTR_REGS		14U
+#define ZX201_URX_CTR_FIELDS		25U
 #define ZX201_REG_URX_PON_201		0x030251U /* BIT18=urx2urc_sym_mode_sel, [13:0]=sn_dual_allocid */
 #define ZX201_REG_URX_OPT_RSTCFG	0x030290U /* [31:16]=snrg_len, [9:0]=urx_opt_pretm */
 #define ZX201_REG_URX_BCDR_RSTCFG	0x030291U /* BCDR hard reset pol/wid/pretm */
@@ -352,6 +369,24 @@ struct fttr_onu {
 	uint32_t auth_attempts;
 	uint32_t auth_rejects;
 	int64_t auth_retry_mono;
+	/* Bursts the receiver counted for this ONU-ID (URX onu_info word 0x0c,
+	 * clear on read). One reader per poll; others add to the pending pair.
+	 */
+	bool burst_valid;	/* the last poll read it */
+	bool burst_warned;	/* "no bursts in O5" logged for this silence */
+	uint32_t burst_det_pend;	/* read outside the poll (drift monitor dump) */
+	uint32_t burst_lost_pend;
+	uint32_t burst_det_delta;	/* last poll */
+	uint32_t burst_lost_delta;
+	uint32_t burst_det_o5;	/* since O5 */
+	int64_t burst_seen_mono;	/* last poll with a burst, or O5 entry */
+	uint32_t burst_deacts;	/* deactivated for no bursts in O5 (native) */
+	/* Request_Password (uci request_password): replies are counted, the
+	 * password itself is never kept or shown.
+	 */
+	int64_t pw_req_mono;
+	bool pw_logged;
+	uint32_t pw_replies;
 };
 
 /* Downstream BOSA on the ZX279201 FTTR port, chosen by DT zte,fttr-bob */
@@ -400,6 +435,18 @@ struct fttr_cfg {
 	int8_t sym_cfg;		/* -1: auto (DT zte,miniolt-pontype), else enum fttr_sym_mode */
 	uint8_t urx_profile;	/* enum fttr_urx_profile */
 	bool sym_tcont_ff;	/* debug: enable URX T-CONT 0xff (stock never does) */
+	/* Plain GPON ONUs (#323). Defaults keep the behaviour as it was. */
+	bool debug;		/* raw info3/info4 of garbled PLOAMu, URX deltas */
+	uint8_t urx_native;	/* enum fttr_urx_native, read at start only */
+	bool urx_native_wincfg_set;	/* raw overrides, native only, start only */
+	bool urx_native_ponrst_set;
+	uint32_t urx_native_wincfg;
+	uint32_t urx_native_ponrst;
+	uint8_t t3_preranged;	/* broadcast EBL override, native only; 0 = default */
+	uint8_t t3_ranged;
+	bool keepalive_by_burst;	/* counted bursts refresh last_seen */
+	bool request_password;	/* Request_Password after ranging, reply logged masked */
+	bool o5_burst_watchdog;	/* native: deactivate a silent ONU early (default on) */
 	uint32_t guaranteed_mbps;
 	uint32_t max_mbps;
 	uint16_t iptv_vlan;
@@ -427,6 +474,13 @@ enum fttr_urx_profile {
 	FTTR_URX_AUTO = 0,
 	FTTR_URX_LEGACY,	/* bit order reversed in rxcfg, as validated with 1.244G slaves */
 	FTTR_URX_STOCK,		/* stock: bit_order_en in xgpon_sel, rxcfg 0x16c */
+};
+
+/* zte_fttr.global.urx_native_profile: receiver setup with a 1.244G SerDes */
+enum fttr_urx_native {
+	FTTR_URX_NATIVE_LEGACY = 0,	/* wincfg 0x2f29ffff, ponrst 0x90228300, as before */
+	FTTR_URX_NATIVE_STOCK,		/* stock xpondrv chip 0xffff values (emulated) */
+	FTTR_URX_NATIVE_STOCK_FULL,	/* + xgpon_sel/rxcfg bit order pair and plo_byte_g */
 };
 
 enum fttr_drift_mode {
@@ -487,6 +541,17 @@ struct fttr_ctx {
 	uint8_t qwin_rate;	/* rate of the quiet window played last */
 	uint32_t sym_windows;	/* worktype 1 windows played */
 	uint32_t sym_sn;	/* serial numbers answered at 2.488G */
+	/* 1.244G native receiver setup in effect (urx_2x false only) */
+	uint8_t urx_native_prof;	/* enum fttr_urx_native */
+	uint32_t urx_native_wincfg;
+	uint32_t urx_native_ponrst;
+	/* Global URX counters: raw values and the difference over the last poll */
+	bool urx_ctr_have;	/* urx_ctr_raw holds a reading */
+	bool urx_ctr_valid;	/* urx_ctr_delta covers urx_ctr_ms */
+	int64_t urx_ctr_read_ms;
+	uint32_t urx_ctr_ms;
+	uint32_t urx_ctr_raw[ZX201_URX_CTR_REGS];
+	uint32_t urx_ctr_delta[ZX201_URX_CTR_FIELDS];
 	struct fttr_cfg cfg;
 	struct ux3326_ctx bosa;
 	struct fttr_onu onus[FTTR_MAX_ONUS];
@@ -578,6 +643,12 @@ int zx201_olt_reauth(struct fttr_ctx *ctx, int onu_id);
 void zx201_olt_drift_tick(struct fttr_ctx *ctx);
 const char *zx201_sym_mode_name(uint8_t mode);
 int zx201_olt_eqd_nudge(struct fttr_ctx *ctx, int onu_id, int bits);
+int zx201_urx_counters_read(struct fttr_ctx *ctx, uint32_t raw[ZX201_URX_CTR_REGS]);
+uint32_t zx201_urx_ctr_reg(unsigned int i);
+const char *zx201_urx_ctr_name(unsigned int i);
+const char *zx201_urx_native_name(uint8_t prof);
+uint8_t zx201_t3_preranged(const struct fttr_ctx *ctx);
+uint8_t zx201_t3_ranged(const struct fttr_ctx *ctx);
 
 /* omci_olt.c */
 int omci_olt_open(struct fttr_ctx *ctx);

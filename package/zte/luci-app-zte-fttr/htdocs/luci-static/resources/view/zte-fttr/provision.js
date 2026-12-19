@@ -71,6 +71,28 @@ return view.extend({
 		var ldInput = E('input', { 'type': 'checkbox', 'checked': cfg.loid_dup_check ? 'checked' : null });
 		var lrIn = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '5', 'max': '600', 'value': String(cfg.loid_retry_sec || 30) });
 
+		/* 普通 GPON 光猫兼容与接收诊断（高级） */
+		var dbgInput = E('input', { 'type': 'checkbox', 'checked': cfg.debug ? 'checked' : null });
+		var unSel = E('select', { 'class': 'zfttr-select' }, mkOpts([
+			['legacy', 'legacy（沿用原有写法，默认）'],
+			['stock', 'stock（原厂驱动推算值：wincfg/ponrst/hunt_time/nbcdr）'],
+			['stock_full', 'stock_full（另加原厂位序组合与 plo_byte_g）']
+		], cfg.urx_native_profile || 'legacy'));
+		var unWin = E('input', { 'class': 'zfttr-input', 'maxlength': '10', 'value': cfg.urx_native_wincfg || '', 'placeholder': '留空 = 跟随配置档，例如 0x00041f1b' });
+		var unRst = E('input', { 'class': 'zfttr-input', 'maxlength': '10', 'value': cfg.urx_native_ponrst || '', 'placeholder': '留空 = 跟随配置档，例如 0x902c8300' });
+		var t3pIn = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '1', 'max': '255', 'value': cfg.t3_preranged || '', 'placeholder': '留空 = 默认 40' });
+		var t3rIn = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '1', 'max': '255', 'value': cfg.t3_ranged || '', 'placeholder': '留空 = 默认 32' });
+		var kaInput = E('input', { 'type': 'checkbox', 'checked': cfg.keepalive_by_burst ? 'checked' : null });
+		var pwInput = E('input', { 'type': 'checkbox', 'checked': cfg.request_password ? 'checked' : null });
+		var wdInput = E('input', { 'type': 'checkbox', 'checked': cfg.o5_burst_watchdog !== false ? 'checked' : null });
+		var rxModeText = olt.urx_rx_mode === 'native' ?
+			('本机上行为原生 1.244G 接收，下面的原生接收项生效；当前配置档：' + (olt.urx_native_profile || 'legacy')) :
+			olt.urx_rx_mode === '2x' ? '本机上行为 2 倍过采样接收（如 G7615AV5、G100P），下面标注“仅原生 1.244G”的项不生效' :
+			'守护进程未运行，无法判断上行接收方式';
+		var mkCheck = function(input, text) {
+			return E('label', { 'style': 'display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--zfttr-muted);' }, [ input, ' ' + text ]);
+		};
+
 		var authText = function(o) {
 			var why = { 1: '认证成功', 2: 'LOID 不符', 3: '密码错误', 4: 'LOID 重复' };
 			var st = o.auth_state || 'open';
@@ -253,6 +275,59 @@ return view.extend({
 								});
 							}
 						}, '保存 LOID 设置')
+					])
+				])
+			]),
+			E('div', { 'class': 'zfttr-card' }, [
+				E('div', { 'class': 'zfttr-head' }, [
+					E('div', {}, [
+						E('h3', { 'class': 'zfttr-title' }, '普通 GPON 光猫兼容与接收诊断（高级）'),
+						E('div', { 'class': 'zfttr-sub' }, '用于排查非 ZTE FTTR 的普通 GPON 光猫接不上的问题。默认值与原来的行为相同，不了解时请保持默认。诊断计数可用 ubus call zte.fttr status 查看（urx 一项）。')
+					])
+				]),
+				E('div', { 'class': 'zfttr-sub', 'style': 'margin:0 0 10px;' }, rxModeText),
+				E('div', { 'class': 'zfttr-form' }, [
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '调试日志'), mkCheck(dbgInput, '记录 CRC 错误 PLOAMu 的原始 info3/info4，以及每轮的上行接收计数') ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '原生接收配置档（仅原生 1.244G）'), unSel ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'wincfg 覆盖值（仅原生 1.244G）'), unWin ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'ponrst 覆盖值（仅原生 1.244G）'), unRst ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '测距前 T3 前导字节（仅原生 1.244G）'), t3pIn ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '测距后 T3 前导字节（仅原生 1.244G）'), t3rIn ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '按收到的 burst 保活'), mkCheck(kaInput, '接收端计到从光猫的 burst 时也算在线（默认关闭）') ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '测距后请求密码'), mkCheck(pwInput, '发送 Request_Password，日志只记录是否收到应答，不显示密码内容（默认关闭）') ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'O5 无上行提前去激活（仅原生 1.244G）'), mkCheck(wdInput, '进入 O5 后 10 秒内既没有 burst，也没有 PLOAM/OMCI 应答时，提前让其重新注册（默认开启）') ]),
+					E('div', { 'class': 'zfttr-sub', 'style': 'margin:6px 0 10px;' }, '原生接收配置档和 wincfg/ponrst 覆盖值只在 zte-fttrd 启动时写入；保存后服务会重启，已在线的从光猫会重新注册。改回 legacy 并重启即可恢复原来的寄存器值。'),
+					E('div', { 'class': 'zfttr-actions' }, [
+						E('button', {
+							'type': 'button',
+							'class': 'zfttr-btn zfttr-btn-primary',
+							'click': function(ev) {
+								var btn = ev.currentTarget;
+								if (btn) btn.disabled = true;
+								api.setReceiver({
+									debug: dbgInput.checked,
+									urx_native_profile: unSel.value,
+									urx_native_wincfg: unWin.value.trim(),
+									urx_native_ponrst: unRst.value.trim(),
+									t3_preranged: String(t3pIn.value || '').trim(),
+									t3_ranged: String(t3rIn.value || '').trim(),
+									keepalive_by_burst: kaInput.checked,
+									request_password: pwInput.checked,
+									o5_burst_watchdog: wdInput.checked
+								}).then(function(res) {
+									if (btn) btn.disabled = false;
+									if (res && res.ok === false)
+										ui.addTimeLimitedNotification(null, E('p', {}, res.error || '接收诊断设置保存失败'), 4500, 'danger');
+									else {
+										ui.addTimeLimitedNotification(null, E('p', {}, '接收诊断设置已保存，zte-fttrd 正在重启'), 3000, 'notice');
+										self.reloadView(container);
+									}
+								}).catch(function(err) {
+									if (btn) btn.disabled = false;
+									ui.addTimeLimitedNotification(null, E('p', {}, (err && err.message) ? err.message : String(err)), 4500, 'danger');
+								});
+							}
+						}, '保存接收诊断设置')
 					])
 				])
 			]),

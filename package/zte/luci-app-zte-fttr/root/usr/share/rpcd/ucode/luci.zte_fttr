@@ -137,6 +137,22 @@ function valid_loid_str(s, max_len) {
 const LOID_AUTH_MODES = [ 'legacy', 'loid', 'loid_pw', 'accept_any' ];
 const LOID_MES = [ 'auto', 'ctc_65530', 'itu_256' ];
 const LOID_PROFILES = [ 'ct_fttr', 'custom' ];
+const URX_NATIVE_PROFILES = [ 'legacy', 'stock', 'stock_full' ];
+
+/* Empty, or a 32-bit register value written as 0x + 1..8 hex digits */
+function valid_reg_hex(v) {
+	return v == '' || match(v, /^0x[0-9a-fA-F]{1,8}$/) != null;
+}
+
+/* Empty (default), or 1..255 type 3 preamble bytes */
+function valid_t3(v) {
+	if (v == '')
+		return true;
+	if (!match(v, /^[0-9]{1,3}$/))
+		return false;
+	const n = +v;
+	return n >= 1 && n <= 255;
+}
 
 function valid_vlan(v) {
 	const n = +v;
@@ -263,7 +279,17 @@ const methods = {
 				loid: valid_loid_str(g.loid, 24) ? (g.loid || '') : '',
 				loid_password_set: !!(g.loid_password && length(g.loid_password)),
 				loid_dup_check: g.loid_dup_check == '1',
-				loid_retry_sec: +(g.loid_retry_sec || 30)
+				loid_retry_sec: +(g.loid_retry_sec || 30),
+				/* Plain GPON ONUs and receiver diagnostics */
+				debug: g.debug == '1',
+				urx_native_profile: (g.urx_native_profile in URX_NATIVE_PROFILES) ? g.urx_native_profile : 'legacy',
+				urx_native_wincfg: valid_reg_hex(g.urx_native_wincfg || '') ? (g.urx_native_wincfg || '') : '',
+				urx_native_ponrst: valid_reg_hex(g.urx_native_ponrst || '') ? (g.urx_native_ponrst || '') : '',
+				t3_preranged: valid_t3(g.t3_preranged || '') ? (g.t3_preranged || '') : '',
+				t3_ranged: valid_t3(g.t3_ranged || '') ? (g.t3_ranged || '') : '',
+				keepalive_by_burst: g.keepalive_by_burst == '1',
+				request_password: g.request_password == '1',
+				o5_burst_watchdog: g.o5_burst_watchdog != '0'
 			};
 
 			const saved_onus = {};
@@ -382,7 +408,9 @@ const methods = {
 					rogue_slot: rogue_alarm ? (daemon?.rogue_slot ?? -1) : -1,
 					online_count: daemon?.online_count || 0,
 					loid_auth: daemon?.loid_auth || null,
-					loid_invalid: !!daemon?.loid_invalid
+					loid_invalid: !!daemon?.loid_invalid,
+					urx_rx_mode: (daemon?.urx_rx_mode == 'native' || daemon?.urx_rx_mode == '2x') ? daemon.urx_rx_mode : null,
+					urx_native_profile: (daemon?.urx_native_profile in URX_NATIVE_PROFILES) ? daemon.urx_native_profile : null
 				},
 				onus: onus
 			};
@@ -543,6 +571,53 @@ const methods = {
 
 			/* Slaves admitted under other rules register again */
 			bus_call('zte.fttr', 'reload');
+			return { ok: true };
+		}
+	},
+
+	/* Plain GPON ONUs and receiver diagnostics. urx_native_* are read when
+	 * zte-fttrd starts, so it is restarted (every slave registers again).
+	 */
+	set_receiver: {
+		args: { payload: {} },
+		call: function(req) {
+			const p = req.args?.payload || {};
+			const prof = '' + (p.urx_native_profile ?? 'legacy');
+			const wincfg = trim('' + (p.urx_native_wincfg ?? ''));
+			const ponrst = trim('' + (p.urx_native_ponrst ?? ''));
+			const t3p = trim('' + (p.t3_preranged ?? ''));
+			const t3r = trim('' + (p.t3_ranged ?? ''));
+
+			if (!(prof in URX_NATIVE_PROFILES))
+				return { ok: false, error: '原生接收配置档无效' };
+			if (!valid_reg_hex(wincfg) || !valid_reg_hex(ponrst))
+				return { ok: false, error: 'wincfg / ponrst 需留空或写成 0x 开头的十六进制（最多 8 位）' };
+			if (!valid_t3(t3p) || !valid_t3(t3r))
+				return { ok: false, error: 'T3 前导长度需留空或为 1..255 的整数' };
+
+			const uci = cursor();
+			uci.load('zte_fttr');
+			if (!uci.get('zte_fttr', 'global'))
+				uci.set('zte_fttr', 'global', 'fttr');
+			const setopt = (k, v) => {
+				if (length(v))
+					uci.set('zte_fttr', 'global', k, v);
+				else
+					uci.delete('zte_fttr', 'global', k);
+			};
+			uci.set('zte_fttr', 'global', 'debug', p.debug ? '1' : '0');
+			uci.set('zte_fttr', 'global', 'urx_native_profile', prof);
+			setopt('urx_native_wincfg', wincfg);
+			setopt('urx_native_ponrst', ponrst);
+			setopt('t3_preranged', t3p);
+			setopt('t3_ranged', t3r);
+			uci.set('zte_fttr', 'global', 'keepalive_by_burst', p.keepalive_by_burst ? '1' : '0');
+			uci.set('zte_fttr', 'global', 'request_password', p.request_password ? '1' : '0');
+			uci.set('zte_fttr', 'global', 'o5_burst_watchdog', (p.o5_burst_watchdog === false) ? '0' : '1');
+			uci.commit('zte_fttr');
+
+			if (uci.get('zte_fttr', 'global', 'enabled') == '1')
+				system(['/bin/sh', '-c', '(/etc/init.d/zte-fttrd restart >/dev/null 2>&1) &']);
 			return { ok: true };
 		}
 	},

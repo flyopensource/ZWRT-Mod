@@ -2344,8 +2344,12 @@ static void zx201_dba_provisional(struct fttr_ctx *ctx, int64_t now)
 				return;
 			}
 			busy = "online";
-		} else if (o->state != ONU_STATE_OFFLINE && !busy) {
-			busy = "registering";
+		} else if (o->state == ONU_STATE_O4_RANGING && !busy) {
+			/* The only state of a slave registering but not online
+			 * (an FTTR reload with enabled 0 leaves O5 / OMCI
+			 * synced behind without online)
+			 */
+			busy = "ranging";
 		}
 	}
 	if (now - ctx->dba_prov_mono < FTTR_DBA_CONFIRM_SEC)

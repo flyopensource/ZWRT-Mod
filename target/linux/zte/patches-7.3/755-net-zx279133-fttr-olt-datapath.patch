@@ -295,7 +295,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		   READ_ONCE(eth->fttr_enabled) ? 1U : 0U,
  		   READ_ONCE(eth->zfp_fttr_active) ? 1U : 0U,
  		   ZX279133_ZX201_FTTR_UNI_PORT, eth->miniolt_hash_table_id,
-@@ -1485,10 +1602,43 @@ static int zx279133_fttr_debugfs_show(struct seq_file *s, void *unused)
+@@ -1485,10 +1602,48 @@ static int zx279133_fttr_debugfs_show(struct seq_file *s, void *unused)
  		   READ_ONCE(eth->fttr_up_hw) ? 1U : 0U,
  		   READ_ONCE(eth->fttr_up_hw_active) ? 1U : 0U,
  		   READ_ONCE(eth->fttr_up_gem_ok) ? 1U : 0U,
@@ -321,17 +321,22 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +{
 +	struct zx279133_eth *eth = s->private;
 +	struct zx279133_fttr_fdb_entry *e;
-+	unsigned long now = jiffies;
 +	unsigned int bkt;
 +
 +	rcu_read_lock();
 +	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
-+		hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[bkt], hnode)
++		hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[bkt], hnode) {
++			/* updated first: an entry refreshed meanwhile reads 0 */
++			unsigned long upd = READ_ONCE(e->updated);
++			unsigned long now = jiffies;
++
 +			seq_printf(s, "%pM vid=%u gem=0x%04x onu=%u age=%u hw=%u\n",
 +				   e->addr, READ_ONCE(e->vid),
 +				   READ_ONCE(e->gemport), READ_ONCE(e->onu_id),
-+				   jiffies_to_msecs(now - READ_ONCE(e->updated)) / 1000U,
++				   time_after(now, upd) ?
++				   jiffies_to_msecs(now - upd) / 1000U : 0U,
 +				   READ_ONCE(e->zrow.words) ? 1U : 0U);
++		}
 +	}
 +	rcu_read_unlock();
 +	return 0;
@@ -340,7 +345,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  #endif
  
  static void zx279133_fttr_cleanup(void *data)
-@@ -1523,6 +1673,7 @@ static void zx279133_fttr_cleanup(void *data)
+@@ -1523,6 +1678,7 @@ static void zx279133_fttr_cleanup(void *data)
  #ifdef CONFIG_DEBUG_FS
  	debugfs_remove(eth->fttr_debugfs);
  	eth->fttr_debugfs = NULL;
@@ -348,7 +353,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  #endif
  }
  
-@@ -1538,6 +1689,8 @@ int zx279133_fttr_init(struct zx279133_eth *eth)
+@@ -1538,6 +1694,8 @@ int zx279133_fttr_init(struct zx279133_eth *eth)
  		INIT_HLIST_HEAD(&eth->fttr_fdb_ht[i]);
  	eth->fttr_hairpin_en = true;
  	eth->fttr_client_isolate = false;
@@ -357,7 +362,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	atomic64_set(&eth->fttr_isolate_tx_drops, 0);
  	atomic64_set(&eth->fttr_isolate_rx_drops, 0);
  	atomic64_set(&eth->fttr_rx_no_gem, 0);
-@@ -1622,6 +1775,8 @@ int zx279133_companion_fttr_register(struct zx279133_eth *eth)
+@@ -1622,6 +1780,8 @@ int zx279133_companion_fttr_register(struct zx279133_eth *eth)
  	eth->fttr_debugfs = debugfs_create_file("zx279133-fttr", 0400, NULL,
  						eth,
  						&zx279133_fttr_debugfs_fops);

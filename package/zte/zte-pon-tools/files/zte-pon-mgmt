@@ -169,7 +169,7 @@ fw_sec() {
 }
 
 cmd_up() {
-	local vid="$1" proto="$2" ip="$3" mask="$4" gw="$5" pon dev s input reup=0
+	local vid="$1" proto="$2" ip="$3" mask="$4" gw="$5" pon dev s input reup=0 mac
 
 	valid_vid "$vid" || usage
 	case "$proto" in
@@ -235,10 +235,22 @@ cmd_up() {
 		uset network "$IFACE.peerdns" 0
 		udel network "$IFACE.ipaddr"
 		udel network "$IFACE.netmask"
+		# The master's dnsmasq keeps one lease per client (client-id, else
+		# MAC) across subnets, and the LAN side of this unit asks it too
+		# with 01:<MAC>: an RFC 4361 client-id of its own (IAID = VID,
+		# DUID-LL of the PON MAC) keeps the two leases apart.
+		mac="$(cat "/sys/class/net/$pon/address" 2>/dev/null | tr -d ':' | tr 'A-F' 'a-f')"
+		case "$mac" in
+		[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+			uset network "$IFACE.clientid" "ff$(printf '%08x' "$vid")00030001$mac" ;;
+		*)
+			log warn "no MAC for $pon: default DHCP client-id on $dev" ;;
+		esac
 	else
 		uset network "$IFACE.ipaddr" "$ip"
 		uset network "$IFACE.netmask" "$mask"
 		udel network "$IFACE.peerdns"
+		udel network "$IFACE.clientid"
 	fi
 	udel network "$IFACE.gateway"
 

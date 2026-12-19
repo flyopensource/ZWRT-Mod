@@ -56,7 +56,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 
 - **Zone G（`PC 5272..8191`，2,920 槽）**：`< 8192` 13-bit 条件分支黄金核心区（已用 `5272..5747`；**`PC 5748..8191` 共 `2,444+` 槽黄金预留池严格冻结**，仅限 `<= 16` 槽 `13-bit CBR/BREG` 直接跳转极小桩申请）。
 - **Zone E1（`PC 8192..10799`，2,608 槽）**：通用 `>= 8192` 扩展主池（已用 `8192..9063` 承载 RSS、ONU/PPPoE、OMCI 及 `ZX279132` 序言，另有 `9324..9355` 为 4-Bulk DDR Miss-Chain；**`PC 9064..9323` 与 `9356..10799` 共 `1,704` 槽开放申请**）。
-- **Zone E2A（`PC 10800..11799`，1,000 槽）**：流控/无线/伴侣/隧道扩展池（已用 `10800..11335`，其中 `zfp-fttr` 下行占 `11316..11327`、上行 GEM CPU 尾占 `11328..11335`）。`PC 11336..11799` 本轮按 lane 固定分配（4 对齐）：`11336..11351` 内核 L2B 统计桶、**`11352..11383` 组播（`zfp-fttr-mcgem` 占 `11352..11359`，其余为组播预留）**、`11384..11447` fttr-olt-hw、`11448..11575` tunnel-hw、`11576..11607` wired-wan-hw、`11608..11671` av5-wifi-mesh、`11672..11799` 预留。
+- **Zone E2A（`PC 10800..11799`，1,000 槽）**：流控/无线/伴侣/隧道扩展池（已用 `10800..11335`，其中 `zfp-fttr` 下行占 `11316..11327`、上行 GEM CPU 尾占 `11328..11335`）。`PC 11336..11799` 本轮按 lane 固定分配（4 对齐）：`11336..11351` 内核 L2B 统计桶、**`11352..11383` 组播（`zfp-fttr-mcgem` 占 `11352..11359`，实验性 `zfp-mcast-route` 占 `11360..11383`，默认不装载但槽位保留）**、`11384..11447` fttr-olt-hw、`11448..11575` tunnel-hw、`11576..11607` wired-wan-hw、`11608..11671` av5-wifi-mesh、`11672..11799` 预留。
   - 有线/WAN 分段 `11576..11607`（`ZFP_WIRED_WAN_START..END`，`static_assert` 守界）：`zfp-l2b-ut-ovf` 占 `11576..11579`，其余 `11580..11607` 留给本分段。
 - **Zone E2B（`PC 11800..12207`，408 槽）**：代理/TUN/分片/加密扩展池（已用 `11800..11879`；**`PC 11880..12207` 共 `328` 槽开放申请**，`12208+` 为原厂静态尾表禁区）。
 
@@ -80,6 +80,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 | **`zfp-l2b-ut-ovf`** | Zone E2A (`11576..11579`) | `zfp-l2b` 第 7 个无标签入口端口（LAN 1..6 + FTTR `UNI56`）的 `in_port` CBR 与落空 JMP，由 Ext `PC 5492` 跳入 | 仅当网桥需要 7 个无标签 LAN 口时写入；否则 IDLE；非空闲则不覆盖并计 `ut_slots_full` |
 | **`zfp-fttr`** | Zone E2A (`11316..11327`)<br>Zone E2A (`11328..11335`) | FTTR 主机 mini-OLT `UNI56`（`fttr0`）下行 SDT `0x0c` ZCAM DA→GEM 查表与 `0x0702` 封装；`11328..11335` 为上行硬件转发的 GEM CPU 尾（由 `zfp-rss` RX 哈希出口 `PC 8891` / `8903` 动态跳入） | 仅 FTTR 主机启用；GEM CPU 尾随 `zfp-fttr` 装载，RX 哈希布局校验通过才挂钩，摘钩后 100% 刷回 IDLE |
 | **`zfp-fttr-mcgem`** | Zone E2A (`11352..11359`) | 原生组播复制发往 `UNI56` 的副本（SDT `0x0c` 未命中分支，`PC 11325` 跳入）按 DA 类型改写 GEM：组播用 `fttr_mc_gem`（默认 `0x0fff`，同原厂），广播/未知单播仍为 `0x0ffe`；队列仍为 Q4 | 仅 FTTR 主机启用；`fttr_mc_gem=0` 或模块参数 `fttr_mc_gem_boot=0` 时摘钩，PPU 重载时刷回 IDLE |
+| **`zfp-mcast-route`**（实验性，默认关） | Zone E2A (`11360..11383`)；OEM `PC 1662`、`1837` 挂钩，`PC 1714` 改 clr=1 | 路由组播（ipmr MFC，入口为 WAN/PON）走原生复制，成员字带 bit 31：每个副本 SMAC 改为路由器 MAC、TTL 减 1 并更新 IPv4 校验和（照抄单播快转 `PC 187/188`、`235..242`）；TTL ≤ 1 的副本走 OEM 例外出口 `PC 4226`；`1714` 只写 `r15[0+:6]` 的默认组路径清掉 r15 高位。**原厂没有此卸载，自研，未经台架验证** | 模块参数 `mcast_route_hw=1`（默认 0）且存在路由组时才装载挂钩；为 0 时 PPU 里什么都不写；最后一个路由组移除后摘钩，PPU 重载时刷回 IDLE；其它模块不得再改 OEM 块 `1660..1663`、`1712..1715`、`1836..1839` |
 | **`zfp-tun`** | Zone E2B (`11800..11855`) | 多 TUN 零 `sk_buff` XDP 直通（8 路流哈希记忆化归并 + `ptr_ring` 锁合并 + Per-NAPI IPv6 路由微缓存）与双栈 Fake-IP Bit-Trie 硬件分流 | `ZX279133` / `ZX279132` 随 `kmod-npu-tun` 动态启用（停用即 100% 刷回 IDLE） |
 | **`zfp-frag`** | Zone E2B (`11856..11867`) | L3 MTU 检查与分片硬件协同处理 | `ZX279133` / `ZX279132` 全机型默认启用 |
 | **`zfp-tun-class`** | Zone E2B (`11868..11879`) | 全端口 TCP TUN 旁路硬件预分类（置位独立 `META3 BIT(27)`，与 `TUN_HINT`/`L3_UNFRAG` 正交，尾部回放 `PC 8779` 接入 `ZFP_RSS2`） | 默认关闭；`tun_classify=1` 冷加载且随 `zfp-tun` 动态启停 100% 刷回 IDLE |
@@ -100,7 +101,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 | 有 PON 口的网桥默认开 snooping（`zte-mcast-offload`） | **自研** | 原厂 snooping 引擎在内核镜像里（`ioctl 0x89f0`，未解出），默认配置无法核对 |
 | 网桥无 querier 时不装硬件组（5 s 重试） | **自研** | Linux 网桥无 querier 时泛洪全部端口；硬件只复制到 MDB 成员，会漏掉 report 被抑制的收端 |
 | WAN/PON 口作 mrouter 口时不再阻止卸载；WAN/PON 口永远不当硬件成员 | **自研** | 双 VLAN IPTV 桥里 `pon.<vid>` 被 zte-iptv-ctl 钉成 mrouter；隔离改由 nft 桥表做，硬件副本不过 nft，所以硬件从不把流送回上行口 |
-| **路由组播（ipmr / ip6mr）** | **不做，留在 CPU** | 原厂 `igmp_proxy` / `mld_proxy` 只用标准 `MRT_INIT`、VIF、`MRT_ADD_MFC` / `MRT6_ADD_MFC`（软件 ipmr）；所有原厂 `.ko` 里没有 ipmr/mroute/MFC 引用；原厂组播出口 ACL（`acl_multi_vltrans_*`）只有转发/队列/GEM、VLAN、DSCP 字段，没有改 SMAC、减 TTL |
+| **路由组播（ipmr / ip6mr）** | **默认留在 CPU**；补丁 751 留了实验性口子（`mcast_route_hw`，默认 0，未经台架验证，开启：`echo 1 > /sys/module/npu/parameters/mcast_route_hw`） | 原厂 `igmp_proxy` / `mld_proxy` 只用标准 `MRT_INIT`、VIF、`MRT_ADD_MFC` / `MRT6_ADD_MFC`（软件 ipmr）；所有原厂 `.ko` 里没有 ipmr/mroute/MFC 引用；原厂组播出口 ACL（`acl_multi_vltrans_*`）只有转发/队列/GEM、VLAN、DSCP 字段，没有改 SMAC、减 TTL |
 
 ### ZFP 指令槽「登记 · 注册 · 销毁」全生命周期开发铁律
 

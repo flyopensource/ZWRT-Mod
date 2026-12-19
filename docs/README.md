@@ -5,7 +5,7 @@
 > [!TIP]
 > **开发者与社区贡献者必读**：
 > - 🛠 **[`new-device-and-pr-guide.md`](new-device-and-pr-guide.md) — ZWRT（v4.0 / ZFP V4.0）新机型适配与 Pull Request 提交标准规范**（含原厂 10 项硬件真值采集清单、通配准入 `.dts` + `community/*.mk` 模板与通用功能扩展规范、`ZFP V4.0` 四分区指令槽「登记 · 注册 · 销毁」生命周期红线、补丁 `100% 0-offset` 归口折叠门禁与实机 `zwrt-ppu-selftest` 验收流程；**提交任何 PR 前必读**）。
-> - **[`experimental-hooks.md`](experimental-hooks.md) — 默认关闭的实验性口子一览**（原厂没有对应硬件路径的自研功能：只编译进固件、默认不启用、未实机验证；列出每个口子的开关、PPU 槽位、打开后写什么和已知限制）。
+> - **[`experimental-hooks.md`](experimental-hooks.md) — 默认关闭的实验性口子一览**（原厂没有对应硬件路径的自研功能：只编译进固件、默认不启用、未实机验证；列出每个口子的开关、PPU 槽位、打开后写什么和已知限制）。文末《已转为正式功能（本轮）》一节说明本轮转为默认开启的三项：FTTR 硬件 DBA、带标签 LAN/PON 转 Wi-Fi（D-21 tagged）、有线同口路由回环（自研，偏离原厂），以及它们的关闭方法。
 
 > [!WARNING]
 > **刷机前必读安全红线**

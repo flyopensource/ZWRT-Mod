@@ -12,6 +12,8 @@
 
 下文的开关都是内核模块参数，没有 uci 选项，也没有 LuCI 界面。用 `echo` 写 sysfs 只在本次开机有效，重启后回到默认值。
 
+本轮（2026-12-20）有三项从口子转成了默认开启的正式功能：FTTR 硬件 DBA、有线同口路由回环、带标签 LAN/PON 转 Wi-Fi（D-21 tagged）。它们不再属于"关闭 = 无影响"的口子，说明见文末[《已转为正式功能（本轮）》](#已转为正式功能本轮)。
+
 ## 一览
 
 | 口子 | 补丁 | 开关（默认值） | PPU 槽位 | 状态 |
@@ -19,10 +21,7 @@
 | 路由组播硬件复制 `zfp-mcast-route` | 751 | `npu.mcast_route_hw`（0） | Zone E2A `11360..11383`；OEM `PC 1662`、`1837` 挂钩，`PC 1714` 改 clr=1 | 未实机验证，默认不启用，仅展示接口 |
 | 6in4 / 6rd 双向硬件转发 `zfp-6in4` | 762 + 763 | `nf_flow_table.hw_6in4`（N）+ `fnoffload.tun_6in4_offload`（N） | Zone E2A `11448..11539`（登记 `11448..11575`）；挂钩 `PC 42`、`591`、`288`、`5718` | 未实机验证，默认不启用，仅展示接口 |
 | USB WAN 经 vport 47 直出 | 771 | `npu.usb_wan_egress`（`loop`） | `zfp-usb` Zone E2A `11136..11163`、Disp1936 `PC 5317` 槽；vport 47 保留 | 未实机验证，默认不启用，仅展示接口 |
-| 带标签入口转无标签 Wi-Fi（D-21 tagged） | 780 | `npu.wifi_d21_tagged`（N） | 无新槽位：只改 `zfp-l2b-wifi` 第 10 字（`PC 11110`） | 未实机验证，默认不启用，仅展示接口 |
 | 隔离 Wi-Fi VAP 留在硬件桥（D-21 isolated） | 783 | `npu.wifi_d21_isolated`（N） | Zone E2A `11608..11627`（登记 `11608..11671`）；改 `zfp-l2b-wifi` 第 11 字（`PC 11111`） | 未实机验证，默认不启用，仅展示接口 |
-| 同口 LAN↔LAN 路由回环（NAT loopback） | 746 | `fnoffload.experimental_lan_hairpin`（N） | 无 | 未实机验证，默认不启用，仅展示接口 |
-| mini-OLT 工作守恒 DBA（G12） | 无（只有设计方向） | 无 | 无 | 未实现，无代码 |
 
 ## 751 `zfp-mcast-route`：路由组播硬件复制
 
@@ -89,16 +88,6 @@
   - 这类板子上运行时改成 `auto` / `direct`，要到下次微码装载才生效（或者作为模块参数在加载时传入）；在那之前 USB WAN 仍走 CPU。运行时从 `direct` 切回 `loop`，已经写进去的 D22 字留到下次装载。
 - **状态**：未实机验证，默认不启用，仅展示接口。
 
-## 780 `wifi_d21_tagged`：带标签入口转无标签 Wi-Fi
-
-- **做什么**：D-21（`zfp-l2b-wifi`，Zone E2A `11100..11115`）第 10 字原来是 `CBR 1591 if r2[4]`：带标签入口的二层帧一律上送 CPU。打开后这个字改成 NOP，带标签入口的帧在硬件里转给无标签的 Wi-Fi 端口。前提是 D-13 v2 的 EG_UNTAG（`5461..5468`）已经剥掉标签并修正了 r20 的长度和头偏移，Wi-Fi 出口在 `4873` 按 r20[16] 重算 r6，和有线出口在 `924` 的做法一样。
-- **为什么只是口子**：自研路径，原厂里没找到对应做法，没有上台架验证。默认带标签入口仍走 CPU。
-- **开 / 关**：`echo 1 > /sys/module/npu/parameters/wifi_d21_tagged` 打开，写 0 关闭。写参数会触发一次 l2br 同步，重建 D-21。查看：debugfs `zx279133_wifi` 的 `policy:` 行里的 `d21_tagged=`。
-- **PPU 槽位**：没有新槽位，只改 `zfp-l2b-wifi` 第 10 字（`PC 11110`）。
-- **打开后写什么**：只有当某个网桥既有 Wi-Fi 端口、又有带标签的来源（带标签的 LAN 成员或子接口、带标签的 PON）时才把第 10 字写成 NOP；否则保留原字。所以没有 VLAN 的配置即使打开，PPU 镜像也不变。
-- **已知限制**：依赖 D-13 v2 EG_UNTAG 已经剥标签；其它情况没有核对。
-- **状态**：未实机验证，默认不启用，仅展示接口。
-
 ## 783 `zfp-l2b-wifi-iso`：隔离 Wi-Fi VAP 留在硬件桥
 
 - **做什么**：同一个网桥里有两个及以上 `isolate 1`（`BR_ISOLATED`）的 MT7916 WOE VAP 时，让它们留在硬件二层桥里。`zfp-l2b-wifi` 第 11 字从 `JMP 4842` 改成跳到 `11608`，在那里按原厂 `PC 4737..4741` / `4864..4868` 的写法查 SDT `0x65` 的源、目的 VAP：两边都带隔离位 r36[24] 就在 PPU 里丢弃（`4256`），查不到上送 CPU，其余回到 `4842`。
@@ -110,26 +99,6 @@
   - 只对 MT7916 WOE VAP 有效（AV5），其它隔离端口仍不进硬件桥。
   - 同 VAP 流量仍被 `zfp-l2b` 的同口检查上送；泛洪和未知 DA 仍走 CPU。所以隔离↔隔离在硬件里永远不会转发。
 - **状态**：未实机验证，默认不启用，仅展示接口。
-
-## 746 `experimental_lan_hairpin`：同口 LAN↔LAN 路由回环
-
-- **做什么**：从同一个 LAN 口进出、入口无标签且规则不 push VLAN 的 LAN↔LAN 路由流（NAT loopback，或一个口上的两个子网），默认留在软件，`/proc/net/nf_flowtable_hw` 里记一个专门的拒绝原因。打开后这类流也下发硬件。入口带标签或规则 push VLAN 的同口流本来就会下发，不受这个参数影响。例外是 FTTR 的 UNI 56（`fttr0`）：入口和出口都是 UNI 56 的路由流一律留在软件，不看标签和 push，这个参数也打不开（见下面的限制）。
-- **为什么只是口子**：硬件能不能把帧从入口原路送回去没有证实；`zfp-l2b` 桥接路径本来就特意把 `in_port == da_port` 上送 CPU。没有上台架验证。
-- **开 / 关**：`echo 1 > /sys/module/fnoffload/parameters/experimental_lan_hairpin` 打开，写 0 关闭（只影响之后新下发的流）。
-- **PPU 槽位**：无。
-- **打开后写什么**：不改 PPU 程序，只是让这类流的表项进硬件流表。
-- **已知限制**：FTTR 主猫上，`zfp-fttr-hp` 的反射丢弃（以及开了从猫隔离时的 56→56 丢弃）分不清路由帧和桥接帧。所以 755 的 `zx279133_flow_parse()` 把入口和出口都是 UNI 56 的路由流一律留在 CPU（例如从猫 A 下的客户端访问从猫 A 的管理地址、从猫之间的跨子网路由），`experimental_lan_hairpin` 对它们不起作用。这个参数只影响其它 LAN 口。
-- **状态**：未实机验证，默认不启用，仅展示接口。
-
-## 755 / G12：mini-OLT 工作守恒 DBA（只有设计方向）
-
-- **做什么**：FTTR 主猫 mini-OLT 的上行 DBA 现在是静态均分：N 台从猫时每台大约分到总上行的 1/N，空闲带宽不能借给忙的从猫；`guaranteed_mbps` / `max_mbps` 也没有用上。设计方向是把 `zte-fttrd` `zx201_olt.c` 的 `zx201_dba_rebuild_steady_map` 改成工作守恒 DBA，先确认原厂用哪种 DBA 模式，再统一默认值。
-- **为什么只是口子**：原厂用哪种 DBA 模式还没有确认；本轮没有实现。
-- **开 / 关**：无。树里没有代码、没有参数，也没有设计文档。
-- **PPU 槽位**：无。DBA 在 ZX201 的 DBA 寄存器里，不占 PPU。
-- **打开后写什么**：无。
-- **已知限制**：`max_mbps` 维持原厂值（1230 / 2460），不变。
-- **状态**：未实现，无代码。
 
 ## 看过但不算口子的默认关闭开关
 
@@ -155,3 +124,58 @@
 - WOE 重排序自动回到硬件和看门狗；
 - 有线 G19 / G22 / G23；
 - FTTR FDB 1024。
+
+## 已转为正式功能（本轮）
+
+下面三项以前列在本文的口子清单里（D-21 tagged、同口 LAN 回环默认关闭；DBA 只有设计方向），用户 2026-12-20 决定转为正式功能，**默认开启**。它们都**还没有上过台架**，要在统一验收里实测，验收项见各功能的"验收"一条。三项都保留了关闭开关，关掉后回到以前的行为。
+
+| 功能 | 补丁 / 包 | 开关（默认值） | 原厂 | 验收 |
+|---|---|---|---|---|
+| FTTR mini-OLT 硬件 DBA（ZX201 SR-DBA） | `zte-fttrd`（`zx201_dba.c`、`zx201_olt.c`），`luci-app-zte-fttr` | uci `zte_fttr.global.dba_mode`（`hw`） | **照原厂** | 统一验收：门槛 0 + T1..T8 |
+| 有线同口路由回环（NAT loopback、单口多子网 / 多 VLAN） | 746（参数）、755（UNI 56 / 57 例外） | `fnoffload.lan_hairpin`（Y），旧名 `experimental_lan_hairpin` 是别名 | **偏离原厂（自研）** | 统一验收：B1..B7 |
+| 带标签 LAN/PON 转无标签 Wi-Fi（D-21 tagged） | 735（模板 `PC 5464`、`zfp-l2b-tpid`）、780、783 | `npu.wifi_d21_tagged`（Y） | **照原厂** | 统一验收：第 0..8 项，第 6、7 项必过 |
+
+### FTTR mini-OLT 硬件 DBA（`dba_mode`，默认 `hw`）
+
+- **做什么**：主猫 mini-OLT 的上行带宽默认交给 ZX201 自带的硬件 SR-DBA 按需分配（工作守恒：空闲从猫的带宽借给忙的从猫）。启动流程照原厂 G7615AV5 `xpondrv` 的 `Sub_DbaManagerEnable`：寄存器只按读改写改需要的字段，清 T-CONT 动态表，执行 `BwMapInitToHW`，最后启动引擎。T-CONT 表由 `zx201_dba.c` 按原厂参数生成：OMCC 固定 44 B/map；数据 T-CONT fixed 100000 B/s、assured 200000 B/s、max 1230 Mb/s（1.244G 上行）或 2460 Mb/s（2.488G 上行）。发现和测距窗口改走 SN 内存，不再停 DBA 引擎。
+- **原厂**：照原厂。原厂 AV5 主猫就是用硬件 DBA；以前的静态平分（每帧按台数均分、空闲带宽不能借用）是自研的过渡做法。
+- **设置**：`guaranteed_mbps` / `max_mbps` 只在 `hw` 模式下生效，对每台从猫都一样（全局）；`0` 表示原厂值（保证约 1.6 Mb/s，最大 1230 / 2460 Mb/s）。旧版本留下的占位值（`guaranteed_mbps 100`、`max_mbps 2400` / `1244`）由 `97_zte-fttr-dba` 在升级后改成 `0`，只改一次（标记 `dba_migrated=1`）。`hw` 模式下 `t3_ranged` 上限是 117。
+- **自动回退**：出现下面任一情况就单向退回 `static`（以前的静态平分，代码没改），从猫保持在线，直到下次重启服务才再试 `hw`：`bwmap_not_ready`、`start_guard`（连续 2 次启动没走完）、`start_failed`、`no_grants`（新测距的从猫写表后 4 s 没有任何上行，同时也没有别的从猫能发；或两台以上已建立的从猫在 3 s 内一起静默）、`sn_window_stuck`、`table_write_timeout`、`engine_stalled`。单台从猫掉线或拔纤不会触发回退。当前状态看 `ubus call zte.fttr status` 的 `dba_mode`、`dba_mode_active`、`dba_fallback_reason` 和 `dba` 表，LuCI 的 FTTR 配置页也会显示"当前生效 / 回退原因"。
+- **关闭**：
+  - 长期：`uci set zte_fttr.global.dba_mode='static'; uci commit zte_fttr; /etc/init.d/zte-fttrd restart`，或在 LuCI FTTR 配置页把"DBA 模式"改成静态平分（保存时自动重启服务）。改模式需要重启服务，LuCI 会自动做。
+  - 临时（到下次重启服务为止）：`ubus call zte.fttr action '{"cmd":"dba_static"}'`。
+  - 台架 T7 用的 `ubus call zte.fttr action '{"cmd":"dba_test_block"}'` 会故意关掉全部授权，用来触发自动回退，平时不要用。
+- **已知限制**：
+  - 有两台以上从猫在线时拔主猫的光纤，会被当成 `no_grants` 退回 `static`，直到下次重启服务。
+  - OMCC 照原厂 44 B/map，上行 OMCI 带宽约为以前静态 map 的 1/23；验收 T5 要确认 MIB 上传和 OMCI 往返没有明显变慢。
+  - 硬件 DBA 的实际行为（引擎出 map、DBRu、计数是否读清）要靠验收门槛 0（和原厂主猫逐项回读对比）证实，门槛 0 不过就不能把 `hw` 当默认发布。
+- **PPU 槽位**：无。DBA 在 ZX201 的寄存器里，不占 PPU。不写激光发射使能寄存器，不碰激光租约。
+- **验收**：门槛 0（原厂主猫与本固件寄存器、T-CONT 表回读对比）和 T1..T8（单台满速、多台均分与借用、`max_mbps`/`guaranteed_mbps`、负载下延迟、OMCC 44 B/map、新从猫注册、自动回退、拔插 5 次不回退）。
+
+### 有线同口路由回环（`fnoffload.lan_hairpin`，默认 Y）
+
+- **做什么**：从同一个有线 LAN 口进出的 LAN↔LAN 路由流（NAT loopback 的 SNAT + DNAT 双改写，或同一个口上的两个子网 / 两个 VLAN 之间的路由），带不带 VLAN 都下发硬件。只对多口机型（`multi_port`）的有线 LAN 口生效；非多口机型的有线同口行为不变。
+- **原厂**：**偏离原厂，自研设计**。原厂 `switch.ko` 的 `chip_tm_init` 给每个有线口的 PORTOUT 置自身位，路由 HIT 路径经过 PORTOUT 检查（intel `PC 849 → 2634`，mtk `900 → 2272`，丢弃计入 `isolate_drop`），所以原厂硬件从不把有线帧从进来的口路由回去。ZWRT 的有线 SDT 6 行不置自身位，所以硬件能放行。这条路径没有原厂可对照，只能靠统一验收证明。
+- **始终留在 CPU 的情况**（各有独立的拒绝原因，见 `/proc/net/nf_flowtable_hw`）：
+  - Wi-Fi 同 VAP 路由：`fnoffload: Wi-Fi same-VAP route kept in software (SDT 6)`。Wi-Fi 的 SDT 6 行置了自身位，进硬件会被 `PC 849 → 2634` 静默丢掉，所以所有机型都留在 CPU（修掉了以前打开 `experimental_lan_hairpin` 时 Wi-Fi 同 VAP 被黑洞的问题）；
+  - FTTR 主猫 UNI 56（`fttr0`）同口路由：`fnoffload: FTTR UNI 56 same-port route kept in software`（`zfp-fttr-hp` 分不清路由帧和桥接帧，例如从猫下的客户端访问从猫管理地址 `fttr0.4000`）；
+  - ZX201 伴随口 UNI 57（lan1）同口路由：`fnoffload: ZX201 UNI 57 same-port route kept in software`；
+  - 其它非有线口：`fnoffload: non-wired same-port route kept in software`；
+  - VID 0、QinQ、802.1ad 本来就在更早的位置被拒。
+- **关闭**：`echo 0 > /sys/module/fnoffload/parameters/lan_hairpin`（或旧名 `experimental_lan_hairpin`），只影响之后新下发的流，已在硬件里的流要等重新建连或 `conntrack -F`。关闭后有线同口流全部留在软件，原因是 `fnoffload: lan_hairpin=0: same-port LAN route in software`；**带 VLAN 的同口流也一起回到 CPU**（以前它们总是下发硬件）。这是模块参数，重启后回到默认 Y。
+- **已知限制**：NAT loopback 的两个方向都是上行、都做源地址改写（一个方向是 LAN IP，另一个是 WAN IP），每个 LAN 三层接口最多多占 16 个上行 WANID 中的 2 个（不经 NAT 的单口多子网只占 1 个）；没有空闲 WANID 时这条流留在软件，原因是 `fnoffload: cannot allocate NPPT WAN profile`，已有流不受影响。没有接口能直接读 STAT `0x27` `isolate_drop`，只能用收发包数和硬件流计数间接核对。
+- **PPU 槽位**：无。不改 PPU 程序，只是让这类流进硬件流表。
+- **验收**：B1 NAT loopback、B2 单口两个子网、B3 带标签同口、B4 Wi-Fi 同 VAP（必须留在 CPU）、B5 FTTR UNI 56 / ZX201 UNI 57、B6 无反射风暴和隔离丢包、B7 `lan_hairpin=0` 恢复软件，外加 WANID 用完的场景。
+
+### 带标签 LAN/PON 转无标签 Wi-Fi（`npu.wifi_d21_tagged`，默认 Y）
+
+- **做什么**：带标签的 LAN 成员 / 子接口或带标签的 PON（例如 IPTV VLAN 桥）发往同桥无标签 Wi-Fi 的二层帧，在硬件里剥标签后交给 Wi-Fi（`zfp-l2b-wifi` 第 10 字 `PC 11110` 改成 NOP）。剥标签那一步同时补上原厂的 r18[8] 修正：D-13 EG_UNTAG 模板 `PC 5464` 改成原厂 `PC 2894` / `3026` 的原字 `MOVI r18[8+:8]=14`（`0x010490001c000527`），这个字只在带标签分支执行。
+- **原厂**：照原厂。原厂 VLAN 表的剥标签动作（intel `864..876`、mtk `915..927`）之后，端口号 ≥16 的帧进 Wi-Fi 出口（`921 → 4842`），剥标签时同时修正 r18[8]。
+- **新增检查 `zfp-l2b-tpid`**：所有带标签的 L2 桥接帧，外层 TPID 必须是 `0x8100`，否则走 CPU（`zfp-l2b` Ext 末尾 `PC 5622..5627`，原来是空闲 NOP；`5383` 和 TG_HIT 的 `5547`/`5553`/`5559`/`5565` 改成 `JMP 5622`）。依据是原厂重解析（`2893..2899`）只认 `0x8100`；"单层 `0x88a8` 会被解析成带标签类型"是从 SPA TPID 表推断的，没有实测。这个检查对所有带标签的 L2 桥接帧都生效（有线、PON、Wi-Fi 出口）。VID 0、QinQ 和 802.1ad 仍走 CPU。
+- **关闭**：`echo 0 > /sys/module/npu/parameters/wifi_d21_tagged`，写参数会触发一次 l2br 同步；查看 debugfs `zx279133_wifi` 的 `policy:` 行里的 `d21_tagged=`，以及 `zx279133-l2br` 每个 slot 行末尾的 `wifi=`（Wi-Fi 口数）。关闭的副作用：
+  - 有带标签来源（带标签 LAN 成员 / 子接口、带标签 PON）的网桥里，Wi-Fi 整个退出硬件槽，所以不只是"带标签入口 → Wi-Fi"，连 Wi-Fi → 带标签出口、同槽无标签 LAN ↔ Wi-Fi 也都回到 CPU；
+  - 只剩 1 个硬件口的网桥（1 个 LAN 加 Wi-Fi，或带标签 PON 加纯 Wi-Fi）不再武装；
+  - `zfp-l2b-tpid` 和 `PC 5464` 的修正不受这个参数影响。
+- **已知限制**：VLAN 里的 PPPoE 帧在空口的 TID 固定落 BE。如果某个 STA 被置了原厂的 DSCP 改写位 r46[8]，`4983..5000` 会写进 PPPoE 头；ZWRT 目前不置这个位，但没有逐项排除。
+- **PPU 槽位**：没有新区。`zfp-l2b-tpid` 用 `zfp-l2b` 自己范围（`5356..5627`）里的 `5622..5627`，这 6 个字以后别的模块不能再用；另改 `PC 5383`、`5464`、`5547`、`5553`、`5559`、`5565` 和 `zfp-l2b-wifi` 第 10 字 `PC 11110`。
+- **验收**：第 0 项（参数 N）、第 1 项（PPU 回读）、第 2..5 项（带标签 LAN / PON 到 STA 的吞吐、上送计数、TID、DSCP/WMM）、第 6 项有线带标签回归（**必过**）、第 7 项单层 `0x88a8` / VID 0 / QinQ 负面用例（**必过**）、第 8 项运行时 Y↔N 切换。第 6 项不过时，可以只把 `5383` 和 TG_HIT 的 4 个 `JMP` 改回 `JMP 5384` 撤掉 TPID 检查，`PC 5464` 的修正保留。

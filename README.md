@@ -77,7 +77,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 | **`zfp-woe-mtk`** / **`zfp-woe-qca`** | Zone G (`5640..5715`)<br>Zone E2A (`10896..11099`) | 0-CPU WOE 无线硬件卸载互斥覆盖区：MT7916（`mt76`）与 QCN9224（`ath12k`，含 TX 池故障 SER 在线排空重武装自愈）独立适配 | 按无线芯片互斥加载；无 Wi-Fi 机型 0 槽 IDLE |
 | **`zfp-x2g5`** | Zone G (`5324..5355`)<br>Zone E2A (`11124..11179`) | `ZX279201` 伴随桥 10GBASE-R `UNI57` 2.5G 网口硬件卸载（保留硬件四元组 `RXHASH` 并支持 SSCH Port 4 硬件整形） | 仅配备 `ZX279201` 伴随桥机型启用 |
 | **`zfp-mesh`** | Zone E2A (`11180..11195`) | FTTR `UNI56` 及 802.11s / 4-addr WDS Mesh 回程与漫游硬件快转预留 | 伴随桥 / FTTR & Mesh 场景按需启用 |
-| **`zfp-usb`** | Zone E2A (`11136..11163`) | USB 网卡 / 外设 NPU 硬件回环快转（独立 vport 47 / SSCH Port 0） | 按设备树活跃 xHCI 节点动态门控加载 |
+| **`zfp-usb`** | Zone E2A (`11136..11163`) | USB 网卡 / 外设 NPU 硬件回环快转（独立 vport 47，为 USB WAN 保留 / SSCH Port 0） | 按设备树活跃 xHCI 节点动态门控加载；无空闲 SMAC0 机型的 vport 47 直出为**实验性接口、默认关闭**（原厂无 USB WAN、未实机验证；默认 `npu.usb_wan_egress=loop`，手动 `direct` 才启用） |
 | **`zfp-l2b-ut-ovf`** | Zone E2A (`11576..11579`) | `zfp-l2b` 第 7 个无标签入口端口（LAN 1..6 + FTTR `UNI56`）的 `in_port` CBR 与落空 JMP，由 Ext `PC 5492` 跳入 | 仅当网桥需要 7 个无标签 LAN 口时写入；否则 IDLE；非空闲则不覆盖并计 `ut_slots_full` |
 | **`zfp-l2b-wifi-iso`**（实验性） | Zone E2A (`11608..11627`)，预留 `11608..11671` | `zfp-l2b-wifi` 的隔离 VAP 钩子：同桥有两个及以上 `isolate 1`（`BR_ISOLATED`）VAP 时，按 SDT `0x65` 查源/目的 VAP 隔离位，隔离↔隔离在 PPU 内丢弃，隔离↔非隔离走硬件。实验性；原厂把隔离 Wi-Fi 交给 CPU（trap `0x21`）；未上台架验证 | 仅 npu 参数 `wifi_d21_isolated=Y`（默认 `N`）且同桥 ≥2 个隔离 VAP 时写入；默认关闭时从不写这段 |
 | **`zfp-fttr`** | Zone E2A (`11316..11327`)<br>Zone E2A (`11328..11335`) | FTTR 主机 mini-OLT `UNI56`（`fttr0`）下行 SDT `0x0c` ZCAM DA→GEM 查表与 `0x0702` 封装；`11328..11335` 为上行硬件转发的 GEM CPU 尾（由 `zfp-rss` RX 哈希出口 `PC 8891` / `8903` 动态跳入） | 仅 FTTR 主机启用；GEM CPU 尾随 `zfp-fttr` 装载，RX 哈希布局校验通过才挂钩，摘钩后 100% 刷回 IDLE |

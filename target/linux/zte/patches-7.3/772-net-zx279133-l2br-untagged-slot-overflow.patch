@@ -39,7 +39,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static_assert(ZFP_L2B_PC + ZFP_L2B_WORDS == ZFP_L2B_EXT_PC);
 +static_assert((ZFP_WIRED_WAN_START % 4U) == 0U &&
 +	      (ZFP_WIRED_WAN_END % 4U) == 0U &&
-+	      ZFP_WIRED_WAN_START >= ZFP_FTTR_GEM_TAIL_PC + ZFP_FTTR_GEM_TAIL_WORDS &&
++	      ZFP_WIRED_WAN_START >= ZFP_6IN4_PC + ZFP_6IN4_RANGE_WORDS &&
 +	      ZFP_WIRED_WAN_START < ZFP_WIRED_WAN_END &&
 +	      ZFP_WIRED_WAN_END <= ZFP_ZONE_E2A_END);
 +static_assert((ZFP_L2B_UT_OVF_PC % 4U) == 0U &&

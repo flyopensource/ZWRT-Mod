@@ -111,6 +111,10 @@ void zte_pond_log_event(struct zte_pond_ctx *ctx, const char *type,
 #include <net/if_arp.h>
 #endif
 
+#ifndef ZTE_SYSFS_NET
+#define ZTE_SYSFS_NET		"/sys/class/net"
+#endif
+
 static bool read_live_netdev_mac(const char *ifname, uint8_t mac_out[6])
 {
 	char path[128], line[64];
@@ -118,7 +122,7 @@ static bool read_live_netdev_mac(const char *ifname, uint8_t mac_out[6])
 
 	if (!ifname || !*ifname || !mac_out)
 		return false;
-	snprintf(path, sizeof(path), "/sys/class/net/%s/address", ifname);
+	snprintf(path, sizeof(path), ZTE_SYSFS_NET "/%s/address", ifname);
 	fp = fopen(path, "r");
 	if (!fp)
 		return false;
@@ -138,7 +142,8 @@ static void load_local_mac(struct zte_pond_ctx *ctx)
 	 * or zte-ponctl) so OMCI ME 134/46/47 and EPON OAM c7/0001 reflect the
 	 * actual on-wire MAC address.
 	 */
-	if (read_live_netdev_mac(ctx->cfg.netdev, ctx->local_mac))
+	ctx->local_mac_live = read_live_netdev_mac(ctx->cfg.netdev, ctx->local_mac);
+	if (ctx->local_mac_live)
 		return;
 	if (ctx->cfg.pon_mac_set) {
 		memcpy(ctx->local_mac, ctx->cfg.pon_mac_bytes, 6U);
@@ -1424,6 +1429,7 @@ static void poll_uci_and_live_mac(struct zte_pond_ctx *ctx,
 {
 	struct zte_cfg_file_stat cur_pon_st, cur_net_st;
 	uint8_t live_mac[6];
+	bool live_ok;
 
 	if (now_ms < ctx->next_mac_poll_ms)
 		return;
@@ -1478,9 +1484,13 @@ static void poll_uci_and_live_mac(struct zte_pond_ctx *ctx,
 		zte_secure_zero(&new_cfg, sizeof(new_cfg));
 	}
 
-	if (read_live_netdev_mac(ctx->cfg.netdev, live_mac) &&
-	    memcmp(live_mac, ctx->local_mac, 6U) != 0) {
+	live_ok = read_live_netdev_mac(ctx->cfg.netdev, live_mac);
+	/* A fallback MAC that equals the netdev's is the netdev's */
+	if (live_ok && memcmp(live_mac, ctx->local_mac, 6U) == 0)
+		ctx->local_mac_live = true;
+	if (live_ok && memcmp(live_mac, ctx->local_mac, 6U) != 0) {
 		memcpy(ctx->local_mac, live_mac, 6U);
+		ctx->local_mac_live = true;
 		zte_pond_log_event(ctx, "config",
 				   "Synced live PON MAC %02x:%02x:%02x:%02x:%02x:%02x",
 				   live_mac[0], live_mac[1], live_mac[2],

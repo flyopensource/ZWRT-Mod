@@ -1990,6 +1990,62 @@ static size_t resp_result_only(struct zte_pond_ctx *ctx, uint16_t tci,
 				&res, 1U, tx, tx_cap);
 }
 
+/*
+ * ZWRT FTTR slave marker, vendor-specific ME 65450 instance 0, read-only.
+ * Answered to Get only when the OLT is a ZWRT FTTR master. It is not in the
+ * MIB: the MIB upload never shows it, and every other action, or a Get from
+ * another OLT, gets the answer of any unknown ME.
+ *   attr 1: "ZWRT"
+ *   attr 2: capability bits, bit 0 = the management VLAN host is wanted
+ *   attr 3: MAC of the PON netdev (pon.<vid> inherits it), zero if unknown
+ */
+#define ZWRT_MARKER_CLASS	65450U
+#define ZWRT_MARKER_MASK	0xE000U
+#define ZWRT_CAP_MGMT_VLAN	0x0001U
+
+static size_t zwrt_marker_get(struct zte_pond_ctx *ctx, uint16_t tci,
+			      uint8_t action, uint8_t dev_id,
+			      uint16_t class_id, uint16_t entity_id,
+			      uint16_t req_mask, uint8_t *tx, size_t tx_cap)
+{
+	static const uint8_t zero6[6];
+	uint16_t mask = req_mask & ZWRT_MARKER_MASK;
+	uint8_t body[32];
+	size_t vlen = 0;
+
+	memset(body, 0, sizeof(body));
+	body[0] = OMCI_RES_SUCCESS;
+	put_be16(&body[1], mask);
+	if (mask & attr_bit(1)) {
+		memcpy(&body[3U + vlen], "ZWRT", 4U);
+		vlen += 4U;
+	}
+	if (mask & attr_bit(2)) {
+		put_be16(&body[3U + vlen],
+			 ctx->cfg.mgmt_vlan != ZTE_MGMT_VLAN_OFF ?
+			 ZWRT_CAP_MGMT_VLAN : 0U);
+		vlen += 2U;
+	}
+	if (mask & attr_bit(3)) {
+		memcpy(&body[3U + vlen],
+		       ctx->local_mac_live ? ctx->local_mac : zero6, 6U);
+		vlen += 6U;
+	}
+	ctx->last_tx = (struct zte_pond_last_tx){
+		true, tci, class_id, entity_id, action, OMCI_RES_SUCCESS
+	};
+	if (dev_id == 0x0bU) {
+		/* Extended: empty optional/execution masks before the values */
+		memmove(&body[7], &body[3], vlen);
+		put_be16(&body[3], 0U);
+		put_be16(&body[5], 0U);
+		return format_omci_resp(tci, action, dev_id, class_id, entity_id,
+					body, 7U + vlen, tx, tx_cap);
+	}
+	return format_omci_resp(tci, action, dev_id, class_id, entity_id,
+				body, 32U, tx, tx_cap);
+}
+
 /* The OLT sends whole seconds, so a smaller difference says nothing */
 #define OLT_TIME_MIN_STEP_S	2
 
@@ -2514,6 +2570,13 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 			*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
 						       class_id, entity_id,
 						       OMCI_RES_PARAM_ERROR, tx, tx_cap);
+			return 0;
+		}
+		if (action == OMCI_ACT_GET && class_id == ZWRT_MARKER_CLASS &&
+		    entity_id == 0U && ctx->olt_is_zwrt_fttr) {
+			*tx_len_out = zwrt_marker_get(ctx, tci, action, dev_id,
+						      class_id, entity_id,
+						      get_be16(payload), tx, tx_cap);
 			return 0;
 		}
 		if (!e) {

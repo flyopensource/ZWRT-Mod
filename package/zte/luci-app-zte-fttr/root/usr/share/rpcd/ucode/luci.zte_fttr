@@ -172,10 +172,21 @@ const MGMT_DEF_VID = 4000;
 const MGMT_DEF_IPADDR = '172.31.254.1';
 const MGMT_DEF_NETMASK = '255.255.255.0';
 const MGMT_MAX_LEASES = 256;
+const LEASE_MAX = 4096;
+const SLAVE_MAX_CANDIDATES = 8;
+/* FTTR FDB from the kernel (root-only debugfs): MACs learned behind each ONU */
+const FTTR_FDB_PATH = '/sys/kernel/debug/zx279133-fttr-fdb';
+/* The FDB has no periodic aging and only CPU-seen frames refresh an entry.
+ * Fresh = the kernel's own ZX279133_FTTR_FDB_AGE (300 s); entries older
+ * than the default 12 h DHCP lease time are dropped.
+ */
+const FDB_FRESH_AGE = 300;
+const FDB_MAX_AGE = 43200;
+const MGMT_STATES = [ 'off', 'probing', 'stock', 'declined', 'no-iphost', 'provisioned', 'failed' ];
 
 /* Dotted quad -> integer, or null */
 function ip4_int(s) {
-	const m = match('' + (s ?? ''), /^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$/);
+	const m = match('' + (s ?? ''), /^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$/);
 	if (!m)
 		return null;
 	let n = 0;
@@ -215,6 +226,216 @@ function mgmt_config(uci) {
 		netmask: (mask_prefix(m.netmask) > 0) ? m.netmask : MGMT_DEF_NETMASK,
 		lan_access: m.lan_access != '0'
 	};
+}
+
+function valid_mac(s) {
+	return match('' + (s ?? ''), /^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$/) != null;
+}
+
+/* Every IPv4 lease of the dnsmasq lease file(s), file order, one per IP */
+function read_leases(uci) {
+	const files = [];
+	if (uci.load('dhcp'))
+		uci.foreach('dhcp', 'dnsmasq', (s) => {
+			if (s.leasefile && !(s.leasefile in files))
+				push(files, s.leasefile);
+		});
+	if (!length(files))
+		push(files, '/tmp/dhcp.leases');
+
+	const leases = [];
+	const seen = {};
+	for (let f in files) {
+		for (let line in split(readfile(f) || '', '\n')) {
+			const c = split(trim(line), /[ \t]+/);
+			if (length(c) < 4 || length(leases) >= LEASE_MAX)
+				continue;
+			const ipn = ip4_int(c[2]);
+			if (ipn == null || seen[c[2]] || !valid_mac(c[1]))
+				continue;
+			seen[c[2]] = true;
+			push(leases, {
+				ip: c[2],
+				ipn: ipn,
+				mac: lc(c[1]),
+				hostname: (c[3] == '*') ? '' : clean_ascii(c[3], 63),
+				expires: match(c[0], /^[0-9]+$/) ? +c[0] : 0
+			});
+		}
+	}
+	return leases;
+}
+
+/* FTTR FDB text -> [ { mac, vid, gem, onu, age } ], or null when unreadable.
+ * Entries older than FDB_MAX_AGE are left out.
+ */
+function parse_fttr_fdb(text) {
+	if (text == null)
+		return null;
+	const out = [];
+	for (let line in split(text, '\n')) {
+		const m = match(trim(line), /^([0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5})[ \t]+vid=([0-9]+)[ \t]+gem=0x([0-9a-fA-F]{1,4})[ \t]+onu=([0-9]+)([ \t]+age=([0-9]+))?([ \t]|$)/);
+		if (!m)
+			continue;
+		const age = (m[7] != null) ? +m[7] : 0;
+		if (age > FDB_MAX_AGE)
+			continue;
+		push(out, { mac: lc(m[1]), vid: +m[3], gem: hex(m[4]), onu: +m[5], age: age });
+	}
+	return out;
+}
+
+/* Lower-case letters and digits only, for loose hostname matching */
+function alnum_lc(s) {
+	let out = '';
+	const t = lc('' + (s ?? ''));
+	for (let i = 0; i < length(t); i++) {
+		const b = ord(t, i);
+		if ((b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x7a))
+			out += substr(t, i, 1);
+	}
+	return out;
+}
+
+/* Model names to look for in a hostname: the whole equipment ID, and its
+ * last word when it has several ("ZXHN G1615" -> "g1615"). Too short or
+ * the zte-fttrd placeholder: nothing.
+ */
+function model_keys(model) {
+	const keys = [];
+	const m = trim('' + (model ?? ''));
+	if (!length(m) || m == 'ZTE-FTTR-ONU')
+		return keys;
+	const whole = alnum_lc(m);
+	if (length(whole) >= 4)
+		push(keys, whole);
+	const words = filter(split(m, /[^0-9A-Za-z]+/), (w) => length(w));
+	const last = alnum_lc(words[length(words) - 1]);
+	if (length(words) > 1 && length(last) >= 4 && !(last in keys))
+		push(keys, last);
+	return keys;
+}
+
+/*
+ * LAN address of a slave, best effort: all leases whose MAC the kernel
+ * learned behind that ONU (vid 0, not older than FDB_MAX_AGE). The lease of
+ * own_mac (ZWRT PON MAC) if there is one; else the one whose hostname holds
+ * the model if exactly one fresh entry does (or exactly one at all when none
+ * is fresh); otherwise up to 8 candidates, fresh ones first.
+ * skip_net/skip_mask: subnet left out (management subnet), null = none.
+ */
+function lan_lookup(onu_id, data_gem, model, own_mac, leases, fdb, skip_net, skip_mask) {
+	const lan = { state: 'unknown', address: '', hostname: '', candidates: [] };
+	const usable = (l) => (skip_net == null || (l.ipn & skip_mask) != skip_net);
+	if (length(own_mac))
+		for (let l in leases)
+			if (l.mac == own_mac && usable(l)) {
+				lan.state = 'found';
+				lan.address = l.ip;
+				lan.hostname = l.hostname;
+				return lan;
+			}
+	if (fdb == null)
+		return lan;
+	const behind = {};
+	for (let e in fdb)
+		if (e.vid == 0 && ((onu_id >= 0 && e.onu == onu_id) || (data_gem > 0 && e.gem == data_gem)))
+			if (behind[e.mac] == null || e.age < behind[e.mac])
+				behind[e.mac] = e.age;
+	const cand = [];
+	const cand_mac = {};
+	for (let l in leases) {
+		if (behind[l.mac] == null || cand_mac[l.mac] || !usable(l))
+			continue;
+		cand_mac[l.mac] = true;
+		push(cand, { ip: l.ip, ipn: l.ipn, mac: l.mac, hostname: l.hostname, age: behind[l.mac] });
+	}
+	const keys = model_keys(model);
+	const hits = [];
+	if (length(keys))
+		for (let l in cand) {
+			const h = alnum_lc(l.hostname);
+			for (let k in keys)
+				if (length(h) && index(h, k) >= 0) {
+					push(hits, l);
+					break;
+				}
+		}
+	const fresh = filter(hits, (l) => l.age <= FDB_FRESH_AGE);
+	const pick = (length(fresh) == 1) ? fresh[0] :
+		((!length(fresh) && length(hits) == 1) ? hits[0] : null);
+	if (pick) {
+		lan.state = 'found';
+		lan.address = pick.ip;
+		lan.hostname = pick.hostname;
+		lan.age = pick.age;
+	} else if (length(cand)) {
+		lan.state = 'candidates';
+		/* fresh first, then by address (stable across refreshes) */
+		sort(cand, (a, b) => ((a.age > FDB_FRESH_AGE ? 1 : 0) - (b.age > FDB_FRESH_AGE ? 1 : 0)) || (a.ipn - b.ipn));
+		for (let i = 0; i < length(cand) && i < SLAVE_MAX_CANDIDATES; i++)
+			push(lan.candidates, { ip: cand[i].ip, mac: cand[i].mac, hostname: cand[i].hostname, age: cand[i].age });
+		lan.more = length(cand) > SLAVE_MAX_CANDIDATES;
+	} else {
+		lan.state = 'none';
+	}
+	return lan;
+}
+
+/*
+ * Management address of each slave in the zte-fttrd status.
+ * ZWRT slave (probe answered) with the management host provisioned or being
+ * provisioned: the lease of its PON MAC in the management subnet. Otherwise
+ * (stock slave, or ZWRT slave without a management address): lan_lookup().
+ * fdb: parse_fttr_fdb() result, null = unknown.
+ */
+function mgmt_slaves(onus, leases, fdb, net, mask) {
+	const out = [];
+	if (type(onus) != 'array')
+		return out;
+	for (let o in onus) {
+		if (type(o) != 'object')
+			continue;
+		const onu_id = (type(o.onu_id) == 'int') ? o.onu_id : -1;
+		const data_gem = (type(o.data_gem) == 'int') ? o.data_gem : 0;
+		const model = clean_ascii(o.model || '', 32);
+		const zwrt = (o.zwrt === true || o.zwrt === 1);
+		const st = (o.mgmt_state in MGMT_STATES) ? o.mgmt_state : null;
+		const mac = (zwrt && valid_mac(o.mgmt_mac)) ? lc(o.mgmt_mac) : '';
+		const s = {
+			onu_id: onu_id,
+			sn: uc(clean_ascii(o.sn || '', 24)),
+			model: model,
+			online: !!o.online,
+			zwrt: zwrt,
+			mgmt_state: st,
+			kind: zwrt ? 'zwrt' : ((st == 'stock') ? 'stock' : 'unknown')
+		};
+		push(out, s);
+		if (zwrt) {
+			s.mgmt_caps = (type(o.mgmt_caps) == 'int') ? o.mgmt_caps : 0;
+			s.mgmt_mac = mac;
+			s.address = '';
+			s.hostname = '';
+			/* zwrt stays set while the ONU is present; a lease in the
+			 * management subnet is current only while the host is (being) set
+			 */
+			if (length(mac) && (st == null || st == 'provisioned' || st == 'probing'))
+				for (let l in leases)
+					if (l.mac == mac && (l.ipn & mask) == net) {
+						s.address = l.ip;
+						s.hostname = l.hostname;
+						break;
+					}
+			if (!length(s.address))
+				s.lan = lan_lookup(onu_id, data_gem, model, mac, leases, fdb, net, mask);
+			continue;
+		}
+
+		/* Not a ZWRT slave (or the daemon cannot tell): LAN address */
+		s.lan = lan_lookup(onu_id, data_gem, model, '', leases, fdb, null, 0);
+	}
+	return out;
 }
 
 /* A LAN-side VLAN already using vid (sections made by zte-fttr-mgmt are ours) */
@@ -723,7 +944,9 @@ const methods = {
 		}
 	},
 
-	/* Leases of the management subnet from the dnsmasq lease file(s) */
+	/* Leases of the management subnet from the dnsmasq lease file(s), and
+	 * the management (ZWRT) or LAN (stock) address of each slave
+	 */
 	get_mgmt_leases: {
 		call: function() {
 			const uci = cursor();
@@ -733,40 +956,21 @@ const methods = {
 			const mask = (0xffffffff << (32 - plen)) & 0xffffffff;
 			const net = ip4_int(mgmt.ipaddr) & mask;
 
-			const files = [];
-			if (uci.load('dhcp'))
-				uci.foreach('dhcp', 'dnsmasq', (s) => {
-					if (s.leasefile && !(s.leasefile in files))
-						push(files, s.leasefile);
-				});
-			if (!length(files))
-				push(files, '/tmp/dhcp.leases');
-
+			const all = read_leases(uci);
 			const leases = [];
-			const seen = {};
-			for (let f in files) {
-				for (let line in split(readfile(f) || '', '\n')) {
-					const c = split(trim(line), /[ \t]+/);
-					if (length(c) < 4 || length(leases) >= MGMT_MAX_LEASES)
-						continue;
-					const ipn = ip4_int(c[2]);
-					if (ipn == null || (ipn & mask) != net || seen[c[2]])
-						continue;
-					if (!match(c[1], /^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$/))
-						continue;
-					seen[c[2]] = true;
-					push(leases, {
-						ip: c[2],
-						ipn: ipn,
-						mac: lc(c[1]),
-						hostname: (c[3] == '*') ? '' : clean_ascii(c[3], 63),
-						expires: match(c[0], /^[0-9]+$/) ? +c[0] : 0
-					});
-				}
+			for (let l in all) {
+				if ((l.ipn & mask) != net || length(leases) >= MGMT_MAX_LEASES)
+					continue;
+				push(leases, { ip: l.ip, ipn: l.ipn, mac: l.mac, hostname: l.hostname, expires: l.expires });
 			}
 			sort(leases, (a, b) => a.ipn - b.ipn);
 			for (let l in leases)
 				delete l.ipn;
+
+			const daemon = (uci.get('zte_fttr', 'global', 'enabled') == '1') ?
+				bus_call('zte.fttr', 'status') : null;
+			const slaves = (type(daemon?.onus) == 'array') ?
+				mgmt_slaves(daemon.onus, all, parse_fttr_fdb(readfile(FTTR_FDB_PATH)), net, mask) : [];
 
 			const st = bus_call('network.interface.fttr_mgmtdn', 'status');
 			return {
@@ -777,7 +981,8 @@ const methods = {
 					device: st?.l3_device || st?.device || '',
 					address: st?.['ipv4-address']?.[0]?.address || ''
 				},
-				leases: leases
+				leases: leases,
+				slaves: slaves
 			};
 		}
 	},

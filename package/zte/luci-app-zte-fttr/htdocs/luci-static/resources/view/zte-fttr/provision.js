@@ -143,7 +143,7 @@ return view.extend({
 			mlIf.up ? ('主光猫管理口已启用：' + (mlIf.address || '-') + (mlIf.device ? (' · ' + mlIf.device) : '')) :
 			'主光猫管理口未启用' + (mlIf.device ? (' · ' + mlIf.device) : '');
 		var validIp = function(ip) {
-			return /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(ip || '') &&
+			return /^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$/.test(ip || '') &&
 				String(ip).split('.').every(function(o) { return Number(o) <= 255; });
 		};
 		var mlRows = mlLeases.map(function(l) {
@@ -153,6 +153,74 @@ return view.extend({
 				E('td', { 'style': 'font-family:var(--zfttr-mono);' }, l.ip),
 				E('td', { 'style': 'font-family:var(--zfttr-mono);' }, l.mac || '-'),
 				E('td', {}, validIp(l.ip) ? E('a', { 'href': url, 'target': '_blank', 'rel': 'noopener noreferrer' }, url) : '-')
+			]);
+		});
+
+		/* 各从光猫的管理地址（ZWRT：管理子网租约；原厂：局域网租约，尽力匹配） */
+		var mlSlaves = Array.isArray(ml.slaves) ? ml.slaves : null;
+		var aliasBySn = {};
+		onus.forEach(function(o) { if (o.sn) aliasBySn[o.sn] = o.alias; });
+		var ipLink = function(ip, text) {
+			if (!validIp(ip))
+				return E('span', {}, text || '-');
+			var url = 'http://' + ip + '/';
+			return E('a', { 'href': url, 'target': '_blank', 'rel': 'noopener noreferrer', 'style': 'font-family:var(--zfttr-mono);' }, text || url);
+		};
+		var mgStateText = function(s) {
+			switch (s.mgmt_state) {
+			case 'off': return api.pill('muted', '管理 VLAN 未启用');
+			case 'probing': return api.pill('warn', '识别中');
+			case 'stock': return api.pill('muted', '原厂从光猫，不下发');
+			case 'declined': return api.pill('muted', '从光猫关闭了管理 VLAN');
+			case 'no-iphost': return api.pill('warn', '从光猫不支持 IP host');
+			case 'provisioned': return api.pill('ok', '已下发');
+			case 'failed': return api.pill('err', '下发失败');
+			}
+			return api.pill('muted', '未知');
+		};
+		/* 转发表里最后一次见到的时间（只有经过 CPU 的帧会刷新） */
+		var seenText = function(age) {
+			if (typeof age !== 'number' || age <= 300)
+				return '';
+			return ' · ' + (age < 3600 ? Math.floor(age / 60) + ' 分钟前见过' : Math.floor(age / 3600) + ' 小时前见过');
+		};
+		var lanAddr = function(lan) {
+			lan = lan || {};
+			if (lan.state === 'found')
+				return E('div', {}, [ '局域网地址：', ipLink(lan.address), E('span', { 'style': 'color:var(--zfttr-muted);' }, (lan.hostname ? ' · ' + lan.hostname : '') + seenText(lan.age)) ]);
+			if (lan.state === 'candidates') {
+				var list = (lan.candidates || []).map(function(c) {
+					return E('div', {}, [ ipLink(c.ip), E('span', { 'style': 'color:var(--zfttr-muted);' }, ' · ' + (c.hostname || c.mac || '-') + seenText(c.age)) ]);
+				});
+				return E('div', {}, [
+					E('div', { 'style': 'color:var(--zfttr-muted);' }, '该从光猫下的设备（局域网租约）：')
+				].concat(list, lan.more ? [ E('div', { 'style': 'color:var(--zfttr-muted);' }, '……只显示前 8 个') ] : []));
+			}
+			if (lan.state === 'none')
+				return E('span', { 'style': 'color:var(--zfttr-muted);' }, '未找到该从光猫下设备的 DHCP 租约');
+			return E('span', { 'style': 'color:var(--zfttr-muted);' }, '未知（读不到 FTTR 转发表）');
+		};
+		var slaveAddr = function(s) {
+			if (!s.zwrt)
+				return lanAddr(s.lan);
+			if (s.address)
+				return E('div', {}, [ ipLink(s.address), s.hostname ? E('span', { 'style': 'color:var(--zfttr-muted);' }, ' · ' + s.hostname) : '' ]);
+			/* 没有管理地址：说明原因，再给局域网查找的结果 */
+			var pending = !s.mgmt_state || s.mgmt_state === 'provisioned' || s.mgmt_state === 'probing';
+			var why = !pending ? '' : !s.mgmt_mac ? '从光猫未上报 PON MAC' :
+				s.mgmt_state === 'provisioned' ? '已下发，等待管理子网 DHCP 租约' : '管理子网内暂无租约';
+			return E('div', {}, [
+				why ? E('div', { 'style': 'color:var(--zfttr-muted);' }, why) : '',
+				s.lan ? lanAddr(s.lan) : ''
+			]);
+		};
+		var slRows = (mlSlaves || []).map(function(s) {
+			var name = (s.onu_id >= 0 ? ('#' + s.onu_id + ' ') : '') + (aliasBySn[s.sn] || s.sn || '-');
+			return E('tr', {}, [
+				E('td', {}, [ E('div', {}, name), E('div', { 'style': 'color:var(--zfttr-muted);font-size:12px;' }, s.model || '-') ]),
+				E('td', {}, s.zwrt ? api.pill('ok', 'ZWRT') : (s.kind === 'stock' ? api.pill('muted', '原厂') : api.pill('muted', '未识别'))),
+				E('td', {}, s.online ? mgStateText(s) : api.pill('muted', '离线')),
+				E('td', {}, slaveAddr(s))
 			]);
 		});
 
@@ -386,7 +454,16 @@ return view.extend({
 							E('tr', {}, E('td', { 'colspan': 4, 'style': 'text-align:center;color:var(--zfttr-muted);padding:16px;' }, '管理子网内暂无 DHCP 租约'))
 						])
 					])
-				])
+				]),
+				mlSlaves ? E('div', { 'class': 'zfttr-sub', 'style': 'margin:14px 0 8px;' }, '各从光猫的管理地址：ZWRT 从光猫在管理 VLAN 上获取地址；原厂从光猫不下发管理 VLAN（ZWRT 从光猫没有管理地址时也一样），按主光猫学到的该从光猫下的 MAC 从局域网 DHCP 租约中尽力匹配，主机名含型号的作为其地址。') : '',
+				mlSlaves ? E('div', { 'class': 'zfttr-table-wrap' }, [
+					E('table', { 'class': 'zfttr-table' }, [
+						E('thead', {}, E('tr', {}, [ E('th', {}, '从光猫'), E('th', {}, '类型'), E('th', {}, '管理 VLAN 状态'), E('th', {}, '地址') ])),
+						E('tbody', {}, slRows.length ? slRows : [
+							E('tr', {}, E('td', { 'colspan': 4, 'style': 'text-align:center;color:var(--zfttr-muted);padding:16px;' }, '暂无从光猫，或 FTTR 下行光口未启用'))
+						])
+					])
+				]) : ''
 			]),
 			E('div', { 'class': 'zfttr-card' }, [
 				E('div', { 'class': 'zfttr-head' }, [

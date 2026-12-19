@@ -1242,7 +1242,10 @@ void zte_omci_resolve_flows(struct zte_pond_ctx *ctx)
 								   &vid, 1U, vid)) {
 						if (bps[nbp].tp_type == 6U)
 							add_vid_unique(ctx->mcast_vids, &ctx->mcast_vid_cnt, 16U, vid);
-						else
+						/* A ZWRT master's management VLAN (IP host port) is not
+						 * a service VLAN: keep it out of the status and IPTV hints
+						 */
+						else if (!(bps[nbp].tp_type == 4U && ctx->olt_is_zwrt_fttr))
 							add_vid_unique(ctx->unicast_vids, &ctx->unicast_vid_cnt, 16U, vid);
 					}
 				}

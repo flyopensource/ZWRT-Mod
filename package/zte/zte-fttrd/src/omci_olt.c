@@ -201,8 +201,8 @@ static void omci_oltg_req(struct omci_req *r)
 /* Request number "step" of the service model the factory master builds for its
  * slaves: one transparent MAC bridge that joins every LAN port, the VEIP and
  * the GEM ports. There is no VLAN filter, so tagged frames pass as they are.
- * With the management VLAN on, the slave's IP host joins the bridge on its own
- * port, which alone carries a VLAN filter (the management VID). The UNI, VEIP
+ * With the management VLAN on, a ZWRT slave's IP host joins the bridge on its
+ * own port, which alone carries a VLAN filter (the management VID). The UNI, VEIP
  * and ANI ports keep no filter and there is no ME 171: a ZWRT slave would turn
  * those into flows that take the user LAN's untagged and tagged traffic.
  * Returns false past the last step.
@@ -353,13 +353,26 @@ static bool omci_cfg_step(const struct fttr_onu *onu, unsigned int step,
 		}
 	}
 
-	/* Management VLAN. None of it is needed for user traffic. The IP host
+	/* Management VLAN. None of it is needed for user traffic. Only a ZWRT
+	 * slave that asks for it gets it: the marker probe comes first, and a
+	 * stock slave (no answer, or a refusal) is left as it is. The IP host
 	 * is switched on last, and only once its port and VLAN filter exist:
 	 * otherwise it would sit on the user bridge without a filter.
 	 */
-	if (!onu->omci_mgmt_vid || !onu->omci_has_iphost)
+	if (!onu->omci_mgmt_vid)
 		return false;
 	r->mgmt = true;
+	if (step == n++) {
+		r->type = OMCI_ACT_GET;
+		r->me_class = FTTR_ZWRT_ME;
+		r->me_inst = 0U;
+		put16(&r->c[0], 0xe000U); /* magic, capabilities, MAC */
+		return true;
+	}
+	/* Set only by the probe's reply, so later steps match their replies */
+	if (!onu->omci_is_zwrt || !(onu->omci_zwrt_caps & FTTR_ZWRT_CAP_MGMT) ||
+	    !onu->omci_has_iphost)
+		return false;
 	if (step == n++) {
 		omci_bridge_port(r, OMCI_BP_MGMT, 0x30U, 4U, onu->omci_iphost);
 		return true;
@@ -468,12 +481,6 @@ static void omci_prov_send(struct fttr_ctx *ctx, struct fttr_onu *onu, bool rese
 
 static void omci_prov_enter(struct fttr_ctx *ctx, struct fttr_onu *onu, uint8_t phase)
 {
-	if (phase == OMCI_PROV_CONFIG && onu->omci_mgmt_vid && !onu->omci_has_iphost &&
-	    !onu->omci_iphost_warned) {
-		onu->omci_iphost_warned = true;
-		fprintf(stderr, "zte-fttrd: onu=%u SN=%s reports no IP host (ME 134): no management VLAN\n",
-			onu->onu_id, onu->sn);
-	}
 	if (phase == OMCI_PROV_CONFIG)
 		onu->omci_mgmt_ok = true;
 	onu->prov_phase = phase;
@@ -496,6 +503,12 @@ int omci_olt_provision_onu(struct fttr_ctx *ctx, struct fttr_onu *onu)
 	onu->omci_has_iphost = false;
 	/* Fixed for the whole run, so every step and its reply agree */
 	onu->omci_mgmt_vid = ctx->cfg.mgmt_enabled ? ctx->cfg.mgmt_vid : 0U;
+	/* Asked again in every run: never act on an earlier answer */
+	onu->omci_zwrt_done = false;
+	onu->omci_is_zwrt = false;
+	onu->omci_zwrt_caps = 0U;
+	memset(onu->omci_zwrt_mac, 0, sizeof(onu->omci_zwrt_mac));
+	onu->omci_mgmt_state = onu->omci_mgmt_vid ? FTTR_MGMT_PROBING : FTTR_MGMT_OFF;
 	onu->omci_tcont = OMCI_DEF_TCONT;
 	onu->omci_tcont_seen = false;
 	onu->omci_us_queue = 0U;
@@ -568,6 +581,81 @@ static void omci_prov_learn(struct fttr_onu *onu, const uint8_t c[32])
 	}
 	default:
 		break;
+	}
+}
+
+/* Management state when no run will ask the slave: what its last probe said,
+ * else the management VLAN is not in place
+ */
+static uint8_t omci_mgmt_state_settled(const struct fttr_onu *onu)
+{
+	if (onu->omci_zwrt_known && !onu->omci_zwrt_last)
+		return FTTR_MGMT_STOCK;
+	if (onu->omci_zwrt_known && !(onu->omci_zwrt_last_caps & FTTR_ZWRT_CAP_MGMT))
+		return FTTR_MGMT_DECLINED;
+	return FTTR_MGMT_FAILED;
+}
+
+/* Reply to the ZWRT marker probe, c == NULL when it went unanswered. The
+ * attributes come in mask order: "ZWRT", capabilities, MAC.
+ */
+static void omci_zwrt_probe_done(struct fttr_onu *onu, const uint8_t *c)
+{
+	uint16_t mask = c ? get16(&c[1]) : 0U;
+	unsigned int off = 7U;
+
+	onu->omci_zwrt_done = true;
+	if (c && c[0] == 0U && (mask & 0x8000U) && !memcmp(&c[3], "ZWRT", 4)) {
+		onu->omci_is_zwrt = true;
+		if (mask & 0x4000U) {
+			onu->omci_zwrt_caps = get16(&c[off]);
+			off += 2U;
+		}
+		if (mask & 0x2000U)
+			memcpy(onu->omci_zwrt_mac, &c[off], sizeof(onu->omci_zwrt_mac));
+		onu->omci_zwrt_known = true;
+		onu->omci_zwrt_last = true;
+		onu->omci_zwrt_logged = false;
+		onu->omci_zwrt_last_caps = onu->omci_zwrt_caps;
+		memcpy(onu->omci_zwrt_last_mac, onu->omci_zwrt_mac, sizeof(onu->omci_zwrt_mac));
+		if (!(onu->omci_zwrt_caps & FTTR_ZWRT_CAP_MGMT)) {
+			onu->omci_mgmt_state = FTTR_MGMT_DECLINED;
+		} else if (!onu->omci_has_iphost) {
+			onu->omci_mgmt_state = FTTR_MGMT_NO_IPHOST;
+			if (!onu->omci_iphost_warned) {
+				onu->omci_iphost_warned = true;
+				fprintf(stderr, "zte-fttrd: onu=%u SN=%s reports no IP host (ME 134): no management VLAN\n",
+					onu->onu_id, onu->sn);
+			}
+		}
+		return;
+	}
+
+	/* A ZWRT slave that answered before: lost frames, not a stock slave */
+	if (!c && onu->omci_zwrt_known && onu->omci_zwrt_last) {
+		onu->omci_mgmt_state = FTTR_MGMT_FAILED;
+		if (!onu->omci_zwrt_logged) {
+			onu->omci_zwrt_logged = true;
+			fprintf(stderr, "zte-fttrd: onu=%u ZWRT slave did not answer the probe: no management VLAN this run\n",
+				onu->onu_id);
+		}
+		return;
+	}
+
+	/* A stock slave refuses the unknown ME or ignores it. Remembered either
+	 * way, so a management VLAN change never resets a stock slave's MIB; a
+	 * ZWRT slave that lost the probe is found again on its next
+	 * provisioning.
+	 */
+	onu->omci_zwrt_known = true;
+	onu->omci_zwrt_last = false;
+	onu->omci_zwrt_last_caps = 0U;
+	memset(onu->omci_zwrt_last_mac, 0, sizeof(onu->omci_zwrt_last_mac));
+	onu->omci_mgmt_state = FTTR_MGMT_STOCK;
+	if (!onu->omci_zwrt_logged) {
+		onu->omci_zwrt_logged = true;
+		fprintf(stderr, "zte-fttrd: onu=%u is not a ZWRT slave%s: no management VLAN\n",
+			onu->onu_id, c ? "" : " (no answer to the probe)");
 	}
 }
 
@@ -806,6 +894,11 @@ static void omci_prov_reply(struct fttr_ctx *ctx, struct fttr_onu *onu,
 		}
 		break;
 	default:
+		/* A stock slave refuses the probe in every run: not an error */
+		if (r.type == OMCI_ACT_GET && r.me_class == FTTR_ZWRT_ME) {
+			omci_zwrt_probe_done(onu, f->content);
+			break;
+		}
 		/* 7 = the ME already existed */
 		if (f->content[0] != 0U && f->content[0] != 7U) {
 			fprintf(stderr, "zte-fttrd: onu=%u rejected ME %u inst 0x%x: result %u%s\n",
@@ -816,6 +909,10 @@ static void omci_prov_reply(struct fttr_ctx *ctx, struct fttr_onu *onu,
 			if (r.mgmt && r.type == OMCI_ACT_CREATE)
 				onu->omci_mgmt_ok = false;
 		}
+		/* Last management step: IP host switched on, or the port deleted */
+		if (r.mgmt && r.type != OMCI_ACT_CREATE)
+			onu->omci_mgmt_state = r.type == OMCI_ACT_SET && f->content[0] == 0U ?
+					       FTTR_MGMT_PROVISIONED : FTTR_MGMT_FAILED;
 		break;
 	}
 	onu->prov_step++;
@@ -870,10 +967,17 @@ bool omci_olt_provision_tick(struct fttr_ctx *ctx)
 		 * that may or may not have been applied keeps the IP host off.
 		 */
 		if (o->prov_phase == OMCI_PROV_CONFIG && omci_prov_req(o, &r) && r.mgmt) {
-			fprintf(stderr, "zte-fttrd: onu=%u OMCI timeout on ME %u inst 0x%x (optional)\n",
-				o->onu_id, r.me_class, r.me_inst);
-			if (r.type == OMCI_ACT_CREATE)
-				o->omci_mgmt_ok = false;
+			if (r.type == OMCI_ACT_GET) {
+				/* Marker probe: a slave without the ME may stay silent */
+				omci_zwrt_probe_done(o, NULL);
+			} else {
+				fprintf(stderr, "zte-fttrd: onu=%u OMCI timeout on ME %u inst 0x%x (optional)\n",
+					o->onu_id, r.me_class, r.me_inst);
+				if (r.type == OMCI_ACT_CREATE)
+					o->omci_mgmt_ok = false;
+				else
+					o->omci_mgmt_state = FTTR_MGMT_FAILED;
+			}
 			o->prov_step++;
 			omci_prov_send(ctx, o, false);
 			pending |= o->prov_phase != OMCI_PROV_IDLE;
@@ -881,6 +985,9 @@ bool omci_olt_provision_tick(struct fttr_ctx *ctx)
 		}
 		fprintf(stderr, "zte-fttrd: onu=%u SN=%s OMCI timeout in phase %u step %u\n",
 			o->onu_id, o->sn, o->prov_phase, o->prov_step);
+		/* The run ends here, so its probe will not come */
+		if (o->omci_mgmt_vid && o->omci_mgmt_state == FTTR_MGMT_PROBING)
+			o->omci_mgmt_state = omci_mgmt_state_settled(o);
 		o->prov_phase = OMCI_PROV_IDLE;
 	}
 	return pending;
@@ -1027,12 +1134,72 @@ void omci_olt_mgmt_changed(struct fttr_ctx *ctx)
 		if (!o->omci_has_iphost && (o->prov_phase == OMCI_PROV_IDLE ||
 					    o->prov_phase == OMCI_PROV_CONFIG))
 			continue;
+		/* Same for a stock slave and a ZWRT slave that wants no
+		 * management host, as its last probe answer said
+		 */
+		if (o->omci_zwrt_known &&
+		    (!o->omci_zwrt_last || !(o->omci_zwrt_last_caps & FTTR_ZWRT_CAP_MGMT)))
+			continue;
 		fprintf(stderr, "zte-fttrd: onu=%u SN=%s management VLAN changed, provisioning again\n",
 			o->onu_id, o->sn);
 		o->state = ONU_STATE_O5_OPERATION;
 		o->prov_tries = 0U;
 		(void)omci_olt_provision_onu(ctx, o);
 	}
+}
+
+/* The ONU left O5 or ranges again: what its probe said goes with it */
+void omci_olt_onu_forget(struct fttr_onu *onu)
+{
+	onu->omci_zwrt_done = false;
+	onu->omci_is_zwrt = false;
+	onu->omci_zwrt_caps = 0U;
+	memset(onu->omci_zwrt_mac, 0, sizeof(onu->omci_zwrt_mac));
+	onu->omci_mgmt_state = FTTR_MGMT_OFF;
+	onu->omci_zwrt_known = false;
+	onu->omci_zwrt_last = false;
+	onu->omci_zwrt_logged = false;
+	onu->omci_zwrt_last_caps = 0U;
+	memset(onu->omci_zwrt_last_mac, 0, sizeof(onu->omci_zwrt_last_mac));
+}
+
+/* ubus mgmt_state. A slave skipped by omci_olt_mgmt_changed() keeps the
+ * state of a run made with another setting, so "off" comes from the config
+ * and a run made without the management VLAN is told from the last probe.
+ * "probing" only while a run is under way or omci_olt_mgmt_changed() starts
+ * one; a slave without LOID authentication gets nothing, so "off".
+ */
+const char *omci_olt_mgmt_state_name(const struct fttr_ctx *ctx, const struct fttr_onu *onu)
+{
+	static const char *const name[] = {
+		[FTTR_MGMT_OFF] = "off",
+		[FTTR_MGMT_PROBING] = "probing",
+		[FTTR_MGMT_STOCK] = "stock",
+		[FTTR_MGMT_DECLINED] = "declined",
+		[FTTR_MGMT_NO_IPHOST] = "no-iphost",
+		[FTTR_MGMT_PROVISIONED] = "provisioned",
+		[FTTR_MGMT_FAILED] = "failed",
+	};
+	uint8_t st = onu->omci_mgmt_state;
+
+	if (!ctx->cfg.mgmt_enabled || !fttr_onu_service_open(ctx, onu))
+		return "off";
+	if (st == FTTR_MGMT_PROBING && onu->prov_phase != OMCI_PROV_IDLE)
+		return "probing";
+	if (st == FTTR_MGMT_OFF || st == FTTR_MGMT_PROBING) {
+		uint8_t settled = omci_mgmt_state_settled(onu);
+
+		if (settled != FTTR_MGMT_FAILED)
+			st = settled;
+		else if (onu->prov_phase != OMCI_PROV_IDLE)
+			st = FTTR_MGMT_PROBING;
+		else if (st == FTTR_MGMT_OFF && onu->state == ONU_STATE_OMCI_SYNCED)
+			/* Built without the management VLAN */
+			st = onu->omci_has_iphost ? FTTR_MGMT_PROBING : FTTR_MGMT_NO_IPHOST;
+		else
+			st = FTTR_MGMT_FAILED;
+	}
+	return st < sizeof(name) / sizeof(name[0]) ? name[st] : "probing";
 }
 
 void omci_olt_close(struct fttr_ctx *ctx)

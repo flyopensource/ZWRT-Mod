@@ -19,6 +19,12 @@
 #define FTTR_OMCI_MAX_UNIS	8U
 #define FTTR_OLT_EQUIPMENT_ID	"ZWRT-FTTR"	/* OLT-G, tells a ZWRT slave who its master is */
 #define FTTR_MGMT_VID_DEF	4000U	/* zte_fttr.mgmt.vid when unset or invalid */
+/* ZWRT FTTR slave marker: vendor-specific ME, instance 0, read-only. Only a
+ * ZWRT slave answers it, and only to a ZWRT master; it is not in its MIB.
+ * Attributes: 1 "ZWRT", 2 u16 capability bits, 3 MAC of its PON netdev.
+ */
+#define FTTR_ZWRT_ME		65450U
+#define FTTR_ZWRT_CAP_MGMT	0x0001U	/* wants the management VLAN host */
 #define FTTR_FRAME_BITS		(19440U * 8U)	/* 125 us at 1.24416G upstream */
 /* Pre-assigned delay (Teqd): the receiver expects every burst this many frames
  * after its grant. ZX201_REG_URX_TRDIS and the EqD sent to ONUs must agree.
@@ -291,6 +297,17 @@ enum fttr_loid_mode {
 	FTTR_LOID_ANY,		/* read the LOID, admit everybody */
 };
 
+/* Management VLAN outcome of the last provisioning run, for ubus */
+enum fttr_mgmt_state {
+	FTTR_MGMT_OFF = 0,	/* run without the management VLAN */
+	FTTR_MGMT_PROBING,	/* marker probe or management steps pending */
+	FTTR_MGMT_STOCK,	/* no ZWRT marker (refused or unanswered) */
+	FTTR_MGMT_DECLINED,	/* ZWRT slave without FTTR_ZWRT_CAP_MGMT */
+	FTTR_MGMT_NO_IPHOST,	/* ZWRT slave without ME 134 */
+	FTTR_MGMT_PROVISIONED,	/* IP host switched on */
+	FTTR_MGMT_FAILED,	/* port or filter refused, or IP host not switched on */
+};
+
 /* Where the LOID is read; also the ME an ONU answered on (0 = none) */
 enum fttr_loid_me {
 	FTTR_LOID_ME_AUTO = 0,
@@ -381,6 +398,18 @@ struct fttr_onu {
 	bool omci_mgmt_ok;	/* IP host port and filter created: switch it on */
 	uint16_t omci_iphost;	/* ME 134 */
 	uint16_t omci_mgmt_vid;	/* VID this provisioning run uses, 0 = none */
+	/* ZWRT marker probe of this run; reset when the run starts */
+	bool omci_zwrt_done;	/* probe answered, refused or timed out */
+	bool omci_is_zwrt;
+	uint16_t omci_zwrt_caps;
+	uint8_t omci_zwrt_mac[6];
+	uint8_t omci_mgmt_state;	/* enum fttr_mgmt_state */
+	/* Last probe answer while the ONU is present; a timeout leaves it */
+	bool omci_zwrt_known;
+	bool omci_zwrt_last;
+	bool omci_zwrt_logged;	/* "not a ZWRT slave" logged */
+	uint16_t omci_zwrt_last_caps;
+	uint8_t omci_zwrt_last_mac[6];
 	uint8_t prov_tries;	/* attempts since the ONU entered O5 */
 	/* LOID authentication; until it succeeds only the OMCC is open */
 	uint8_t auth_state;	/* enum fttr_auth_state */
@@ -704,6 +733,8 @@ void omci_olt_auth_start(struct fttr_ctx *ctx, struct fttr_onu *onu);
 bool omci_olt_provision_tick(struct fttr_ctx *ctx);
 int omci_olt_poll_onu_telemetry(struct fttr_ctx *ctx, struct fttr_onu *onu);
 void omci_olt_mgmt_changed(struct fttr_ctx *ctx);
+void omci_olt_onu_forget(struct fttr_onu *onu);
+const char *omci_olt_mgmt_state_name(const struct fttr_ctx *ctx, const struct fttr_onu *onu);
 void omci_olt_close(struct fttr_ctx *ctx);
 
 /* zte_fttrd.c */

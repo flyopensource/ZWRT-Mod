@@ -493,6 +493,7 @@ struct zte_pond_ctx {
 	bool epon_reg_mac_valid;
 	uint8_t epon_reg_mac[6];
 	uint8_t local_mac[6];
+	bool local_mac_live; /* local_mac read from the PON netdev */
 
 	uint32_t last_state_seq;
 	uint8_t last_onu_state;

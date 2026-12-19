@@ -843,6 +843,22 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 				(uint32_t)(o->auth_retry_mono - mono_now) : 0U);
 		blobmsg_add_u8(&b, "service_open", fttr_onu_service_open(&g_ctx, o));
 		blobmsg_add_u32(&b, "omci_gem", o->omci_gem);
+		/* ZWRT marker probe; the MAC is that of the slave's PON netdev */
+		blobmsg_add_u8(&b, "zwrt", o->omci_zwrt_known && o->omci_zwrt_last);
+		if (o->omci_zwrt_known && o->omci_zwrt_last) {
+			static const uint8_t no_mac[6];
+			const uint8_t *m = o->omci_zwrt_last_mac;
+
+			blobmsg_add_u32(&b, "mgmt_caps", o->omci_zwrt_last_caps);
+			if (memcmp(m, no_mac, sizeof(no_mac))) {
+				char mac[18];
+
+				snprintf(mac, sizeof(mac), "%02x:%02x:%02x:%02x:%02x:%02x",
+					 m[0], m[1], m[2], m[3], m[4], m[5]);
+				blobmsg_add_string(&b, "mgmt_mac", mac);
+			}
+		}
+		blobmsg_add_string(&b, "mgmt_state", omci_olt_mgmt_state_name(&g_ctx, o));
 		if (o->online && o->burst_valid) {
 			blobmsg_add_u32(&b, "burst_detect_delta", o->burst_det_delta);
 			blobmsg_add_u32(&b, "burst_lost_delta", o->burst_lost_delta);

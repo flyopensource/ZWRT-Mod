@@ -1,0 +1,97 @@
+From: vhu231
+Subject: [PATCH] fw4: tunnel netdevs as software flowtable members
+
+A flow takes the flowtable fast path, software or hardware, only when its
+final device is a flowtable member. WireGuard, xfrm, OpenVPN (tun/ovpn),
+user-space TUN proxies and VXLAN never were: hardware mode dropped them in
+the per-device offload probe, software mode dropped them by name. Every
+packet of their flows walked full netfilter.
+
+- Software mode: only PPP carriers are left out (they resolve to the lower
+  device); tunnel netdevs become members.
+- Hardware mode: tunnel netdevs stay in when the offload driver binds them
+  (zx279133 fnoffload binds them as software-only members); a driver that
+  refuses them still filters them out in the per-device probe.
+- New default option flow_offloading_tunnels (default 1); 0 restores the
+  old behaviour in both modes.
+
+---
+diff --git a/root/usr/share/ucode/fw4.uc b/root/usr/share/ucode/fw4.uc
+index 764b9fc..1ebbef8 100644
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -470,6 +470,25 @@ function resolve_lower_devices(devstatus, devname) {
+ 	return devs;
+ }
+ 
++/* PPP carriers resolve to their lower device (PPPoE) or have no flowtable
++ * path at all, so they never become flowtable members.
++ */
++function is_ppp_device(devname) {
++	return !!match(devname, /^(pppoe-|ppp)/) ||
++		trim(fs.readfile(`/sys/class/net/${devname}/type`) ?? '') == '512';
++}
++
++/* Tunnel and VPN netdevs: point-to-point L3 devices (wireguard, tun,
++ * ovpn, xfrm: ARPHRD_NONE) and IP tunnels (ipip, ip6tnl, sit, gre, ip6gre),
++ * plus Ethernet-type tunnels recognised by name.
++ */
++function is_tunnel_device(devname) {
++	let type = trim(fs.readfile(`/sys/class/net/${devname}/type`) ?? '');
++
++	return (type in [ '65534', '768', '769', '776', '778', '823' ]) ||
++		!!match(devname, /^(tun|tap|wg|sit|ip6tnl|ip6gre|gre|xfrm|ipsec|vti|ovpn|vxlan|geneve|zt)/);
++}
++
+ function nft_json_command(...args) {
+ 	let cmd = [ "/usr/sbin/nft", "--terse", "--json", ...args ];
+ 	let nft = fs.popen(join(" ", cmd), "r");
+@@ -564,10 +583,15 @@ return {
+ 			return null;
+ 
+ 		/* Software-only bridge ports and PPP carriers must not disable
+-		 * hardware offload on the other resolved lower devices.
++		 * hardware offload on the other resolved lower devices. Tunnel
++		 * netdevs pass this probe where the offload driver binds them as
++		 * software-only members; flow_offloading_tunnels 0 leaves them out.
+ 		 */
++		let tunnels = this.default_option("flow_offloading_tunnels");
++
+ 		devices = filter(sort(uniq(devices)),
+-			device => nft_try_hw_offload([device]));
++			device => (tunnels || !is_tunnel_device(device)) &&
++				nft_try_hw_offload([device]));
+ 
+ 		if (!length(devices) || !nft_try_hw_offload(devices)) {
+ 			this.warn('Hardware flow offloading unavailable, falling back to software offloading');
+@@ -596,6 +620,12 @@ return {
+ 
+ 			devices = [];
+ 
++			/* Tunnel netdevs must be members for their flows to take the
++			 * software fast path at all; PPP carriers resolve to the lower
++			 * device instead.
++			 */
++			let tunnels = this.default_option("flow_offloading_tunnels");
++
+ 			for (let zone in this.zones()) {
+ 				for (let device in zone.related_physdevs) {
+ 					let lowers = resolve_lower_devices(devstatus, device);
+@@ -603,7 +633,8 @@ return {
+ 
+ 					for (let cand in cands) {
+ 						if (fs.access(`/sys/class/net/${cand}`) &&
+-						    !match(cand, /^(pppoe-|ppp|tun|tap|wg|sit|ip6tnl|ip6gre|gre|xfrm)/))
++						    !is_ppp_device(cand) &&
++						    (tunnels || !is_tunnel_device(cand)))
+ 							push(devices, cand);
+ 					}
+ 				}
+@@ -2062,6 +2093,7 @@ return {
+ 			disable_ipv6: [ "bool", null, UNSUPPORTED ],
+ 			flow_offloading: [ "bool", "0" ],
+ 			flow_offloading_hw: [ "bool", "0" ],
++			flow_offloading_tunnels: [ "bool", "1" ],
+ 
+ 			auto_includes: [ "bool", "1" ]
+ 		});

@@ -1,0 +1,267 @@
+From: vhu231
+Subject: [PATCH] net: zx279133: fnoffload: bind tunnel netdevs as software-only flowtable members
+
+A flow is offloaded at all, even in software, only when its final device is
+a flowtable member, and a flowtable with "flags offload" accepts a device
+only when its offload bind succeeds. The indirect setup callback refused
+every netdev that is not an NPU vport, so fw4's per-device probe dropped
+wg0, xfrm, tun, ovpn, vxlan and the IP tunnels, and every packet of their
+flows walked full netfilter.
+
+Bind those kinds for flowtables (never tc blocks) as software-only members.
+Their callback refuses every rule at once without parsing and without an
+extack message, so nf_flow_table caches -EOPNOTSUPP for the flow and keeps
+it on the software fast path while the NPU callback still reports its own
+reason. A software-only member does not count as bound for clearing
+hardware entries. The control file summary lists the members.
+
+Module parameter tunnel_sw_members (default Y) turns this off.
+
+
+Flows whose ingress or redirect device is now a tunnel netdev reach the NPU
+parse. Port resolution refuses every tunnel kind before anything else:
+sit, gre or vxlan created with "dev X" report X as iflink, and the lan_ndev
+iflink test would take them for a LAN VLAN upper and forward the inner
+packet unencapsulated. This refusal does not depend on tunnel_sw_members.
+diff --git a/drivers/net/ethernet/zte/zx279133-offload-api.c b/drivers/net/ethernet/zte/zx279133-offload-api.c
+index 2ac8984..0ab9e2a 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -18,6 +18,7 @@
+ #include <linux/zte_nppt_offload.h>
+ #include <linux/zte_nppt_woe.h>
+ #include <net/flow_offload.h>
++#include <net/rtnetlink.h>
+ #include <uapi/linux/zte_npu_ctl.h>
+ #include <net/dsa.h>
+ #include <net/dsa_zx279133_rtl8372n.h>
+@@ -808,6 +809,29 @@ int (*zx279133_pon_flow_gem_vid_hook)(u1
+ 				      u8 *tcont_idx, u16 *wire_vid_out);
+ EXPORT_SYMBOL_GPL(zx279133_pon_flow_gem_vid_hook);
+ 
++/*
++ * Tunnel netdevs never have an NPU port. Some carry their underlay link in
++ * iflink (sit, gre or vxlan created with "dev X"), which the lan_ndev iflink
++ * test below would otherwise take for a LAN VLAN upper and forward the inner
++ * packet unencapsulated. Refuse them by kind, whatever tunnel_sw_members says.
++ */
++static const char * const zx279133_flow_tunnel_kinds[] = {
++	"wireguard", "xfrm", "tun", "ovpn", "vti", "vti6",
++	"sit", "ipip", "gre", "gretap", "erspan",
++	"ip6tnl", "ip6gre", "ip6gretap", "ip6erspan",
++	"vxlan", "geneve",
++};
++
++static bool zx279133_flow_dev_is_tunnel(const struct net_device *dev)
++{
++	const struct rtnl_link_ops *ops = READ_ONCE(dev->rtnl_link_ops);
++
++	return ops && ops->kind &&
++	       match_string(zx279133_flow_tunnel_kinds,
++			    ARRAY_SIZE(zx279133_flow_tunnel_kinds),
++			    ops->kind) >= 0;
++}
++
+ static enum zx279133_flow_port
+ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
+ 			    u16 vlan_id, u8 pcp, bool egress,
+@@ -823,6 +847,10 @@ zx279133_flow_dev_vlan_port(struct zx279
+ 		*pon_wire_vid = 0;
+ 	if (pon_rc)
+ 		*pon_rc = 0;
++	if (dev && gemport && zx279133_flow_dev_is_tunnel(dev)) {
++		*gemport = 0;
++		return ZX279133_FLOW_PORT_NONE;
++	}
+ 	if (!eth || !dev || !gemport)
+ 		return ZX279133_FLOW_PORT_NONE;
+ 	if (zx279133_usb_dev_owned(eth, dev)) {
+diff --git a/drivers/net/ethernet/zte/zx279133-offload-debug.h b/drivers/net/ethernet/zte/zx279133-offload-debug.h
+index b0396bc..903b654 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload-debug.h
++++ b/drivers/net/ethernet/zte/zx279133-offload-debug.h
+@@ -472,6 +472,32 @@ static ssize_t zx279133_diag_write(struct file *file, const char __user *buf,
+ 	case DIAG_SUMMARY: {
+ 		unsigned int tun4in6 = 0;
+ 
++		{
++			struct flow_block_cb *block_cb;
++			unsigned int npu_members = 0, sw_members = 0;
++
++			list_for_each_entry(block_cb, &o->block_cb_list,
++					    driver_list) {
++				struct zx279133_flow_block *b = block_cb->cb_priv;
++
++				if (b->sw_member)
++					sw_members++;
++				else
++					npu_members++;
++			}
++			zx279133_diag_print(s, "members npu=%u sw=%u tunnel_sw_members=%u\n",
++					    npu_members, sw_members,
++					    READ_ONCE(tunnel_sw_members) ? 1U : 0U);
++			list_for_each_entry(block_cb, &o->block_cb_list,
++					    driver_list) {
++				struct zx279133_flow_block *b = block_cb->cb_priv;
++
++				if (b->sw_member)
++					zx279133_diag_print(s, "sw_member dev=%s flowtable=%u\n",
++							    netdev_name(b->ndev),
++							    b->flowtable ? 1U : 0U);
++			}
++		}
+ 		zx279133_flows_for_each_safe(o, bkt, tmp, entry) {
+ 			retired += entry->retired;
+ 			refused += entry->refused;
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index 5ec81d6..449a978 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -37,6 +37,7 @@
+ #include <net/netevent.h>
+ #include <net/netfilter/nf_flow_table.h>
+ #include <net/pkt_cls.h>
++#include <net/rtnetlink.h>
+ 
+ #include <linux/kref.h>
+ #include <linux/module.h>
+@@ -647,8 +648,38 @@ struct zx279133_flow_block {
+ 	/* The flowtable's block; it is shared by all its devices. */
+ 	struct flow_block *fblock;
+ 	bool flowtable;
++	/* Tunnel netdev bound only so it can be a software flowtable member. */
++	bool sw_member;
+ };
+ 
++/*
++ * Tunnel and VPN netdevs have no NPU datapath, but a flow is offloaded at all
++ * (even in software) only when its final device is a flowtable member, and a
++ * hardware flowtable accepts only devices whose offload bind succeeds. Bind
++ * these as software-only members: their callback refuses every rule at once,
++ * so nf_flow_table keeps the flow on its software fast path.
++ */
++static bool tunnel_sw_members = true;
++module_param(tunnel_sw_members, bool, 0644);
++MODULE_PARM_DESC(tunnel_sw_members, "Let tunnel/VPN netdevs join a hardware flowtable as software-only members (default: Y)");
++
++static const char * const zx279133_sw_member_kinds[] = {
++	"wireguard", "xfrm", "tun", "ovpn", "vti", "vti6",
++	"sit", "ipip", "gre", "gretap", "erspan",
++	"ip6tnl", "ip6gre", "ip6gretap", "ip6erspan",
++	"vxlan", "geneve",
++};
++
++static bool zx279133_flow_sw_member_dev(const struct net_device *dev)
++{
++	const struct rtnl_link_ops *ops = dev ? READ_ONCE(dev->rtnl_link_ops) : NULL;
++
++	return READ_ONCE(tunnel_sw_members) && ops && ops->kind &&
++	       match_string(zx279133_sw_member_kinds,
++			    ARRAY_SIZE(zx279133_sw_member_kinds),
++			    ops->kind) >= 0;
++}
++
+ static int zx279133_fast_index_alloc(unsigned long *used,
+ 				      unsigned int depth, u16 *index)
+ {
+@@ -3673,7 +3704,8 @@ static int zx279133_flow_block_cb(enum t
+ 	struct flow_cls_offload *f = type_data;
+ 	int ret;
+ 
+-	if (type != TC_SETUP_CLSFLOWER)
++	/* Software-only member: refuse without a message, see tunnel_sw_members. */
++	if (type != TC_SETUP_CLSFLOWER || block->sw_member)
+ 		return -EOPNOTSUPP;
+ 	if (f->command == FLOW_CLS_STATS_AGGREGATE) {
+ 		if (!block->flowtable)
+@@ -3760,7 +3792,8 @@ static bool zx279133_flow_block_bound(st
+ 	list_for_each_entry(block_cb, &offload->block_cb_list, driver_list) {
+ 		struct zx279133_flow_block *block = block_cb->cb_priv;
+ 
+-		if (block->fblock == fblock)
++		/* A software-only member holds no hardware entries. */
++		if (block->fblock == fblock && !block->sw_member)
+ 			return true;
+ 	}
+ 	return false;
+@@ -3772,13 +3805,15 @@ static int zx279133_flow_setup_block_ext
+ 					 struct net_device *ndev,
+ 					 struct flow_block_offload *f,
+ 					 bool flowtable, void *indr_data,
+-					 void (*indr_cleanup)(struct flow_block_cb *))
++					 void (*indr_cleanup)(struct flow_block_cb *),
++					 bool sw_member)
+ {
+ 	struct zx279133_flow_block *block;
+ 	struct flow_block_cb *block_cb;
+ 	flow_setup_cb_t *cb = zx279133_flow_block_cb;
+ 
+-	if ((f->command != FLOW_BLOCK_UNBIND && !tc_can_offload(ndev) &&
++	if ((f->command != FLOW_BLOCK_UNBIND && !sw_member &&
++	     !tc_can_offload(ndev) &&
+ 	     !zte_nppt_is_vport_dev(offload->np, ndev)) ||
+ 	    f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
+ 		return -EOPNOTSUPP;
+@@ -3798,6 +3833,7 @@ static int zx279133_flow_setup_block_ext
+ 		block->ndev = ndev;
+ 		block->fblock = f->block;
+ 		block->flowtable = flowtable;
++		block->sw_member = sw_member;
+ 		if (indr_cleanup)
+ 			block_cb = flow_indr_block_cb_alloc(
+ 				cb, ndev, block, zx279133_flow_block_release,
+@@ -3858,7 +3894,7 @@ static int zx279133_flow_setup_block(str
+ 				     bool flowtable)
+ {
+ 	return zx279133_flow_setup_block_ext(offload, ndev, f, flowtable,
+-					     NULL, NULL);
++					     NULL, NULL, false);
+ }
+ 
+ static int zx279133_offload_indr_setup_cb(
+@@ -3869,7 +3905,7 @@ static int zx279133_offload_indr_setup_c
+ 	struct zx279133_flow_offload *offload, *target = NULL;
+ 	struct flow_block_offload *block_offload = type_data;
+ 	struct flow_block_cb *block_cb;
+-	bool bound;
++	bool bound, sw_member = false;
+ 	int ret;
+ 
+ 	(void)sch;
+@@ -3880,6 +3916,12 @@ static int zx279133_offload_indr_setup_c
+ 
+ 	mutex_lock(&zx279133_offload_instances_lock);
+ 	list_for_each_entry(offload, &zx279133_offload_instances, instance_node) {
++		bool vport = zte_nppt_is_vport_dev(offload->np, ndev);
++
++		/* Flowtables only: a tc block on a tunnel stays unbound. */
++		sw_member = !vport && type == TC_SETUP_FT &&
++			    block_offload->command == FLOW_BLOCK_BIND &&
++			    zx279133_flow_sw_member_dev(ndev);
+ 		bound = false;
+ 		if (block_offload->command == FLOW_BLOCK_UNBIND) {
+ 			mutex_lock(&offload->lock);
+@@ -3896,7 +3938,7 @@ static int zx279133_offload_indr_setup_c
+ 			mutex_unlock(&offload->lock);
+ 		}
+ 		if (!READ_ONCE(offload->detached) &&
+-		    (bound || zte_nppt_is_vport_dev(offload->np, ndev))) {
++		    (bound || vport || sw_member)) {
+ 			kref_get(&offload->ref);
+ 			target = offload;
+ 			break;
+@@ -3911,11 +3953,12 @@ static int zx279133_offload_indr_setup_c
+ 
+ 		down_write(&ft->flow_block_lock);
+ 		ret = zx279133_flow_setup_block_ext(target, ndev, type_data,
+-						    true, data, cleanup);
++						    true, data, cleanup,
++						    sw_member);
+ 		up_write(&ft->flow_block_lock);
+ 	} else {
+ 		ret = zx279133_flow_setup_block_ext(target, ndev, type_data,
+-						    false, data, cleanup);
++						    false, data, cleanup, false);
+ 	}
+ 	kref_put(&target->ref, zx279133_offload_release);
+ 	return ret;

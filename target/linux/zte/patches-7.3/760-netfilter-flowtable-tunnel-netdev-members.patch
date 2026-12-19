@@ -1,0 +1,107 @@
+From: vhu231
+Subject: [PATCH] netfilter: flowtable: tunnel netdevs as fast path members
+
+Flows through WireGuard, xfrm, OpenVPN (tun and DCO ovpn), user-space TUN
+proxies and VXLAN only get the flowtable fast path when the tunnel netdev is
+a flowtable member. Prepare the flowtable side for that:
+
+- The hard "tun" kind exclusion becomes nf_flow_table.tun_fastpath (default
+  Y). MSS clamping runs on the SYN before a TCP flow is offloaded and the
+  route, fwmark policy included, is cached at flow creation, so only the
+  established packets leave the classic path.
+- ovpn keeps NEIGH transmission instead of DIRECT: in multi-peer mode it
+  selects the peer from the route gateway in skb_dst().
+- When several offload callbacks refuse a rule with the same error, a
+  callback that explains its refusal through extack keeps the reason shown
+  in /proc/net/nf_flowtable_hw, so a software-only member device bound by a
+  driver does not hide the hardware backend's real reason.
+
+diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
+index 5e0e81a..b7252b9 100644
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -1285,7 +1285,7 @@ static int nf_flow_offload_tuple(struct nf_flowtable *flowtable,
+ 		.error = -ENODEV,
+ 		.reason = "no hardware offload callback",
+ 	};
+-	bool had_error = false;
++	bool had_error = false, failure_has_msg = false;
+ 	int err, i = 0;
+ 
+ 	nf_flow_offload_init(&cls_flow, proto, priority, cmd,
+@@ -1340,11 +1340,16 @@ static int nf_flow_offload_tuple(struct nf_flowtable *flowtable,
+ 		if (err < 0) {
+ 			/*
+ 			 * One transiently unavailable backend must not be hidden
+-			 * by another backend's permanent EOPNOTSUPP.
++			 * by another backend's permanent EOPNOTSUPP. A
++			 * software-only member device refuses without a message;
++			 * the backend that explains its refusal keeps the reason.
+ 			 */
+ 			if (!had_error ||
+-			    (failure.error == -EOPNOTSUPP && err != -EOPNOTSUPP)) {
++			    (failure.error == -EOPNOTSUPP && err != -EOPNOTSUPP) ||
++			    (err == failure.error && !failure_has_msg &&
++			     extack._msg)) {
+ 				failure.error = err;
++				failure_has_msg = !!extack._msg;
+ 				strscpy(failure.reason,
+ 					extack._msg ?: nf_flow_hw_error_message(err),
+ 					sizeof(failure.reason));
+diff --git a/net/netfilter/nf_flow_table_path.c b/net/netfilter/nf_flow_table_path.c
+index 7dbe166..2e20882 100644
+--- a/net/netfilter/nf_flow_table_path.c
++++ b/net/netfilter/nf_flow_table_path.c
+@@ -20,6 +20,25 @@
+ #include <net/netfilter/nf_conntrack_extend.h>
+ #include <net/netfilter/nf_flow_table.h>
+ 
++/* Flows through user-space /dev/net/tun devices (OpenVPN, ZeroTier,
++ * EasyTier, TUN-mode proxies) get the software fast path once the device is
++ * a flowtable member. Their MSS clamp runs on the SYN, before a TCP flow is
++ * offloaded, and the route (including any fwmark policy decision) is cached
++ * when the flow is created, so this only takes the established packets off
++ * the full netfilter path. Clear to keep them on the classic path.
++ */
++static bool tun_fastpath = true;
++module_param(tun_fastpath, bool, 0644);
++MODULE_PARM_DESC(tun_fastpath,
++		 "Allow flowtable fast path through tun/tap member devices (default: Y)");
++
++static bool nft_dev_kind_is(const struct net_device *dev, const char *kind)
++{
++	const struct rtnl_link_ops *ops = dev ? dev->rtnl_link_ops : NULL;
++
++	return ops && ops->kind && !strcmp(ops->kind, kind);
++}
++
+ static enum flow_offload_xmit_type nft_xmit_type(struct dst_entry *dst)
+ {
+ 	if (dst_xfrm(dst))
+@@ -243,16 +262,20 @@ static int nft_dev_path_info(struct net_device_path_stack *stack,
+ 	}
+ 
+ 	/* User-space /dev/net/tun interfaces (ZeroTier zt* IFF_TAP, EasyTier
+-	 * tun0/et* IFF_TUN, OpenVPN) rely on dynamic peer MTU/MSS clamping,
+-	 * fwmark policy routing, and stateful NAT/conntrack in user space;
+-	 * keep them on the standard kernel forwarding path.
++	 * tun0/et* IFF_TUN, OpenVPN) take the fast path only when allowed;
++	 * see tun_fastpath.
+ 	 */
+-	if (info->dev && info->dev->rtnl_link_ops &&
+-	    !strcmp(info->dev->rtnl_link_ops->kind, "tun"))
++	if (!READ_ONCE(tun_fastpath) && nft_dev_kind_is(info->dev, "tun"))
+ 		goto err_out;
+ 
++	/* Point-to-point L3 devices (wireguard, tun, ovpn) carry no Ethernet
++	 * header, so DIRECT transmission skips the neighbour layer. ovpn is the
++	 * exception: in multi-peer mode it picks the peer from the route's
++	 * gateway in skb_dst(), which only NEIGH transmission sets.
++	 */
+ 	if (info->xmit_type == FLOW_OFFLOAD_XMIT_UNSPEC && info->dev &&
+-	    info->dev->type == ARPHRD_NONE && (info->dev->flags & IFF_NOARP))
++	    info->dev->type == ARPHRD_NONE && (info->dev->flags & IFF_NOARP) &&
++	    !nft_dev_kind_is(info->dev, "ovpn"))
+ 		info->xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
+ 
+ 	if (nf_flowtable_hw_offload(&ft->data) &&

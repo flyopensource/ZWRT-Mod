@@ -1,0 +1,147 @@
+From: vhu231
+Subject: [PATCH] netfilter: flowtable: offer 6in4/6rd flows to hardware
+
+nf_flow_offload_add() drops a bidirectional flow when either direction fails
+nf_flow_offload_tuple_tun_supported(), which accepted only IPv4-in-IPv6. A
+flow through a sit device therefore never reached a driver, in either
+direction.
+
+Accept an IPv4 outer header carrying IPv6 (sit: 6in4, 6rd, ISATAP-less
+point-to-point) as well, behind nf_flow_table.hw_6in4 (default N):
+
+- encap: FLOW_ACTION_TUNNEL_ENCAP with an IPv4 ip_tunnel_info (source,
+  destination, TOS, TTL from the resolved sit path);
+- decap: FLOW_ACTION_TUNNEL_DECAP, and ENC_CONTROL + ENC_IPV4_ADDRS keys
+  with the outer endpoints the packet arrives with (remote -> local), so a
+  driver can match the outer header exactly.
+
+A driver that does not know these keys refuses the rule as before, and the
+flow stays on the software path.
+
+Experimental and off by default: the stock firmware has no 6in4/IPIP
+offload, and this path is not bench-verified. With hw_6in4=0 (default)
+6in4 flows fail nf_flow_offload_tuple_tun_supported() exactly as before
+this patch and stay on the software flowtable path. Enable with
+"echo 1 > /sys/module/nf_flow_table/parameters/hw_6in4" together with
+fnoffload.tun_6in4_offload=1 (patch 763).
+
+diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
+index b7252b9..9192451 100644
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -31,6 +31,28 @@ struct nf_flow_hw_result {
+ 
+ #define NF_FLOW_OFFLOAD_SHARDS	4
+ 
++/*
++ * Experimental, default off: the stock firmware has no 6in4/IPIP offload and
++ * this path is not bench-verified. Off = 6in4 flows are never offered to
++ * drivers (software flowtable only). Enable with nf_flow_table.hw_6in4=1 and
++ * fnoffload.tun_6in4_offload=1.
++ */
++static bool hw_6in4;
++module_param(hw_6in4, bool, 0644);
++MODULE_PARM_DESC(hw_6in4,
++		 "Experimental, not bench-verified: offer 6in4/6rd (sit) tunnel flows to hardware offload drivers (default: N)");
++
++static bool nf_flow_tun_4in6(u8 l3_proto, u8 inner_proto)
++{
++	return l3_proto == NFPROTO_IPV6 && inner_proto == IPPROTO_IPIP;
++}
++
++static bool nf_flow_tun_6in4(u8 l3_proto, u8 inner_proto)
++{
++	return READ_ONCE(hw_6in4) && l3_proto == NFPROTO_IPV4 &&
++	       inner_proto == IPPROTO_IPV6;
++}
++
+ static struct workqueue_struct *nf_flow_offload_shard_wq[NF_FLOW_OFFLOAD_SHARDS];
+ static struct workqueue_struct *nf_flow_offload_stats_wq;
+ 
+@@ -161,6 +183,24 @@ static int nf_flow_rule_match(struct net *net, struct nf_flow_match *match,
+ 		nf_flow_rule_lwt_match(match, tun_info);
+ 	}
+ 
++	/* 6in4 decap: hand the outer endpoints (remote -> local) to the driver */
++	if (tuple->tun_num == 1 &&
++	    nf_flow_tun_6in4(tuple->tun.l3_proto, tuple->tun.inner_proto)) {
++		NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_ENC_CONTROL,
++				  enc_control);
++		NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_ENC_IPV4_ADDRS,
++				  enc_ipv4);
++		key->enc_control.addr_type = FLOW_DISSECTOR_KEY_IPV4_ADDRS;
++		mask->enc_control.addr_type = 0xffff;
++		key->enc_ipv4.src = tuple->tun.src_v4.s_addr;
++		key->enc_ipv4.dst = tuple->tun.dst_v4.s_addr;
++		mask->enc_ipv4.src = 0xffffffff;
++		mask->enc_ipv4.dst = 0xffffffff;
++		match->dissector.used_keys |=
++			BIT_ULL(FLOW_DISSECTOR_KEY_ENC_CONTROL) |
++			BIT_ULL(FLOW_DISSECTOR_KEY_ENC_IPV4_ADDRS);
++	}
++
+ 	key->meta.ingress_ifindex = nf_flow_tuple_iifidx(tuple);
+ 
+ 	mask->meta.ingress_ifindex = 0xffffffff;
+@@ -699,9 +739,29 @@ static int flow_offload_encap_tunnel(const struct flow_offload *flow,
+ 	struct dst_entry *dst;
+ 
+ 	this_tuple = &flow->tuplehash[dir].tuple;
++	if (this_tuple->out_tun.active &&
++	    nf_flow_tun_6in4(this_tuple->out_tun.l3_proto,
++			     this_tuple->out_tun.inner_proto)) {
++		memset(&flow_rule->tun_info, 0, sizeof(flow_rule->tun_info));
++		flow_rule->tun_info.mode = IP_TUNNEL_INFO_TX;
++		flow_rule->tun_info.key.u.ipv4.src =
++			this_tuple->out_tun.src_v4.s_addr;
++		flow_rule->tun_info.key.u.ipv4.dst =
++			this_tuple->out_tun.dst_v4.s_addr;
++		flow_rule->tun_info.key.tos = this_tuple->out_tun.tos;
++		flow_rule->tun_info.key.ttl = this_tuple->out_tun.ttl;
++
++		entry = flow_action_entry_next(flow_rule);
++		if (!entry)
++			return -E2BIG;
++		entry->id = FLOW_ACTION_TUNNEL_ENCAP;
++		entry->tunnel = &flow_rule->tun_info;
++		return 0;
++	}
++
+ 	if (this_tuple->out_tun.active) {
+-		if (this_tuple->out_tun.l3_proto != NFPROTO_IPV6 ||
+-		    this_tuple->out_tun.inner_proto != IPPROTO_IPIP)
++		if (!nf_flow_tun_4in6(this_tuple->out_tun.l3_proto,
++				      this_tuple->out_tun.inner_proto))
+ 			return -EOPNOTSUPP;
+ 
+ 		memset(&flow_rule->tun_info, 0, sizeof(flow_rule->tun_info));
+@@ -751,8 +811,10 @@ static int flow_offload_decap_tunnel(const struct flow_offload *flow,
+ 
+ 	this_tuple = &flow->tuplehash[dir].tuple;
+ 	if (this_tuple->tun_num == 1) {
+-		if (this_tuple->tun.l3_proto != NFPROTO_IPV6 ||
+-		    this_tuple->tun.inner_proto != IPPROTO_IPIP)
++		if (!nf_flow_tun_4in6(this_tuple->tun.l3_proto,
++				      this_tuple->tun.inner_proto) &&
++		    !nf_flow_tun_6in4(this_tuple->tun.l3_proto,
++				      this_tuple->tun.inner_proto))
+ 			return -EOPNOTSUPP;
+ 
+ 		entry = flow_action_entry_next(flow_rule);
+@@ -1810,12 +1872,12 @@ static bool nf_flow_offload_tuple_tun_supported(const struct flow_offload_tuple
+ 	if (t->tun_num > 1)
+ 		return false;
+ 	if (t->tun_num == 1 &&
+-	    !(t->tun.l3_proto == NFPROTO_IPV6 &&
+-	      t->tun.inner_proto == IPPROTO_IPIP))
++	    !nf_flow_tun_4in6(t->tun.l3_proto, t->tun.inner_proto) &&
++	    !nf_flow_tun_6in4(t->tun.l3_proto, t->tun.inner_proto))
+ 		return false;
+ 	if (t->out_tun.active &&
+-	    !(t->out_tun.l3_proto == NFPROTO_IPV6 &&
+-	      t->out_tun.inner_proto == IPPROTO_IPIP))
++	    !nf_flow_tun_4in6(t->out_tun.l3_proto, t->out_tun.inner_proto) &&
++	    !nf_flow_tun_6in4(t->out_tun.l3_proto, t->out_tun.inner_proto))
+ 		return false;
+ 	return true;
+ }

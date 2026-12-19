@@ -1,0 +1,1151 @@
+From: vhu231
+Subject: [PATCH] net: zx279133: 6in4 encap and decap in the PPU (zfp-6in4)
+
+Forward 6in4/6rd (sit) flows in the NPU in both directions.
+
+fnoffload accepts an IPv6 rule with an IPv4 TUNNEL_ENCAP (LAN -> WAN) or a
+TUNNEL_DECAP with exact ENC_IPV4_ADDRS keys (WAN -> LAN) when
+tun_6in4_offload (default N) and the 4in6 path are available. Both use WANID
+4in6 mode 3 (ZX279133_WANID_6IN4). The upstream WANID carries the outer IPv4
+header in SDT 0x14 (bytes 0..15: tot_len 0, ID 0, DF, TTL, protocol 41, the
+precomputed header checksum, source) and the destination in SDT 0x15; NAT66
+and 4in6 keep their exclusive use of those rows. The egress MTU leaves room
+for the 20-byte header, and byte counters remove it again. PPPoE and tagged
+WAN rules are refused: the program has no PPPoE branch and strips to a
+14-byte L2 header.
+
+zfp-6in4 (Zone E2A 11448..11539 of the 11448..11575 ledger range) is armed
+on demand by the first 6in4 rule and taken out by the last; one tunnel at a
+time. Before arming, every hook site (PC 42, 591, 288, 5718) and every stock
+word the program copies or enters is compared with the stock image; any
+difference refuses the rule (refused_stale).
+
+- Ingress: PC 42/591 keep the EoGRE branch, then accept protocol 41, IHL 5,
+  no fragment and the armed endpoints, move the L3 window past the outer
+  header and enter the stock inner IPv6 path at 2920 (lookup, strip, punt
+  through exception 0x54 on a miss).
+- Egress (mode 3, from the zfp-tnl fall-through at 5718 and the two-pass
+  check at 288): a frame decapped at ingress (r10[26]) gets ethertype 0x86dd;
+  otherwise the stock 4in6 insert sequence (3080..3094) makes room for 20
+  bytes, the template and destination are stored, and tot_len and the header
+  checksum are set with the incremental checksum op of the stock VXLAN-WAN
+  encap (3730..3738), as the IPv4 TTL update (165..173) uses it. The path
+  ends in zfp-tnl-ret.
+
+Neighbour aging: a 6in4 encap entry's next hop is the IPv4 outer
+neighbour, so its dead_mac family is V4 (decap stays V6), and either
+direction is retired when a tunnel endpoint shows up in the dead IPv4
+list or, for encap, when the IPv4 neighbour of the remote endpoint goes
+invalid.
+
+CTL summary: "tun6in4 enc_flows= dec_flows= enc_pkts= dec_pkts= armed=
+users= arms= disarms= refused_stale= refused_busy= hook_lost=". DS-Lite
+counts (tun4in6=) no longer include 6in4 rules.
+
+Experimental and off by default: the stock firmware has no 6in4/IPIP
+offload, and this path is not bench-verified. With tun_6in4_offload=0
+(default) every 6in4 rule is refused before any table write, zfp-6in4 is
+never armed, PC 42/591/288/5718 keep their stock words and the Zone E2A
+range stays IDLE, so 6in4 flows stay in software exactly as without this
+patch. Enable with fnoffload.tun_6in4_offload=1 and
+nf_flow_table.hw_6in4=1 (patch 762).
+
+diff --git a/drivers/net/ethernet/zte/Makefile b/drivers/net/ethernet/zte/Makefile
+index 4f91fac..80f8e19 100644
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -14,7 +14,7 @@ npu-y := zx279133-main.o zx279133-tm.o zx279133-np.o zx279133-idm.o \
+ 
+ npu-y += zx279133-host.o zx279133-native.o zx279133-meter.o zx279133-qos.o \
+ 	 zx279133-wifi.o zx279133-woe.o zx279133-qca-woe.o \
+-	 zx279133-fttr.o
++	 zx279133-fttr.o zx279133-6in4.o
+ 
+ obj-$(CONFIG_ZTE_ZX279133_LAN_CONDUIT) += zx279133-lan-conduit.o
+ obj-$(CONFIG_ZTE_ZX279133_RTL8372N) += zx279133-rtl8372n.o
+diff --git a/drivers/net/ethernet/zte/zx279133-6in4.c b/drivers/net/ethernet/zte/zx279133-6in4.c
+new file mode 100644
+index 0000000..eae2f98
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279133-6in4.c
+@@ -0,0 +1,439 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * zfp-6in4: on-demand PPU program for 6in4/6rd (sit) hardware forwarding.
++ *
++ * Zone E2A PC 11448..11539 (ledger range 11448..11575). Armed only while
++ * fnoffload holds at least one 6in4 rule; the last rule takes the hooks out
++ * and returns the range to IDLE.
++ *
++ * Experimental and off by default (fnoffload.tun_6in4_offload=0 and
++ * nf_flow_table.hw_6in4=0): stock firmware has no 6in4/IPIP offload and this
++ * program is not bench-verified. While off it is never written to the PPU.
++ *
++ * Ingress (WAN -> LAN): PC 42 and PC 591 ("BR 2838 if r11.9", the stock
++ * EoGRE entries) jump to the dispatcher, which keeps the EoGRE branch, then
++ * accepts only an outer IPv4 header with IHL 5, protocol 41, no fragment and
++ * exactly the armed tunnel endpoints. It moves the L3 window past the outer
++ * header (as EoGRE 2849..2851) and enters the stock inner IPv6 path at 2920:
++ * key build, lookup at 2949, strip at 2964..2966 (frame starts 14 bytes before
++ * the inner IPv6 header), and exception 0x54 at 2979 on a miss. Anything else
++ * returns through 2977 to PC 43 / 592.
++ *
++ * Egress: WANID 4in6 mode 3 (ZX279133_WANID_6IN4) marks both directions.
++ * The zfp-tnl dispatcher fall-through (PC 5718, "JMP 806") and the stock
++ * two-pass check at PC 288 lead here. A frame marked r10[26] at ingress only
++ * gets its ethertype set to 0x86dd. Otherwise the encap inserts 20 bytes the
++ * way the stock 4in6 encap inserts 40 (3080..3094), writes the outer header
++ * from the WANID SDT 0x14 template and SDT 0x15 destination, and fills in
++ * tot_len and the header checksum with the stock VXLAN-WAN incremental
++ * checksum op (PC 3730..3738, same op as the IPv4 TTL update at 165..173).
++ * The driver precomputes the template checksum with tot_len 0, ID 0 and DF.
++ *
++ * Every hook site and every stock word the program copies or enters is
++ * compared with the stock image before arming; a mismatch refuses the rule.
++ */
++
++#include <linux/delay.h>
++#include <linux/lockdep.h>
++
++#include "zx279133.h"
++
++#define ZFP_6IN4_EP_OFF			20U
++#define ZFP_6IN4_EGRESS_OFF		32U
++#define ZFP_6IN4_UP_OFF			44U
++
++#define ZFP_6IN4_BR(yes_pc, no_pc, cond) \
++	(0x0108000000000000ULL | ((u64)(no_pc) << 31) | \
++	 ((u64)(yes_pc) << 15) | ((u64)(cond) & 0x7fffULL))
++#define ZFP_6IN4_JMP(target_pc, cur_pc) \
++	ZFP_6IN4_BR((target_pc), (cur_pc) + 1U, 0x0520U)
++/* CBR "if src[lsb +: 16] != imm16 -> 2977": the 0x0290 encoding of ZFP_CBR_INSN. */
++#define ZFP_6IN4_CBR_NE16(src, lsb, imm16) \
++	(0x0290000000000000ULL | (((u64)(2977U >> 6) & 0x7fULL) << 41) | \
++	 ((u64)((src) & 0x3fU) << 35) | ((u64)((lsb) & 0x1fU) << 30) | \
++	 (((u64)((imm16) >> 5) & 0x7ffULL) << 19) | \
++	 (((u64)2977U & 0x3fULL) << 13) | (1ULL << 10) | \
++	 (((u64)(imm16) & 0x1fULL) << 5) | 15ULL)
++#define ZFP_6IN4_IDLE			0x0018000000000040ULL
++
++static_assert(ZFP_6IN4_PC % 4U == 0U && ZFP_6IN4_WORDS % 4U == 0U &&
++	      ZFP_6IN4_PC >= ZFP_ZONE_E2A_START &&
++	      ZFP_6IN4_PC + ZFP_6IN4_WORDS <= ZFP_6IN4_PC + ZFP_6IN4_RANGE_WORDS &&
++	      ZFP_6IN4_PC + ZFP_6IN4_RANGE_WORDS <= ZFP_ZONE_E2A_END);
++/* BR/JMP targets are 15 bits; the egress dispatcher reuses zfp-tnl-ret. */
++static_assert(ZFP_6IN4_PC + ZFP_6IN4_WORDS < 0x8000U &&
++	      ZFP_TNL_RET_PC == 11196U && ZFP_TNL_DISP_PC == 5716U);
++
++static const u64 zfp_6in4_prog[ZFP_6IN4_WORDS] = {
++	0x0108165c858b3120ULL, /* 11448: if r11.9 (EoGRE) -> 2838, as stock PC 42/591 */
++	0x010805d0965d2880ULL, /* 11449: if !r10.4 (not IPv4) -> 2977 (back to 43/592) */
++	0x0701000018500523ULL, /* 11450: copy 2839: LD r4 <- meta+40 */
++	0x0000000000000000ULL, /* 11451: NOP (RAW guard) */
++	0x0504902200000526ULL, /* 11452: copy 2841: r18[8+:7] <- r4[8..] (L2 length) */
++	0x0011a0000000000fULL, /* 11453: copy 2842 */
++	0x0000000000000000ULL, /* 11454: NOP */
++	0x0601a092148000e7ULL, /* 11455: copy 2844: r6[16+:8] = r18[8] + r20[16] (L3 window) */
++	0x0000000000000000ULL, /* 11456: NOP */
++	0x0700c00028120520ULL, /* 11457: copy 2846: LD r3 <- L3+9 (protocol) */
++	0x0000000000000000ULL, /* 11458: NOP */
++	0x02905c18000c2527ULL, /* 11459: if protocol != 41 -> 2977 */
++	0x0700100028000523ULL, /* 11460: LD r4 <- L3+0 (ver/ihl/tos/tot_len) */
++	0x07000c0028080523ULL, /* 11461: LD r3 <- L3+4 (id/flags/frag) */
++	0x0000000000000000ULL, /* 11462: NOP */
++	0x02905c26001424a7ULL, /* 11463: if ver/ihl != 0x45 -> 2977 */
++	0x02905c180004240dULL, /* 11464: if MF or fragment offset -> 2977 */
++	0x0700100028180523ULL, /* 11465: LD r4 <- L3+12 (saddr) */
++	0x07000c0028200523ULL, /* 11466: LD r3 <- L3+16 (daddr) */
++	0x0000000000000000ULL, /* 11467: NOP */
++	0, /* 11468: if saddr[31:16] != remote -> 2977 (filled at arm) */
++	0, /* 11469: if saddr[15:0] != remote -> 2977 (filled at arm) */
++	0, /* 11470: if daddr[31:16] != local -> 2977 (filled at arm) */
++	0, /* 11471: if daddr[15:0] != local -> 2977 (filled at arm) */
++	0x0100c00028008527ULL, /* 11472: copy 2849: r3 <- 20 */
++	0x0102b40002000520ULL, /* 11473: copy 2850: r10[26] <- 1 (decapped mark) */
++	0x0601a034030000e7ULL, /* 11474: copy 2851: r6[16+:8] += r3 (L3 window -> inner IPv6) */
++	0x0000000000000000ULL, /* 11475: NOP */
++	0x02118034000380e7ULL, /* 11476: r6[0+:8] = r6[16..] - 14 (L2 window) */
++	0x010490001c000527ULL, /* 11477: r18[8+:8] <- 14 (as EoGRE 2894) */
++	0x0104a00000000527ULL, /* 11478: r18[16+:8] <- 0 (as EoGRE 2895) */
++	0x0108166c05b40520ULL, /* 11479: -> 2920 (stock inner IPv6 parse, lookup, strip; miss -> 2979 punt) */
++	0x01080193166cbbe0ULL, /* 11480: from 5718: if !r32.31 (mode 0) -> 806 */
++	0x0108166d166e2b40ULL, /* 11481: mode 3: if r10.26 (decapped at ingress) -> decap fixup */
++	0x0100840002000520ULL, /* 11482: single-pass encap: SPR[2][2] <- 1 (as zfp-tnl 5720) */
++	0x0108166e16740520ULL, /* 11483: -> encap */
++	0x050180a400000527ULL, /* 11484: decap: r6[0+:8] = r20[16..] (L2 window = frame start) */
++	0x0100c10dba00052fULL, /* 11485: r3[15:0] <- 0x86dd */
++	0x0000000000000000ULL, /* 11486: NOP */
++	0x0400001800000189ULL, /* 11487: ST16 [L2+12] <- r3 (ethertype) */
++	0x0108167081930520ULL, /* 11488: -> 806 */
++	0x0000000000000000ULL, /* 11489: pad */
++	0x0000000000000000ULL, /* 11490: pad */
++	0x0000000000000000ULL, /* 11491: pad */
++	0x029061078000e021ULL, /* 11492: copy 288: if mode == 1 -> 3079 (4in6 encap) */
++	0x0108009096743be0ULL, /* 11493: if r32.31 (mode 3) -> encap, else 289 */
++	0x0000000000000000ULL, /* 11494: pad */
++	0x0000000000000000ULL, /* 11495: pad */
++	0x001200000000001fULL, /* 11496: copy 3080 */
++	0x0501a0a400000527ULL, /* 11497: copy 3081: r6[16+:8] = r20[16..] */
++	0x02121092000000e7ULL, /* 11498: copy 3082: r8[8+:8] = r18[8..] (L2 length) */
++	0x021520a4000500e7ULL, /* 11499: 3083 with 20: frame start -= 20 */
++	0x025060420000c0e7ULL, /* 11500: copy 3084 */
++	0x050180a400000527ULL, /* 11501: copy 3085: r6[0+:8] = r20[16..] */
++	0x0210600c000040e7ULL, /* 11502: copy 3086 */
++	0x040800006800800fULL, /* 11503: copy 3087: move the L2 header, 8 B a pass */
++	0x02c000082cef2cf1ULL, /* 11504: copy 3088: repeat the line above */
++	0x0108167916799d40ULL, /* 11505: copy 3089 */
++	0x040800006800800bULL, /* 11506: copy 3090: 4 B tail */
++	0x0108167a167a9d20ULL, /* 11507: copy 3091 */
++	0x0408000028000009ULL, /* 11508: copy 3092: 2 B tail */
++	0x0011a0000000000fULL, /* 11509: copy 3093 */
++	0x0601a092148000e7ULL, /* 11510: copy 3094: r6[16+:8] = outer L3 */
++	0x0500c13600008524ULL, /* 11511: copy 3104: r3 <- WANID */
++	0x0000000000000000ULL, /* 11512: NOP */
++	0x0018061801480533ULL, /* 11513: copy 3106: SDT 0x14 -> r48..r51 (IPv4 header template) */
++	0x0000000000000000ULL, /* 11514: NOP */
++	0x040001880001000fULL, /* 11515: ST64 [L3+0] <- r48:r49 (template bytes 0..7) */
++	0x040001980001010fULL, /* 11516: ST64 [L3+8] <- r50:r51 (template bytes 8..15) */
++	0x020500a0000501efULL, /* 11517: r20[0+:16] += 20 (as VXLAN 3729) */
++	0x0000000000000000ULL, /* 11518: NOP */
++	0x0610c0a0084001efULL, /* 11519: r3[0+:16] = r20 - r8[8] (tot_len, as 3101) */
++	0x0000000000000000ULL, /* 11520: NOP */
++	0x0400001800010049ULL, /* 11521: ST16 [L3+2] <- r3 (tot_len) */
++	0x050120180000052fULL, /* 11522: r4[16+:16] = r3 (new tot_len) */
++	0x0500c1900000052fULL, /* 11523: copy 3730: r3[0+:16] = r50 (template checksum) */
++	0x050101800000052fULL, /* 11524: copy 3731: r4[0+:16] = r48 (template tot_len 0) */
++	0x0000000000000000ULL, /* 11525: NOP */
++	0x0680c0180404000fULL, /* 11526: copy 3734: r3 = csum_replace(r3, r4[0+:16] -> r4[16+:16]) */
++	0x0000000000000000ULL, /* 11527: NOP */
++	0x0000000000000000ULL, /* 11528: NOP */
++	0x0400001800010149ULL, /* 11529: ST16 [L3+10] <- r3 (header checksum) */
++	0x0500c13600008524ULL, /* 11530: copy 3110: r3 <- WANID */
++	0x0000000000000000ULL, /* 11531: NOP */
++	0x0018061801580533ULL, /* 11532: copy 3112: SDT 0x15 -> r48..r51 (daddr in r48) */
++	0x0000000000000000ULL, /* 11533: NOP */
++	0x040001800001020bULL, /* 11534: ST32 [L3+16] <- r48 (daddr) */
++	0x0300000040007fc9ULL, /* 11535: copy 3066: [L3-2] <- 0x0800 */
++	0x0102860000000520ULL, /* 11536: r10[3] <- 0 (L3 is no longer IPv6) */
++	0x0108168915de0520ULL, /* 11537: -> zfp-tnl-ret 11196 (290, or zfp-pppoe when SPR[2][2]) */
++	0x0000000000000000ULL, /* 11538: pad */
++	0x0000000000000000ULL, /* 11539: pad */
++};
++
++#define ZFP_6IN4_PC42_STOCK	ZFP_6IN4_BR(2838U, 43U, 0x3120U)
++#define ZFP_6IN4_PC42_HOOK	ZFP_6IN4_BR(ZFP_6IN4_PC, 43U, 0x0520U)
++#define ZFP_6IN4_PC591_STOCK	ZFP_6IN4_BR(2838U, 592U, 0x3120U)
++#define ZFP_6IN4_PC591_HOOK	ZFP_6IN4_BR(ZFP_6IN4_PC, 592U, 0x0520U)
++#define ZFP_6IN4_PC288_STOCK	0x029061078000e021ULL
++#define ZFP_6IN4_PC288_HOOK	ZFP_6IN4_JMP(ZFP_6IN4_PC + ZFP_6IN4_UP_OFF, 288U)
++#define ZFP_6IN4_PC5718_TNL	ZFP_6IN4_JMP(806U, ZFP_TNL_DISP_PC + 2U)
++#define ZFP_6IN4_PC5718_HOOK	ZFP_6IN4_JMP(ZFP_6IN4_PC + ZFP_6IN4_EGRESS_OFF, \
++					     ZFP_TNL_DISP_PC + 2U)
++
++struct zfp_6in4_site {
++	u16 pc;
++	u64 stock;
++	u64 hook;
++};
++
++/* Ingress first out, egress last out; arming runs the other way round. */
++static const struct zfp_6in4_site zfp_6in4_sites[] = {
++	{ 42U, ZFP_6IN4_PC42_STOCK, ZFP_6IN4_PC42_HOOK },
++	{ 591U, ZFP_6IN4_PC591_STOCK, ZFP_6IN4_PC591_HOOK },
++	{ 288U, ZFP_6IN4_PC288_STOCK, ZFP_6IN4_PC288_HOOK },
++	{ ZFP_TNL_DISP_PC + 2U, ZFP_6IN4_PC5718_TNL, ZFP_6IN4_PC5718_HOOK },
++};
++
++/* Stock words the program copies, enters or relies on, and the zfp-tnl glue. */
++static const struct {
++	u16 pc;
++	u64 word;
++} zfp_6in4_stock[] = {
++	{ 41U, 0x010800150127b220ULL },		/* BR 591 if r11.17 */
++	{ 805U, ZFP_6IN4_JMP(ZFP_TNL_DISP_PC, 805U) },	/* zfp-tnl hook */
++	{ 2838U, 0x02905c50c0042001ULL },
++	{ 2839U, 0x0701000018500523ULL },
++	{ 2841U, 0x0504902200000526ULL },
++	{ 2842U, 0x0011a0000000000fULL },
++	{ 2844U, 0x0601a092148000e7ULL },
++	{ 2846U, 0x0700c00028120520ULL },
++	{ 2849U, 0x0100c00028008527ULL },
++	{ 2850U, 0x0102b40002000520ULL },
++	{ 2851U, 0x0601a034030000e7ULL },
++	{ 2920U, 0x0601a030124000e7ULL },
++	{ 2921U, 0x0102880000000520ULL },
++	{ 2923U, 0x0102860002000520ULL },
++	{ 2949U, 0x0018000560800004ULL },
++	{ 2958U, 0x010805c785d1cbe0ULL },
++	{ 2964U, 0x0610c030148000e7ULL },
++	{ 2965U, 0x0505203000000527ULL },
++	{ 2966U, 0x061500a0030001efULL },
++	{ 2976U, 0x010805d0814d8520ULL },
++	{ 2977U, 0x010805d101283220ULL },
++	{ 2978U, 0x010805d180158520ULL },
++	{ 2979U, 0x0500ce7000008525ULL },
++	{ 2980U, 0x0100c000a8000526ULL },
++	{ 3080U, 0x001200000000001fULL },
++	{ 3084U, 0x025060420000c0e7ULL },
++	{ 3087U, 0x040800006800800fULL },
++	{ 3088U, 0x02c000080c0f0c11ULL },
++	{ 3090U, 0x040800006800800bULL },
++	{ 3092U, 0x0408000028000009ULL },
++	{ 3093U, 0x0011a0000000000fULL },
++	{ 3094U, 0x0601a092148000e7ULL },
++	{ 3104U, 0x0500c13600008524ULL },
++	{ 3106U, 0x0018061801480533ULL },
++	{ 3112U, 0x0018061801580533ULL },
++	{ 3730U, 0x0500c1900000052fULL },
++	{ 3731U, 0x050101800000052fULL },
++	{ 3734U, 0x0680c0180404000fULL },
++	{ ZFP_TNL_DISP_PC, 0x02905f078004e041ULL },	/* mode 2 -> 3047 */
++	{ ZFP_TNL_RET_PC, 0x0290081080044000ULL },	/* SPR[2][2]==0 -> 290 */
++};
++
++static struct {
++	struct zx279133_eth *eth;
++	__be32 local;
++	__be32 remote;
++	u32 users;
++	bool armed;
++	u32 arms;
++	u32 disarms;
++	u32 refused_stale;
++	u32 refused_busy;
++	u32 hook_lost;
++} zfp_6in4;
++
++static int zfp_6in4_word_read(struct zx279133_eth *eth, u16 pc, u64 *word)
++{
++	u64 blk[4];
++	int ret;
++
++	ret = zx279133_ppu_block_read(eth, pc & ~3U, blk);
++	if (!ret)
++		*word = blk[pc & 3U];
++	return ret;
++}
++
++static int zfp_6in4_word_write(struct zx279133_eth *eth, u16 pc, u64 word)
++{
++	u64 blk[4];
++	int ret;
++
++	ret = zx279133_ppu_block_read(eth, pc & ~3U, blk);
++	if (ret)
++		return ret;
++	blk[pc & 3U] = word;
++	return zx279133_ppu_block_write(eth, pc & ~3U, blk);
++}
++
++/* np_ind_lock + core clock held. 0, -ESTALE (not the stock image) or I/O error. */
++static int zfp_6in4_check_locked(struct zx279133_eth *eth, bool hooks_ours)
++{
++	unsigned int i;
++	u64 word;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(zfp_6in4_stock); i++) {
++		ret = zfp_6in4_word_read(eth, zfp_6in4_stock[i].pc, &word);
++		if (ret)
++			return ret;
++		if (word != zfp_6in4_stock[i].word)
++			return -ESTALE;
++	}
++	for (i = 0; i < ARRAY_SIZE(zfp_6in4_sites); i++) {
++		ret = zfp_6in4_word_read(eth, zfp_6in4_sites[i].pc, &word);
++		if (ret)
++			return ret;
++		if (word != zfp_6in4_sites[i].stock &&
++		    !(hooks_ours && word == zfp_6in4_sites[i].hook))
++			return -ESTALE;
++	}
++	return 0;
++}
++
++static int zfp_6in4_unhook_locked(struct zx279133_eth *eth)
++{
++	u64 idle[4] = { ZFP_6IN4_IDLE, ZFP_6IN4_IDLE, ZFP_6IN4_IDLE,
++			ZFP_6IN4_IDLE };
++	unsigned int i;
++	int ret, err = 0;
++	u64 word;
++
++	for (i = 0; i < ARRAY_SIZE(zfp_6in4_sites); i++) {
++		ret = zfp_6in4_word_read(eth, zfp_6in4_sites[i].pc, &word);
++		if (!ret && word == zfp_6in4_sites[i].hook)
++			ret = zfp_6in4_word_write(eth, zfp_6in4_sites[i].pc,
++						  zfp_6in4_sites[i].stock);
++		if (ret && !err)
++			err = ret;
++	}
++	/* Let microthreads already inside the program run out. */
++	usleep_range(10, 20);
++	for (i = 0; i < ZFP_6IN4_WORDS; i += 4) {
++		ret = zx279133_ppu_block_write(eth, ZFP_6IN4_PC + i, idle);
++		if (ret && !err)
++			err = ret;
++	}
++	return err;
++}
++
++static int zfp_6in4_arm_locked(struct zx279133_eth *eth, __be32 local,
++			       __be32 remote)
++{
++	u64 prog[ZFP_6IN4_WORDS];
++	u32 l = be32_to_cpu(local), r = be32_to_cpu(remote);
++	unsigned int i;
++	int ret;
++
++	memcpy(prog, zfp_6in4_prog, sizeof(prog));
++	prog[ZFP_6IN4_EP_OFF + 0] = ZFP_6IN4_CBR_NE16(4U, 16U, r >> 16);
++	prog[ZFP_6IN4_EP_OFF + 1] = ZFP_6IN4_CBR_NE16(4U, 0U, r & 0xffffU);
++	prog[ZFP_6IN4_EP_OFF + 2] = ZFP_6IN4_CBR_NE16(3U, 16U, l >> 16);
++	prog[ZFP_6IN4_EP_OFF + 3] = ZFP_6IN4_CBR_NE16(3U, 0U, l & 0xffffU);
++
++	/* Body first: no hook points at it yet. */
++	for (i = 0; i < ZFP_6IN4_WORDS; i += 4) {
++		ret = zx279133_ppu_block_write(eth, ZFP_6IN4_PC + i, &prog[i]);
++		if (ret)
++			goto err;
++	}
++	/* Egress before ingress, so no decapped frame misses its fixup. */
++	for (i = ARRAY_SIZE(zfp_6in4_sites); i-- > 0;) {
++		ret = zfp_6in4_word_write(eth, zfp_6in4_sites[i].pc,
++					  zfp_6in4_sites[i].hook);
++		if (ret)
++			goto err;
++	}
++	return 0;
++err:
++	zfp_6in4_unhook_locked(eth);
++	return ret;
++}
++
++int zx279133_6in4_get(struct zx279133_eth *eth, __be32 local, __be32 remote)
++{
++	u32 gate;
++	u64 word;
++	int ret;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (!eth->ppu_mcode_prepared || !local || !remote)
++		return -EOPNOTSUPP;
++	if (zfp_6in4.users && (zfp_6in4.eth != eth ||
++			       zfp_6in4.local != local ||
++			       zfp_6in4.remote != remote)) {
++		zfp_6in4.refused_busy++;
++		return -EBUSY;
++	}
++
++	mutex_lock(&eth->np_ind_lock);
++	gate = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
++	if (zfp_6in4.armed) {
++		/* A PPU reload since arming puts back the stock words. */
++		ret = zfp_6in4_word_read(eth, zfp_6in4_sites[0].pc, &word);
++		if (ret)
++			goto out;
++		if (word == zfp_6in4_sites[0].hook)
++			goto out_get;
++		zfp_6in4.hook_lost++;
++		zfp_6in4.armed = false;
++	}
++	ret = zfp_6in4_check_locked(eth, false);
++	if (ret) {
++		if (ret == -ESTALE)
++			zfp_6in4.refused_stale++;
++		goto out;
++	}
++	ret = zfp_6in4_arm_locked(eth, local, remote);
++	if (ret)
++		goto out;
++	zfp_6in4.armed = true;
++	zfp_6in4.arms++;
++out_get:
++	zfp_6in4.eth = eth;
++	zfp_6in4.local = local;
++	zfp_6in4.remote = remote;
++	zfp_6in4.users++;
++	ret = 0;
++out:
++	zx279133_pps_agclk_put(eth, gate);
++	mutex_unlock(&eth->np_ind_lock);
++	return ret;
++}
++
++void zx279133_6in4_put(struct zx279133_eth *eth)
++{
++	u32 gate;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (WARN_ON_ONCE(!zfp_6in4.users || zfp_6in4.eth != eth))
++		return;
++	if (--zfp_6in4.users)
++		return;
++	if (zfp_6in4.armed && eth->ppu_mcode_prepared) {
++		mutex_lock(&eth->np_ind_lock);
++		gate = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
++		if (zfp_6in4_unhook_locked(eth))
++			dev_warn(eth->dev, "zfp-6in4: unhook failed\n");
++		zx279133_pps_agclk_put(eth, gate);
++		mutex_unlock(&eth->np_ind_lock);
++	}
++	zfp_6in4.armed = false;
++	zfp_6in4.disarms++;
++	zfp_6in4.local = 0;
++	zfp_6in4.remote = 0;
++}
++
++void zx279133_6in4_info(struct zx279133_eth *eth, struct zte_nppt_6in4_info *info)
++{
++	memset(info, 0, sizeof(*info));
++	if (zfp_6in4.eth && zfp_6in4.eth != eth)
++		return;
++	info->armed = zfp_6in4.armed;
++	info->users = zfp_6in4.users;
++	info->arms = zfp_6in4.arms;
++	info->disarms = zfp_6in4.disarms;
++	info->refused_stale = zfp_6in4.refused_stale;
++	info->refused_busy = zfp_6in4.refused_busy;
++	info->hook_lost = zfp_6in4.hook_lost;
++}
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index d23aaee..4e22907 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1450,8 +1450,10 @@ static bool zx279133_wanid_fits(const st
+ 	if ((nat & (ZX279133_WANID_USER_SNAT6 | ZX279133_WANID_USER_DNAT6)) &&
+ 	    slot->tun4in6_users)
+ 		return false;
++	/* 6in4 (mode 3) upstream: SDT 0x14/0x15 hold the outer IPv4 template. */
+ 	if ((nat & ZX279133_WANID_USER_4IN6) &&
+-	    profile->tun_4in6 == ZX279133_WANID_4IN6_ENCAP &&
++	    (profile->tun_4in6 == ZX279133_WANID_4IN6_ENCAP ||
++	     profile->tun_4in6 == ZX279133_WANID_6IN4) &&
+ 	    slot->tun4in6_users &&
+ 	    (memcmp(slot->profile.sipv6, profile->sipv6,
+ 		    sizeof(profile->sipv6)) ||
+@@ -1492,11 +1494,11 @@ int zx279133_wanid_get(struct zx279133_e
+ 	struct zx279133_wanid_slot *slot;
+ 	u8 nat = profile->nat_users |
+ 		 (profile->sip ? ZX279133_WANID_USER_SNAT : 0);
+-	bool encap_4in6;
++	bool encap_4in6, tmpl_6in4;
+ 	int ret = 0;
+ 
+ 	if (profile->pppoe > 3 ||
+-	    profile->tun_4in6 > ZX279133_WANID_4IN6_DECAP ||
++	    profile->tun_4in6 > ZX279133_WANID_6IN4 ||
+ 	    (nat & ~ZX279133_WANID_NAT_MASK) ||
+ 	    ((nat & ZX279133_WANID_USER_SNAT) && (!profile->sip || downstream)) ||
+ 	    (!!profile->tun_4in6 != !!(nat & ZX279133_WANID_USER_4IN6)) ||
+@@ -1507,6 +1509,7 @@ int zx279133_wanid_get(struct zx279133_e
+ 		return -EINVAL;
+ 
+ 	encap_4in6 = profile->tun_4in6 == ZX279133_WANID_4IN6_ENCAP;
++	tmpl_6in4 = profile->tun_4in6 == ZX279133_WANID_6IN4 && !downstream;
+ 
+ 	mutex_lock(&eth->wanid_lock);
+ 	for (i = first; i < first + ZX279133_WANID_DOWNSTREAM; i++) {
+@@ -1602,8 +1605,10 @@ int zx279133_wanid_get(struct zx279133_e
+ 			       sizeof(slot->profile.dnat6));
+ 		slot->profile.nat_users |= nat;
+ 	} else {
+-		bool need_s6 = (nat & ZX279133_WANID_USER_SNAT6) || encap_4in6;
+-		bool need_d6 = (nat & ZX279133_WANID_USER_DNAT6) || encap_4in6;
++		bool need_s6 = (nat & ZX279133_WANID_USER_SNAT6) || encap_4in6 ||
++			       tmpl_6in4;
++		bool need_d6 = (nat & ZX279133_WANID_USER_DNAT6) || encap_4in6 ||
++			       tmpl_6in4;
+ 
+ 		if (free == ZX279133_WANID_COUNT) {
+ 			ret = -ENOSPC;
+@@ -1637,8 +1642,8 @@ int zx279133_wanid_get(struct zx279133_e
+ 
+ 		/* Program SDT 0x14/0x15/0x19 before activating SDT 0x02 mode. */
+ 		if (need_s6) {
+-			const u32 *s6_words = encap_4in6 ? profile->sipv6 :
+-							   profile->snat6;
++			const u32 *s6_words = encap_4in6 || tmpl_6in4 ?
++					      profile->sipv6 : profile->snat6;
+ 
+ 			ret = zx279133_wanid_ext_write(eth,
+ 						       ZX279133_NAT66_SIP_BASE_BLOCK,
+@@ -1647,8 +1652,8 @@ int zx279133_wanid_get(struct zx279133_e
+ 				goto out_unlock;
+ 		}
+ 		if (need_d6) {
+-			const u32 *d6_words = encap_4in6 ? profile->dipv6 :
+-							   profile->dnat6;
++			const u32 *d6_words = encap_4in6 || tmpl_6in4 ?
++					      profile->dipv6 : profile->dnat6;
+ 
+ 			ret = zx279133_wanid_ext_write(eth,
+ 						       ZX279133_NAT66_DIP_BASE_BLOCK,
+@@ -4913,6 +4918,24 @@ static int zx279133_ppu_instruction_read
+ 	return 0;
+ }
+ 
++/* For on-demand programs outside this file (zfp-6in4): np_ind_lock and the
++ * PPU core clock held by the caller.
++ */
++int zx279133_ppu_block_read(struct zx279133_eth *eth, u16 pc, u64 block[4])
++{
++	lockdep_assert_held(&eth->np_ind_lock);
++	return zx279133_ppu_instruction_read(eth, pc, block);
++}
++
++int zx279133_ppu_block_write(struct zx279133_eth *eth, u16 pc,
++			     const u64 block[4])
++{
++	lockdep_assert_held(&eth->np_ind_lock);
++	if (WARN_ON_ONCE(pc & 3U))
++		return -EINVAL;
++	return zx279133_ppu_hash_write(eth, pc, block);
++}
++
+ /* np.ko ppu_get_key_mem: 3 debug groups, current thread bank from
+  * cluster word 0x24032. Command/data descriptors are .data+0xe080 rows
+  * 17..21; PPS addresses here are bytes, not the OEM word indices.
+diff --git a/drivers/net/ethernet/zte/zx279133-offload-api.c b/drivers/net/ethernet/zte/zx279133-offload-api.c
+index 0ab9e2a..e0d28cf 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -1403,6 +1403,24 @@ int zte_nppt_wanid_get(struct zte_nppt *
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_wanid_get);
+ 
++int zte_nppt_6in4_get(struct zte_nppt *np, __be32 local, __be32 remote)
++{
++	return zx279133_6in4_get(np->eth, local, remote);
++}
++EXPORT_SYMBOL_GPL(zte_nppt_6in4_get);
++
++void zte_nppt_6in4_put(struct zte_nppt *np)
++{
++	zx279133_6in4_put(np->eth);
++}
++EXPORT_SYMBOL_GPL(zte_nppt_6in4_put);
++
++void zte_nppt_6in4_info(struct zte_nppt *np, struct zte_nppt_6in4_info *info)
++{
++	zx279133_6in4_info(np->eth, info);
++}
++EXPORT_SYMBOL_GPL(zte_nppt_6in4_info);
++
+ void zte_nppt_wanid_put(struct zte_nppt *np, u8 id, u8 nat_users)
+ {
+ 	zx279133_wanid_put(np->eth, id, nat_users);
+diff --git a/drivers/net/ethernet/zte/zx279133-offload-debug.h b/drivers/net/ethernet/zte/zx279133-offload-debug.h
+index 903b654..53c9a06 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload-debug.h
++++ b/drivers/net/ethernet/zte/zx279133-offload-debug.h
+@@ -470,7 +470,9 @@ static ssize_t zx279133_diag_write(struct file *file, const char __user *buf,
+ 		}
+ 		break;
+ 	case DIAG_SUMMARY: {
+-		unsigned int tun4in6 = 0;
++		unsigned int tun4in6 = 0, tun6in4_enc = 0, tun6in4_dec = 0;
++		u64 tun6in4_enc_pkts = 0, tun6in4_dec_pkts = 0;
++		struct zte_nppt_6in4_info t6;
+ 
+ 		{
+ 			struct flow_block_cb *block_cb;
+@@ -504,8 +506,17 @@ static ssize_t zx279133_diag_write(struct file *file, const char __user *buf,
+ 			stale += entry->stale;
+ 			if (!entry->retired && !entry->refused) {
+ 				active++;
+-				if (entry->tun_4in6)
++				if (entry->tun_4in6 == ZX279133_WANID_6IN4) {
++					if (entry->upstream) {
++						tun6in4_enc++;
++						tun6in4_enc_pkts += entry->packets;
++					} else {
++						tun6in4_dec++;
++						tun6in4_dec_pkts += entry->packets;
++					}
++				} else if (entry->tun_4in6) {
+ 					tun4in6++;
++				}
+ 			}
+ 		}
+ 		zx279133_diag_print(s, "submitted=%u tun4in6=%u retired=%u refused=%u uncertain=%u ikey=%u/%u stat=%u/%u age=%u/%u ddr=%u/%u full_zcam=%u zcam=%u/%u hardware_reads=0\n",
+@@ -520,6 +531,14 @@ static ssize_t zx279133_diag_write(struct file *file, const char __user *buf,
+ 				    o->fast_full_zcam_used,
+ 				    zte_nppt_zcam_used(o->np),
+ 				    o->zcam_slots);
++		zte_nppt_6in4_info(o->np, &t6);
++		zx279133_diag_print(s, "tun6in4 enc_flows=%u dec_flows=%u enc_pkts=%llu dec_pkts=%llu armed=%u users=%u arms=%u disarms=%u refused_stale=%u refused_busy=%u hook_lost=%u tun_6in4_offload=%u\n",
++				    tun6in4_enc, tun6in4_dec,
++				    tun6in4_enc_pkts, tun6in4_dec_pkts,
++				    t6.armed ? 1U : 0U, t6.users, t6.arms,
++				    t6.disarms, t6.refused_stale,
++				    t6.refused_busy, t6.hook_lost,
++				    READ_ONCE(tun_6in4_offload) ? 1U : 0U);
+ 	}
+ 		zx279133_diag_print(s, "stat_groups=%u stats_mode=endpoint-shared group_sample_ms=1000 per_connection_bytes=not_attributed\n", o->stat_group_count);
+ 		zx279133_diag_print(s, "geometry ddr_ways=%u ddr_capacity=%u placement=%s zx279132=%u age_sweep=%u layout_syncs=%u layout_pending=%u\n",
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index 449a978..4257e92 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -31,6 +31,8 @@
+ #include <net/dsa.h>
+ #include <net/flow_offload.h>
+ #include <net/addrconf.h>
++#include <net/inet_ecn.h>
++#include <net/ip.h>
+ #include <net/ip_tunnels.h>
+ #include <net/ipv6.h>
+ #include <net/neighbour.h>
+@@ -97,6 +99,15 @@ module_param(tun_4in6_pppoe, bool, 0644)
+ MODULE_PARM_DESC(tun_4in6_pppoe, "Admit stacked PPPoE + 4in6 hardware offload rules (default: Y)");
+ module_param_named(experimental_4in6_pppoe, tun_4in6_pppoe, bool, 0644);
+ MODULE_PARM_DESC(experimental_4in6_pppoe, "Compatibility alias for tun_4in6_pppoe");
++/*
++ * Experimental, default off: stock has no 6in4/IPIP offload and zfp-6in4 is
++ * not bench-verified. Off = 6in4 rules are refused before any table write and
++ * the PPU is never patched. Enable with fnoffload.tun_6in4_offload=1 and
++ * nf_flow_table.hw_6in4=1.
++ */
++static bool tun_6in4_offload;
++module_param(tun_6in4_offload, bool, 0644);
++MODULE_PARM_DESC(tun_6in4_offload, "Experimental, not bench-verified: admit 6in4/6rd (sit) hardware offload rules through the on-demand zfp-6in4 PPU program (default: N)");
+ static bool tun_4in6_preserve_flowlabel;
+ module_param(tun_4in6_preserve_flowlabel, bool, 0644);
+ MODULE_PARM_DESC(tun_4in6_preserve_flowlabel, "Preserve per-flow IPv6 flowlabel in 4in6 WANID profiles instead of normalizing to 0");
+@@ -119,6 +130,12 @@ static bool zx279133_tun_4in6_enabled(st
+ 		(info.capabilities & ZTE_NPPT_CAP_TUN_4IN6);
+ }
+ 
++/* zfp-6in4 reuses the zfp-tnl egress dispatcher, so it needs the 4in6 path. */
++static bool zx279133_tun_6in4_enabled(struct zte_nppt *np)
++{
++	return READ_ONCE(tun_6in4_offload) && zx279133_tun_4in6_enabled(np);
++}
++
+ static bool zx279133_multi_port_enabled(struct zte_nppt *np)
+ {
+ 	struct zte_nppt_info info;
+@@ -333,6 +350,16 @@ struct zx279133_flow_spec {
+ 			u32 tun_hl[2];
+ 		};
+ 	};
++	/*
++	 * 6in4 (sit, WANID tunnel mode 3): outer IPv4 header template for SDT
++	 * 0x14/0x15 and the tunnel endpoints. Outside the union: an IPv6 rule
++	 * always fills xlate_src_v6.
++	 */
++	u32 tun6in4_tmpl[4];
++	u32 tun6in4_dip[4];
++	__be32 tun6in4_local;
++	__be32 tun6in4_remote;
++	u8 tun6in4_dir;
+ 	enum zx279133_flow_port ingress;
+ 	enum zx279133_flow_port egress;
+ 	u16 egress_mtu;
+@@ -396,6 +423,7 @@ struct zx279133_flow_entry {
+ 	u8 wanid;
+ 	u8 nat_users;
+ 	u8 tun_4in6;
++	u8 tun6in4_armed:1;
+ 	u8 ddr_way:2;
+ 	u8 rx_counted:1;
+ 	u8 retired:1;
+@@ -1197,7 +1225,8 @@ static void zx279133_fast_response_build
+ 	}
+ 	{
+ 		u32 half_delta = (pppoe ? 4U : 0U) +
+-				 (spec->tun_4in6 ? 20U : 0U);
++				 (spec->tun_4in6 == ZX279133_WANID_6IN4 ? 10U :
++				  spec->tun_4in6 ? 20U : 0U);
+ 
+ 		put_unaligned(half_delta, (u32 *)(fast + 16));
+ 	}
+@@ -1519,6 +1548,57 @@ static inline void zx279133_encode_ipv6_
+ 	words[0] = get_unaligned_be32(&addr->s6_addr[12]);
+ }
+ 
++#define ZX279133_6IN4_ENCAP	1U
++#define ZX279133_6IN4_DECAP	2U
++
++/*
++ * 6in4 encap: the outer IPv4 header with tot_len 0, ID 0 and DF (RFC 6864
++ * atomic datagram) and its checksum. zfp-6in4 reads bytes 0..15 from SDT
++ * 0x14 and the destination from SDT 0x15 (same word order as the 4in6
++ * addresses) and replaces tot_len with the incremental checksum op of the
++ * stock VXLAN-WAN encap (PC 3730..3738).
++ */
++static int zx279133_flow_6in4_encap(struct zx279133_flow_offload *offload,
++				    const struct flow_action_entry *act,
++				    struct zx279133_flow_spec *spec,
++				    struct netlink_ext_ack *extack)
++{
++	const struct ip_tunnel_key *key = &act->tunnel->key;
++	struct in6_addr tmpl = {};
++	struct iphdr iph = {};
++
++	if (spec->tun_4in6 || !(act->tunnel->mode & IP_TUNNEL_INFO_TX) ||
++	    act->tunnel->options_len ||
++	    !ip_tunnel_flags_empty(key->tun_flags) ||
++	    !key->u.ipv4.src || !key->u.ipv4.dst ||
++	    !zx279133_tun_6in4_enabled(offload->np)) {
++		NL_SET_ERR_MSG_MOD(extack,
++			"NPPT 6in4 encap needs fixed outer IPv4 endpoints and zfp-6in4");
++		return -EOPNOTSUPP;
++	}
++	iph.version = 4;
++	iph.ihl = 5;
++	/* TOS "inherit" (bit 0) is per packet: the template carries 0. */
++	iph.tos = key->tos & ~INET_ECN_MASK & ~1U;
++	iph.frag_off = htons(IP_DF);
++	iph.ttl = key->ttl ?: 64;
++	iph.protocol = IPPROTO_IPV6;
++	iph.saddr = key->u.ipv4.src;
++	iph.daddr = key->u.ipv4.dst;
++	iph.check = ip_fast_csum(&iph, iph.ihl);
++	memcpy(&tmpl, &iph, sizeof(tmpl));
++	zx279133_encode_ipv6_words(&tmpl, spec->tun6in4_tmpl);
++	memset(&tmpl, 0, sizeof(tmpl));
++	memcpy(&tmpl, &iph.daddr, sizeof(iph.daddr));
++	zx279133_encode_ipv6_words(&tmpl, spec->tun6in4_dip);
++	spec->tun6in4_local = key->u.ipv4.src;
++	spec->tun6in4_remote = key->u.ipv4.dst;
++	spec->tun6in4_dir = ZX279133_6IN4_ENCAP;
++	spec->tun_4in6 = ZX279133_WANID_6IN4;
++	spec->nat_users |= ZX279133_WANID_USER_4IN6;
++	return 0;
++}
++
+ static inline void zx279133_decode_ipv6_words(const u32 words[4],
+ 					      struct in6_addr *addr)
+ {
+@@ -1649,7 +1729,9 @@ zx279133_flow_parse(struct zx279133_flow
+ 		BIT_ULL(FLOW_DISSECTOR_KEY_PORTS) |
+ 		BIT_ULL(FLOW_DISSECTOR_KEY_TCP) |
+ 		BIT_ULL(FLOW_DISSECTOR_KEY_META) |
+-		BIT_ULL(FLOW_DISSECTOR_KEY_VLAN);
++		BIT_ULL(FLOW_DISSECTOR_KEY_VLAN) |
++		BIT_ULL(FLOW_DISSECTOR_KEY_ENC_CONTROL) |
++		BIT_ULL(FLOW_DISSECTOR_KEY_ENC_IPV4_ADDRS);
+ 
+ 	/* Normalize exact VID policy first; do not equate SDT0 with a VID key. */
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN)) {
+@@ -1704,6 +1786,22 @@ zx279133_flow_parse(struct zx279133_flow
+ 		}
+ 	}
+ 
++	/* nf_flow_table sets these only for a 6in4 decap rule (outer remote -> local). */
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_IPV4_ADDRS)) {
++		struct flow_match_ipv4_addrs enc;
++
++		flow_rule_match_enc_ipv4_addrs(rule, &enc);
++		if (enc.mask->src != htonl(0xffffffff) ||
++		    enc.mask->dst != htonl(0xffffffff) ||
++		    !enc.key->src || !enc.key->dst) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "NPPT outer IPv4 match must be exact");
++			return -EOPNOTSUPP;
++		}
++		spec->tun6in4_remote = enc.key->src;
++		spec->tun6in4_local = enc.key->dst;
++	}
++
+ 	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL) ||
+ 	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC) ||
+ 	    (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS) &&
+@@ -1829,6 +1927,14 @@ zx279133_flow_parse(struct zx279133_flow
+ 			*pppoe_sid = act->pppoe.sid;
+ 			break;
+ 		case FLOW_ACTION_TUNNEL_ENCAP:
++			if (*ipv6 && act->tunnel &&
++			    ip_tunnel_info_af(act->tunnel) == AF_INET) {
++				ret = zx279133_flow_6in4_encap(offload, act, spec,
++							       f->common.extack);
++				if (ret)
++					return ret;
++				break;
++			}
+ 			if (*ipv6 || spec->tun_4in6 || !act->tunnel ||
+ 			    !(act->tunnel->mode & IP_TUNNEL_INFO_TX) ||
+ 			    ip_tunnel_info_af(act->tunnel) != AF_INET6 ||
+@@ -1855,6 +1961,18 @@ zx279133_flow_parse(struct zx279133_flow
+ 			spec->nat_users |= ZX279133_WANID_USER_4IN6;
+ 			break;
+ 		case FLOW_ACTION_TUNNEL_DECAP:
++			if (*ipv6 && spec->tun6in4_remote) {
++				if (spec->tun_4in6 ||
++				    !zx279133_tun_6in4_enabled(offload->np)) {
++					NL_SET_ERR_MSG_MOD(f->common.extack,
++						"NPPT 6in4 decap needs zfp-6in4");
++					return -EOPNOTSUPP;
++				}
++				spec->tun6in4_dir = ZX279133_6IN4_DECAP;
++				spec->tun_4in6 = ZX279133_WANID_6IN4;
++				spec->nat_users |= ZX279133_WANID_USER_4IN6;
++				break;
++			}
+ 			if (*ipv6 || spec->tun_4in6 ||
+ 			    !zx279133_tun_4in6_enabled(offload->np)) {
+ 				NL_SET_ERR_MSG_MOD(f->common.extack,
+@@ -2021,7 +2139,9 @@ zx279133_flow_parse(struct zx279133_flow
+ 		u32 dev_mtu = READ_ONCE(odev->mtu);
+ 		u32 encap_hlen = (*pppoe_sid ? PPPOE_SES_HLEN : 0U) +
+ 				 (spec->tun_4in6 == ZX279133_WANID_4IN6_ENCAP ?
+-				  sizeof(struct ipv6hdr) : 0U);
++				  sizeof(struct ipv6hdr) : 0U) +
++				 (spec->tun6in4_dir == ZX279133_6IN4_ENCAP ?
++				  sizeof(struct iphdr) : 0U);
+ 		u32 l3_mtu = dev_mtu > encap_hlen ? dev_mtu - encap_hlen : ETH_MIN_MTU;
+ 		spec->egress_mtu = clamp_t(u32, l3_mtu, 576U, 1996U);
+ 	}
+@@ -2134,6 +2254,24 @@ zx279133_flow_parse(struct zx279133_flow
+ 				   "NPPT 4in6 decap requires WAN-to-LAN path");
+ 		return -EOPNOTSUPP;
+ 	}
++	if (spec->tun6in4_remote && spec->tun_4in6 != ZX279133_WANID_6IN4) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "NPPT outer IPv4 match without 6in4 decap");
++		return -EOPNOTSUPP;
++	}
++	/* zfp-6in4 strips to a 14-byte L2 header at ingress: no WAN tag either way. */
++	if (spec->tun_4in6 == ZX279133_WANID_6IN4 &&
++	    (!*ipv6 || data->vlan.tagged || data->vlan_push ||
++	     (spec->tun6in4_dir == ZX279133_6IN4_ENCAP &&
++	      (*ingress != ZX279133_FLOW_PORT_LAN ||
++	       *egress != ZX279133_FLOW_PORT_WAN)) ||
++	     (spec->tun6in4_dir == ZX279133_6IN4_DECAP &&
++	      (*ingress != ZX279133_FLOW_PORT_WAN ||
++	       *egress != ZX279133_FLOW_PORT_LAN)))) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++			"NPPT 6in4 needs IPv6 LAN-to-WAN encap or WAN-to-LAN decap");
++		return -EOPNOTSUPP;
++	}
+ 	if (data->vlan.tagged &&
+ 	    ((*ipv6 && !v6_vlan_ok) ||
+ 	     (*ingress == *egress &&
+@@ -2324,6 +2462,13 @@ static bool zx279133_flow_spec_equal(con
+ 	       !memcmp(a->tun_sipv6, b->tun_sipv6, sizeof(a->tun_sipv6)) &&
+ 	       !memcmp(a->tun_dipv6, b->tun_dipv6, sizeof(a->tun_dipv6)) &&
+ 	       !memcmp(a->tun_hl, b->tun_hl, sizeof(a->tun_hl)) &&
++	       !memcmp(a->tun6in4_tmpl, b->tun6in4_tmpl,
++		       sizeof(a->tun6in4_tmpl)) &&
++	       !memcmp(a->tun6in4_dip, b->tun6in4_dip,
++		       sizeof(a->tun6in4_dip)) &&
++	       a->tun6in4_local == b->tun6in4_local &&
++	       a->tun6in4_remote == b->tun6in4_remote &&
++	       a->tun6in4_dir == b->tun6in4_dir &&
+ 	       a->egress_mtu == b->egress_mtu &&
+ 	       a->tun_4in6 == b->tun_4in6 &&
+ 	       a->nat_users == b->nat_users &&
+@@ -2350,7 +2495,9 @@ static u64 zx279133_flow_ip_bytes(const
+ 
+ 	if (entry->pppoe)
+ 		frame += PPPOE_SES_HLEN;
+-	if (entry->tun_4in6)
++	if (entry->tun_4in6 == ZX279133_WANID_6IN4)
++		frame += sizeof(struct iphdr);
++	else if (entry->tun_4in6)
+ 		frame += sizeof(struct ipv6hdr);
+ 	if (entry->wan_vlan)
+ 		frame += VLAN_HLEN;
+@@ -2430,6 +2577,13 @@ static bool zx279133_flow_spec_same_forw
+ 	       !memcmp(a->tun_sipv6, b->tun_sipv6, sizeof(a->tun_sipv6)) &&
+ 	       !memcmp(a->tun_dipv6, b->tun_dipv6, sizeof(a->tun_dipv6)) &&
+ 	       !memcmp(a->tun_hl, b->tun_hl, sizeof(a->tun_hl)) &&
++	       !memcmp(a->tun6in4_tmpl, b->tun6in4_tmpl,
++		       sizeof(a->tun6in4_tmpl)) &&
++	       !memcmp(a->tun6in4_dip, b->tun6in4_dip,
++		       sizeof(a->tun6in4_dip)) &&
++	       a->tun6in4_local == b->tun6in4_local &&
++	       a->tun6in4_remote == b->tun6in4_remote &&
++	       a->tun6in4_dir == b->tun6in4_dir &&
+ 	       a->egress_mtu == b->egress_mtu &&
+ 	       a->tun_4in6 == b->tun_4in6 &&
+ 	       a->nat_users == b->nat_users &&
+@@ -2613,6 +2767,10 @@ static_assert(offsetofend(struct zx27913
+ 
+ static bool zx279133_flow_union_clash(const struct zx279133_flow_spec *spec)
+ {
++	if (spec->tun_4in6 == ZX279133_WANID_6IN4)
++		return !spec->ipv6 ||
++		       (spec->nat_users & (ZX279133_WANID_USER_SNAT6 |
++					   ZX279133_WANID_USER_DNAT6));
+ 	return spec->tun_4in6 &&
+ 	       (spec->ipv6 ||
+ 		(spec->nat_users & (ZX279133_WANID_USER_SNAT6 |
+@@ -3044,6 +3202,13 @@ static int zx279133_flow_replace(struct
+ 	}
+ 	if (entry->upstream) {
+ 		pppoe = spec.pppoe_sid;
++		/* zfp-6in4 has no PPPoE push/pop branch. */
++		if (pppoe && spec.tun_4in6 == ZX279133_WANID_6IN4) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++				"NPPT 6in4 over PPPoE is not supported");
++			ret = -EOPNOTSUPP;
++			goto out_free;
++		}
+ 		/*
+ 		 * The LAN entry program does not take a PPPoE header off
+ 		 * either: the frames of a PPPoE session on a LAN port miss the
+@@ -3097,6 +3262,13 @@ static int zx279133_flow_replace(struct
+ 			goto out_free;
+ 		}
+ 		pppoe = peer->pppoe;
++		/* zfp-6in4 has no PPPoE push/pop branch. */
++		if (pppoe && spec.tun_4in6 == ZX279133_WANID_6IN4) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++				"NPPT 6in4 over PPPoE is not supported");
++			ret = -EOPNOTSUPP;
++			goto out_free;
++		}
+ 		if (pppoe && spec.tun_4in6 &&
+ 		    !READ_ONCE(tun_4in6_pppoe)) {
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+@@ -3206,7 +3378,24 @@ static int zx279133_flow_replace(struct
+ 		memcpy(profile.snat6, spec.nat66_words, sizeof(profile.snat6));
+ 	if (spec.nat_users & ZX279133_WANID_USER_DNAT6)
+ 		memcpy(profile.dnat6, spec.nat66_words, sizeof(profile.dnat6));
+-	if (spec.tun_4in6) {
++	if (spec.tun_4in6 == ZX279133_WANID_6IN4) {
++		profile.tun_4in6 = spec.tun_4in6;
++		if (spec.tun6in4_dir == ZX279133_6IN4_ENCAP) {
++			memcpy(profile.sipv6, spec.tun6in4_tmpl,
++			       sizeof(profile.sipv6));
++			memcpy(profile.dipv6, spec.tun6in4_dip,
++			       sizeof(profile.dipv6));
++		}
++		/* Hook PC 42/591 and the zfp-tnl egress dispatcher on demand. */
++		ret = zte_nppt_6in4_get(offload->np, spec.tun6in4_local,
++					spec.tun6in4_remote);
++		if (ret) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++				"zfp-6in4 not armed (stock words differ or another tunnel holds it)");
++			goto out_release_stat;
++		}
++		entry->tun6in4_armed = true;
++	} else if (spec.tun_4in6) {
+ 		profile.tun_4in6 = spec.tun_4in6;
+ 		if (spec.tun_4in6 == ZX279133_WANID_4IN6_ENCAP) {
+ 			memcpy(profile.sipv6, spec.tun_sipv6,
+@@ -3360,6 +3549,10 @@ out_put_wanid:
+ 	}
+ 	zte_nppt_wanid_put(offload->np, entry->wanid, entry->nat_users);
+ out_release_stat:
++	if (entry->tun6in4_armed) {
++		zte_nppt_6in4_put(offload->np);
++		entry->tun6in4_armed = false;
++	}
+ 	zx279133_stat_put(offload, entry);
+ out_release_age:
+ 	zx279133_fast_age_release(offload, entry->age);
+@@ -3498,6 +3691,10 @@ static int zx279133_flow_entry_remove(st
+ 		memset(&entry->final_stats, 0, sizeof(entry->final_stats));
+ 	}
+ 	zte_nppt_wanid_put(offload->np, entry->wanid, entry->nat_users);
++	if (entry->tun6in4_armed) {
++		zte_nppt_6in4_put(offload->np);
++		entry->tun6in4_armed = false;
++	}
+ 	if (zte_nppt_host_put(offload->np, entry->host))
+ 		dev_warn(offload->dev, "Host deletion failed; npu retained the slot\n");
+ 	if (entry->rx_counted) {
+@@ -4149,7 +4346,9 @@ static void zx279133_offload_addr_work(s
+ 			continue;
+ 
+ 		if (!entry->spec.pppoe_sid) {
+-			u8 fam = (entry->spec.ipv6 ||
++			/* 6in4 encap: the next hop is the IPv4 outer neighbour */
++			u8 fam = ((entry->spec.ipv6 &&
++				   entry->spec.tun6in4_dir != ZX279133_6IN4_ENCAP) ||
+ 				  entry->spec.tun_4in6 == ZX279133_WANID_4IN6_ENCAP) ?
+ 				 ZX279133_DEAD_MAC_V6 : ZX279133_DEAD_MAC_V4;
+ 
+@@ -4196,6 +4395,22 @@ static void zx279133_offload_addr_work(s
+ 						match = true;
+ 				}
+ 			}
++			/* 6in4: the outer IPv4 endpoints and the IPv4 next hop */
++			if (!match && entry->spec.tun6in4_dir) {
++				for (k = 0; !match && k < dead_cnt; k++) {
++					if (entry->spec.tun6in4_local == dead[k] ||
++					    entry->spec.tun6in4_remote == dead[k])
++						match = true;
++				}
++				for (k = 0; !match && !entry->spec.pppoe_sid &&
++				     entry->spec.tun6in4_dir == ZX279133_6IN4_ENCAP &&
++				     k < neigh_cnt; k++) {
++					if (neigh_ev[k].family == AF_INET &&
++					    !neigh_ev[k].valid &&
++					    neigh_ev[k].v4 == entry->spec.tun6in4_remote)
++						match = true;
++				}
++			}
+ 			if (!match)
+ 				continue;
+ 			if (!zx279133_flow_entry_remove(offload, entry, index, NULL, true))
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index 07e31d2..e0d6b16 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -178,6 +178,13 @@
+ /* zfp-mcast-route (experimental, mcast_route_hw): routed IPv4 multicast copies */
+ #define ZFP_MCAST_ROUTE_PC			(ZFP_FTTR_MCGEM_PC + ZFP_FTTR_MCGEM_WORDS)
+ #define ZFP_MCAST_ROUTE_WORDS			24U
++/*
++ * zfp-6in4 (Zone E2A ledger 11448..11575, program 11448..11539): experimental,
++ * default off; written to the PPU only while a 6in4 rule is offloaded.
++ */
++#define ZFP_6IN4_PC				11448U
++#define ZFP_6IN4_WORDS				92U
++#define ZFP_6IN4_RANGE_WORDS			128U
+ /* FTTR GEM CPU tail, entered from the zfp-rss RX hash exits at PC 8891/8903 */
+ #define ZFP_FTTR_GEM_TAIL_PC			11328U
+ #define ZFP_FTTR_GEM_TAIL_WORDS			8U
+@@ -2011,6 +2018,13 @@ void zx279133_program_spa_cpu_mac(struct
+ 				  const unsigned char *addr);
+ int zx279133_program_wanid_cpu_mac(struct zx279133_eth *eth,
+ 				   const unsigned char *addr);
++int zx279133_ppu_block_read(struct zx279133_eth *eth, u16 pc, u64 block[4]);
++int zx279133_ppu_block_write(struct zx279133_eth *eth, u16 pc,
++			     const u64 block[4]);
++int zx279133_6in4_get(struct zx279133_eth *eth, __be32 local, __be32 remote);
++void zx279133_6in4_put(struct zx279133_eth *eth);
++void zx279133_6in4_info(struct zx279133_eth *eth,
++			struct zte_nppt_6in4_info *info);
+ int zx279133_wanid_get(struct zx279133_eth *eth, bool downstream,
+ 		       const struct zx279133_wanid_profile *profile, u8 *wanid);
+ void zx279133_wanid_put(struct zx279133_eth *eth, u8 wanid, u8 nat_users);
+diff --git a/include/linux/zte_nppt_offload.h b/include/linux/zte_nppt_offload.h
+index b11dca1..1de05f8 100644
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -40,6 +40,8 @@ struct seq_file;
+ #define ZX279133_WANID_PPPOE_POP	2
+ #define ZX279133_WANID_4IN6_ENCAP	1
+ #define ZX279133_WANID_4IN6_DECAP	2
++/* 6in4/6rd (sit), both directions; handled by the on-demand zfp-6in4 program */
++#define ZX279133_WANID_6IN4		3
+ #define ZX279133_WANID_USER_SNAT	BIT(0)
+ #define ZX279133_WANID_USER_SNAT6	BIT(1)
+ #define ZX279133_WANID_USER_DNAT6	BIT(2)
+@@ -231,6 +233,20 @@ int zte_nppt_wanid_get(struct zte_nppt *
+ 		       const struct zx279133_wanid_profile *profile, u8 *id);
+ void zte_nppt_wanid_put(struct zte_nppt *np, u8 id, u8 nat_users);
+ 
++struct zte_nppt_6in4_info {
++	bool armed;
++	u32 users;
++	u32 arms;
++	u32 disarms;
++	u32 refused_stale;
++	u32 refused_busy;
++	u32 hook_lost;
++};
++
++int zte_nppt_6in4_get(struct zte_nppt *np, __be32 local, __be32 remote);
++void zte_nppt_6in4_put(struct zte_nppt *np);
++void zte_nppt_6in4_info(struct zte_nppt *np, struct zte_nppt_6in4_info *info);
++
+ struct zte_nppt_host *zte_nppt_host_lookup_get(struct zte_nppt *np, const u8 *mac);
+ int zte_nppt_host_limit(struct zte_nppt *np, struct zte_nppt_host *host,
+ 			 u8 slot, bool upload, bool download);

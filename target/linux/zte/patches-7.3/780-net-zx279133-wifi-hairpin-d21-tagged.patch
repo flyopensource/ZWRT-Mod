@@ -135,7 +135,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  		memset(d21_prog, 0,
  		       sizeof(u64) * ZX279133_PPU_L2BR_D21_WORDS);
-@@ -9409,8 +9449,38 @@ static bool zx279133_ppu_l2br_build_prog
+@@ -9409,8 +9449,40 @@ static bool zx279133_ppu_l2br_build_prog
  				eth->zx201_tagging ?
  				ZX279133_PPU_COMP_D20_STUB_C_PC : 921U,
  				15U, 4U, 2U, 3U, false);
@@ -143,16 +143,18 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 -							    0U, true);
 +			/*
 +			 * D-21_ext word 10 (PC 11110): r2[4] = tagged ingress.
-+			 * EG_UNTAG (5461..5468) has stripped the tag and fixed the
-+			 * r20 length/offset and r18[8] (5464), as stock does before
-+			 * its Wi-Fi egress (869..876 -> 921 -> 4842). With
-+			 * wifi_d21_tagged on (default) and a bridge that has a
-+			 * tagged source (tagged LAN member or subif, tagged PON),
-+			 * word 10 is a NOP and the frame goes on to 4842 in
-+			 * hardware. Off, discovery keeps Wi-Fi out of such bridges
-+			 * (zx279133_l2br_d21_tagged_gate()), so no tagged frame
-+			 * gets here for a Wi-Fi DA and the CBR -> 1591 is only a
-+			 * backstop. Without a tagged source word 10 keeps the CBR.
++			 * EG_UNTAG (5461..5468) has stripped the tag, fixed
++			 * the r20 length/offset and set r18[8] (5464), as
++			 * stock does before its Wi-Fi egress (869..876 ->
++			 * 921 -> 4842). With wifi_d21_tagged on (default)
++			 * and a bridge that has a tagged source (tagged LAN
++			 * member or subif, tagged PON), word 10 is a NOP and
++			 * the frame goes on to 4842 in hardware. Off,
++			 * discovery keeps Wi-Fi out of such bridges
++			 * (zx279133_l2br_d21_tagged_gate()), so no tagged
++			 * frame gets here for a Wi-Fi DA and the CBR -> 1591
++			 * is only a backstop. Without a tagged source word
++			 * 10 keeps the CBR.
 +			 */
 +			want_d21_tagged = false;
 +			if (zx279133_wifi_d21_tagged_enabled()) {

@@ -254,7 +254,9 @@ return view.extend({
 			var accel = n.is_fttr_onu ?
 				('FTTR 硬件转发' + (fttr && fttr.hairpin_active ? ' (Hairpin 已启用)' : '')) :
 				((r0.woe && r0.woe.supported) ?
-					(r0.woe.active ? (accelName + ' 已启用') : (accelName + ' 未启用')) :
+					((r0.woe.active ? (accelName + ' 已启用') : (accelName + ' 未启用')) +
+						(r0.woe.reboot_required ? ('（已改为' + (r0.woe.configured ? '启用' : '关闭') + '，重启后生效）') : '') +
+						(r0.woe.manual_off ? '（/etc/modules.d/mt7915e 中手动关闭）' : '')) :
 					(n.proto === 'zte-1905' ? '中兴标准转发' :
 						(n.proto === 'tplink-easymesh' ? 'TP-Link 易展标准转发' :
 							(n.proto === 'ext-ap' ? '有线 AP 转发' : '标准转发'))));
@@ -470,7 +472,13 @@ return view.extend({
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '802.11s 回程 Mesh ID'), meshIdIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '802.11s 回程密钥'), meshKeyIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '802.11s 接入最低 RSSI'), meshRssiIn ]),
-					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '无线硬件转发 (WOE)'), woeChk ]),
+					E('div', { 'class': 'zmesh-row' }, [
+						E('label', {}, '无线硬件转发 (WOE)'),
+						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
+							woeChk,
+							' 同步到所有 AV5 节点，各节点重启后才生效（驱动只在加载时读取）；/etc/modules.d/mt7915e 里手动写的 zte_woe_en=0 不会被改动'
+						])
+					]),
 					E('div', { 'class': 'zmesh-row' }, [
 						E('label', {}, '新设备配对窗口门控'),
 						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [

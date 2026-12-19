@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mt76
-PKG_RELEASE:=5
+PKG_RELEASE:=6
 
 PKG_LICENSE:=BSD-3-Clause-Clear
 PKG_LICENSE_FILES:=
@@ -423,6 +423,12 @@ endif
 ifdef CONFIG_PACKAGE_CFG80211_TESTMODE
   NOSTDINC_FLAGS += -DCONFIG_NL80211_TESTMODE
   PKG_MAKE_FLAGS += CONFIG_NL80211_TESTMODE=y
+endif
+
+# ZTE ZX279133 NPU boards (G7615AV5 MT7916, G100P MT7993): platform-wide
+# mt76 tweaks that apply with or without kmod-mt7915e (e.g. NAPI mode).
+ifdef CONFIG_TARGET_zte
+  NOSTDINC_FLAGS += -DCONFIG_MT76_ZTE_PLATFORM
 endif
 
 ifdef CONFIG_PACKAGE_kmod-mt76-usb

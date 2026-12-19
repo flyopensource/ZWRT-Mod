@@ -162,6 +162,42 @@ function opticalStroke(dbm, online, blocked) {
 	return 'var(--zfttr-err)';
 }
 
+function pad2(n) {
+	return (n < 10 ? '0' : '') + n;
+}
+
+/* Wall clock of a reboot-guard trip (seconds since the epoch), or '--' */
+function fmtTripTime(sec) {
+	if (!sec || sec <= 0)
+		return '--';
+	var d = new Date(sec * 1000);
+	return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) +
+		' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+}
+
+/* "in a row / all · last" text of the hardware upstream reboot guard */
+function hwGuardTrips(olt) {
+	var total = olt.hw_upstream_trips_total || 0;
+	if (!total)
+		return '无';
+	return '连续 ' + (olt.hw_upstream_trips || 0) + ' 次 / 累计 ' + total + ' 次 · 最近 ' +
+		fmtTripTime(olt.hw_upstream_last_trip);
+}
+
+/* What the held banner says about the next automatic try */
+function hwGuardHeldText(olt) {
+	var head = '连续 ' + (olt.hw_upstream_trips || 0) + ' 次在开启后 3 分钟内异常重启（累计 ' +
+		(olt.hw_upstream_trips_total || 0) + ' 次，最近一次 ' + fmtTripTime(olt.hw_upstream_last_trip) +
+		'），已自动暂停以防循环重启。';
+	var left = olt.hw_upstream_retry_in;
+	if (left == null || left < 0)
+		return head + '自动重试次数已用完，确认链路稳定后请在「从光猫准入与业务」点击“保存并应用”重新启用。';
+	if (left === 0)
+		return head + '本次开机已稳定运行满 10 分钟，正在自动重试。';
+	return head + '本次开机稳定运行满 10 分钟后会自动重试一次（约 ' + Math.ceil(left / 60) +
+		' 分钟后）；也可在「从光猫准入与业务」点击“保存并应用”立即重新启用。';
+}
+
 function pill(tone, text) {
 	return E('span', { 'class': 'zfttr-pill zfttr-pill-' + tone }, text);
 }
@@ -379,6 +415,9 @@ return baseclass.extend({
 	fmtOnuState: fmtOnuState,
 	fmtBytes: fmtBytes,
 	pill: pill,
+	fmtTripTime: fmtTripTime,
+	hwGuardTrips: hwGuardTrips,
+	hwGuardHeldText: hwGuardHeldText,
 	confirmModal: confirmModal,
 	renderTopologySvg: renderTopologySvg
 });

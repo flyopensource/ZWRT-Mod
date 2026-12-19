@@ -45,15 +45,30 @@ static bool write_sysfs_str(const char *path, const char *val)
 
 /*
  * Hardware upstream changes how the NPU takes every frame from the slave
- * ONUs. Should the unit ever go down right after it is switched on, a marker
- * that outlives the reboot keeps it off from then on, so that the unit cannot
- * end up in a reboot loop. The marker goes away once the unit has run with it
- * for a while, on a clean stop, and when the configuration is loaded again.
+ * ONUs. Should the unit go down right after it is switched on, a marker that
+ * outlives the reboot records it, so that the unit cannot end up in a reboot
+ * loop:
+ *  - the first bad start is retried at once on the next boot;
+ *  - after FTTR_UP_HW_HOLD_TRIPS bad starts in a row the feature is held off;
+ *  - a held unit tries again once per boot, after the boot has been up for
+ *    FTTR_UP_HW_RETRY_UPTIME_S, until FTTR_UP_HW_MAX_TRIPS bad starts in a
+ *    row; then it stays off until the FTTR configuration is loaded again.
+ * The marker goes away once the unit has run with the feature for
+ * FTTR_UP_HW_SETTLE_MS (that also clears the count), on a clean stop of an
+ * armed daemon, and when the configuration is loaded again. The count of all
+ * bad starts and the time of the last one are kept in FTTR_UP_HW_HISTORY,
+ * which is written only when a bad start is found.
  */
 #define FTTR_UP_HW_MARKER	"/etc/zte_fttr.hw_upstream.arming"
+#define FTTR_UP_HW_HISTORY	"/etc/zte_fttr.hw_upstream.trips"
 #define FTTR_UP_HW_SETTLE_MS	(180 * 1000)
+#define FTTR_UP_HW_HOLD_TRIPS	2U
+#define FTTR_UP_HW_MAX_TRIPS	4U
+#define FTTR_UP_HW_RETRY_UPTIME_S	600
 
 static struct uloop_timeout g_up_hw_timer;
+static struct uloop_timeout g_up_hw_retry_timer;
+static struct fttr_ctx *g_up_hw_ctx;
 
 static bool read_boot_id(char *buf, size_t len)
 {
@@ -67,63 +82,261 @@ static bool read_boot_id(char *buf, size_t len)
 	if (n <= 0)
 		return false;
 	buf[n] = '\0';
+	buf[strcspn(buf, "\r\n")] = '\0';
+	return buf[0] != '\0';
+}
+
+static int64_t fttr_boot_sec(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0)
+		return 0;
+	return (int64_t)ts.tv_sec;
+}
+
+static ssize_t read_small_file(const char *path, char *buf, size_t len)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	ssize_t n;
+
+	buf[0] = '\0';
+	if (fd < 0)
+		return -1;
+	n = read(fd, buf, len - 1);
+	close(fd);
+	if (n < 0)
+		return -1;
+	buf[n] = '\0';
+	return n;
+}
+
+/* Value of "key=" at the start of a line, or NULL */
+static const char *kv_find(const char *text, const char *key, size_t *vlen)
+{
+	size_t klen = strlen(key);
+	const char *p = text;
+
+	while (p && *p) {
+		if (!strncmp(p, key, klen) && p[klen] == '=') {
+			p += klen + 1;
+			*vlen = strcspn(p, "\r\n");
+			return p;
+		}
+		p = strchr(p, '\n');
+		if (p)
+			p++;
+	}
+	return NULL;
+}
+
+static unsigned long long kv_ull(const char *text, const char *key)
+{
+	size_t vlen;
+	const char *v = kv_find(text, key, &vlen);
+
+	return v ? strtoull(v, NULL, 10) : 0ULL;
+}
+
+/* Written and synced as a whole, so that a cut mid-write leaves the old file */
+static bool write_file_synced(const char *path, const char *text)
+{
+	char tmp[96];
+	size_t len = strlen(text);
+	int fd;
+
+	snprintf(tmp, sizeof(tmp), "%s.new", path);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd < 0)
+		return false;
+	if (write(fd, text, len) != (ssize_t)len || fsync(fd) != 0) {
+		close(fd);
+		unlink(tmp);
+		return false;
+	}
+	close(fd);
+	if (rename(tmp, path) != 0) {
+		unlink(tmp);
+		return false;
+	}
 	return true;
+}
+
+static bool up_hw_write_marker(const struct fttr_ctx *ctx, const char *boot,
+			       const char *state)
+{
+	char text[192];
+
+	snprintf(text, sizeof(text), "boot=%s\nstate=%s\ntrips=%u\n",
+		 boot, state, ctx->up_hw_trips);
+	return write_file_synced(FTTR_UP_HW_MARKER, text);
+}
+
+static void up_hw_load_history(struct fttr_ctx *ctx)
+{
+	char text[128];
+
+	if (read_small_file(FTTR_UP_HW_HISTORY, text, sizeof(text)) <= 0)
+		return;
+	ctx->up_hw_trips_total = (uint32_t)kv_ull(text, "total");
+	ctx->up_hw_last_trip = (int64_t)kv_ull(text, "last");
+}
+
+static void up_hw_record_trip(struct fttr_ctx *ctx)
+{
+	char text[128];
+
+	ctx->up_hw_trips++;
+	ctx->up_hw_trips_total++;
+	ctx->up_hw_last_trip = (int64_t)time(NULL);
+	snprintf(text, sizeof(text), "total=%u\nlast=%lld\n",
+		 ctx->up_hw_trips_total, (long long)ctx->up_hw_last_trip);
+	(void)write_file_synced(FTTR_UP_HW_HISTORY, text);
 }
 
 static void up_hw_settled_cb(struct uloop_timeout *t)
 {
 	(void)t;
 	unlink(FTTR_UP_HW_MARKER);
+	if (g_up_hw_ctx)
+		g_up_hw_ctx->up_hw_trips = 0;
+}
+
+static void up_hw_retry_cb(struct uloop_timeout *t)
+{
+	struct fttr_ctx *ctx = g_up_hw_ctx;
+
+	(void)t;
+	if (!ctx || !ctx->up_hw_tripped)
+		return;
+	ctx->up_hw_retry_due = true;
+	fprintf(stderr,
+		"zte-fttrd: hardware upstream held after %u bad starts; the unit has been up for %ds, trying once more\n",
+		ctx->up_hw_trips, FTTR_UP_HW_RETRY_UPTIME_S);
+	fttr_sync_datapath_sysfs(ctx, true);
+}
+
+/* Held: one more try in this boot once it has been up long enough */
+static void up_hw_hold(struct fttr_ctx *ctx, bool may_retry)
+{
+	int64_t now = fttr_boot_sec(), wait_s;
+
+	ctx->up_hw_tripped = true;
+	ctx->up_hw_retry_due = false;
+	uloop_timeout_cancel(&g_up_hw_retry_timer);
+	if (!may_retry || ctx->up_hw_trips >= FTTR_UP_HW_MAX_TRIPS) {
+		ctx->up_hw_retry_at = -1;
+		return;
+	}
+	ctx->up_hw_retry_at = now < FTTR_UP_HW_RETRY_UPTIME_S ?
+			      FTTR_UP_HW_RETRY_UPTIME_S : now;
+	wait_s = ctx->up_hw_retry_at - now;
+	g_up_hw_retry_timer.cb = up_hw_retry_cb;
+	uloop_timeout_set(&g_up_hw_retry_timer, (int)(wait_s * 1000 + 1000));
 }
 
 static void fttr_up_hw_guard_reset(struct fttr_ctx *ctx)
 {
 	uloop_timeout_cancel(&g_up_hw_timer);
+	uloop_timeout_cancel(&g_up_hw_retry_timer);
 	unlink(FTTR_UP_HW_MARKER);
 	ctx->up_hw_armed = false;
 	ctx->up_hw_tripped = false;
+	ctx->up_hw_retry_due = false;
+	ctx->up_hw_trips = 0;
+	ctx->up_hw_retry_at = -1;
+	/* The marker is gone: nothing left to read from the last boot */
+	ctx->up_hw_checked = true;
+}
+
+/* First look at the marker since the daemon started: was the last boot bad? */
+static void up_hw_check_marker(struct fttr_ctx *ctx, const char *now)
+{
+	char text[192], boot[64] = "", state[16] = "armed";
+	const char *v;
+	size_t vlen;
+
+	ctx->up_hw_checked = true;
+	up_hw_load_history(ctx);
+	if (read_small_file(FTTR_UP_HW_MARKER, text, sizeof(text)) < 0)
+		return;
+
+	v = kv_find(text, "boot", &vlen);
+	if (v) {
+		snprintf(boot, sizeof(boot), "%.*s", (int)vlen, v);
+		v = kv_find(text, "state", &vlen);
+		if (v)
+			snprintf(state, sizeof(state), "%.*s", (int)vlen, v);
+		ctx->up_hw_trips = (uint32_t)kv_ull(text, "trips");
+	} else {
+		/* Marker of an older zte-fttrd: the boot id alone, armed */
+		vlen = strcspn(text, "\r\n");
+		if (vlen >= sizeof(boot))
+			vlen = sizeof(boot) - 1;
+		memcpy(boot, text, vlen);
+		boot[vlen] = '\0';
+		ctx->up_hw_trips = 0;
+	}
+
+	if (!strcmp(state, "held")) {
+		fprintf(stderr,
+			"zte-fttrd: hardware upstream is held after %u bad starts in a row\n",
+			ctx->up_hw_trips);
+		up_hw_hold(ctx, true);
+		return;
+	}
+	/* Armed in this boot: only this daemon was started again */
+	if (now[0] && !strcmp(now, boot))
+		return;
+
+	up_hw_record_trip(ctx);
+	if (ctx->up_hw_trips < FTTR_UP_HW_HOLD_TRIPS) {
+		fprintf(stderr,
+			"zte-fttrd: the unit went down right after hardware upstream was switched on (%u in a row); trying again\n",
+			ctx->up_hw_trips);
+		return;
+	}
+	if (!up_hw_write_marker(ctx, now[0] ? now : "unknown", "held"))
+		fprintf(stderr, "zte-fttrd: cannot write %s\n", FTTR_UP_HW_MARKER);
+	up_hw_hold(ctx, true);
+	if (ctx->up_hw_retry_at >= 0)
+		fprintf(stderr,
+			"zte-fttrd: the unit went down right after hardware upstream was switched on (%u in a row); it stays off and is tried again once the unit has been up for %ds\n",
+			ctx->up_hw_trips, FTTR_UP_HW_RETRY_UPTIME_S);
+	else
+		fprintf(stderr,
+			"zte-fttrd: the unit went down right after hardware upstream was switched on (%u in a row); it stays off until the FTTR configuration is saved again\n",
+			ctx->up_hw_trips);
 }
 
 static bool fttr_up_hw_allowed(struct fttr_ctx *ctx)
 {
-	char now[64] = "", was[64] = "";
-	int fd;
+	char now[64] = "";
 
-	if (!ctx->cfg.hw_upstream || ctx->up_hw_tripped)
+	if (!ctx->cfg.hw_upstream)
 		return false;
 	if (ctx->up_hw_armed)
 		return true;
 
+	g_up_hw_ctx = ctx;
 	(void)read_boot_id(now, sizeof(now));
-	fd = open(FTTR_UP_HW_MARKER, O_RDONLY | O_CLOEXEC);
-	if (fd >= 0) {
-		ssize_t n = read(fd, was, sizeof(was) - 1);
+	if (!ctx->up_hw_checked)
+		up_hw_check_marker(ctx, now);
+	if (ctx->up_hw_tripped && !ctx->up_hw_retry_due)
+		return false;
 
-		close(fd);
-		if (n > 0)
-			was[n] = '\0';
-		/* Same boot: only this daemon was started again. */
-		if (!now[0] || strcmp(now, was) != 0) {
-			ctx->up_hw_tripped = true;
-			fprintf(stderr,
-				"zte-fttrd: the unit went down right after hardware upstream was switched on; it stays off until the FTTR configuration is saved again\n");
-			return false;
-		}
-	}
-	fd = open(FTTR_UP_HW_MARKER, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-	if (fd < 0 || write(fd, now, strlen(now)) != (ssize_t)strlen(now)) {
+	if (!now[0] || !up_hw_write_marker(ctx, now, "armed")) {
 		/* Nothing would keep it off after a bad start: leave it off */
-		if (fd >= 0)
-			close(fd);
 		unlink(FTTR_UP_HW_MARKER);
-		ctx->up_hw_tripped = true;
+		up_hw_hold(ctx, false);
 		fprintf(stderr,
 			"zte-fttrd: cannot write %s; hardware upstream stays off until the FTTR configuration is saved again\n",
 			FTTR_UP_HW_MARKER);
 		return false;
 	}
-	(void)fsync(fd);
-	close(fd);
+	ctx->up_hw_tripped = false;
+	ctx->up_hw_retry_due = false;
+	ctx->up_hw_retry_at = -1;
 	g_up_hw_timer.cb = up_hw_settled_cb;
 	uloop_timeout_set(&g_up_hw_timer, FTTR_UP_HW_SETTLE_MS);
 	ctx->up_hw_armed = true;
@@ -440,6 +653,22 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 			   !g_ctx.cfg.hw_upstream ? "off" :
 			   g_ctx.up_hw_tripped ? "held" :
 			   g_ctx.up_hw_active ? "on" : "off");
+	/* Reboot guard: bad starts in a row, all of them, the last one */
+	blobmsg_add_u32(&b, "hw_upstream_trips", g_ctx.up_hw_trips);
+	blobmsg_add_u32(&b, "hw_upstream_trips_total", g_ctx.up_hw_trips_total);
+	blobmsg_add_u64(&b, "hw_upstream_last_trip",
+			(uint64_t)(g_ctx.up_hw_last_trip > 0 ? g_ctx.up_hw_last_trip : 0));
+	if (g_ctx.cfg.hw_upstream && g_ctx.up_hw_tripped) {
+		int64_t left = -1;
+
+		if (g_ctx.up_hw_retry_at >= 0) {
+			left = g_ctx.up_hw_retry_at - fttr_boot_sec();
+			if (left < 0)
+				left = 0;
+		}
+		/* -1: no automatic retry left, saving the configuration re-arms */
+		blobmsg_add_u32(&b, "hw_upstream_retry_in", (uint32_t)(int32_t)left);
+	}
 	blobmsg_add_u32(&b, "bip_errors", g_ctx.bip_watch_total);
 	blobmsg_add_u32(&b, "bip_last_delta", g_ctx.bip_watch_last_delta);
 	blobmsg_add_u32(&b, "relocks", g_ctx.relocks);

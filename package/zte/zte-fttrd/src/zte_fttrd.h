@@ -519,7 +519,13 @@ struct fttr_ctx {
 	bool last_hw_upstream;
 	bool up_hw_active;
 	bool up_hw_armed;
-	bool up_hw_tripped;
+	bool up_hw_tripped;	/* held: kept off by the reboot guard */
+	bool up_hw_checked;	/* marker read since the daemon started */
+	bool up_hw_retry_due;	/* a held unit may arm once more */
+	uint32_t up_hw_trips;	/* consecutive bad starts, 0 once settled */
+	uint32_t up_hw_trips_total;
+	int64_t up_hw_last_trip;	/* wall clock of the last bad start */
+	int64_t up_hw_retry_at;		/* boot time (s) of the next retry, -1 none */
 	uint32_t idle_ticks;
 	uint32_t poll_tick;
 	bool dba_active;

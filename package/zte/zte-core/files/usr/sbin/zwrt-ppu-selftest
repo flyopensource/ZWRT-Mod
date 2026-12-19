@@ -604,12 +604,13 @@ fnoffload_summary() {
 # nf_flowtable_hw states with the refusal reasons, and the fnoffload summary.
 # nf_flowtable_hw is a single_open proc file: the kernel walks every flow under
 # flowtable_lock into one buffer (two ~230 B lines per flow, the buffer doubled
-# and the walk redone until it fits). Above FT_HW_SCAN_MAX connections that
-# can be a multi-MB allocation on a loaded unit, so the per-direction walk is
-# skipped there and the verdict uses the summary and fnoffload counters only.
-FT_HW_SCAN_MAX="${ZWRT_SELFTEST_FT_SCAN_MAX:-1024}"
+# and the walk redone until it fits): about 2 MB at 4096 connections, tens of
+# MB at the 131072 conntrack limit. Above FT_HW_SCAN_MAX connections the
+# per-direction walk is skipped and the verdict uses the summary and fnoffload
+# counters only (no unsupported/quarantined direction counts then).
+FT_HW_SCAN_MAX="${ZWRT_SELFTEST_FT_SCAN_MAX:-4096}"
 case "$FT_HW_SCAN_MAX" in
-''|*[!0-9]*) FT_HW_SCAN_MAX=1024 ;;
+''|*[!0-9]*) FT_HW_SCAN_MAX=4096 ;;
 esac
 FT_JSON='{"available":false}'
 test_10_flowtable_hw() {

@@ -159,7 +159,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 | **原生 PON 管理** | `zte-pon-tools`、`luci-app-zte-pon` | SG350H / HX5-9saLite / F7005MV3 / F7005TV3 / G7615 / G7615AV5 / SK-D849N CU / SK-D840N / SK-D847N / F7615UV3b / F7615MV3 / F7615MV30 / G7615V2 / F7015UV3b / F7015MV3 / G7715V5 | PON O1–O5 状态、光功率 DDM、独立 `zte-pon-calibrate` BOSA 校准、OMCI、SN/MAC 修改与脱敏诊断导出 |
 | **原生 Wi-Fi 驱动** | `kmod-mt7915e`、`kmod-mt7916-firmware`、`wpad-openssl`、`zte-wlan-caldata`（MT7916）；`kmod-ath12k`、`ath12k-firmware-qcn9274`、`wpad-openssl`（QCN9224） | G7615AV5 / SK-D847N / F7615UV3b / F7615MV3 / F7615MV30 / G7615V2 / G7615；G7715V5 | 上游开源 `mac80211/mt76`（`zfp-woe-mtk` + `zfp-l2b-wifi`）与 `ath12k` Wi-Fi 7 驱动、只读 `"wlan"` 校准提取及原生 LuCI 无线管理 |
 | **双槽切换管理** | `zte-fwslot`、`zte-sr1010-shared-overlay`、`luci-app-zte-fwslot` | SR1010（双槽） | SR1010 原厂/ZWRT 双槽切换与 `Plugin/.owrt` 共享叠加层（`SR1010 Max` 仅保留 `zte-fwslot`） |
-| **基础 LuCI 与系统** | `luci-base`、`luci-mod-admin-full`、`luci-app-firewall`、`luci-theme-design`、`luci-theme-bootstrap`、`luci-app-cpufreq`、`autocore`、`firewall4` | 全部机型（例外见说明） | 完整 LuCI Web 管理（默认 Design 主题与中文界面）、防火墙、CPU 调频与硬件流表状态；ZWRT-Mod 发布的 G7615AV5 Full / Lite 固件不含 `cpufreq` / `luci-app-cpufreq`（没有 CPU 调频；以 Release 附带的 `.manifest` 为准，去除是在发布用的构建配置里做的，按本仓库默认配置自行编译仍会带上）；G100P/G100S-17N3 发布固件带 CPU 调频，只有 G100S-17N3 迁移镜像（`zte_g100s-17n3-migrate`）不带 `luci-app-cpufreq` |
+| **基础 LuCI 与系统** | `luci-base`、`luci-mod-admin-full`、`luci-app-firewall`、`luci-theme-design`、`luci-theme-bootstrap`、`luci-app-cpufreq`、`autocore`、`firewall4` | 全部机型（例外见说明） | 完整 LuCI Web 管理（默认 Design 主题与中文界面）、防火墙、CPU 调频与硬件流表状态；ZWRT-Mod 发布的 G7615AV5 Full / Lite 固件不含 `cpufreq` / `luci-app-cpufreq`（没有 CPU 调频，以 Release 附带的 `.manifest` 为准）；G100P 发布固件含 `cpufreq` 与 `luci-app-cpufreq`；G100S-17N3 迁移镜像（`zte_g100s-17n3-migrate`）去掉了 `luci-app-cpufreq` |
 
 ### 2. 仓库内置可选插件（`make menuconfig` 按需勾选）
 
@@ -266,7 +266,7 @@ zwrt-ppu-selftest --toggle-test   # 单独执行 NPU-SQM (zfp-sqm) 运行期动�
 7. **`7.zfp-sqm-split-ELFs`**：`zfp-sqm`（`PC 10800`）无损热重载、USCH 硬件队列遥测与 7 包解耦套件核心 ELF（`sqm-npu-ctl`/`sqm-npu-autorate`/`npu-qos`/`zte-client-limits`/`zte-wan-ports`/`zte-core`）完整性核验；
 8. **`8.zfp-tun-Prism`**：读取 NPU 平台设备的 `npu_tun` 属性，只有 TUN 硬件分流已启用、已绑定 TUN 设备且 Zone E2 `PC 11800` `zfp-tun` 程序已武装（`ppu_armed=1`）才判 PASS，并列出 `rx_xmit_packets` / `rx_fallbacks` / `rx_ring_drops`；仅加载 `tun` 模块不算通过；
 9. **`9.zfp-usb-BTTL-SEC`**：DT `xHCI` 门控 `zfp-usb`（读取单文件 `zx279133-usb` 的 `d22_pc=11136..11163` 与 `rx_ppu_pkts` / `rx_punt_pkts`）与 `/dev/zx279133-sec`、`/proc/crypto` 硬件加解密引擎健康检查；
-10. **`10.flowtable-hw-share`**：`/proc/net/nf_flowtable_summary` 的 `hw/connections` 占比、`/proc/net/nf_flowtable_hw` 各方向 `state=` 统计与未卸载原因（`reason=`，取前 5 条），以及 `fnoffload` 控制节点 `summary` 的 `submitted/refused/ikey/ddr/zcam`；`nf_flowtable_hw` 由内核一次性整份生成，连接数超过 1024（环境变量 `ZWRT_SELFTEST_FT_SCAN_MAX` 可改）时不逐方向扫描，只按占比和 `refused` 判定（`dirs_scanned=false`）；没有任何流进硬件、出现 `unsupported` / `quarantined` 方向或 `refused > 0` 时判 FAIL（`--json` 另输出 `flowtable` 对象）。
+10. **`10.flowtable-hw-share`**：`/proc/net/nf_flowtable_summary` 的 `hw/connections` 占比、`/proc/net/nf_flowtable_hw` 各方向 `state=` 统计与未卸载原因（`reason=`，取前 5 条），以及 `fnoffload` 控制节点 `summary` 的 `submitted/refused/ikey/ddr/zcam`；`nf_flowtable_hw` 由内核一次性整份生成，连接数超过 4096（环境变量 `ZWRT_SELFTEST_FT_SCAN_MAX` 可改）时不逐方向扫描，只按占比和 `refused` 判定（`dirs_scanned=false`）；没有任何流进硬件、出现 `unsupported` / `quarantined` 方向或 `refused > 0` 时判 FAIL（`--json` 另输出 `flowtable` 对象）。
 
 ### 2. 分模块专项测试接口速查表（按故障类别选跑）
 

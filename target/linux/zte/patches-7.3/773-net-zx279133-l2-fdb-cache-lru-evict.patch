@@ -75,7 +75,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static unsigned int zx279133_zcam_slot(const struct zx279133_host_manager *manager,
  				       u8 zblock, u8 zcell, u8 zaddr)
  {
-@@ -647,9 +693,8 @@ void zx279133_hosts_observe_l2br_mac(struct zx279133_host_manager *manager,
+@@ -690,9 +736,8 @@ void zx279133_hosts_observe_l2br_mac(struct zx279133_host_manager *manager,
  				changed = true;
  		}
  	} else {
@@ -87,7 +87,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		struct zx279133_l2_fdb_rec *r = &manager->l2_fdb_cache[idx];
  
  		r->last_seen = now;
-@@ -1060,6 +1105,9 @@ void zx279133_hosts_show(struct zx279133_host_manager *manager, struct seq_file
+@@ -1103,6 +1148,9 @@ void zx279133_hosts_show(struct zx279133_host_manager *manager, struct seq_file
  		   bitmap_weight(manager->zcam_used, manager->zcam_slots),
  		   manager->zcam_slots);
  	spin_lock_bh(&manager->event_lock);
@@ -97,7 +97,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	list_for_each_entry(host, &manager->hosts, node)
  		seq_printf(s, "host %pM port %u l2_mask %#x wifi %u aged %u zcam %u/%u/%u flows %u\n",
  			   host->mac, host->port, host->l2_br_mask,
-@@ -1433,12 +1481,9 @@ static int zx279133_hosts_fdb_event(struct notifier_block *nb,
+@@ -1476,12 +1524,9 @@ static int zx279133_hosts_fdb_event(struct notifier_block *nb,
  					if (l2_changed)
  						r->last_retry = now;
  				} else {

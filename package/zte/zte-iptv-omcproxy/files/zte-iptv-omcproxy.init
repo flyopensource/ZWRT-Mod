@@ -8,9 +8,10 @@ USE_PROCD=1
 
 PROG="/usr/sbin/zte-iptv-omcproxy"
 STATE_DIR="/var/run/zte-iptv-omcproxy"
-NFT_INC_DIR="/var/run/zte-iptv-omcproxy"
-NFT_HOOK="/usr/share/nftables.d/chain-prepend/forward/20-zte-iptv-omcproxy.nft"
-NFT_HOOK_IN="/usr/share/nftables.d/chain-prepend/input/20-zte-iptv-omcproxy.nft"
+NFT_HOOK="/usr/share/nftables.d/chain-pre/forward/20-zte-iptv-omcproxy.nft"
+NFT_HOOK_IN="/usr/share/nftables.d/chain-pre/input/20-zte-iptv-omcproxy.nft"
+LEGACY_NFT_HOOK="/usr/share/nftables.d/chain-prepend/forward/20-zte-iptv-omcproxy.nft"
+LEGACY_NFT_HOOK_IN="/usr/share/nftables.d/chain-prepend/input/20-zte-iptv-omcproxy.nft"
 
 . /lib/functions/network.sh
 
@@ -84,39 +85,57 @@ resolve_net_or_dev() {
 	return 1
 }
 
+cleanup_legacy_nft_hooks() {
+	rm -f "$LEGACY_NFT_HOOK" "$LEGACY_NFT_HOOK_IN"
+	rmdir /usr/share/nftables.d/chain-prepend/forward /usr/share/nftables.d/chain-prepend/input /usr/share/nftables.d/chain-prepend 2>/dev/null || true
+}
+
 write_fw4_nft_hooks() {
-	local up_dev="$1" down_devs="$2" v6_scope="$3" d csv=""
-	mkdir -p /usr/share/nftables.d/chain-prepend/forward /usr/share/nftables.d/chain-prepend/input
+	local up_dev="$1" down_devs="$2" v6_scope="$3" d csv="" cnt=0 down_match=""
+	local tmp_in="${NFT_HOOK_IN}.tmp.$$" tmp_fwd="${NFT_HOOK}.tmp.$$"
+	cleanup_legacy_nft_hooks
+	mkdir -p /usr/share/nftables.d/chain-pre/forward /usr/share/nftables.d/chain-pre/input
 
 	for d in $down_devs; do
 		csv="${csv:+$csv, }\"$d\""
+		cnt=$((cnt + 1))
 	done
+	if [ "$cnt" -gt 1 ]; then
+		down_match="{ $csv }"
+	else
+		down_match="$csv"
+	fi
 
-	cat > "$NFT_HOOK_IN" <<-EOF
+	cat > "$tmp_in" <<-EOF
 	# Managed by zte-iptv-omcproxy (pure fw4)
-	iifname "$up_dev" meta l4proto igmp counter accept comment "!zte-iptv-omcproxy: allow upstream IGMP"
-	iifname { $csv } meta l4proto igmp counter accept comment "!zte-iptv-omcproxy: allow downstream IGMP"
+	iifname "$up_dev" meta nfproto ipv4 meta l4proto igmp counter accept comment "!zte-iptv-omcproxy: allow upstream IGMP"
+	iifname $down_match meta nfproto ipv4 meta l4proto igmp counter accept comment "!zte-iptv-omcproxy: allow downstream IGMP"
 	EOF
 
-	cat > "$NFT_HOOK" <<-EOF
+	cat > "$tmp_fwd" <<-EOF
 	# Managed by zte-iptv-omcproxy (pure fw4)
-	iifname "$up_dev" oifname { $csv } meta nfproto ipv4 meta l4proto udp ip daddr 239.255.255.250 counter drop comment "!zte-iptv-omcproxy: block SSDP leak"
-	iifname "$up_dev" oifname { $csv } meta nfproto ipv4 meta l4proto udp ip daddr 224.0.0.0/4 counter accept comment "!zte-iptv-omcproxy: forward IPv4 multicast"
+	iifname "$up_dev" oifname $down_match meta nfproto ipv4 meta l4proto udp ip daddr 239.255.255.250 counter drop comment "!zte-iptv-omcproxy: block SSDP leak"
+	iifname "$up_dev" oifname $down_match meta nfproto ipv4 meta l4proto udp ip daddr 224.0.0.0/4 counter accept comment "!zte-iptv-omcproxy: forward IPv4 multicast"
 	EOF
 
 	if [ -n "$v6_scope" ] && [ "$v6_scope" != "none" ]; then
-		cat >> "$NFT_HOOK_IN" <<-EOF
-		iifname "$up_dev" icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } counter accept comment "!zte-iptv-omcproxy: allow upstream MLD"
-		iifname { $csv } icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } counter accept comment "!zte-iptv-omcproxy: allow downstream MLD"
+		cat >> "$tmp_in" <<-EOF
+		iifname "$up_dev" meta nfproto ipv6 icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } counter accept comment "!zte-iptv-omcproxy: allow upstream MLD"
+		iifname $down_match meta nfproto ipv6 icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } counter accept comment "!zte-iptv-omcproxy: allow downstream MLD"
 		EOF
-		cat >> "$NFT_HOOK" <<-EOF
-		iifname "$up_dev" oifname { $csv } meta nfproto ipv6 meta l4proto udp ip6 daddr ff00::/8 counter accept comment "!zte-iptv-omcproxy: forward IPv6 multicast"
+		cat >> "$tmp_fwd" <<-EOF
+		iifname "$up_dev" oifname $down_match meta nfproto ipv6 meta l4proto udp ip6 daddr ff00::/8 counter accept comment "!zte-iptv-omcproxy: forward IPv6 multicast"
 		EOF
 	fi
+
+	chmod 644 "$tmp_in" "$tmp_fwd"
+	mv -f "$tmp_in" "$NFT_HOOK_IN"
+	mv -f "$tmp_fwd" "$NFT_HOOK"
 }
 
 remove_fw4_nft_hooks() {
 	local changed=0
+	cleanup_legacy_nft_hooks
 	if [ -f "$NFT_HOOK" ] || [ -f "$NFT_HOOK_IN" ]; then
 		rm -f "$NFT_HOOK" "$NFT_HOOK_IN"
 		changed=1
@@ -305,6 +324,7 @@ start_service() {
 }
 
 service_started() {
+	[ -f "$NFT_HOOK" ] || [ -f "$NFT_HOOK_IN" ] || return 0
 	[ -x /sbin/fw4 ] && /sbin/fw4 reload >/dev/null 2>&1 || procd_set_config_changed firewall
 }
 

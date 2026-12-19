@@ -1,4 +1,4 @@
 src-git packages https://github.com/immortalwrt/packages.git^3f37537ae8f410bd300852330a0e540d71c70a95
-src-git luci https://github.com/fxfall/luci.git^fe3e242d06bd02babcdd410dc8d25c69b6603878
+src-git luci https://github.com/fxfall/luci.git^7b8cb3e8dc250918ab61387d584ee933579f9692
 src-git routing https://github.com/openwrt/routing.git^bfe1c696846e6c5bf69df97d155f639879cf9729
 src-git telephony https://github.com/openwrt/telephony.git^c58ec5a6703966dcccb53d0919698c8aba3a9ef5

@@ -3541,7 +3541,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				    struct zte_nppt_ssch_global *config);
 --- a/drivers/net/ethernet/zte/zx279133-qos.c
 +++ b/drivers/net/ethernet/zte/zx279133-qos.c
-@@ -925,6 +925,48 @@
+@@ -947,6 +947,48 @@
  	}
  }
  

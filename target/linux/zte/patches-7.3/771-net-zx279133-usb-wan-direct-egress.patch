@@ -83,7 +83,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			struct net_device *usb = rcu_access_pointer(eth->usb.usb_ndev);
  
  			zx279133_spa_add_dev_macs(usb, addrs, &n, max_slots,
-@@ -9910,7 +9910,11 @@ static int zx279133_ppu_usb_d22_prepare(struct zx279133_eth *eth,
+@@ -9900,7 +9900,11 @@ static int zx279133_ppu_usb_d22_prepare(struct zx279133_eth *eth,
  	unsigned int slot;
  	int ret;
  
@@ -98,7 +98,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	    ZX279133_PPU_PC1936_ORIG ||
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
-@@ -682,7 +682,7 @@ bool zte_nppt_is_vport_dev(struct zte_nppt *np, struct net_device *dev)
+@@ -690,7 +690,7 @@ bool zte_nppt_is_vport_dev(struct zte_nppt *np, struct net_device *dev)
  		zx279133_usb_dev_owned(eth, dev) ||
  		(zx279133_usb_is_candidate_dev(dev) &&
  		 !netif_is_bridge_port(dev) &&
@@ -107,7 +107,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  }
  EXPORT_SYMBOL_GPL(zte_nppt_is_vport_dev);
  
-@@ -742,13 +742,15 @@ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
+@@ -750,13 +750,15 @@ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
  		return ZX279133_FLOW_PORT_NONE;
  	if (zx279133_usb_dev_owned(eth, dev)) {
  		struct net_device *usb_dev;
@@ -125,7 +125,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			usb_port != 0U && netif_running(usb_dev) &&
  			!netif_is_bridge_port(usb_dev) &&
  			!netif_is_bridge_port(dev);
-@@ -4208,7 +4210,7 @@ static int zx279133_wan_set_single_dev(struct zx279133_eth *eth,
+@@ -4216,7 +4218,7 @@ static int zx279133_wan_set_single_dev(struct zx279133_eth *eth,
  		if (ndev) {
  			bool is_usb = zx279133_usb_dev_owned(eth, ndev) ||
  				      (zx279133_usb_is_candidate_dev(ndev) &&
@@ -134,7 +134,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			bool bridged = netif_is_bridge_port(ndev);
  
  			dev_put(ndev);
-@@ -4291,7 +4293,7 @@ int zte_nppt_sync_wan_ports(struct zte_nppt *np,
+@@ -4299,7 +4301,7 @@ int zte_nppt_sync_wan_ports(struct zte_nppt *np,
  				if (ndev) {
  					bool usb = zx279133_usb_dev_owned(eth, ndev) ||
  						   (zx279133_usb_is_candidate_dev(ndev) &&
@@ -143,7 +143,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  					bool bridged = netif_is_bridge_port(ndev);
  
  					dev_put(ndev);
-@@ -4723,7 +4725,7 @@ static ssize_t wan_ports_store(struct device *dev,
+@@ -4731,7 +4733,7 @@ static ssize_t wan_ports_store(struct device *dev,
  
  		if (zx279133_usb_dev_owned(eth, ndev) ||
  		    (zx279133_usb_is_candidate_dev(ndev) &&
@@ -154,7 +154,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			dev_put(ndev);
 --- a/drivers/net/ethernet/zte/zx279133-qos.c
 +++ b/drivers/net/ethernet/zte/zx279133-qos.c
-@@ -1426,7 +1426,7 @@ int zx279133_qos_sample_telemetry(struct zx279133_eth *eth,
+@@ -1448,7 +1448,7 @@ int zx279133_qos_sample_telemetry(struct zx279133_eth *eth,
  		if (eth->has_pon_port && pon)
  			ul_bytes += zx279133_qos_dev_tx_bytes(pon);
  	}

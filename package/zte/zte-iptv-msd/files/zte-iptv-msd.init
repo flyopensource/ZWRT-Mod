@@ -8,7 +8,8 @@ USE_PROCD=1
 
 PROG="/usr/sbin/zte-iptv-msd"
 STATE_DIR="/var/run/zte-iptv-msd"
-NFT_HOOK_IN="/usr/share/nftables.d/chain-prepend/input/21-zte-iptv-msd.nft"
+NFT_HOOK_IN="/usr/share/nftables.d/chain-pre/input/21-zte-iptv-msd.nft"
+LEGACY_NFT_HOOK_IN="/usr/share/nftables.d/chain-prepend/input/21-zte-iptv-msd.nft"
 # Matches hub_start_fcc() local RTP/RTCP port pool in zte_iptv_msd.c (32000..52063)
 FCC_UDP_PORT_RANGE="32000-52063"
 
@@ -80,7 +81,13 @@ resolve_auto_ucast_dev() {
 	return 0
 }
 
+cleanup_legacy_nft_hook() {
+	rm -f "$LEGACY_NFT_HOOK_IN"
+	rmdir /usr/share/nftables.d/chain-prepend/input /usr/share/nftables.d/chain-prepend 2>/dev/null || true
+}
+
 remove_fw4_input_hook() {
+	cleanup_legacy_nft_hook
 	if [ -f "$NFT_HOOK_IN" ]; then
 		rm -f "$NFT_HOOK_IN"
 		[ -x /sbin/fw4 ] && /sbin/fw4 reload >/dev/null 2>&1 || true
@@ -89,6 +96,7 @@ remove_fw4_input_hook() {
 
 write_fw4_input_hook() {
 	local mdev="$1" udev="$2" en_fcc="${3:-1}" idev="${4:-}" allow_ucast=0 allow_igmp=0
+	local tmp_in="${NFT_HOOK_IN}.tmp.$$"
 	if [ "$en_fcc" -eq 1 ] && [ -n "$udev" ]; then
 		if is_public_wan_dev "$udev"; then
 			logger -t zte-iptv-msd -p daemon.warn "Refusing to open inbound FCC UDP rule on public WAN device ($udev)"
@@ -109,26 +117,29 @@ write_fw4_input_hook() {
 		return 0
 	fi
 
-	mkdir -p /usr/share/nftables.d/chain-prepend/input
-	cat > "$NFT_HOOK_IN" <<-EOF
+	cleanup_legacy_nft_hook
+	mkdir -p /usr/share/nftables.d/chain-pre/input
+	cat > "$tmp_in" <<-EOF
 	# Managed by zte-iptv-msd (pure fw4)
 	EOF
 	if [ -n "$mdev" ]; then
-		cat >> "$NFT_HOOK_IN" <<-EOF
-		iifname "$mdev" meta l4proto igmp counter accept comment "!zte-iptv-msd: allow IGMP"
+		cat >> "$tmp_in" <<-EOF
+		iifname "$mdev" meta nfproto ipv4 meta l4proto igmp counter accept comment "!zte-iptv-msd: allow IGMP"
 		iifname "$mdev" meta nfproto ipv4 meta l4proto udp ip daddr 224.0.0.0/4 counter accept comment "!zte-iptv-msd: allow multicast UDP"
 		EOF
 	fi
 	if [ "$allow_igmp" -eq 1 ]; then
-		cat >> "$NFT_HOOK_IN" <<-EOF
-		iifname "$idev" meta l4proto igmp counter accept comment "!zte-iptv-msd: allow IGMP upstream"
+		cat >> "$tmp_in" <<-EOF
+		iifname "$idev" meta nfproto ipv4 meta l4proto igmp counter accept comment "!zte-iptv-msd: allow IGMP upstream"
 		EOF
 	fi
 	if [ "$allow_ucast" -eq 1 ]; then
-		cat >> "$NFT_HOOK_IN" <<-EOF
+		cat >> "$tmp_in" <<-EOF
 		iifname "$udev" meta nfproto ipv4 meta l4proto udp udp dport $FCC_UDP_PORT_RANGE counter accept comment "!zte-iptv-msd: allow FCC/RTP unicast burst"
 		EOF
 	fi
+	chmod 644 "$tmp_in"
+	mv -f "$tmp_in" "$NFT_HOOK_IN"
 }
 
 service_triggers() {
@@ -310,6 +321,7 @@ start_service() {
 }
 
 service_started() {
+	[ -f "$NFT_HOOK_IN" ] || return 0
 	[ -x /sbin/fw4 ] && /sbin/fw4 reload >/dev/null 2>&1 || true
 }
 

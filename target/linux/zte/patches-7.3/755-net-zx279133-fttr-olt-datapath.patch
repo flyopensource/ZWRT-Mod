@@ -17,7 +17,15 @@ inside it.
    [in-port][GEM] (meta 0x1858) with r58 = (56 << 12) | egress GEM from the
    ZCAM response and drops a frame that would go back to its own slave, and
    with client isolation drops every 56 -> 56 frame. Isolation therefore no
-   longer turns the upstream hardware path off. Without idle space for the
+   longer turns the upstream hardware path off. zfp-fttr-hp cannot tell a
+   routed frame from a bridged one, and the software path (739) drops only
+   bridged frames (a routed skb has lost the ingress GEM mark and carries
+   the router SA), so zx279133_flow_parse() now keeps every routed
+   UNI 56 -> UNI 56 flow on the CPU, tagged or pushed or not (a client
+   behind a slave to that slave's management address on fttr0.<vid>, or
+   two subnets behind slaves). Every frame zfp-fttr-hp sees from in-port 56
+   is then bridged; routed flows from WAN, lan1 or Wi-Fi to a slave never
+   match its in-port 56 compares. Without idle space for the
    blocks the old behaviour stays. debugfs fttr: hp, l2hp_hooked, l2hp_armed,
    hp_isolate, omci_sp.
 
@@ -693,11 +701,11 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +
 +/*
 + * zfp-fttr-hp @ Zone E2A PC 11392..11403, entered from the zfp-fttr ZCAM HIT
-+ * path (ZFP_FTTR_TX_PC + 6). meta[0x1858] holds [31:26] in-port and [11:0]
-+ * the ingress GEM port (the FTTR GEM CPU tail relies on the same layout). The
-+ * SDT 0x0c response word r58 holds (56 << 12) | egress GEM, so one 18-bit
-+ * compare means "entered on UNI 56 through the GEM it would leave by": drop
-+ * the reflection. With client isolation every 56 -> 56 frame is dropped.
++ * path (ZFP_FTTR_TX_PC + 6). meta[0x1858]: [31:26] in-port, [11:0] ingress
++ * GEM. r58 = (56 << 12) | egress GEM, so one 18-bit compare drops a frame
++ * that would leave by the GEM it entered on; with client isolation every
++ * 56 -> 56 frame drops. Only bridged frames get here from in-port 56:
++ * zx279133_flow_parse() keeps routed UNI 56 -> UNI 56 flows on the CPU.
 + */
 +#define ZFP_PPU_RET_INSN		0x0508000800000520ULL
 +#define ZFP_FTTR_RET_PC			5351U	/* "ret" in zfp-x2g5 core (FTTR) */
@@ -716,8 +724,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +	prog[5] = ZFP_CBR_REG_INSN(ZFP_PPU_DISCARD_PC, 2U, 0U, 58U, 0U, 18U, 0U);
 +	prog[6] = ZFP_FTTR_TX_HIT_ST_INSN;
 +	/*
-+	 * zfp-fttr returns with r2 = r56[31] (0 on HIT, PC 11319): restore it
-+	 * with the same word so the caller sees no difference.
++	 * r2 = r56[31] as PC 11319 leaves it (0 on HIT), what 739 returns to
++	 * OEM PC 346/923 with; no OEM reader there is proven or excluded.
 +	 */
 +	prog[7] = ZFP_FTTR_TX_MISS_FLAG_INSN;
 +	/*
@@ -1081,7 +1089,42 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  struct zx279133_stat_group;
  
  struct zx279133_flow_entry {
-@@ -2067,6 +2083,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+@@ -2041,32 +2057,33 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 			return -EOPNOTSUPP;
+ 		}
+ 		/*
+-		 * Untagged LAN-to-LAN routing back out of the ingress port: NAT
+-		 * loopback, or two subnets on one port.  Same-port egress is
+-		 * admitted, as before, when the frame arrives tagged or the rule
+-		 * pushes a VLAN; whether the hardware sends either case back out
+-		 * of its ingress port is not established, and the zfp-l2b
+-		 * bridge path punts in_port == da_port to the CPU on purpose.
+-		 * Keep it in software unless experimental_lan_hairpin is set.
++		 * LAN-to-LAN routing back out of the ingress port.  Untagged (NAT
++		 * loopback, two subnets on one port) stays in software unless
++		 * experimental_lan_hairpin is set: hardware hairpin is unproven and
++		 * zfp-l2b punts in_port == da_port on purpose.  UNI 56 (fttr0)
++		 * always does: zfp-fttr-hp drops 56 -> 56 frames back into their
++		 * ingress GEM (all with client isolation), routed or bridged alike.
+ 		 */
+ 		if (spec->multi_port && *ingress == ZX279133_FLOW_PORT_LAN &&
+ 		    *egress == ZX279133_FLOW_PORT_LAN && igemport == *gemport &&
+-		    !data->vlan.tagged && !data->vlan_push &&
+-		    !READ_ONCE(experimental_lan_hairpin)) {
++		    (*gemport == ZTE_NPPT_ZX201_FTTR_PORT ||
++		     (!data->vlan.tagged && !data->vlan_push &&
++		      !READ_ONCE(experimental_lan_hairpin)))) {
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+ 					   "same-port LAN hairpin/NAT loopback kept in software");
+ 			return -EOPNOTSUPP;
+ 		}
+ 		/*
+ 		 * zfp-wmm: single-pass multi_port L3 Wi-Fi egress carries SQM hw_q
+ 		 * in SPR[16][18:16] and valid marker in SPR[16][24] (fast[29] BIT(0)).
+ 		 * Strictly gated off for wired LAN, PON WAN, and non-multi_port boards.
+ 		 */
+ 		spec->wifi_sqm_qos = spec->multi_port &&
+ 				     (*egress == ZX279133_FLOW_PORT_LAN ||
  				      spec->wan_egress_ssch) &&
  				     *gemport >= 16U && *gemport <= 46U &&
  				     zte_nppt_qos_split_enabled(offload->np);
@@ -1275,7 +1318,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
   *      11316..11327, FTTR GEM CPU tail @ 11328..11335 (JMP from the
 - *      zfp-rss RX hash exits at PC 8891/8903 while armed),
 + *      zfp-rss RX hash exits at PC 8891/8903 while armed), 2026-12-19 lane
-+ *      plan: 11336..11351 kernel lane 746, 11352..11383 mcast,
++ *      plan: 11336..11351 reserve (746 took none), 11352..11383 mcast,
 + *      11384..11447 fttr-olt-hw (zfp-fttr-l2hp @ 11384..11391, zfp-fttr-hp
 + *      @ 11392..11403: UNI 56 hairpin, client isolation, FTTR priority
 + *      queue), 11448..11575 tunnel-hw, 11576..11607 wired-wan-hw,
@@ -1293,7 +1336,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 + * check of the zfp-fttr encap (entered by JMP from ZFP_FTTR_TX_PC + 6).
 + */
 +#define ZFP_FTTR_OLT_LANE_PC			11384U	/* fttr-olt-hw lane */
-+#define ZFP_FTTR_OLT_LANE_END			11448U
++#define ZFP_FTTR_OLT_LANE_END			11448U	/* 11404..11447 reserve */
 +#define ZFP_FTTR_L2HP_PC			ZFP_FTTR_OLT_LANE_PC
 +#define ZFP_FTTR_L2HP_WORDS			8U
 +#define ZFP_FTTR_HP_PC				(ZFP_FTTR_L2HP_PC + ZFP_FTTR_L2HP_WORDS)

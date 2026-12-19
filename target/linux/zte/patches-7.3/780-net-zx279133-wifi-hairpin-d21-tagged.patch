@@ -35,12 +35,12 @@ zx279133-np.c:
     unaffected. PPPoE in a VLAN gets the BE TID (IP header at 22).
   * zfp-l2b-tpid 5622..5627 (free words at the end of Ext): every tagged
     ingress (PON_HIT tail 5383, TG_HIT k) checks that the outer TPID is
-    0x8100 and punts anything else with its tag (1591). The SPA parser
-    also counts 0x88a8 as a tag (TPID selectors 1 and 5), so a lone
-    802.1ad tag read as tag type 2 and was stripped/retagged like a
-    C-tag on the wired, PON and Wi-Fi egress; stock re-parse (2893..2899)
-    takes only 0x8100. Priority tags (type 1) and QinQ (types 3/4) stay
-    on the CPU as before.
+    0x8100 and punts anything else with its tag (1591). The SPA TPID
+    table also lists 0x88a8 (selectors 1 and 5), so a lone 802.1ad tag
+    can read as tag type 2 (inferred from the table, not seen) and would
+    be stripped/retagged like a C-tag on the wired, PON and Wi-Fi egress;
+    stock re-parse (2893..2899) takes only 0x8100. Priority tags (type 1)
+    and QinQ (types 3/4) stay on the CPU as before.
 - debugfs zx279133-l2br slot rows show the Wi-Fi port count (wifi=).
 
 zx279133-offload-api.c:
@@ -97,9 +97,9 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 + * replaces (COPY r15 <- da_port) is repeated at 5469.
 + *
 + * zfp-l2b-tpid 5622..5627: tagged ingress (PON_HIT tail 5383, TG_HIT k)
-+ * passes here before the protocol check. The SPA parser counts 0x88a8 as
-+ * a tag too (TPID selectors 1 and 5), so a lone 802.1ad tag reads as tag
-+ * type 2; stock re-parse (2893..2899) takes only 0x8100 as a VLAN tag.
++ * passes here before the protocol check. The SPA TPID table also lists
++ * 0x88a8 (selectors 1 and 5), so a lone 802.1ad tag can read as tag type
++ * 2 (inferred, not seen); stock re-parse (2893..2899) only takes 0x8100.
 + * Anything else goes to the CPU with the tag intact. 5623 is the stock LD
 + * of PC 2893 (r3[0+:16] <- L2 + 12); the LD is two words after the r6
 + * write of 5382/TG_HIT and two words before its use, as in stock.

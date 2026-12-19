@@ -2776,8 +2776,15 @@ function apply_agent_network(bundle, ctrl_mac, rx_ifname) {
 		/* Allow bare 'pon' for native FTTR slave onboarding while still rejecting 'pon.<vid>' */
 		if (length(merge_port) > 0 && (merge_port == 'pon' || index(merge_port, 'pon') != 0)) {
 			if (merge_port == 'pon') {
+				/*
+				 * pon_mgmt (device pon.<vid>, option zte_pon_mgmt '1') is the
+				 * management VLAN host zte-pond runs towards a ZWRT FTTR master;
+				 * it must stay up beside the fibre bridge, so leave it alone.
+				 */
 				uci.foreach('network', 'interface', (s) => {
 					const dev = '' + (s.device || s.ifname || '');
+					if (s.zte_pon_mgmt == '1')
+						return;
 					if (dev == 'pon' || index(dev, 'pon.') == 0)
 						uci.set('network', s['.name'], 'auto', '0');
 				});

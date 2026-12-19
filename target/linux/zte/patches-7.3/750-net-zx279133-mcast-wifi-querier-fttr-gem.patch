@@ -25,12 +25,16 @@ Extend the native multicast offload of patch 740:
    Member words are u32; the low byte stays the egress port. A station
    that left but whose MDB entry has not aged out is skipped; station
    table changes trigger a resync. Module parameter mcast_wifi (default 1).
-4. zfp-fttr-mcgem at Zone E2A PC 11336..11343: while the new sysfs knob
-   fttr_mc_gem names a multicast GEM (0x0ffd or 0x0fff), the zfp-fttr
-   MISS store at PC 11325 jumps there and multicast DA copies (r18[24],
-   the DA type loaded from meta[0x1840]) get that GEM; broadcast and
-   unknown unicast keep 0x0ffe. Default 0 (unchanged). 0x0fff needs the
-   mini-OLT to provision it on the ONUs first, or every ONU drops it.
+4. zfp-fttr-mcgem at Zone E2A PC 11352..11359, the start of the multicast
+   block 11352..11383 of this round's slot allocation: while sysfs
+   fttr_mc_gem names a multicast GEM (0x0ffd or 0x0fff), the zfp-fttr MISS
+   store at PC 11325 jumps there and multicast DA copies (r18[24], the DA
+   type loaded from meta[0x1840]) get that GEM; broadcast and unknown
+   unicast keep 0x0ffe. Copies still leave on Q4. The boot value comes
+   from module parameter fttr_mc_gem_boot, default 0x0fff like stock: the
+   mini-OLT must provision 0x0fff on every ONU (zte-fttrd shared_gem) in
+   the same image, or the ONUs drop the copies. fttr_mc_gem_boot=0 keeps
+   0x0ffe.
 
 5. Optional CPU member (module parameter mcast_cpu_copy, default 0): a
    group with members the hardware cannot reach (Wi-Fi without WOE or
@@ -934,19 +938,41 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  void zx279133_nppt_mcast_show(struct zx279133_eth *eth, struct seq_file *s);
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -5143,7 +5143,10 @@ static_assert(ZFP_WOE_HIGH_OVERLAY_PC + ZFP_WOE_HIGH_OVERLAY_WORDS == ZFP_L2B_WI
+@@ -49,6 +49,18 @@ bool zx279133_np_tun_classify_enabled(const struct zx279133_eth *eth)
+ static bool rx_hash = true;
+ module_param(rx_hash, bool, 0444);
+ MODULE_PARM_DESC(rx_hash, "Enable guarded RX flow hashing for the calibrated PPU firmware");
++
++/*
++ * GEM for hardware multicast copies to UNI 56 at boot, like stock (0x0fff).
++ * The mini-OLT must have provisioned that GEM on every ONU (zte-fttrd
++ * shared_gem), or the ONUs drop the copies. 0 keeps 0x0ffe; sysfs
++ * fttr_mc_gem changes it at runtime.
++ */
++static ushort fttr_mc_gem_boot = 0x0fff;
++module_param(fttr_mc_gem_boot, ushort, 0444);
++MODULE_PARM_DESC(fttr_mc_gem_boot,
++		 "FTTR multicast GEM at boot: 0 (0x0ffe), 0xffd or 0xfff (default 0xfff)");
++
+ static bool rx_hash_ipv6 = true;
+ module_param(rx_hash_ipv6, bool, 0444);
+ MODULE_PARM_DESC(rx_hash_ipv6, "Enable IPv6 tuple hashing with the calibrated RX hash programs");
+@@ -5143,7 +5155,13 @@ static_assert(ZFP_WOE_HIGH_OVERLAY_PC + ZFP_WOE_HIGH_OVERLAY_WORDS == ZFP_L2B_WI
  	      ZFP_FTTR_TX_PC + ZFP_FTTR_TX_WORDS == ZFP_FTTR_GEM_TAIL_PC &&
  	      (ZFP_FTTR_GEM_TAIL_PC % 4U) == 0U &&
  	      (ZFP_FTTR_GEM_TAIL_WORDS % 4U) == 0U &&
 -	      ZFP_FTTR_GEM_TAIL_PC + ZFP_FTTR_GEM_TAIL_WORDS <= ZFP_ZONE_E2A_END);
-+	      ZFP_FTTR_GEM_TAIL_PC + ZFP_FTTR_GEM_TAIL_WORDS == ZFP_FTTR_MCGEM_PC &&
++	      ZFP_FTTR_GEM_TAIL_PC + ZFP_FTTR_GEM_TAIL_WORDS <= ZFP_MCAST_BLOCK_PC &&
++	      ZFP_MCAST_BLOCK_PC == 11352U && ZFP_MCAST_BLOCK_END == 11384U &&
 +	      (ZFP_FTTR_MCGEM_PC % 4U) == 0U &&
 +	      (ZFP_FTTR_MCGEM_WORDS % 4U) == 0U &&
-+	      ZFP_FTTR_MCGEM_PC + ZFP_FTTR_MCGEM_WORDS <= ZFP_ZONE_E2A_END);
++	      ZFP_FTTR_MCGEM_PC >= ZFP_MCAST_BLOCK_PC &&
++	      ZFP_FTTR_MCGEM_PC + ZFP_FTTR_MCGEM_WORDS <= ZFP_MCAST_BLOCK_END &&
++	      ZFP_MCAST_BLOCK_END <= ZFP_ZONE_E2A_END);
  static_assert(ZFP_ZONE_E2A_END == ZFP_ZONE_E2B_START &&
  	      ZFP_TUN_PC == ZFP_ZONE_E2B_START &&
  	      ZFP_TUN_PC + ZFP_TUN_WORDS == ZFP_FRAG_PC &&
-@@ -8084,6 +8087,39 @@ static const u64 zx279133_zfp_fttr_tx_prog[ZFP_FTTR_TX_WORDS] = {
+@@ -8084,6 +8102,39 @@ static const u64 zx279133_zfp_fttr_tx_prog[ZFP_FTTR_TX_WORDS] = {
  	0x0508000800000520ULL, /* 11327: ret */
  };
  
@@ -959,7 +985,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +#define ZFP_FTTR_MCGEM_STORE_PC		(ZFP_FTTR_MCGEM_PC + 5U)
 +
 +/*
-+ * zfp-fttr-mcgem @ Zone E2A PC 11336..11343, entered by a JMP that replaces
++ * zfp-fttr-mcgem @ Zone E2A PC 11352..11359, entered by a JMP that replaces
 + * the MISS store at PC 11325 while fttr_mc_gem is set. Every hardware
 + * multicast copy to UNI 56 misses SDT 0x0c (it holds unicast MACs only),
 + * so this is where the native replication's copy gets its GEM port.
@@ -971,13 +997,13 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 + * the MISS flag and nothing reads it after 11321.
 + */
 +static const u64 zx279133_zfp_fttr_mcgem_prog[ZFP_FTTR_MCGEM_WORDS] = {
-+	0x0500809600008520ULL, /* 11336: copy r2[0] <- r18[24], clr=1 */
-+	0x0000000000000000ULL, /* 11337: 1-cycle RAW guard */
++	0x0500809600008520ULL, /* +0: copy r2[0] <- r18[24], clr=1 */
++	0x0000000000000000ULL, /* +1: 1-cycle RAW guard */
 +	ZX279133_PPU_BR_INSN(ZFP_FTTR_MCGEM_STORE_PC, ZFP_FTTR_MCGEM_PC + 3U,
-+			     0x1000U), /* 11338: multicast DA -> 11341 */
-+	ZFP_FTTR_MISS_ORIG_INSN, /* 11339: st_pkt16 [h1+14] <- 0x0ffe */
++			     0x1000U), /* +2: multicast DA -> +5 */
++	ZFP_FTTR_MISS_ORIG_INSN, /* +3: st_pkt16 [h1+14] <- 0x0ffe */
 +	ZX279133_PPU_JMP_INSN(ZFP_FTTR_TX_PC + 10U, ZFP_FTTR_MCGEM_PC + 4U),
-+	/* 11341: st_pkt16 [h1+14] <- multicast GEM, rewritten at runtime */
++	/* +5: st_pkt16 [h1+14] <- multicast GEM, rewritten at runtime */
 +	ZFP_FTTR_ST_GEM_INSN(ZX279133_ZX201_FTTR_BC_GEM),
 +	ZX279133_PPU_JMP_INSN(ZFP_FTTR_TX_PC + 10U, ZFP_FTTR_MCGEM_PC + 6U),
 +	ZX279133_PPU_IDLE_INSN,
@@ -986,7 +1012,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static const u64 zx279133_zfp_x2g5_core_fttr_prog[ZFP_X2G5_CORE_WORDS +
  						  ZFP_X2G5_STUB_C_WORDS] = {
  	/*  5324 */ ZFP_CBR_CMP_INSN(5339U, 20U, 0U, 14U, 60U, 5U),
-@@ -8139,6 +8175,25 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
+@@ -8139,6 +8190,32 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
  			if (ret)
  				return ret;
  		}
@@ -1002,6 +1028,13 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +			if (ret)
 +				return ret;
 +			eth->fttr_mcgem_loaded = true;
++			if (!eth->fttr_mc_gem_init) {
++				u16 g = fttr_mc_gem_boot;
++
++				eth->fttr_mc_gem_init = true;
++				if (g == ZX279133_ZX201_FTTR_MC_GEM || g == 0x0fffU)
++					WRITE_ONCE(eth->fttr_mc_gem, g);
++			}
 +		} else {
 +			dev_warn(eth->dev,
 +				 "PC %u..%u not idle: FTTR multicast GEM stays 0x%03x\n",
@@ -1012,14 +1045,14 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	}
  	for (i = 0; i < ZFP_X2G5_CORE_WORDS + ZFP_X2G5_STUB_C_WORDS; i += 4) {
  		ret = zx279133_ppu_hash_write(eth, ZFP_X2G5_CORE_PC + i,
-@@ -8318,6 +8373,71 @@ static int zx279133_fttr_up_hw_sync_locked(struct zx279133_eth *eth)
+@@ -8318,6 +8395,71 @@ static int zx279133_fttr_up_hw_sync_locked(struct zx279133_eth *eth)
  	return ret;
  }
  
 +/*
 + * Point the zfp-fttr MISS branch at zfp-fttr-mcgem with the configured
 + * multicast GEM, or back to the plain 0x0ffe store. The GEM store at PC
-+ * 11341 is written before the hook goes in, and the hook comes out before
++ * MCGEM_PC + 5 is written before the hook goes in, and the hook comes out before
 + * the block is touched again, so a frame in flight sees either the old
 + * path or the new one.
 + */
@@ -1084,7 +1117,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  int zx279133_fttr_up_hw_sync(struct zx279133_eth *eth)
  {
  	int ret = 0;
-@@ -10096,6 +10216,12 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+@@ -10096,6 +10238,12 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
  			if (had_fttr)
  				(void)zx279133_ppu_scrub_idle_range(
  					eth, ZFP_FTTR_TX_PC, ZFP_FTTR_TX_WORDS);
@@ -1097,7 +1130,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		}
  		zx279133_pps_agclk_put(eth, fttr_gate);
  	}
-@@ -10602,6 +10728,7 @@ int zx279133_np_prepare(struct zx279133_eth *eth)
+@@ -10602,6 +10750,7 @@ int zx279133_np_prepare(struct zx279133_eth *eth)
  	    !READ_ONCE(eth->fttr_stopping))
  		schedule_work(&eth->fttr_zcam_work);
  	(void)zx279133_fttr_up_hw_sync_locked(eth);
@@ -1193,26 +1226,33 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  void zx279133_wifi_idm_egress_xmit(struct zx279133_eth *eth,
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -42,6 +42,8 @@
+@@ -42,6 +42,12 @@
   *      zfp-mesh/zfp-tnl-ret/zfp-tnl-rss-body @ 11100..11315, zfp-fttr @
   *      11316..11327, FTTR GEM CPU tail @ 11328..11335 (JMP from the
   *      zfp-rss RX hash exits at PC 8891/8903 while armed),
-+ *      zfp-fttr-mcgem @ 11336..11343 (JMP from the zfp-fttr MISS store at
-+ *      PC 11325 while fttr_mc_gem is on); open pool 11344..11799,
++ *      round 2026-12 allocation of 11336..11799: kernel L2B stats
++ *      11336..11351, multicast 11352..11383 (zfp-fttr-mcgem @ 11352..11359,
++ *      JMP from the zfp-fttr MISS store at PC 11325 while fttr_mc_gem is
++ *      on; 11360..11383 reserved for multicast), fttr-olt-hw 11384..11447,
++ *      tunnel-hw 11448..11575, wired-wan-hw 11576..11607, av5-wifi-mesh
++ *      11608..11671, reserve 11672..11799,
   *      zfp-tun/zfp-frag @ 11800..11867, zfp-tun-class @ 11868..11879)
   *      before OEM tail (12208 / 16304)
   */
-@@ -158,6 +160,9 @@
+@@ -158,6 +164,12 @@
  /* FTTR GEM CPU tail, entered from the zfp-rss RX hash exits at PC 8891/8903 */
  #define ZFP_FTTR_GEM_TAIL_PC			11328U
  #define ZFP_FTTR_GEM_TAIL_WORDS			8U
 +/* zfp-fttr MISS branch by DA type: multicast GEM 0x0fff, else 0x0ffe */
-+#define ZFP_FTTR_MCGEM_PC			11336U
++/* multicast lane block: 11352..11383 */
++#define ZFP_MCAST_BLOCK_PC			11352U
++#define ZFP_MCAST_BLOCK_END			11384U
++#define ZFP_FTTR_MCGEM_PC			ZFP_MCAST_BLOCK_PC
 +#define ZFP_FTTR_MCGEM_WORDS			8U
  #define ZFP_TUN_PC				11800U
  #define ZFP_TUN_WORDS				56U
  #define ZFP_FRAG_PC				11856U
-@@ -1280,6 +1285,12 @@ struct zx279133_eth {
+@@ -1280,6 +1292,13 @@ struct zx279133_eth {
  	bool fttr_up_hw_active;
  	bool fttr_up_gem_ok;
  	bool fttr_gem_tail_hooked;
@@ -1222,10 +1262,11 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +	u16 fttr_mc_gem;
 +	u16 fttr_mcgem_active;
 +	bool fttr_mcgem_loaded;
++	bool fttr_mc_gem_init;	/* boot default applied once */
  	u32 fttr_tag_map_addr;
  	atomic64_t fttr_rx_no_gem;
  	atomic64_t fttr_isolate_tx_drops;
-@@ -2031,6 +2042,7 @@ u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid);
+@@ -2031,6 +2050,7 @@ u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid);
  void zx279133_fttr_touch_mac(struct zx279133_eth *eth, const u8 *mac);
  u16 zx279133_fttr_rx_no_gem(struct zx279133_eth *eth, const u8 *sa, u16 vid);
  int zx279133_fttr_up_hw_sync(struct zx279133_eth *eth);

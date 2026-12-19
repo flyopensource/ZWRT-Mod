@@ -84,6 +84,24 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 | **`zfp-frag`** | Zone E2B (`11856..11867`) | L3 MTU 检查与分片硬件协同处理 | `ZX279133` / `ZX279132` 全机型默认启用 |
 | **`zfp-tun-class`** | Zone E2B (`11868..11879`) | 全端口 TCP TUN 旁路硬件预分类（置位独立 `META3 BIT(27)`，与 `TUN_HINT`/`L3_UNFRAG` 正交，尾部回放 `PC 8779` 接入 `ZFP_RSS2`） | 默认关闭；`tun_classify=1` 冷加载且随 `zfp-tun` 动态启停 100% 刷回 IDLE |
 
+### 组播 / IPTV 硬件复制（补丁 740 + 750，包 `zte-mcast-offload`）
+
+原则：原厂有的硬件路径才做。每一项标明来源，“原厂”给出原厂函数或 PC，“自研”是原厂没有、我们按 Linux 网桥语义补的（这些等台架和维护者确认）。
+
+| 功能 | 来源 | 依据 / 说明 |
+|---|---|---|
+| SDT `0x0a/0x0b` 查组 → SDT `0x03` 成员 → DUP 复制 → SDT `0x0d` 出口 VLAN（740） | 原厂 | 原厂微码 PC 1486–1493 同样读 `r37[22+:10]` / `r36[9+:16]`；`switch.ko sw_add_igmp_addr_e8v4` 写同一张表 |
+| Wi-Fi 按站点进组（成员字 `vport \| wcid<<8`，SDT `0x6f` 转单播） | 原厂 | `wltbl.ko wltblGetMulPort` 生成成员字，`switch.ko drv_get_igmp_portlist` 写入 SDT `0x03`；mt7916 `IgmpSnEnable=0`，原厂不靠 Wi-Fi 芯片 snooping |
+| FTTR 组播副本用 GEM `0x0fff`（`fttr_mc_gem_boot` 默认 `0x0fff`） | 原厂 | `GetMulticastGemPortId` 固定 `0x0fff`；`np.ko miniolt_mul_table_set` 把 `0x0fff` 写进按目的口索引的 eRAM 表 `0x35` |
+| zte-fttrd OMCI 给从猫建 `0x0fff`（`shared_gem`，`must=false`） | 原厂 | 原厂 OLT 侧 `omciCreateMulticastGEMPort`（ME 268）、`omciCreateMulticastIWTP`（ME 281）、`createMulticastAniMacBridgePort`（ME 47，TP type 6），实例都是 `0x0fff` |
+| CPU 成员 = 端口 15 | 原厂（成员字） | `switch.ko get_sw_port_from_devname("CPU")` 返回 `0xf`；微码 unhit 动作 3 也置 `r15=0xf` |
+| CPU 副本在 RX 只发给非硬件成员（`mcast_cpu_copy`，默认 0） | **自研** | 原厂没有“这份已被硬件转发”的标记；我们按 (VID,S,G) 查 RCU 表后直接发给那些成员，不经网桥（绕过网桥 STP/隔离/ebtables） |
+| `zfp-fttr-mcgem`：只有组播 DA 改用组播 GEM，广播/未知单播仍 `0x0ffe` | **自研**（GEM 值是原厂） | 原厂硬件路径对所有 DA miss 统一用 `0x0fff`，不分 DA 类型；我们保留 `0x0ffe` 给广播，PPU 块是新写的 |
+| 有 PON 口的网桥默认开 snooping（`zte-mcast-offload`） | **自研** | 原厂 snooping 引擎在内核镜像里（`ioctl 0x89f0`，未解出），默认配置无法核对 |
+| 网桥无 querier 时不装硬件组（5 s 重试） | **自研** | Linux 网桥无 querier 时泛洪全部端口；硬件只复制到 MDB 成员，会漏掉 report 被抑制的收端 |
+| WAN/PON 口作 mrouter 口时不再阻止卸载；WAN/PON 口永远不当硬件成员 | **自研** | 双 VLAN IPTV 桥里 `pon.<vid>` 被 zte-iptv-ctl 钉成 mrouter；隔离改由 nft 桥表做，硬件副本不过 nft，所以硬件从不把流送回上行口 |
+| **路由组播（ipmr / ip6mr）** | **不做，留在 CPU** | 原厂 `igmp_proxy` / `mld_proxy` 只用标准 `MRT_INIT`、VIF、`MRT_ADD_MFC` / `MRT6_ADD_MFC`（软件 ipmr）；所有原厂 `.ko` 里没有 ipmr/mroute/MFC 引用；原厂组播出口 ACL（`acl_multi_vltrans_*`）只有转发/队列/GEM、VLAN、DSCP 字段，没有改 SMAC、减 TTL |
+
 ### ZFP 指令槽「登记 · 注册 · 销毁」全生命周期开发铁律
 
 任何涉及 PPU 微码新增、扩容或热切换的开发与 PR，**每次必须完整执行以下三步生命周期闭环**（严禁跳过任一环节）：

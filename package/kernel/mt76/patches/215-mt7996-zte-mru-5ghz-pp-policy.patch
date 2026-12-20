@@ -1,0 +1,381 @@
+From: ZTE ZX279133 WOE Port <zwrt@local>
+Subject: [PATCH] mt7996: add optional 5 GHz MT7993 PP/MRU policy control
+
+Add WM UNI_CMD_PP (0x38, tag 0, 16-byte PP_EN_CTRL matching stock
+UniCmdPPCapCtrl) control for G100S/G100P MT7993 5 GHz EHT APs via the
+mt7996e.zte_mru module parameter and debugfs mt76/zte_mru, with full
+BSS/CSA/SER/WDT replay lifecycle.
+
+Strictly gated under CONFIG_MT7996_ZTE_WOE (zero footprint on plain or
+AV5 builds) and defaults to zte_mru=-1 (firmware default, no-op unless
+explicitly set to 0 or 1).
+
+Based on Heroicus/ZWRT-G100S-17N3 d98ce4e48554de1b293092c094da3e32c18bbdc2
+Based on Heroicus/ZWRT-G100S-17N3 7d2563045506f0851b83f32b4b66e8f8816d5a48
+
+---
+diff --git a/mt76_connac_mcu.h b/mt76_connac_mcu.h
+index fd9cf9c..605e498 100644
+--- a/mt76_connac_mcu.h
++++ b/mt76_connac_mcu.h
+@@ -1309,6 +1309,7 @@ enum {
+ 	MCU_UNI_CMD_CHANNEL_SWITCH = 0x34,
+ 	MCU_UNI_CMD_THERMAL = 0x35,
+ 	MCU_UNI_CMD_VOW = 0x37,
++	MCU_UNI_CMD_PP = 0x38,
+ 	MCU_UNI_CMD_FIXED_RATE_TABLE = 0x40,
+ 	MCU_UNI_CMD_RSSI_MONITOR = 0x41,
+ 	MCU_UNI_CMD_TESTMODE_CTRL = 0x46,
+diff --git a/mt7996/Makefile b/mt7996/Makefile
+index c5fa56d..0eefb67 100644
+--- a/mt7996/Makefile
++++ b/mt7996/Makefile
+@@ -9,6 +9,6 @@ mt7996e-$(CONFIG_MT7996_NPU) += npu.o
+ mt7996e-$(CONFIG_DEV_COREDUMP) += coredump.o
+ ifneq ($(CONFIG_MT7996_ZTE_WOE),)
+ ifneq ($(CONFIG_ZTE_ZX279133_ETH),)
+-mt7996e-y += zte_woe.o
++mt7996e-y += zte_woe.o zte_mru.o
+ endif
+ endif
+diff --git a/mt7996/debugfs.c b/mt7996/debugfs.c
+index 09a4b17..4db5030 100644
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -1090,6 +1090,7 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
+ 
+ 	dev->debugfs_dir = dir;
+ 	mt7996_zte_woe_debugfs(dev, dir);
++	mt7996_zte_mru_debugfs(dev, dir);
+ 
+ 	return 0;
+ }
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 9a8e975..43160f5 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2590,6 +2590,8 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ 	mt76_abort_scan(&dev->mt76);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
++	/* mac80211 rebuilds AP links with fresh BSS indices after restart. */
++	mt7996_zte_mru_reset_state(dev, true);
+ 	for (i = 0; i < 10; i++) {
+ 		if (!mt7996_mac_restart(dev))
+ 			break;
+@@ -2637,6 +2639,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 	struct ieee80211_hw *hw;
+ 	struct mt7996_dev *dev;
+ 	struct mt7996_phy *phy;
++	bool recovered = false;
+ 	int i;
+ 
+ 	dev = container_of(work, struct mt7996_dev, reset_work);
+@@ -2695,6 +2698,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 	}
+ 
+ 	mutex_lock(&dev->mt76.mutex);
++	mt7996_zte_mru_reset_state(dev, false);
+ 
+ 	mt76_worker_disable(&dev->mt76.tx_worker);
+ 	mt76_for_each_q_rx(&dev->mt76, i) {
+@@ -2725,11 +2729,11 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 		idr_init(&dev->mt76.token);
+ 
+ 		mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_DMA_INIT);
+-		mt7996_wait_reset_state(dev, MT_MCU_CMD_RECOVERY_DONE);
++		recovered = mt7996_wait_reset_state(dev, MT_MCU_CMD_RECOVERY_DONE);
+ 	}
+ 
+ 	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_RESET_DONE);
+-	mt7996_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE);
++	recovered &= mt7996_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE);
+ 
+ 	/* enable DMA Rx/Tx and interrupt */
+ 	mt7996_dma_start(dev, false, false);
+@@ -2790,6 +2794,9 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 
+ 	ieee80211_wake_queues(hw);
+ 	mt7996_update_beacons(dev);
++	/* L1 retains link indices and does not emit BEACON_ENABLED. */
++	if (recovered)
++		mt7996_zte_mru_replay(dev);
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+@@ -3097,6 +3104,8 @@ void mt7996_mac_work(struct work_struct *work)
+ 
+ 	mutex_lock(&mphy->dev->mutex);
+ 
++	mt7996_zte_mru_poll(phy);
++
+ 	mt76_update_survey(mphy);
+ 	if (++mphy->mac_work_count == 5) {
+ 		mphy->mac_work_count = 0;
+diff --git a/mt7996/main.c b/mt7996/main.c
+index 91a02a8..0eb1449 100644
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -408,8 +408,11 @@ void mt7996_vif_link_remove(struct mt76_phy *mphy, struct ieee80211_vif *vif,
+ 	};
+ 	int idx = msta_link->wcid.idx;
+ 
+-	if (!mlink->wcid->offchannel)
++	if (!mlink->wcid->offchannel) {
++		if (vif->type == NL80211_IFTYPE_AP)
++			mt7996_zte_mru_bss(phy, mlink->idx, false);
+ 		mt7996_zte_woe_vif_remove(dev, vif, mlink->band_idx);
++	}
+ 
+ 	if (!mlink->wcid->offchannel)
+ 		ieee80211_iter_keys(mphy->hw, vif, mt7996_key_iter, &it);
+@@ -960,6 +963,11 @@ mt7996_link_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			mt7996_get_rates_table(phy, info, true, false);
+ 
+ 		mt7996_mcu_add_beacon(hw, vif, info, info->enable_beacon);
++		if ((changed & BSS_CHANGED_BEACON_ENABLED) &&
++		    vif->type == NL80211_IFTYPE_AP && !link->mt76.offchannel)
++			mt7996_zte_mru_bss(phy, link->mt76.idx,
++					   info->enable_beacon &&
++					   info->eht_support);
+ 	}
+ 
+ 	if (changed & (BSS_CHANGED_UNSOL_BCAST_PROBE_RESP |
+@@ -1040,6 +1048,11 @@ mt7996_post_channel_switch(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	ieee80211_iterate_stations_mtx(hw, mt7996_mcu_update_sta_rec_bw, link);
+ 
+ 	ret = mt7996_mcu_rdd_resume_tx(phy);
++	/* A replaced link may receive only BEACON, not BEACON_ENABLED. */
++	if (!ret && vif->type == NL80211_IFTYPE_AP && !link->mt76.offchannel)
++		mt7996_zte_mru_bss(phy, link->mt76.idx,
++				   link_conf->enable_beacon &&
++				   link_conf->eht_support);
+ 
+ out:
+ 	mutex_unlock(&dev->mt76.mutex);
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+index 54fb32d..abdbffe 100644
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -244,6 +244,13 @@ mt7996_mcu_parse_response(struct mt76_dev *mdev, int cmd,
+ 	if (seq != rxd->seq)
+ 		return -EAGAIN;
+ 
++	/* Accept a policy change only with a matching WM result. */
++	if (cmd == MCU_WM_UNI_CMD(PP) &&
++	    (!(rxd->option & MCU_UNI_CMD_EVENT) ||
++	     rxd->eid != MCU_UNI_EVENT_RESULT ||
++	     skb->len < sizeof(*rxd) + sizeof(*event)))
++		return -EPROTO;
++
+ 	if (cmd == MCU_CMD(PATCH_SEM_CONTROL)) {
+ 		skb_pull(skb, sizeof(*rxd) - 4);
+ 		ret = *skb->data;
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index 81c6025..663fe16 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -434,6 +434,10 @@ struct mt7996_dev {
+ 	u8 q_id[MT7996_MAX_QUEUE];
+ #ifdef CONFIG_MT7996_ZTE_WOE
+ 	bool zte_woe_rro_host;
++	u64 zte_mru_bss;
++	u8 zte_mru_request;
++	u8 zte_mru_ack;
++	bool zte_mru_pending;
+ #endif
+ 	struct mt7996_woe_rate_stats woe_rate;
+ 	u32 q_int_mask[MT7996_MAX_QUEUE];
+@@ -767,6 +771,22 @@ int mt7996_mcu_add_rate_ctrl(struct mt7996_dev *dev, struct mt7996_sta *msta,
+ 			     struct ieee80211_vif *vif, u8 link_id,
+ 			     bool changed);
+ int mt7996_set_channel(struct mt76_phy *mphy);
++#ifdef CONFIG_MT7996_ZTE_WOE
++void mt7996_zte_mru_bss(struct mt7996_phy *phy, u8 idx, bool active);
++void mt7996_zte_mru_replay(struct mt7996_dev *dev);
++void mt7996_zte_mru_reset_state(struct mt7996_dev *dev, bool full);
++void mt7996_zte_mru_poll(struct mt7996_phy *phy);
++void mt7996_zte_mru_debugfs(struct mt7996_dev *dev, struct dentry *dir);
++#else
++static inline void mt7996_zte_mru_bss(struct mt7996_phy *phy, u8 idx,
++				      bool active) {}
++static inline void mt7996_zte_mru_replay(struct mt7996_dev *dev) {}
++static inline void mt7996_zte_mru_reset_state(struct mt7996_dev *dev,
++					      bool full) {}
++static inline void mt7996_zte_mru_poll(struct mt7996_phy *phy) {}
++static inline void mt7996_zte_mru_debugfs(struct mt7996_dev *dev,
++					  struct dentry *dir) {}
++#endif
+ int mt7996_mcu_set_chan_info(struct mt7996_phy *phy, u16 tag);
+ int mt7996_mcu_set_tx(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 		      struct ieee80211_bss_conf *link_conf);
+diff --git a/mt7996/zte_mru.c b/mt7996/zte_mru.c
+new file mode 100644
+index 0000000..568f253
+--- /dev/null
++++ b/mt7996/zte_mru.c
+@@ -0,0 +1,164 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * G100S/G100P 5 GHz MRU setting. Stock MRUEnable maps to PP_EN_CTRL
++ * (WM UNI 0x38, tag 0), not the STA_REC_MURU OFDMA/MU-MIMO fields.
++ * The firmware result acknowledges policy only, never per-packet RU use.
++ */
++#include <linux/debugfs.h>
++#include <linux/moduleparam.h>
++#include <linux/of.h>
++#include "mt7996.h"
++#include "mcu.h"
++
++static int mru_boot = -1;
++module_param_named(zte_mru, mru_boot, int, 0444);
++MODULE_PARM_DESC(zte_mru, "5 GHz PP policy on MT7993: -1 firmware default, 0 off, 1 auto");
++
++static bool zte_mru_supported(struct mt7996_dev *dev)
++{
++	return is_mt7990(&dev->mt76) && dev->has_eht &&
++	       (of_machine_is_compatible("zte,g100s-17n3") ||
++		of_machine_is_compatible("zte,g100p-17n3-256m") ||
++		of_machine_is_compatible("zte,g100p-17n6"));
++}
++
++static bool zte_mru_ready(struct mt7996_dev *dev)
++{
++	struct mt7996_phy *phy = mt7996_band_phy(dev, NL80211_BAND_5GHZ);
++
++	return phy && phy->mt76->band_idx == MT_BAND1 &&
++	       phy->mt76->chandef.chan &&
++	       phy->mt76->chandef.chan->band == NL80211_BAND_5GHZ &&
++	       test_bit(MT76_STATE_RUNNING, &phy->mt76->state) &&
++	       !test_bit(MT76_MCU_RESET, &dev->mphy.state) &&
++	       !(READ_ONCE(dev->recovery.state) & MT_MCU_CMD_WDT_MASK);
++}
++
++static int zte_mru_apply(struct mt7996_dev *dev, bool enable)
++{
++	struct {
++		u8 reserved[4];
++		__le16 tag, len;
++		u8 management, band, forced_bitmap, automatic;
++		__le16 bitmap;
++		u8 csa, pad;
++	} __packed cmd = {
++		.len = cpu_to_le16(sizeof(cmd) - 4),
++		.management = !enable,
++		.band = MT_BAND1,
++		.automatic = enable,
++	};
++	int ret;
++
++	static_assert(sizeof(cmd) == 16);
++	lockdep_assert_held(&dev->mt76.mutex);
++	if (!zte_mru_supported(dev))
++		return -EOPNOTSUPP;
++	/* Only an ACK from this firmware instance may publish a mode. */
++	dev->zte_mru_ack = 0;
++	if (!dev->zte_mru_bss)
++		return -ENETDOWN;
++	/* A failed debugfs write must not become the next requested mode. */
++	if (!zte_mru_ready(dev)) {
++		dev->zte_mru_pending = true;
++		return -ENETDOWN;
++	}
++
++	dev->zte_mru_pending = false;
++	ret = mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(PP), &cmd,
++				sizeof(cmd), true);
++	if (ret)
++		return ret < 0 ? ret : -EREMOTEIO;
++	/* Reset can be signalled by the IRQ while this thread waits for WM. */
++	if (!zte_mru_ready(dev))
++		return -ENETDOWN;
++	dev->zte_mru_ack = enable + 1;
++	dev->zte_mru_request = enable + 1;
++	return 0;
++}
++
++void mt7996_zte_mru_reset_state(struct mt7996_dev *dev, bool full)
++{
++	lockdep_assert_held(&dev->mt76.mutex);
++	if (full)
++		dev->zte_mru_bss = 0;
++	dev->zte_mru_ack = 0;
++	dev->zte_mru_pending = false;
++}
++
++void mt7996_zte_mru_replay(struct mt7996_dev *dev)
++{
++	int mode, ret;
++
++	lockdep_assert_held(&dev->mt76.mutex);
++	dev->zte_mru_pending = false;
++	mode = dev->zte_mru_request ? dev->zte_mru_request - 1 : mru_boot;
++	if (!dev->zte_mru_bss || (mode != 0 && mode != 1))
++		return;
++
++	ret = zte_mru_apply(dev, mode);
++	if (ret && ret != -ENETDOWN)
++		dev_warn_ratelimited(dev->mt76.dev,
++				     "5 GHz MRU policy failed: %d\n", ret);
++}
++
++void mt7996_zte_mru_poll(struct mt7996_phy *phy)
++{
++	if (phy->mt76->band_idx == MT_BAND1 && phy->dev->zte_mru_pending)
++		mt7996_zte_mru_replay(phy->dev);
++}
++
++void mt7996_zte_mru_bss(struct mt7996_phy *phy, u8 idx, bool active)
++{
++	struct mt7996_dev *dev = phy->dev;
++
++	lockdep_assert_held(&dev->mt76.mutex);
++	if (!zte_mru_supported(dev) || phy->mt76->band_idx != MT_BAND1 ||
++	    idx >= 64)
++		return;
++
++	if (!active) {
++		dev->zte_mru_bss &= ~BIT_ULL(idx);
++		if (!dev->zte_mru_bss) {
++			dev->zte_mru_ack = 0;
++			dev->zte_mru_pending = false;
++		}
++		return;
++	}
++
++	dev->zte_mru_bss |= BIT_ULL(idx);
++	mt7996_zte_mru_replay(dev);
++}
++
++static int zte_mru_get(void *data, u64 *val)
++{
++	struct mt7996_dev *dev = data;
++
++	mutex_lock(&dev->mt76.mutex);
++	/* 2: no policy acknowledgement, 3: no active 5 GHz EHT BSS. */
++	*val = !dev->zte_mru_bss ? 3 :
++		dev->zte_mru_ack && zte_mru_ready(dev) ? dev->zte_mru_ack - 1 : 2;
++	mutex_unlock(&dev->mt76.mutex);
++	return 0;
++}
++
++static int zte_mru_set(void *data, u64 val)
++{
++	struct mt7996_dev *dev = data;
++	int ret;
++
++	if (val > 1)
++		return -EINVAL;
++	mutex_lock(&dev->mt76.mutex);
++	ret = zte_mru_apply(dev, val);
++	mutex_unlock(&dev->mt76.mutex);
++	return ret;
++}
++
++DEFINE_DEBUGFS_ATTRIBUTE(zte_mru_fops, zte_mru_get, zte_mru_set, "%llu\n");
++
++void mt7996_zte_mru_debugfs(struct mt7996_dev *dev, struct dentry *dir)
++{
++	if (zte_mru_supported(dev))
++		debugfs_create_file("zte_mru", 0600, dir, dev, &zte_mru_fops);
++}

@@ -63,8 +63,9 @@
 	reserved-memory {
 		/*
 		 * Hardware WOE DDR (woe@19200000): TX buffer pools, rings,
-		 * TKPLA. 64 MiB at the G7615AV5 base: the stock G100P band
-		 * sizes (8192 + 16384 TX buffers) need more than AV5's 32 MiB.
+		 * TKPLA, and the 18 MiB stock TCF queue descriptor pool.
+		 * 64 MiB at the G7615AV5 base: stock G100P band sizes (8192 +
+		 * 16384 x 1600 B TX buffers) plus TCF need 64 MiB.
 		 * Free in the G100P map (fixed: ipsec 0x8f800000, secmon
 		 * 0x9ff70000; FIT load window 0x88000000 is U-Boot only).
 		 */
@@ -503,12 +504,19 @@
 &woe {
 	memory-region = <&woe_ddr_reserved>;
 	/*
-	 * Stock woe_global_cfg.dat band sizes (patch 792). woe_ddr layout:
-	 * band0 0x0000000+17 MiB, band1 0x1100000+33 MiB (BP ring at
-	 * +0x90000), TKPLA 0x3200000, BA reorder 0x3240000..0x4000000.
+	 * Stock woe_global_cfg.dat band sizes + TCF queue mode (patches 792/793).
+	 * 64 MiB woe_ddr layout (0x93000000..0x97000000):
+	 *   band0   0x00000000..0x00d80000 (13.50 MiB: rings + 8192 x 1600 B)
+	 *   band1   0x00d80000..0x02780000 (26.00 MiB: rings + 16384 x 1600 B, BP +0x90000)
+	 *   TKPLA   0x02780000..0x027c0000 (256 KiB: 4096 x 8 B)
+	 *   TCF     0x027c0000..0x039c0000 (18.00 MiB: 15 sections, 384 queues, 16.84 MiB used)
+	 *   reorder 0x039c0000..0x04000000 (6.25 MiB tail, unused on MT7993 RRO 3.1)
+	 * npu.woe_tcf_mode=0 forces EXT mode for A/B comparison.
 	 */
 	zte,woe-band-tokens = <2048 7168>, <9216 16384>;
 	zte,woe-band-buffers = <8192 16384>;
+	zte,woe-tx-buf-size = <1600>;
+	zte,woe-tcf-queue-mode;
 	status = "okay";
 };
 

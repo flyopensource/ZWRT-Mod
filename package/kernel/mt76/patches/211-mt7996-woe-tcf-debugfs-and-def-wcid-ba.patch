@@ -1,0 +1,128 @@
+From: ZTE ZX279133 WOE Port <zwrt@local>
+Subject: [PATCH] mt7996: expose WOE TCF queue status in debugfs and resolve def_wcid for TX BA
+
+Expose kernel ZX279133 TCF queue mode state and counters (pool range,
+thresholds, per-band active QIDs, alloc/free/overflow/retire/error
+counters, and experimental PS->Q11 punt state) in mt76/zte_woe debugfs
+and log the active queue mode (tcf/ext) when WOE arms.
+
+Also resolve wcid->def_wcid before checking/updating ampdu_state bit 0
+in mt7996_zte_woe_tx_free_sta() so secondary-link WCIDs match
+mt7996_ampdu_action(), which tracks TX BA on msta->deflink.wcid.
+
+Add mt7996_zte_woe_sta_is_active() helper for downstream WOE telemetry.
+
+Based on Heroicus/ZWRT-G100S-17N3 dcac338b69ef36ced27cfcaa8fa62362a65a8a96
+
+---
+diff --git a/mt7996/zte_woe.c b/mt7996/zte_woe.c
+index b849f65..1c86a63 100644
+--- a/mt7996/zte_woe.c
++++ b/mt7996/zte_woe.c
+@@ -147,6 +147,16 @@ bool mt7996_zte_woe_is_active(struct mt7996_dev *dev)
+ 	return dev && mt7996_woe_ctx(&dev->mt76);
+ }
+ 
++bool mt7996_zte_woe_sta_is_active(struct mt7996_dev *dev, u16 wcid)
++{
++	struct mt7996_zte_woe_ctx *ctx;
++
++	if (!dev || wcid >= MT7996_ZTE_WOE_WCID_MAX)
++		return false;
++	ctx = mt7996_woe_ctx(&dev->mt76);
++	return ctx && test_bit(wcid, ctx->sta_valid);
++}
++
+ /* Kernel 428 WOE wifi_ops callbacks */
+ static u32 mt7996_woe_cb_read_hw_didx(void *priv, u32 woe_id)
+ {
+@@ -1127,7 +1137,8 @@ void mt7996_zte_woe_init(struct mt7996_dev *dev)
+ 	}
+ 
+ 	dev_info(mdev->dev,
+-		 "mt7996e ZTE WOE armed (bar0=%pa, rxdmad_c=%u refill=%u, band0=%u[%u..%u], band1=%u[%u..%u])\n",
++		 "mt7996e ZTE WOE armed (mode=%s, bar0=%pa, rxdmad_c=%u refill=%u, band0=%u[%u..%u], band1=%u[%u..%u])\n",
++		 zte_woe_tcf_is_active() ? "tcf" : "ext",
+ 		 &ctx->bar0_pa, ctx->rxc_q->ndesc, ctx->refill_q->ndesc,
+ 		 ctx->bands[0].enabled, ctx->bands[0].token_start,
+ 		 ctx->bands[0].token_end, ctx->bands[1].enabled,
+@@ -1145,6 +1156,7 @@ static int mt7996_zte_woe_debugfs_show(struct seq_file *s, void *data)
+ {
+ 	struct mt7996_dev *dev = dev_get_drvdata(s->private);
+ 	struct mt7996_zte_woe_ctx *ctx = READ_ONCE(dev->mt76.woe);
++	struct zte_woe_tcf_status tcf;
+ 	u32 i;
+ 
+ 	if (!ctx) {
+@@ -1154,6 +1166,18 @@ static int mt7996_zte_woe_debugfs_show(struct seq_file *s, void *data)
+ 	seq_printf(s, "active=%u ser=%u rx_bound=%u host_tokens=%u\n",
+ 		   READ_ONCE(ctx->active), READ_ONCE(ctx->ser_in_progress),
+ 		   ctx->rx_bound, dev->mt76.token_size);
++	if (!zte_woe_get_tcf_status(&tcf)) {
++		seq_printf(s, "queue_mode=%s tcf_req=%u tx_buf_size=%u pool=%pa+%#zx hi=%u lo=%u\n",
++			   tcf.active ? "tcf" : "ext", tcf.requested,
++			   tcf.tx_buf_size, &tcf.pool_pa, tcf.pool_size,
++			   tcf.hi_thd, tcf.lo_thd);
++		seq_printf(s, "tcf_qids: b0=%u/%u b1=%u/%u alloc=%llu free=%llu ovf=%llu nonempty=%llu tid_wr=%llu err=%llu ps_q11=%u\n",
++			   tcf.b0_active_qids, ZX133_TCF_B0_STA_COUNT,
++			   tcf.b1_active_qids, ZX133_TCF_B1_STA_COUNT,
++			   tcf.qid_allocs, tcf.qid_frees, tcf.qid_overflows,
++			   tcf.retire_nonempty, tcf.tid_writes, tcf.hw_errors,
++			   zte_wifi_ps_q11_punt_enabled());
++	}
+ 	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+ 		struct mt7996_woe_band *b = &ctx->bands[i];
+ 
+@@ -1326,6 +1350,7 @@ void mt7996_zte_woe_tx_free_sta(struct mt7996_dev *dev,
+ 				struct mt76_wcid *wcid)
+ {
+ 	struct mt7996_zte_woe_ctx *ctx = mt7996_woe_ctx(&dev->mt76);
++	struct mt76_wcid *def_wcid;
+ 	struct ieee80211_sta *sta;
+ 	unsigned long now = jiffies, next;
+ 	u16 idx;
+@@ -1345,16 +1370,17 @@ void mt7996_zte_woe_tx_free_sta(struct mt7996_dev *dev,
+ 
+ 	mt7996_woe_sta_ack_keepalive(dev, sta, wcid);
+ 
++	def_wcid = READ_ONCE(wcid->def_wcid) ?: wcid;
+ 	if (!(link_sta->ht_cap.ht_supported || link_sta->he_cap.has_he) ||
+-	    !sta->wme || test_bit(0, &wcid->ampdu_state))
++	    !sta->wme || test_bit(0, &def_wcid->ampdu_state))
+ 		return;
+ 	next = READ_ONCE(ctx->ba_next[idx]);
+ 	if (next && time_before(now, next))
+ 		return;
+ 	WRITE_ONCE(ctx->ba_next[idx], (now + MT7996_ZTE_WOE_BA_RETRY) ?: 1UL);
+-	if (!test_and_set_bit(0, &wcid->ampdu_state) &&
++	if (!test_and_set_bit(0, &def_wcid->ampdu_state) &&
+ 	    ieee80211_start_tx_ba_session(sta, 0, 0))
+-		clear_bit(0, &wcid->ampdu_state);
++		clear_bit(0, &def_wcid->ampdu_state);
+ }
+ 
+ /* From sta_statistics: upload-only stations are kept alive by HW activity */
+diff --git a/mt7996/zte_woe.h b/mt7996/zte_woe.h
+index 8c7882a..676dc4a 100644
+--- a/mt7996/zte_woe.h
++++ b/mt7996/zte_woe.h
+@@ -13,6 +13,7 @@ struct dentry;
+ #ifdef CONFIG_MT7996_ZTE_WOE
+ 
+ bool mt7996_zte_woe_is_active(struct mt7996_dev *dev);
++bool mt7996_zte_woe_sta_is_active(struct mt7996_dev *dev, u16 wcid);
+ void mt7996_zte_woe_preinit(struct mt7996_dev *dev);
+ void mt7996_zte_woe_init(struct mt7996_dev *dev);
+ void mt7996_zte_woe_post_rro_start(struct mt7996_dev *dev);
+@@ -48,6 +49,11 @@ static inline bool mt7996_zte_woe_is_active(struct mt7996_dev *dev)
+ {
+ 	return false;
+ }
++static inline bool mt7996_zte_woe_sta_is_active(struct mt7996_dev *dev,
++						u16 wcid)
++{
++	return false;
++}
+ static inline void mt7996_zte_woe_preinit(struct mt7996_dev *dev) {}
+ static inline void mt7996_zte_woe_init(struct mt7996_dev *dev) {}
+ static inline void mt7996_zte_woe_post_rro_start(struct mt7996_dev *dev) {}

@@ -1,0 +1,78 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Edition defaults, board-agnostic:
+#   full  main router: Mesh controller on, so agents on the fibre or on any LAN
+#         port of this network can join without any setup
+#   lite  zero-touch agent: zmeshd off, zmesh-agent (always resident) adopts
+#         the unit as soon as it sees a controller
+# Wired/FTTR backhaul only, band steering off, strict 1:N star (no cascade).
+#
+# Selected by zmesh.global.edition, which a firmware overlay can set from an
+# earlier uci-defaults script (e.g. 80-*), else by CONFIG_ZMESH_EDITION at
+# build time. Nothing selected keeps the package defaults. Applied once per
+# edition (edition_applied), after 90-zmesh-migrate; later changes in LuCI
+# survive sysupgrade.
+
+[ -f /etc/config/zmesh ] || exit 0
+
+edition="$(uci -q get zmesh.global.edition)"
+[ -n "$edition" ] || edition='@ZMESH_EDITION@'
+case "$edition" in
+full|lite) ;;
+*) exit 0 ;;
+esac
+[ "$(uci -q get zmesh.global.edition_applied)" = "$edition" ] && exit 0
+
+zget() {
+	uci -q get "zmesh.global.$1"
+}
+
+apply=1
+# Upgrade from zte-meshd firmware whose overlay already applied the edition:
+# its current Mesh state is the user's choice
+[ "$(zget _migrated_zte_mesh)" = "1" ] &&
+	[ "$(uci -q get zte_mesh.global.edition_default)" = "1" ] && apply=0
+# The user switched Mesh off or unbound this unit
+[ "$(zget user_disabled)" = "1" ] && apply=0
+
+if [ "$apply" = "1" ]; then
+	case "$edition" in
+	full)
+		if [ "$(zget enabled)" != "1" ]; then
+			uci -q batch <<-'EOI'
+				set zmesh.global.enabled='1'
+				set zmesh.global.role='controller'
+				set zmesh.global.onboard_state='standalone'
+				set zmesh.global.backhaul_mode='wired'
+				set zmesh.global.smart_connect='0'
+				set zmesh.global.fttr_cascade='0'
+			EOI
+		fi
+		# Let the controller take the user's own SSID/key into the profile
+		# on its first start (sync-local-wifi)
+		[ "$(zget role)" = "controller" ] && uci -q set zmesh.global.import_local_wifi='1'
+		[ -x /etc/init.d/zmeshd ] && /etc/init.d/zmeshd enable
+		;;
+	lite)
+		# Never re-arm a unit that already joined a controller
+		if [ "$(zget fttr_slave)" != "1" ] && [ "$(zget onboard_state)" != "bound" ]; then
+			uci -q batch <<-'EOI'
+				set zmesh.global.enabled='0'
+				set zmesh.global.role='agent'
+				set zmesh.global.onboard_state='unconfigured'
+				set zmesh.global.backhaul_mode='wired'
+				set zmesh.global.smart_connect='0'
+				set zmesh.global.fttr_cascade='0'
+				delete zmesh.global.agent_disabled
+				delete zmesh.global.auto_adopt_fttr
+			EOI
+			[ -x /etc/init.d/zmesh-agent ] && /etc/init.d/zmesh-agent enable
+		fi
+		;;
+	esac
+fi
+
+uci -q set zmesh.global.edition_applied="$edition"
+uci -q commit zmesh
+exit 0

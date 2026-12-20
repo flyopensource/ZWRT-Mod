@@ -126,6 +126,16 @@ zmesh-ctl sync "MyHomeWiFi"
 zmesh-ctl roam AA:BB:CC:11:22:33 68:DB:54:AA:11:25
 ```
 
+### 3. 固件版型默认值（Full / Lite）与本机 Wi-Fi 接管
+
+- `/etc/uci-defaults/91-zmesh-edition` 按版型写一次默认值，与机型无关：
+  - `full`：主路由，Mesh 控制器默认开启（有线回程、关闭频段合一、不级联）。
+  - `lite`：零配置子节点，zmeshd 关闭、role=agent，由常驻的 zmesh-agent 自动入网。
+  - 版型来源：`zmesh.global.edition`（固件 overlay 可在编号小于 91 的 uci-defaults 里设置），否则取编译选项 `CONFIG_ZMESH_EDITION`；都为空时保持包默认值。
+  - 每个版型只执行一次（`edition_applied`），尊重 `user_disabled`，不会改动已入网的子节点。
+- 控制器接管本机 Wi-Fi 时，用户 AP 上被修改的选项先保存为 `zmesh_orig_<opt>`；关闭 Mesh（或 role=master）时执行 `sync-local-wifi --restore` 原样还原。
+- 由 `91-zmesh-edition`（full）或 `90-zmesh-migrate` 经 uci 开启、仍是默认配置（SSID `ZMesh`、无密码）的控制器带 `import_local_wifi=1`，首次启动会把用户现有 AP 的 SSID/密码导入配置，开启 Mesh 不改 SSID。包默认配置不导入，zmesh-agent 照常自动入网。
+
 ---
 
 ## 开源协议

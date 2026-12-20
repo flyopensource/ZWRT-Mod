@@ -38,16 +38,35 @@ generate_json_config() {
 EOF
 }
 
+SYNC_WIFI=/usr/libexec/zmesh/sync-local-wifi
+
+# Mesh switched off: give the user's own Wi-Fi back (no-op when nothing was
+# taken over; agents and FTTR slaves are left to zmesh-agent)
+restore_local_wifi() {
+	[ -x "$SYNC_WIFI" ] && "$SYNC_WIFI" --restore >/dev/null 2>&1
+	return 0
+}
+
 start_service() {
 	local enabled fttr_slave role bridge ssid psk enc udp_port mod_dir profile_dir hook_dir ubus_user ubus_pass
 	config_load zmesh
 	config_get_bool enabled global enabled 1
-	[ "$enabled" -eq 1 ] || return 0
+	if [ "$enabled" -ne 1 ]; then
+		restore_local_wifi
+		return 0
+	fi
 	config_get_bool fttr_slave global fttr_slave 0
 	[ "$fttr_slave" -eq 1 ] && return 0
 	[ "$(uci -q get prplmesh.config.enabled 2>/dev/null || echo 0)" = "1" ] && return 0
 
 	config_get role global role 'controller'
+	# Take over the local Wi-Fi first: on a controller switched on through uci
+	# only this also imports the user's SSID/key into the profile, so read the
+	# profile again afterwards
+	if [ "$role" != "agent" ] && [ -x "$SYNC_WIFI" ]; then
+		"$SYNC_WIFI" >/dev/null 2>&1 || true
+		config_load zmesh
+	fi
 	config_get bridge global bridge 'br-lan'
 	config_get ssid global ssid 'ZMesh'
 	config_get psk global passphrase ''
@@ -63,9 +82,6 @@ start_service() {
 	if [ "$role" != "agent" ]; then
 		if [ -n "$psk" ] || [ "$ssid" != "ZMesh" ]; then
 			[ -x /etc/init.d/zmesh-agent ] && /etc/init.d/zmesh-agent stop >/dev/null 2>&1 || true
-		fi
-		if [ -x /usr/libexec/zmesh/sync-local-wifi ]; then
-			/usr/libexec/zmesh/sync-local-wifi >/dev/null 2>&1 || true
 		fi
 	fi
 
@@ -89,6 +105,11 @@ start_service() {
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
+}
+
+stop_service() {
+	[ "$(uci -q get zmesh.global.enabled)" = "0" ] && restore_local_wifi
+	return 0
 }
 
 service_triggers() {

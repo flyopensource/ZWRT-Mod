@@ -7,6 +7,8 @@ Adapt backports-6.18.67 to Linux 7.3 kernels:
   so mac_pton() and hex helpers remain available to cfg80211/mac80211.
 - Guard SOCKWQ_ASYNC_{NOSPACE,WAITDATA} fallback macros on < 7.0 since
   Linux 7.x defines them as enum socket_flags rather than macros.
+- Use strscpy_pad() instead of removed strncpy() in net/mac80211/trace.h
+  when CONFIG_EVENT_TRACING / CONFIG_KPROBE_EVENTS is enabled.
 (wireless_nlevent_flush and wiphy_namespace Linux 7.x shims are now
 upstream in backports-6.18.67.)
 ---
@@ -57,3 +59,14 @@ upstream in backports-6.18.67.)
 +#endif
  
  #endif /* __BACKPORT_LINUX_NET_H */
+--- a/net/mac80211/trace.h
++++ b/net/mac80211/trace.h
+@@ -1802,7 +1802,7 @@
+ 				SWITCH_ENTRY_ASSIGN(vif.vif_type, vif->type);
+ 				SWITCH_ENTRY_ASSIGN(vif.p2p, vif->p2p);
+ 				SWITCH_ENTRY_ASSIGN(link_id, link_conf->link_id);
+-				strncpy(local_vifs[i].vif.vif_name,
++				strscpy_pad(local_vifs[i].vif.vif_name,
+ 					sdata->name,
+ 					sizeof(local_vifs[i].vif.vif_name));
+ 				SWITCH_ENTRY_ASSIGN(old_chandef.control_freq,

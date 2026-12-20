@@ -6,10 +6,12 @@ Subject: [PATCH] net: zx279133: fix WOE SER BP reset, persistent RX slab, TCF RE
 - Relax TCF queues Q24..191 (in_guard=0, in_max=0) and IDM_IN_SHARE_MAX=0x0c00
   whenever WOE RED relaxation is active under TCF mode (including late TCF
   activation after initial RED relax), restoring saved state on disable.
-- Fix ZX279133 IDM_WOE_BP SER reset: zero BP_WR_PTR before RPTR_RST, deassert
-  BP_SER before publishing BP_WR_PTR, align buf_ring[] if BP_RD_PTR is non-zero,
-  verify BP_WR_PTR readback, and expose live bp_rd/bp_wr/bp_ser/tok_rd/tok_wr
-  in /sys/kernel/debug/zx279133_woe.
+- Fix ZX279133 IDM_WOE_BP pool & SER/reload handling: reserve 512 guard slots
+  below buf_ring_depth so IDM's prefetch FIFO never wraps into buf_ring_wr;
+  keep IDM_WOE_BP persistent across Wi-Fi reload/SER (reclaiming unfreed
+  token_pa_valid[] PAs after draining TKPLA without touching BP_SER or
+  BP_RPTR_RST), while retaining clean cold-boot BP_WR_PTR publication and
+  live bp_rd/bp_wr/bp_ser/tok_rd/tok_wr debugfs telemetry.
 - Keep persistent RX slab free_ring and slot_in_pool[] intact across Wi-Fi
   reload/SER so PAs trapped in IDM FREE_RING2's 32-entry coalescing FIFO
   recycle cleanly without dup recycles or Ring 8/9 DMA buffer aliasing.
@@ -186,7 +188,66 @@ Subject: [PATCH] net: zx279133: fix WOE SER BP reset, persistent RX slab, TCF RE
  	eth->wifi_red_relaxed = false;
 --- a/drivers/net/ethernet/zte/zx279133-woe.c
 +++ b/drivers/net/ethernet/zte/zx279133-woe.c
-@@ -1070,8 +1070,54 @@
+@@ -115,6 +115,7 @@
+ #define ZTE_WOE_7916_CPU_RING_BAND1	2560U
+ #define ZTE_WOE_CPU_RING_MAX		ZTE_WOE_7916_CPU_RING_BAND1
+ #define ZTE_WOE_TX_BUFRING_MAX		(ZTE_WOE_TX_TOKRING_OFFSET / 4U)
++#define ZTE_WOE_133_BP_GUARD_SLOTS	512U
+ 
+ /*
+  * DT layout (G100P: stock woe_global_cfg.dat band sizes) on the &woe node:
+@@ -298,6 +299,7 @@
+ 	bool initialized;
+ 	bool enabled;
+ 	bool hw_tx_doorbell;
++	bool bp_133_seeded;
+ 	u32 chip_id;
+ 	u32 cpu_ring_depth;
+ 	u32 bus_type;
+@@ -871,17 +873,25 @@
+ 	return active;
+ }
+ 
+-/* Buffers seeded into the BP ring: the slice pool on 133 (<= ring depth) */
++/*
++ * Buffers seeded into the BP ring: the slice pool on 133, clamped to leave
++ * ZTE_WOE_133_BP_GUARD_SLOTS empty slots below buf_ring_depth so IDM's
++ * prefetch FIFO never collides with buf_ring_wr on wrap.
++ */
+ static u32 zte_woe_port_buf_count(const struct zte_woe_port_ctx *p)
+ {
+ 	u32 buf_sz = zte_woe_tx_buf_size(p->parent);
++	u32 max_bufs;
+ 	size_t n;
+ 
+ 	if (zte_woe_is_132(p->parent) ||
+ 	    p->ddr_size <= ZTE_WOE_TX_BUF_POOL_OFFSET)
+ 		return p->buf_ring_depth;
+ 	n = (p->ddr_size - ZTE_WOE_TX_BUF_POOL_OFFSET) / buf_sz;
+-	return min_t(u32, (u32)n, p->buf_ring_depth);
++	max_bufs = (p->buf_ring_depth > ZTE_WOE_133_BP_GUARD_SLOTS) ?
++		   (p->buf_ring_depth - ZTE_WOE_133_BP_GUARD_SLOTS) :
++		   p->buf_ring_depth;
++	return min_t(u32, (u32)n, max_bufs);
+ }
+ 
+ /* CPU DMAD / CPU TXD ring depth (stock 1280/2560 on ZX279133 + MT7916) */
+@@ -993,6 +1003,14 @@
+ 	return drained;
+ }
+ 
++static void zte_woe_133_drain_tkpla_all(struct zte_woe_dev *w)
++{
++	unsigned int pass;
++
++	for (pass = 0; pass < 4U && zte_woe_133_drain_tkpla(w); pass++)
++		;
++}
++
+ static void zte_woe_133_tkpla_tasklet_fn(struct tasklet_struct *t)
+ {
+ 	struct zte_woe_dev *w = from_tasklet(w, t, tkpla_tasklet);
+@@ -1070,8 +1088,54 @@
  	}
  }
  
@@ -242,19 +303,118 @@ Subject: [PATCH] net: zx279133: fix WOE SER BP reset, persistent RX slab, TCF RE
  {
  	struct zte_woe_dev *w = p->parent;
  	u32 pool_pa = lower_32_bits(p->ddr_phys + ZTE_WOE_TX_BUF_POOL_OFFSET);
-@@ -1162,8 +1208,9 @@
- 			       idm + ZX133_IDM_WOE_BP_MAX_LEN(band));
- 			writel(buf_sz,
- 			       idm + ZX133_IDM_WOE_BP_FILL_MAX_LEN);
+@@ -1127,15 +1191,77 @@
+ 					      p->buf_ring_off);
+ 		__be16 *tok_ring = (__be16 *)((u8 *)p->ddr_virt +
+ 					      ZTE_WOE_TX_TOKRING_OFFSET);
+-		u32 depth_field, nbuf = zte_woe_port_buf_count(p);
+-		u32 buf_sz = zte_woe_tx_buf_size(w);
+-
+-		/* BP depth is a 4096 multiple; only nbuf slots carry a buffer */
+-		for (i = 0; i < nbuf; i++)
+-			buf_ring[i] = cpu_to_be32(pool_pa + i * buf_sz);
+-		for (; i < p->buf_ring_depth; i++)
+-			buf_ring[i] = 0;
+-		p->buf_ring_wr = nbuf - 1U;
++
++		if (!p->bp_133_seeded) {
++			u32 depth_field, nbuf = zte_woe_port_buf_count(p);
++			u32 buf_sz = zte_woe_tx_buf_size(w);
++
++			/* BP depth is a 4096 multiple; only nbuf slots carry a buffer */
++			for (i = 0; i < nbuf; i++)
++				buf_ring[i] = cpu_to_be32(pool_pa + i * buf_sz);
++			for (; i < p->buf_ring_depth; i++)
++				buf_ring[i] = 0;
++			p->buf_ring_wr = nbuf - 1U;
++			dma_wmb();
++
++			if (idm) {
++				u32 bp_depth_val =
++					readl(idm + ZX133_IDM_WOE_BP_DEPTH(band));
++
++				depth_field = (p->buf_ring_depth >= 4096U ?
++					       ((p->buf_ring_depth >> 12) - 1U) :
++					       0U) << 21;
++				writel((bp_depth_val & ~GENMASK(31, 21)) |
++				       depth_field,
++				       idm + ZX133_IDM_WOE_BP_DEPTH(band));
++				writel(lower_32_bits(p->ddr_phys +
++						     p->buf_ring_off),
++				       idm + ZX133_IDM_WOE_BP_BASE(band));
++				writel(buf_sz,
++				       idm + ZX133_IDM_WOE_BP_MAX_LEN(band));
++				writel(buf_sz,
++				       idm + ZX133_IDM_WOE_BP_FILL_MAX_LEN);
++				if (!defer_133_bp_wr) {
++					zte_woe_133_publish_bp_wr_locked(w, p,
++									 idm,
++									 band);
++					p->bp_133_seeded = true;
++				}
++			}
++		} else if (p->buf_ring_depth) {
++			bool bp_reclaimed = false;
++			u32 reclaimed = 0;
++
++			/*
++			 * Persistent IDM_WOE_BP across reload/SER: keep live
++			 * buf_ring[], BP_RD_PTR and IDM's prefetch FIFO intact;
++			 * only return unfreed token_pa_valid[] PAs at ++bp_wr.
++			 */
++			for (i = 0; i < p->tok_ring_depth; i++) {
++				u32 pa;
++
++				if (!READ_ONCE(p->token_pa_valid[i]))
++					continue;
++				smp_rmb();
++				pa = READ_ONCE(p->token_pa_map[i]);
++				if (!pa)
++					continue;
++				p->buf_ring_wr = (p->buf_ring_wr + 1U) %
++						 p->buf_ring_depth;
++				buf_ring[p->buf_ring_wr] = cpu_to_be32(pa);
++				bp_reclaimed = true;
++				reclaimed++;
++			}
++			if (bp_reclaimed) {
++				dma_wmb();
++				if (idm)
++					writel(p->buf_ring_wr,
++					       idm + ZX133_IDM_WOE_BP_WR_PTR(band));
++				dev_dbg(w->dev,
++					"WOE%u reclaimed %u unfreed BP buffers (bp_wr=%u)\n",
++					p->woe_id, reclaimed, p->buf_ring_wr);
++			}
++		}
+ 
+ 		for (i = 0; i < p->tok_ring_depth; i++) {
+ 			u16 tok = (u16)(p->token_start + i);
+@@ -1148,23 +1274,6 @@
+ 		}
+ 		p->tok_ring_wr = p->tok_ring_depth - 1U;
+ 		dma_wmb();
+-
+-		if (idm) {
+-			u32 bp_depth_val = readl(idm + ZX133_IDM_WOE_BP_DEPTH(band));
+-
+-			depth_field = (p->buf_ring_depth >= 4096U ?
+-				       ((p->buf_ring_depth >> 12) - 1U) : 0U) << 21;
+-			writel((bp_depth_val & ~GENMASK(31, 21)) | depth_field,
+-			       idm + ZX133_IDM_WOE_BP_DEPTH(band));
+-			writel(lower_32_bits(p->ddr_phys + p->buf_ring_off),
+-			       idm + ZX133_IDM_WOE_BP_BASE(band));
+-			writel(buf_sz,
+-			       idm + ZX133_IDM_WOE_BP_MAX_LEN(band));
+-			writel(buf_sz,
+-			       idm + ZX133_IDM_WOE_BP_FILL_MAX_LEN);
 -			writel(p->buf_ring_wr,
 -			       idm + ZX133_IDM_WOE_BP_WR_PTR(band));
-+			if (!defer_133_bp_wr)
-+				zte_woe_133_publish_bp_wr_locked(w, p, idm,
-+								 band);
- 		}
+-		}
  
  		writel(lower_32_bits(p->ddr_phys + ZTE_WOE_TX_TOKRING_OFFSET),
-@@ -2674,7 +2721,7 @@
+ 		       w->base + ZX133_WOE_TX_TOK_RING_BASE(band));
+@@ -2674,7 +2783,7 @@
  	base_pa = lower_32_bits(p->ddr_phys);
  	if (zte_woe_is_132(w)) {
  		zte_woe_132_program_mt7916_fmt(p);
@@ -263,16 +423,26 @@ Subject: [PATCH] net: zx279133: fix WOE SER BP reset, persistent RX slab, TCF RE
  
  		zte_woe_writel(p, ZX132_WOE_TX_TXD_RING_BASE,
  			       base_pa + ZTE_WOE_TX_TXDRING_OFFSET);
-@@ -2721,7 +2768,7 @@
+@@ -2721,7 +2830,8 @@
  
  		zte_woe_133_program_mt7916_fmt(w);
  		zte_woe_133_tcf_activate_locked(w);
 -		zte_woe_seed_tx_rings_locked(p);
++		zte_woe_133_drain_tkpla_all(w);
 +		zte_woe_seed_tx_rings_locked(p, false);
  
  		writel(base_pa + zte_woe_tx_txd_off(p),
  		       w->base + ZX133_WOE_TX_TXD_RING_BASE(ring));
-@@ -3126,7 +3173,7 @@
+@@ -3094,7 +3204,7 @@
+ 		bool other_active = false;
+ 		u32 j;
+ 
+-		(void)zte_woe_133_drain_tkpla(w);
++		zte_woe_133_drain_tkpla_all(w);
+ 		for (j = 0; j < ZTE_WOE_MAX_PORTS; j++) {
+ 			if (j != woe_id && READ_ONCE(w->ports[j].enabled)) {
+ 				other_active = true;
+@@ -3126,7 +3236,7 @@
  		zte_woe_writel(p, ZX132_WOE_TX_TXD_RING_RD, 0U);
  		zte_woe_writel(p, ZX132_WOE_TX_INT_STATUS, 0U);
  		(void)zte_woe_readl(p, ZX132_WOE_TX_INT_STATUS);
@@ -281,36 +451,56 @@ Subject: [PATCH] net: zx279133: fix WOE SER BP reset, persistent RX slab, TCF RE
  	} else {
  		u32 band = zte_woe_133_band(woe_id);
  		u32 ring = zte_woe_133_ring(woe_id);
-@@ -3149,14 +3196,24 @@
- 		if (idm) {
- 			writel(readl(idm + ZX133_IDM_WOE_BP_SER) | BIT(band),
- 			       idm + ZX133_IDM_WOE_BP_SER);
-+			(void)readl(idm + ZX133_IDM_WOE_BP_SER);
-+			/* Zero WR_PTR before RPTR_RST so prefetch FSM starts clean */
-+			writel(0U, idm + ZX133_IDM_WOE_BP_WR_PTR(band));
-+			(void)readl(idm + ZX133_IDM_WOE_BP_WR_PTR(band));
- 			writel(1U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
+@@ -3146,17 +3256,37 @@
+ 		writel(0U, w->base + ZX133_WOE_TX_CPU_DMAD_WR(band));
+ 		writel(0U, w->base + ZX133_WOE_TX_CPU_DMAD_RD_UPD(band));
+ 		writel(0U, w->base + ZX133_WOE_TX_TXD_RING_RD(ring));
+-		if (idm) {
+-			writel(readl(idm + ZX133_IDM_WOE_BP_SER) | BIT(band),
+-			       idm + ZX133_IDM_WOE_BP_SER);
+-			writel(1U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
 -			udelay(5);
-+			(void)readl(idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
-+			udelay(10);
- 			writel(0U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
+-			writel(0U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
 -		}
 -		zte_woe_seed_tx_rings_locked(p);
 -		if (idm)
-+			(void)readl(idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
-+		}
-+		zte_woe_seed_tx_rings_locked(p, true);
-+		if (idm) {
- 			writel(readl(idm + ZX133_IDM_WOE_BP_SER) & ~BIT(band),
- 			       idm + ZX133_IDM_WOE_BP_SER);
-+			(void)readl(idm + ZX133_IDM_WOE_BP_SER);
-+			udelay(2);
-+			zte_woe_133_publish_bp_wr_locked(w, p, idm, band);
+-			writel(readl(idm + ZX133_IDM_WOE_BP_SER) & ~BIT(band),
+-			       idm + ZX133_IDM_WOE_BP_SER);
++		if (p->bp_133_seeded) {
++			/*
++			 * Persistent IDM_WOE_BP across reload/SER: leave BP_SER,
++			 * BP_RPTR_RST, BP_RD_PTR and IDM's prefetch FIFO intact;
++			 * reclaim unfreed token_pa_valid[] PAs and re-seed tokens.
++			 */
++			zte_woe_seed_tx_rings_locked(p, false);
++		} else {
++			if (idm) {
++				writel(readl(idm + ZX133_IDM_WOE_BP_SER) | BIT(band),
++				       idm + ZX133_IDM_WOE_BP_SER);
++				(void)readl(idm + ZX133_IDM_WOE_BP_SER);
++				/* Zero WR_PTR before RPTR_RST so prefetch FSM starts clean */
++				writel(0U, idm + ZX133_IDM_WOE_BP_WR_PTR(band));
++				(void)readl(idm + ZX133_IDM_WOE_BP_WR_PTR(band));
++				writel(1U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
++				(void)readl(idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
++				udelay(10);
++				writel(0U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
++				(void)readl(idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
++			}
++			zte_woe_seed_tx_rings_locked(p, true);
++			if (idm) {
++				writel(readl(idm + ZX133_IDM_WOE_BP_SER) & ~BIT(band),
++				       idm + ZX133_IDM_WOE_BP_SER);
++				(void)readl(idm + ZX133_IDM_WOE_BP_SER);
++				udelay(2);
++				zte_woe_133_publish_bp_wr_locked(w, p, idm, band);
++				p->bp_133_seeded = true;
++			}
 +		}
  		writel(readl(w->base + ZX133_WOE_PTR_SET_EN) & ~BIT(6U + ring),
  		       w->base + ZX133_WOE_PTR_SET_EN);
  		spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
-@@ -3889,11 +3946,13 @@
+@@ -3889,11 +4019,13 @@
  
  	if (slab->active) {
  		if (slab->num_chunks >= want_chunks) {
@@ -329,7 +519,7 @@ Subject: [PATCH] net: zx279133: fix WOE SER BP reset, persistent RX slab, TCF RE
  			mutex_unlock(&w->lock);
  			zx279133_wifi_sync_rls_irq();
  			return 0;
-@@ -4479,13 +4538,31 @@
+@@ -4479,13 +4611,31 @@
  			   (long long)atomic64_read(&p->irq_storm_heals),
  			   (long long)atomic64_read(&p->tx_dup_free),
  			   (long long)atomic64_read(&p->tx_bad_didx));

@@ -3,8 +3,9 @@ Subject: [PATCH] mt7996: woe: paired-band SER teardown and persistent RX slab re
 
 - Use paired-band OEM SER teardown in mt7996_zte_woe_exit() and ser_enter():
   assert woe_set_ser_mode(1) on all bands before woe_enable(0), wait for TX/RX
-  ready and zte_woe_tcf_wait_empty(10), disable/reset both bands, then release
-  SER together.
+  ready (accepting TCF mode where EXT-ring 0x4750 BIT(ring) is not asserted)
+  and zte_woe_tcf_wait_empty(10), disable/reset both bands, then release SER
+  together.
 - Add mt7996_woe_recycle_refill_ring() to return only unconsumed [didx..head)
   Ring 8/9 slab PAs back to WOE0 rx_slab while keeping the slab persistent
   across rmmod/modprobe and SER (eliminating dup recycles and DMA buffer
@@ -76,7 +77,7 @@ Subject: [PATCH] mt7996: woe: paired-band SER teardown and persistent RX slab re
  	}
  	zte_woe_rx_slab_poll_recycle(MT7996_ZTE_WOE_RX_WOE_ID);
  
-@@ -1249,45 +1299,82 @@
+@@ -1249,45 +1299,84 @@
  	if (dev->mt76.napi[MT_RXQ_RRO_RXDMAD_C].dev)
  		napi_synchronize(&dev->mt76.napi[MT_RXQ_RRO_RXDMAD_C]);
  	mt7996_irq_disable(dev, MT_INT_RRO_RX_DONE);
@@ -117,7 +118,10 @@ Subject: [PATCH] mt7996: woe: paired-band SER teardown and persistent RX slab re
 -		/* quiesce WOE before the slab memory goes away */
 -		woe_set_ser_mode(i, 1U);
  		for (loop = 0; loop < MT7996_ZTE_WOE_SER_READY_LOOPS; loop++) {
- 			if (woe_get_ser_tx_ready(i) && woe_get_ser_rx_ready(i))
+-			if (woe_get_ser_tx_ready(i) && woe_get_ser_rx_ready(i))
++			if ((woe_get_ser_tx_ready(i) ||
++			     zte_woe_tcf_is_active()) &&
++			    woe_get_ser_rx_ready(i))
  				break;
  			udelay(100);
  		}
@@ -172,7 +176,7 @@ Subject: [PATCH] mt7996: woe: paired-band SER teardown and persistent RX slab re
  	if (ctx->rxc_q)
  		ctx->rxc_q->flags &= ~MT_QFLAG_ZTE_WOE_RX;
  	if (ctx->refill_q)
-@@ -1295,10 +1382,7 @@
+@@ -1295,10 +1384,7 @@
  	if (ctx->refill_q1)
  		ctx->refill_q1->flags &= ~MT_QFLAG_ZTE_WOE_RX;
  	ctx->rx_bound = false;
@@ -184,7 +188,7 @@ Subject: [PATCH] mt7996: woe: paired-band SER teardown and persistent RX slab re
  	if (ctx->red_relaxed) {
  		zte_woe_tm_red_relax(false);
  		ctx->red_relaxed = false;
-@@ -1543,12 +1627,16 @@
+@@ -1543,14 +1629,20 @@
  		return;
  	WRITE_ONCE(ctx->ser_in_progress, true);
  	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
@@ -201,9 +205,14 @@ Subject: [PATCH] mt7996: woe: paired-band SER teardown and persistent RX slab re
 +		if (!ctx->bands[i].configured)
 +			continue;
  		for (loop = 0; loop < MT7996_ZTE_WOE_SER_READY_LOOPS; loop++) {
- 			if (woe_get_ser_tx_ready(i) && woe_get_ser_rx_ready(i))
+-			if (woe_get_ser_tx_ready(i) && woe_get_ser_rx_ready(i))
++			if ((woe_get_ser_tx_ready(i) ||
++			     zte_woe_tcf_is_active()) &&
++			    woe_get_ser_rx_ready(i))
  				break;
-@@ -1560,6 +1648,9 @@
+ 			udelay(100);
+ 		}
+@@ -1560,6 +1652,9 @@
  				 i, woe_get_ser_tx_ready(i),
  				 woe_get_ser_rx_ready(i));
  	}
@@ -213,7 +222,7 @@ Subject: [PATCH] mt7996: woe: paired-band SER teardown and persistent RX slab re
  }
  
  void mt7996_zte_woe_ser_reset(struct mt7996_dev *dev)
-@@ -1592,8 +1683,10 @@
+@@ -1592,8 +1687,10 @@
  		WRITE_ONCE(b->cpu_dmad_pending, false);
  		spin_unlock_irqrestore(&b->cpu_tx_lock, flags);
  	}

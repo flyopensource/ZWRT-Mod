@@ -1,25 +1,29 @@
 From: ZTE ZX279133 WOE Port <zwrt@local>
-Subject: [PATCH] mt7996: fix MT7993 RRO 3.1 single refill ring, dma_idx magic mask, and rmmod cleanup
+Subject: [PATCH] mt7996: fix MT7993 RRO 3.1 band1 refill ring, dma_idx magic mask, and rmmod cleanup
 
 Fix three issues in MT7993 (MT7990) RRO 3.1 ZTE WOE host mode and mt7996e
 teardown:
 
-1. MT7993 5G Band 1 single RRO refill ring hardware merge:
-   - Define MT_RRO_3_1_GLOBAL_CONFIG_SINGLE_RING (BIT(1) in 0xa604) and
-     MT_WFDMA_HOST_CONFIG_RRO_MODE_MASK (GENMASK(3, 2)) /
-     MT_WFDMA_HOST_CONFIG_RRO_SINGLE_RING (BIT(24) in 0xd7030).
-   - Set MT_RRO_3_1_GLOBAL_CONFIG_SINGLE_RING in mt7996_rro_hw_init() when
-     dev->zte_woe_rro_host is enabled (0xa604 = 0x4f on G100P).
-   - Configure MT_WFDMA_HOST_CONFIG in mt7996_dma_enable() (outside if
-     (dev->hif2)) to clear RRO_MODE_MASK and set RRO_SINGLE_RING so Band 1
-     merges onto refill ring 8 alongside Band 0.
+1. MT7993 5G Band 1 RRO 3.1 refill ring (Ring 9 / MT_RXQ_RRO_BAND1):
+   - mt7996_dma_config() and __mt7996_dma_prefetch() already configure
+     MT_RXQ_RRO_BAND1 (Ring 9, 0xd4590) for !is_mt7996() (both MT7992 and
+     MT7990), and upstream mt7990_wm.bin routes Band 1 RRO data through
+     Ring 9 into RXDMAD_C Ring 0 (0xa650), but mt7996_dma_init() restricted
+     MT_RXQ_RRO_BAND1 allocation to is_mt7992() (also causing MT7990 to fall
+     into the else branch and allocate MT_RXQ_TXFREE_BAND0 twice).
+   - Change the mt7996_dma_init() check to !is_mt7996() so MT7990 allocates
+     MT_RXQ_RRO_BAND1 cleanly and skips duplicate MT_RXQ_TXFREE_BAND0.
+   - Bind, slab-refill, service, SER-restore, and clean up ctx->refill_q1
+     (MT_RXQ_RRO_BAND1) alongside ctx->refill_q (MT_RXQ_RRO_BAND0) in
+     mt7996/zte_woe.c from the 8192-slot WOE0 coherent RX slab (2 x 1535 =
+     3070 descriptors, leaving 5122 free slab slots).
 
-2. MT7993 refill ring 8 dma_idx[31:28] magic_cnt masking and multi-pass EMI
+2. MT7993 refill ring dma_idx[31:28] magic_cnt masking and multi-pass EMI
    DIDX relay:
    - Mask dma_idx with GENMASK(11, 0) (guarding against U32_MAX hung bus)
      in both mt7996_woe_refill_service() and mt76_dma_read_dma_idx() for
      MT_QFLAG_WED_RRO_EN queues so ring wrap magic bits do not stall refill.
-   - Wrap EMI DIDX relay and ring 8 refill in mt7996_woe_op_rx_process()
+   - Wrap EMI DIDX relay and Ring 8/9 refill in mt7996_woe_op_rx_process()
      in a bounded 4-pass loop when new ready entries arrive, and return
      budget after updating CIDX if EMI DIDX still has ready entries so
      mt76_dma_rx_poll() keeps NAPI scheduled instead of racing
@@ -30,11 +34,7 @@ teardown:
      mt76_dma_cleanup(), because mt7921/mt7925 already disable RX NAPIs
      before cancel_work_sync(&pm->wake_work) and a second napi_disable()
      would deadlock).
-   - Guard mt7996_dma_rro_start() with mt7996_has_hwrro() and restrict
-     MT_RXQ_RRO_BAND1 NAPI init to is_mt7992() so MT7990/MT7993 does not
-     leave an orphan NAPI.
-   - Restrict the HWRRO MT_RXQ_TXFREE_BAND0 allocation in mt7996_dma_init()
-     to is_mt7996() so MT7990 does not allocate MT_RXQ_TXFREE_BAND0 twice.
+   - Guard mt7996_dma_rro_start() with mt7996_has_hwrro().
    - Mask both MT_RXQ_RRO_BAND0 and MT_RXQ_RRO_BAND1 IRQs in
      mt7996_zte_woe_post_rro_start(), and mask MT_INT_RRO_RX_DONE plus
      napi_synchronize(MT_RXQ_RRO_RXDMAD_C) in mt7996_zte_woe_exit() before
@@ -56,25 +56,10 @@ index 4f22bcd..cb8d2c8 100644
  }
  
 diff --git a/mt7996/dma.c b/mt7996/dma.c
-index 8f5d297..0a73290 100644
+index 8f5d297..91f3d12 100644
 --- a/mt7996/dma.c
 +++ b/mt7996/dma.c
-@@ -515,6 +515,14 @@ static void mt7996_dma_enable(struct mt7996_dev *dev, bool reset)
- 		}
- 	}
- 
-+#ifdef CONFIG_MT7996_ZTE_WOE
-+	if (dev->zte_woe_rro_host)
-+		mt76_rmw(dev, MT_WFDMA_HOST_CONFIG,
-+			 MT_WFDMA_HOST_CONFIG_RRO_MODE_MASK |
-+			 MT_WFDMA_HOST_CONFIG_RRO_SINGLE_RING,
-+			 MT_WFDMA_HOST_CONFIG_RRO_SINGLE_RING);
-+#endif
-+
- 	mt7996_dma_start(dev, reset, true);
- }
- 
-@@ -634,6 +642,9 @@ void mt7996_dma_rro_start(struct mt7996_dev *dev)
+@@ -634,6 +634,9 @@ void mt7996_dma_rro_start(struct mt7996_dev *dev)
  		return;
  	}
  
@@ -84,25 +69,16 @@ index 8f5d297..0a73290 100644
  	if (is_mt7996(&dev->mt76)) {
  		mt76_queue_rx_init(dev, MT_RXQ_MSDU_PAGE_BAND1,
  				   mt76_dma_rx_poll);
-@@ -641,7 +652,7 @@ void mt7996_dma_rro_start(struct mt7996_dev *dev)
- 				   mt76_dma_rx_poll);
- 		mt76_queue_rx_init(dev, MT_RXQ_RRO_BAND2,
- 				   mt76_dma_rx_poll);
--	} else {
-+	} else if (is_mt7992(&dev->mt76)) {
- 		mt76_queue_rx_init(dev, MT_RXQ_RRO_BAND1,
- 				   mt76_dma_rx_poll);
- 	}
-@@ -886,7 +897,7 @@ int mt7996_dma_init(struct mt7996_dev *dev)
- 					       MT_RXQ_RING_BASE(MT_RXQ_RRO_BAND1) + hif1_ofs);
- 			if (ret)
- 				return ret;
--		} else {
-+		} else if (is_mt7996(&dev->mt76)) {
- 			if (mtk_wed_device_active(wed)) {
- 				/* tx free notify event from WA for band0 */
- 				dev->mt76.q_rx[MT_RXQ_TXFREE_BAND0].flags = MT_WED_Q_TXFREE;
-@@ -1051,7 +1062,12 @@ void mt7996_dma_reset(struct mt7996_dev *dev, bool force)
+@@ -875,7 +878,7 @@ int mt7996_dma_init(struct mt7996_dev *dev)
+ 		if (ret)
+ 			return ret;
+ 
+-		if (is_mt7992(&dev->mt76)) {
++		if (!is_mt7996(&dev->mt76)) {
+ 			dev->mt76.q_rx[MT_RXQ_RRO_BAND1].flags =
+ 				MT_WED_RRO_Q_DATA(1) | MT_QFLAG_WED_RRO_EN;
+ 			if (mtk_wed_device_active(wed) &&
+@@ -1051,7 +1054,12 @@ void mt7996_dma_reset(struct mt7996_dev *dev, bool force)
  
  void mt7996_dma_cleanup(struct mt7996_dev *dev)
  {
@@ -115,54 +91,31 @@ index 8f5d297..0a73290 100644
  
  	mt76_dma_cleanup(&dev->mt76);
  }
-diff --git a/mt7996/init.c b/mt7996/init.c
-index 4ccabdc..a2f9ea9 100644
---- a/mt7996/init.c
-+++ b/mt7996/init.c
-@@ -896,6 +896,11 @@ void mt7996_rro_hw_init(struct mt7996_dev *dev)
- 				mt76_wr(dev, MT_RRO_RX_RING_AP_DIDX_ADDR,
- 					dev->wed_rro.emi_rings_dma.phy_addr >> 4);
- 			}
-+#ifdef CONFIG_MT7996_ZTE_WOE
-+			if (dev->zte_woe_rro_host)
-+				mt76_set(dev, MT_RRO_3_1_GLOBAL_CONFIG,
-+					 MT_RRO_3_1_GLOBAL_CONFIG_SINGLE_RING);
-+#endif
- 		} else {
- 			/* set emul 3.0 function */
- 			mt76_set(dev, MT_RRO_3_0_EMU_CONF, MT_RRO_3_0_EMU_CONF_EN_MASK);
-diff --git a/mt7996/regs.h b/mt7996/regs.h
-index 8ff78cf..c3a197d 100644
---- a/mt7996/regs.h
-+++ b/mt7996/regs.h
-@@ -125,6 +125,7 @@ enum offs_rev {
- #define MT_RRO_3_1_GLOBAL_CONFIG_RXDMAD_SEL	BIT(6)
- #define MT_RRO_3_1_GLOBAL_CONFIG_RX_CIDX_RD_EN	BIT(3)
- #define MT_RRO_3_1_GLOBAL_CONFIG_RX_DIDX_WR_EN	BIT(2)
-+#define MT_RRO_3_1_GLOBAL_CONFIG_SINGLE_RING	BIT(1)
- #define MT_RRO_3_1_GLOBAL_CONFIG_INTERLEAVE_EN	BIT(0)
- 
- #define MT_RRO_MSDU_PG_SEG_ADDR0		MT_RRO_TOP(0x620)
-@@ -480,9 +481,11 @@ enum offs_rev {
- 
- #define MT_WFDMA_HOST_CONFIG			MT_WFDMA_EXT_CSR(0x30)
- #define MT_WFDMA_HOST_CONFIG_PDMA_BAND		BIT(0)
-+#define MT_WFDMA_HOST_CONFIG_RRO_MODE_MASK	GENMASK(3, 2)
- #define MT_WFDMA_HOST_CONFIG_BAND0_PCIE1	BIT(20)
- #define MT_WFDMA_HOST_CONFIG_BAND1_PCIE1	BIT(21)
- #define MT_WFDMA_HOST_CONFIG_BAND2_PCIE1	BIT(22)
-+#define MT_WFDMA_HOST_CONFIG_RRO_SINGLE_RING	BIT(24)
- 
- #define MT_WFDMA_EXT_CSR_HIF_MISC		MT_WFDMA_EXT_CSR(0x44)
- #define MT_WFDMA_EXT_CSR_HIF_MISC_BUSY		BIT(0)
 diff --git a/mt7996/zte_woe.c b/mt7996/zte_woe.c
-index 1c86a63..02b0f98 100644
+index 1c86a63..4e72a19 100644
 --- a/mt7996/zte_woe.c
 +++ b/mt7996/zte_woe.c
-@@ -729,14 +729,15 @@ static int mt7996_woe_refill(struct mt7996_zte_woe_ctx *ctx,
- static void mt7996_woe_refill_service(struct mt7996_zte_woe_ctx *ctx)
+@@ -90,9 +90,10 @@ struct mt7996_zte_woe_ctx {
+ 	phys_addr_t bar0_pa;
+ 	struct mt7996_zte_woe_free_batch __percpu *pcpu_free;
+ 
+-	/* RRO 3.1 RXDMAD_C ring (bound to WOE0) and its refill ring */
++	/* RRO 3.1 RXDMAD_C ring (bound to WOE0) and its band0/band1 refill rings */
+ 	struct mt76_queue *rxc_q;
+ 	struct mt76_queue *refill_q;
++	struct mt76_queue *refill_q1;
+ 	u32 rx_wr;		/* next RXDMAD_C entry to hand to WOE */
+ 	u8 rx_magic;		/* expected magic_cnt at rx_wr */
+ 	u16 rx_token;		/* refill token counter (echoed, not used) */
+@@ -726,17 +727,18 @@ static int mt7996_woe_refill(struct mt7996_zte_woe_ctx *ctx,
+  * the ring up from the slab. The slab slots themselves come back through
+  * WOE (PPU recycle) or the punt path, never through this ring.
+  */
+-static void mt7996_woe_refill_service(struct mt7996_zte_woe_ctx *ctx)
++static void mt7996_woe_refill_service(struct mt7996_zte_woe_ctx *ctx,
++				      struct mt76_queue *q)
  {
- 	struct mt76_queue *q = ctx->refill_q;
+-	struct mt76_queue *q = ctx->refill_q;
 -	u32 didx;
 +	u32 raw, didx;
  
@@ -178,7 +131,16 @@ index 1c86a63..02b0f98 100644
  		while (q->queued > 0 && q->tail != didx) {
  			q->entry[q->tail].dma_addr[0] = 0;
  			q->tail = (q->tail + 1U) % q->ndesc;
-@@ -781,7 +782,7 @@ static int mt7996_woe_op_rx_process(struct mt76_dev *mdev,
+@@ -753,7 +755,7 @@ static int mt7996_woe_op_rx_fill(struct mt76_dev *mdev, struct mt76_queue *q)
+ {
+ 	struct mt7996_zte_woe_ctx *ctx = mt7996_woe_ctx(mdev);
+ 
+-	if (!ctx || q != ctx->refill_q)
++	if (!ctx || (q != ctx->refill_q && q != ctx->refill_q1))
+ 		return 0;	/* RXDMAD_C carries no buffers */
+ 	return mt7996_woe_refill(ctx, q);
+ }
+@@ -781,46 +783,60 @@ static int mt7996_woe_op_rx_process(struct mt76_dev *mdev,
  	struct mt7996_zte_woe_ctx *ctx = mt7996_woe_ctx(mdev);
  	int qid = q - mdev->q_rx;
  	u32 didx, wr, hw_rd;
@@ -187,7 +149,15 @@ index 1c86a63..02b0f98 100644
  
  	if (!ctx || !ctx->rx_bound || !q->ndesc)
  		return 0;
-@@ -794,33 +795,45 @@ static int mt7996_woe_op_rx_process(struct mt76_dev *mdev,
+ 
+-	if (q == ctx->refill_q) {
+-		/* ring 8 IRQ is masked; service it if it ever runs */
+-		mt7996_woe_refill_service(ctx);
++	if (q == ctx->refill_q || q == ctx->refill_q1) {
++		/* ring 8/9 IRQs are masked; service them if they ever run */
++		mt7996_woe_refill_service(ctx, q);
+ 		return 0;
+ 	}
  	if (q != ctx->rxc_q)
  		return 0;
  
@@ -242,9 +212,11 @@ index 1c86a63..02b0f98 100644
 -	/* 2. Take back refill entries and top ring 8 up from the slab */
 -	zte_woe_rx_slab_poll_recycle(MT7996_ZTE_WOE_RX_WOE_ID);
 -	mt7996_woe_refill_service(ctx);
-+		/* 2. Take back refill entries and top ring 8 up from the slab */
++		/* 2. Take back refill entries and top rings 8/9 up from the slab */
 +		zte_woe_rx_slab_poll_recycle(MT7996_ZTE_WOE_RX_WOE_ID);
-+		mt7996_woe_refill_service(ctx);
++		mt7996_woe_refill_service(ctx, ctx->refill_q);
++		if (ctx->refill_q1)
++			mt7996_woe_refill_service(ctx, ctx->refill_q1);
 +
 +		if (pass == 3)
 +			break;
@@ -257,7 +229,7 @@ index 1c86a63..02b0f98 100644
  
  	/* 3. Deliver punted frames inside mt76 NAPI context */
  	while (done < budget) {
-@@ -845,6 +858,14 @@ static int mt7996_woe_op_rx_process(struct mt76_dev *mdev,
+@@ -845,6 +861,14 @@ static int mt7996_woe_op_rx_process(struct mt76_dev *mdev,
  	if (likely(hw_rd < q->ndesc) && !READ_ONCE(ctx->ser_in_progress))
  		mt7996_woe_rxc_write_cidx(ctx, hw_rd);
  
@@ -272,7 +244,29 @@ index 1c86a63..02b0f98 100644
  	return done;
  }
  
-@@ -1149,7 +1170,8 @@ void mt7996_zte_woe_init(struct mt7996_dev *dev)
+@@ -982,6 +1006,7 @@ static int mt7996_woe_bind_rx(struct mt7996_zte_woe_ctx *ctx)
+ 	struct mt76_dev *mdev = &dev->mt76;
+ 	struct mt76_queue *rxc = &mdev->q_rx[MT_RXQ_RRO_RXDMAD_C];
+ 	struct mt76_queue *refill = &mdev->q_rx[MT_RXQ_RRO_BAND0];
++	struct mt76_queue *refill1 = &mdev->q_rx[MT_RXQ_RRO_BAND1];
+ 	int ret;
+ 
+ 	if (!ctx->bands[MT7996_ZTE_WOE_RX_WOE_ID].configured ||
+@@ -1010,10 +1035,13 @@ static int mt7996_woe_bind_rx(struct mt7996_zte_woe_ctx *ctx)
+ 
+ 	ctx->rxc_q = rxc;
+ 	ctx->refill_q = refill;
++	ctx->refill_q1 = refill1->ndesc ? refill1 : NULL;
+ 	ctx->rx_wr = 0;
+ 	ctx->rx_magic = 0;
+ 	rxc->flags |= MT_QFLAG_ZTE_WOE_RX;
+ 	refill->flags |= MT_QFLAG_ZTE_WOE_RX;
++	if (ctx->refill_q1)
++		ctx->refill_q1->flags |= MT_QFLAG_ZTE_WOE_RX;
+ 	/* stock RXDMAD_C init: whole ring owned by the RRO engine */
+ 	*rxc->emi_cpu_idx = cpu_to_le16(rxc->ndesc - 1U);
+ 	ctx->rx_bound = true;
+@@ -1149,7 +1177,8 @@ void mt7996_zte_woe_init(struct mt7996_dev *dev)
  void mt7996_zte_woe_post_rro_start(struct mt7996_dev *dev)
  {
  	if (mt7996_zte_woe_is_active(dev))
@@ -282,7 +276,7 @@ index 1c86a63..02b0f98 100644
  }
  
  static int mt7996_zte_woe_debugfs_show(struct seq_file *s, void *data)
-@@ -1216,6 +1238,10 @@ void mt7996_zte_woe_exit(struct mt7996_dev *dev)
+@@ -1216,6 +1245,10 @@ void mt7996_zte_woe_exit(struct mt7996_dev *dev)
  		return;
  
  	WRITE_ONCE(ctx->active, false);
@@ -293,3 +287,24 @@ index 1c86a63..02b0f98 100644
  	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
  		struct mt7996_woe_band *b = &ctx->bands[i];
  
+@@ -1263,6 +1296,8 @@ void mt7996_zte_woe_exit(struct mt7996_dev *dev)
+ 		ctx->rxc_q->flags &= ~MT_QFLAG_ZTE_WOE_RX;
+ 	if (ctx->refill_q)
+ 		ctx->refill_q->flags &= ~MT_QFLAG_ZTE_WOE_RX;
++	if (ctx->refill_q1)
++		ctx->refill_q1->flags &= ~MT_QFLAG_ZTE_WOE_RX;
+ 	ctx->rx_bound = false;
+ 	if (ctx->slab_ready) {
+ 		zte_woe_rx_slab_exit(MT7996_ZTE_WOE_RX_WOE_ID);
+@@ -1602,6 +1637,11 @@ void mt7996_zte_woe_ser_exit(struct mt7996_dev *dev)
+ 		mt7996_woe_refill(ctx, ctx->refill_q);
+ 		spin_unlock_bh(&ctx->refill_q->lock);
+ 	}
++	if (ctx->refill_q1) {
++		spin_lock_bh(&ctx->refill_q1->lock);
++		mt7996_woe_refill(ctx, ctx->refill_q1);
++		spin_unlock_bh(&ctx->refill_q1->lock);
++	}
+ 	mt7996_zte_woe_post_rro_start(dev);
+ 	local_bh_disable();
+ 	napi_schedule(&mdev->napi[MT_RXQ_RRO_RXDMAD_C]);

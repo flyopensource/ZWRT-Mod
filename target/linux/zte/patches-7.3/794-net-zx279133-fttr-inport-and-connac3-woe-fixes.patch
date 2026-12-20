@@ -1,7 +1,7 @@
 From: ZWRT-Mod <dev@zwrt.local>
-Subject: [PATCH] net: zx279133: preserve FTTR UNI 56 in_port in zfp-x2g5-in and fix Connac3 WOE/reload band hints
+Subject: [PATCH] net: zx279133: preserve FTTR UNI 56 in_port, punt pon-untagged->Wi-Fi in D-21, and fix Connac3 WOE/reload band hints
 
-Three targeted fixes for ZX279133 FTTR and G100P Connac3 WOE datapaths:
+Four targeted fixes for ZX279133 FTTR and G100P Connac3 WOE datapaths:
 
 1. drivers/net/ethernet/zte/zx279133-np.c (zx279133_zfp_x2g5_in_fttr_prog):
    CALL 2643 strips the 0x0702/0x0703 FTTR header and leaves
@@ -11,12 +11,22 @@ Three targeted fixes for ZX279133 FTTR and G100P Connac3 WOE datapaths:
    in_port = 56 from r14[5:0] into r3[31:26] via ZFP_COPY_INSN (clr=0,
    preserving r3[15:0] GEM port) with a 1-cycle RAW guard before ST_META.
 
-2. drivers/net/ethernet/zte/zx279133-woe.c (zte_woe_133_program_mt7916_fmt):
+2. drivers/net/ethernet/zte/zx279133-np.c (zx279133_ppu_l2br_build_prog):
+   On FTTR/GPON slave bridges in mode=pon-untagged (D-13u_in, in_port=6),
+   untagged downstream PON frames entering D-21 Wi-Fi egress (PC 4842 ->
+   d16a_low_133) carry GPON ingress metadata that QMG drops (qmg enq_drop),
+   whereas CPU punt (PC 1591 -> br-lan -> mt7915e WOE TX) forwards cleanly.
+   When an active bridge has pon_untagged + Wi-Fi, emit in_port==PON CBR ->
+   1591 in D-21 Zone E2 (words 11..12, shifting JMP 4842/ISO to word 13,
+   0 golden slots). LAN->Wi-Fi, Wi-Fi->PON (D-13u_eg), FTTR UNI 56->Wi-Fi,
+   and all Master/non-pon-untagged PPU images stay unchanged.
+
+3. drivers/net/ethernet/zte/zx279133-woe.c (zte_woe_133_program_mt7916_fmt):
    Match stock G100P np.ko woe_rx_setup by setting BIT(1)
    (rxdring_rdp_minus1_en=1) in ZX133_WOE_RING_STEP_CFG (0x4d8c) when
    w->rx_connac3 is true; keep 0x00000000U on non-Connac3 boards (AV5).
 
-3. drivers/net/ethernet/zte/zx279133-wifi.c (zx279133_wifi_classify_netdev):
+4. drivers/net/ethernet/zte/zx279133-wifi.c (zx279133_wifi_classify_netdev):
    Guard strstr(n, "phy1") || strstr(n, "phy2") with !strstr(n, ".0-") so
    single-wiphy multi-radio band-0 interfaces after mt7996e reload (such as
    phy1.0-ap0 / phy2.0-ap0) classify as band 0 (even vport 16) immediately
@@ -53,6 +63,66 @@ index 313163e..091b68c 100644
  	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
  	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
  };
+@@ -9526,7 +9528,8 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+ 		ut->armed = (u8)ut_idx;
+ 	}
+ 	{
+-		bool want_d21 = false, want_d21_tagged, want_iso;
++		bool want_d21 = false, want_d21_tagged, want_pon_untag_wifi;
++		bool want_iso;
+ 
+ 		memset(d21_prog, 0,
+ 		       sizeof(u64) * ZX279133_PPU_L2BR_D21_WORDS);
+@@ -9601,9 +9604,33 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+ 			if (!want_d21_tagged)
+ 				d21_prog[10] = zx279133_ppu_cbr_raw(1591U, 2U,
+ 								    4U, 1U,
+ 								    0U, true);
+-			d21_prog[11] = zx279133_ppu_jmp_raw(
+-				4842U, ZX279133_PPU_L2BR_D21_PC + 11U);
++			want_pon_untag_wifi = false;
++			if (pon_ok) {
++				for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
++					const struct zx279133_l2br_slot *s =
++						&eth->l2br_slots[k];
++
++					if (s->active && s->has_wifi &&
++					    s->has_pon && s->pon_untagged) {
++						want_pon_untag_wifi = true;
++						break;
++					}
++				}
++			}
++			if (want_pon_untag_wifi) {
++				d21_prog[11] = zx279133_ppu_cbr_raw(
++					1591U, 14U, 0U, 6U,
++					zx279133_pon_hw_port(eth), false);
++				if (!eth->is_zx279132)
++					d21_prog[12] = zx279133_ppu_cbr_raw(
++						1591U, 14U, 0U, 6U, 0U, false);
++				d21_prog[13] = zx279133_ppu_jmp_raw(
++					4842U, ZX279133_PPU_L2BR_D21_PC + 13U);
++			} else {
++				d21_prog[11] = zx279133_ppu_jmp_raw(
++					4842U, ZX279133_PPU_L2BR_D21_PC + 11U);
++			}
+ 			/*
+ 			 * Two or more isolated VAPs in one hardware bridge:
+ 			 * route Wi-Fi egress through zfp-l2b-wifi-iso. With none
+@@ -9626,9 +9653,11 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+ 			}
+ 			if (want_iso) {
++				u16 jmp_idx = want_pon_untag_wifi ? 13U : 11U;
++
+ 				zx279133_ppu_l2br_build_iso(iso_prog);
+-				d21_prog[11] = zx279133_ppu_jmp_raw(
++				d21_prog[jmp_idx] = zx279133_ppu_jmp_raw(
+ 					ZFP_L2B_WIFI_ISO_PC,
+-					ZX279133_PPU_L2BR_D21_PC + 11U);
++					ZX279133_PPU_L2BR_D21_PC + jmp_idx);
+ 			}
+ 
+ 			ut->fall_target = ZX279133_PPU_L2BR_D21_PC;
 diff --git a/drivers/net/ethernet/zte/zx279133-wifi.c b/drivers/net/ethernet/zte/zx279133-wifi.c
 index c5943db..f659276 100644
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c

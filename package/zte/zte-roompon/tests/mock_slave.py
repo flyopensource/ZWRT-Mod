@@ -36,6 +36,8 @@ SLAVE_MAC17 = "00:11:22:33:44:aa"
 # mf_mqtt answers with an error Status, so calls fall back to ZSCP.
 Z1_IP, Z1_MAC, Z1_MAC17 = "127.0.0.4", "0011223344BB", "00:11:22:33:44:bb"
 Z2_IP, Z2_MAC, Z2_MAC17 = "127.0.0.5", "0011223344CC", "00:11:22:33:44:cc"
+# Z3 (fake): its 23002 stops accepting for a while, so frames queue up.
+Z3_IP, Z3_MAC, Z3_MAC17 = "127.0.0.6", "0011223344DD", "00:11:22:33:44:dd"
 FAKE_PSK = "mockpsk-secret1"
 FAKE_VRDAT = "fake-vrdat-kept"
 
@@ -223,19 +225,23 @@ class SlaveServer(threading.Thread):
     body (dict) or None. perf: answer event 44 requests.
     """
 
-    def __init__(self, ip=SLAVE_IP, zscp=None, mac=SLAVE_MAC, mf=None, perf=False):
+    def __init__(self, ip=SLAVE_IP, zscp=None, mac=SLAVE_MAC, mf=None, perf=False,
+                 backlog=8):
         super().__init__(daemon=True)
         self.events = []
         self.ip, self.mac = ip, mac
         self.zscp, self.mf, self.perf = zscp, mf, perf
         self.lock = threading.Condition()
+        self.running = threading.Event()
+        self.running.set()
         self.ls = socket.socket()
         self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.ls.bind((ip, 23002))
-        self.ls.listen(8)
+        self.ls.listen(backlog)
 
     def run(self):
         while True:
+            self.running.wait()
             c, _ = self.ls.accept()
             c.settimeout(5)
             try:
@@ -872,6 +878,8 @@ def zscp_tests(restart_with):
     check(t_before >= 2 and slave_entry(Z1_MAC17).get("since", 0) >= t_before,
           "BR0 alone keeps the registration")
 
+    stall_test()
+
     restart_with("\toption force_channel 'zscp'\n")
     rc, st, _ = ubus("status")
     check(st.get("force_channel") == "zscp", "force_channel zscp in status")
@@ -882,6 +890,56 @@ def zscp_tests(restart_with):
     rc, out, _ = ubus("neighbor", {"mac": Z2_MAC17})
     check(rc != 0 and "one band" in (out or {}).get("error", "") and len(s2.events) == n0,
           "force_channel zscp: neighbor ALL refused with the ZSCP reason")
+
+
+def stall_test():
+    """19. A SET whose MF frame is still queued when it times out is dropped
+    from the queue (never sent late) and falls back to ZSCP."""
+    z3 = ZscpSlave(Z3_IP, Z3_MAC)
+    s3 = SlaveServer(Z3_IP, z3, Z3_MAC, backlog=0)
+    s3.start()
+    register(Z3_IP, Z3_MAC, Z3_MAC17, SLAVE_HANDLED)
+    s3.wait(3)
+    time.sleep(1)
+    # Stop accepting and fill the accept queue: the daemon's connects hang
+    # (SYNs dropped) until its 3 s connect timeout.
+    s3.running.clear()
+    d0 = socket.create_connection((Z3_IP, 23002), timeout=2)
+    d0.close()              # the thread was in accept(): let it fail this one
+    time.sleep(0.5)
+    dummies = []
+    for _ in range(3):
+        d = socket.socket()
+        d.setblocking(False)
+        try:
+            d.connect((Z3_IP, 23002))
+        except (BlockingIOError, OSError):
+            pass
+        dummies.append(d)
+    time.sleep(0.3)
+    n0 = len(s3.events)
+    res = {k: {} for k in "abc"}
+    ths = [threading.Thread(target=ubus_async, args=a) for a in (
+        ("sfu_info", {"mac": Z3_MAC17}, res["a"]),
+        ("wifi", {"mac": Z3_MAC17}, res["b"]),
+        ("set_wifi", {"mac": Z3_MAC17, "params": {"SSIDIndex": "1", "SSID": "stall"},
+                      "confirm": "set"}, res["c"]))]
+    for th in ths:
+        th.start()
+        time.sleep(0.2)
+    time.sleep(6.5)         # the SET timed out (5 s) while still queued
+    for d in dummies:
+        d.close()
+    s3.running.set()
+    for th in ths:
+        th.join(40)
+    time.sleep(2)
+    sent = [jbody(e).get("Parameter", {}).get("CmdType") for e in s3.events[n0:] if e[1] == 31]
+    out = (res["c"].get("r") or (1, None, ""))[1] or {}
+    check("SET_FU_WIFI_INFO" not in sent,
+          "timed-out queued MF SET never sent late: MF sent %s" % sent)
+    check(out.get("mf", {}).get("error") == "send failed" and out.get("via") == "zscp",
+          "queued MF SET dropped at its timeout, then ZSCP: %s" % out)
 
 
 try:

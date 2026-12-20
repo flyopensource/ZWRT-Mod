@@ -165,6 +165,7 @@ struct rp_slave {
 	json_object *events;	/* id -> last raw body */
 	time_t first_seen, reg_time, last_out_ok, last_push;
 	time_t last_rx;		/* monotonic s of the last frame from it, 0 = none */
+	time_t reg_mono;	/* monotonic s of the registration, 0 = unknown */
 	bool registered;
 	bool online;
 	bool rejoin;		/* REPORT_CAP came: the next BR0 report registers anew */
@@ -942,8 +943,32 @@ static bool sta_list_present(json_object *root)
 	return false;
 }
 
+/*
+ * Drop the frames of this request still waiting in the slave's queue (not
+ * the one being sent: it may already be on the wire). Returns how many
+ * were dropped: those never reached the slave.
+ */
+static int req_unqueue(struct rp_mf *m)
+{
+	struct rp_slave *s = slave_find(m->mac);
+	struct rp_out *o, *tmp;
+	int n = 0;
+
+	if (!s || !m->tag)
+		return 0;
+	list_for_each_entry_safe(o, tmp, &s->outq, list) {
+		if (o->tag != m->tag)
+			continue;
+		list_del(&o->list);
+		out_free(o);
+		n++;
+	}
+	return n;
+}
+
 static void req_free(struct rp_mf *m)
 {
+	req_unqueue(m);
 	uloop_timeout_cancel(&m->tmo);
 	list_del(&m->list);
 	if (m->mfp)
@@ -1013,6 +1038,8 @@ static bool req_fallback(struct rp_slave *s, struct rp_mf *m, json_object *resp,
 	m->proto = CH_ZSCP;
 	snprintf(m->cmd, sizeof(m->cmd), "%s", m->zcmd);
 	m->zcmd[0] = '\0';
+	/* The MF frame may still be queued behind others: it must not go out too. */
+	req_unqueue(m);
 	m->sent = m->send_failed = false;
 	if (!++pend_tag)
 		++pend_tag;
@@ -1091,6 +1118,16 @@ static void req_tmo_cb(struct uloop_timeout *t)
 	struct rp_mf *m = container_of(t, struct rp_mf, tmo);
 	struct rp_slave *s = slave_find(m->mac);
 
+	/*
+	 * Still queued behind other frames: it never reached the slave, so it
+	 * is dropped and counts as not delivered (a SET may then fall back).
+	 */
+	if (!m->sent && !m->send_failed && req_unqueue(m)) {
+		m->send_failed = true;
+		m->maybe_done = false;
+		rp_log(LOG_INFO, "%s to %s not sent in time: dropped from the queue", m->cmd,
+		       s ? s->mac_str : "?");
+	}
 	if (m->kind == K_UPGRADE) {
 		/* No event 33: the slave may not have started (empty UpgURL...). */
 		if (s) {
@@ -1163,6 +1200,8 @@ static void mf_handle_report(struct rp_slave *s, json_object *root)
 		upgrade_record(s, mf_status(root, &r, &st, rb, sb, sizeof(rb)) ? "done" : "failed",
 			       seq, root, NULL);
 		req_free(m);
+		/* Result in: close the image port (a transfer under way goes on). */
+		upg_stop();
 		return;
 	}
 	upgrade_record(s, "report", seq, root, NULL);
@@ -1356,11 +1395,6 @@ static void conn_reply(struct rp_conn *c, json_object *resp);
 static void touch_slave(struct rp_slave *s, struct in_addr peer, struct in_addr local)
 {
 	s->last_rx = mono();
-	if (s->registered && !s->online) {
-		s->online = true;
-		rp_log(LOG_NOTICE, "slave %s online", s->mac_str);
-		slave_notify(s, "slave.online", NULL);
-	}
 	if (peer.s_addr)
 		s->peer = peer;
 	if (local.s_addr)
@@ -1368,6 +1402,7 @@ static void touch_slave(struct rp_slave *s, struct in_addr peer, struct in_addr 
 	if (!s->online) {
 		s->online = true;
 		s->out_fail = 0;
+		rp_log(LOG_NOTICE, "slave %s online", s->mac_str);
 		slave_notify(s, "slave.online", NULL);
 	}
 }
@@ -1409,14 +1444,18 @@ static void state_save(void)
 	}
 	snprintf(tmp, sizeof(tmp), "%s.tmp", state_path);
 	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-	if (fd >= 0 && !fchmod(fd, 0600) &&
-	    json_object_to_fd(fd, arr, JSON_C_TO_STRING_PLAIN) == 0 && !close(fd)) {
-		rename(tmp, state_path);
-	} else {
-		if (fd >= 0)
-			close(fd);
-		unlink(tmp);
+	if (fd >= 0) {
+		bool ok = !fchmod(fd, 0600) &&
+			  json_object_to_fd(fd, arr, JSON_C_TO_STRING_PLAIN) == 0;
+
+		/* closed once, whatever close() returns */
+		if (close(fd))
+			ok = false;
+		if (ok && !rename(tmp, state_path))
+			tmp[0] = '\0';
 	}
+	if (tmp[0])
+		unlink(tmp);
 	json_object_put(arr);
 }
 
@@ -1445,8 +1484,15 @@ static void state_load(void)
 			continue;
 		if (lo)
 			(void)inet_pton(AF_INET, lo, &s->local);
-		if (json_object_object_get_ex(e, "reg_time", &v))
+		if (json_object_object_get_ex(e, "reg_time", &v)) {
+			time_t age;
+
 			s->reg_time = (time_t)json_object_get_int64(v);
+			/* the age on the monotonic clock, if the wall clock looks sane */
+			age = time(NULL) - s->reg_time;
+			if (s->reg_time > 0 && age >= 0 && age < mono())
+				s->reg_mono = mono() - age;
+		}
 		if (json_object_object_get_ex(e, "cap_slave", &v))
 			jset(&s->cap_slave, json_object_get(v));
 		if (json_object_object_get_ex(e, "cap_bin", &v))
@@ -1577,6 +1623,7 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 				       inet_ntop(AF_INET, &s->ip, ipbuf, sizeof(ipbuf)));
 				s->registered = true;
 				s->reg_time = time(NULL);
+				s->reg_mono = mono();
 				slave_notify(s, "slave.registered", NULL);
 				if (!s->online) {
 					s->online = true;
@@ -1645,8 +1692,14 @@ static void store_raw_event(struct rp_slave *s, uint32_t ev, const uint8_t *b, s
 	json_object *e = json_object_new_object();
 	char key[12];
 	size_t n = len > RP_MAX_RAW_EVENT ? RP_MAX_RAW_EVENT : len, i;
-	char *hex = malloc(n * 2 + 1);
+	char *hex;
 
+	/* event numbers past the table are not kept: the list stays bounded */
+	if (ev >= RP_EV_MAX) {
+		json_object_put(e);
+		return;
+	}
+	hex = malloc(n * 2 + 1);
 	if (hex) {
 		for (i = 0; i < n; i++) {
 			hex[i * 2] = hx[b[i] >> 4];
@@ -1736,9 +1789,6 @@ static void zscp_perf(struct rp_slave *s, const uint8_t *b, size_t len)
 		return;
 	}
 	snprintf(key, sizeof(key), "%u", field);
-	if (!json_object_object_get_ex(s->perf, key, NULL) &&
-	    json_object_object_length(s->perf) >= RP_MAX_PERF)
-		return;
 	if (mlen > RP_MAX_RAW_EVENT)
 		mlen = RP_MAX_RAW_EVENT;
 	hex = malloc(mlen * 2 + 1);
@@ -1756,13 +1806,18 @@ static void zscp_perf(struct rp_slave *s, const uint8_t *b, size_t len)
 	json_object_object_add(e, "gpb_hex", json_object_new_string(hex));
 	json_object_object_add(e, "time", json_object_new_int64((int64_t)time(NULL)));
 	free(hex);
-	json_object_object_add(s->perf, key, e);
+	/* The caller gets its answer even when the store is full. */
 	list_for_each_entry_safe(m, tmp, &mf_pending, list) {
 		if (m->proto != CH_PERF || memcmp(m->mac, s->mac, 6) || strcmp(m->seq, key))
 			continue;
 		req_finish(m, e, NULL);
 		break;
 	}
+	if (json_object_object_get_ex(s->perf, key, NULL) ||
+	    json_object_object_length(s->perf) < RP_MAX_PERF)
+		json_object_object_add(s->perf, key, e);
+	else
+		json_object_put(e);
 }
 
 static void handle_binary(const uint8_t *p, size_t len, struct in_addr peer,
@@ -2545,9 +2600,12 @@ static void add_slave_summary(struct rp_slave *s)
 	/* s since the last frame from it (none yet: absent) */
 	if (s->last_rx)
 		blobmsg_add_u32(&bb, "last_seen", (uint32_t)(mono() - s->last_rx));
-	/* registration age in s */
-	blobmsg_add_u32(&bb, "since", s->reg_time && now > s->reg_time ?
-			(uint32_t)(now - s->reg_time) : 0);
+	/* registration age in s (monotonic: an NTP step does not change it) */
+	if (s->reg_mono)
+		blobmsg_add_u32(&bb, "since", (uint32_t)(mono() - s->reg_mono));
+	else
+		blobmsg_add_u32(&bb, "since", s->reg_time && now > s->reg_time ?
+				(uint32_t)(now - s->reg_time) : 0);
 	blobmsg_add_u32(&bb, "clients", (uint32_t)json_object_object_length(s->sta));
 	for (i = 0; i < ARRAY_SIZE(keys); i++) {
 		const char *v = jstr(s->br0, keys[i]);
@@ -2782,6 +2840,11 @@ static json_object *norm_params(json_object *in, const char **err)
 		}
 		if (json_object_object_get_ex(out, key, NULL)) {
 			*err = "a field is given twice";
+			goto fail;
+		}
+		/* obj_kv passes 16 fields on; one is left for RadioType or MAC */
+		if (json_object_object_length(out) >= 15) {
+			*err = "at most 15 fields";
 			goto fail;
 		}
 		json_object_object_add(out, key, json_object_new_string(val));
@@ -3359,6 +3422,12 @@ static int u_upgrade(struct ubus_context *ctx, struct ubus_object *obj,
 		return mgmt_refuse(ctx, req, s, method,
 				   "the slave does not list MF (event 31); ZSCP has no upgrade",
 				   UBUS_STATUS_NOT_SUPPORTED);
+	/* One image server: a second upgrade would end the first one's. */
+	list_for_each_entry(m, &mf_pending, list)
+		if (m->kind == K_UPGRADE)
+			return mgmt_refuse(ctx, req, s, method,
+					   "an upgrade is still waiting for its result",
+					   UBUS_STATUS_UNKNOWN_ERROR);
 	slave_model(s, model, sizeof(model));
 	ret = upg_start(blobmsg_get_string(tb[A_PATH]), s->ip, model);
 	if (ret == -EINVAL)

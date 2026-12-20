@@ -374,8 +374,13 @@ return view.extend({
 							n++;
 						}
 					});
-					if (n && r.type)
-						jobs.push(callSetRadio(mac, params, 'set'));
+					if (n && r.type) {
+						var band = r.type;
+						/* one band failing must not hide the other band's answer */
+						jobs.push(callSetRadio(mac, params, 'set').catch(function(err) {
+							return { ok: false, error: band + '：' + errText(err) };
+						}));
+					}
 				});
 				if (!jobs.length) {
 					ui.hideModal();

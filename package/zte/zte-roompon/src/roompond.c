@@ -1434,6 +1434,8 @@ static void state_save(void)
 		json_object_object_add(e, "local", json_object_new_string(
 			inet_ntop(AF_INET, &s->local, ip, sizeof(ip)) ? ip : ""));
 		json_object_object_add(e, "reg_time", json_object_new_int64((int64_t)s->reg_time));
+		/* same boot (tmpfs file): the monotonic clock carries on */
+		json_object_object_add(e, "reg_mono", json_object_new_int64((int64_t)s->reg_mono));
 		if (s->cap_slave)
 			json_object_object_add(e, "cap_slave", json_object_get(s->cap_slave));
 		if (s->cap_bin)
@@ -1493,6 +1495,9 @@ static void state_load(void)
 			if (s->reg_time > 0 && age >= 0 && age < mono())
 				s->reg_mono = mono() - age;
 		}
+		if (json_object_object_get_ex(e, "reg_mono", &v) &&
+		    json_object_get_int64(v) > 0 && json_object_get_int64(v) <= (int64_t)mono())
+			s->reg_mono = (time_t)json_object_get_int64(v);
 		if (json_object_object_get_ex(e, "cap_slave", &v))
 			jset(&s->cap_slave, json_object_get(v));
 		if (json_object_object_get_ex(e, "cap_bin", &v))

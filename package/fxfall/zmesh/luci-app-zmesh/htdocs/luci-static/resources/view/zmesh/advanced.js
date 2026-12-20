@@ -64,6 +64,12 @@ return view.extend({
 		var marketSignIn = E('input', { 'class': 'zmesh-input', 'value': cfg.market_sign || '8000', 'maxlength': '16', 'disabled': disAttr });
 		var meshV2Chk = E('input', { 'type': 'checkbox', 'checked': cfg.mesh_v2 ? 'checked' : null, 'disabled': disAttr });
 		var wpsGateChk = E('input', { 'type': 'checkbox', 'checked': cfg.wps_gate_1905 !== false ? 'checked' : null, 'disabled': disAttr });
+		var woe = cfg.woe || {};
+		var woeChk = E('input', { 'type': 'checkbox', 'checked': (woe.supported ? woe.configured : cfg.woe_offload !== false) ? 'checked' : null, 'disabled': (isAgent || !woe.supported) ? 'disabled' : null });
+		var woeHint = !woe.supported ? _('Not supported by the Wi-Fi driver of this router') :
+			(_('Takes effect after this router reboots (the driver reads it only at load time); a zte_woe_en=0 written by hand in /etc/modules.d is left alone') +
+				(woe.reboot_required ? (' ' + _('Changed, reboot to apply')) : '') +
+				(woe.manual_off ? (' ' + _('Turned off by hand in /etc/modules.d')) : ''));
 
 		var timerState = (Array.isArray(cfg.timers) ? cfg.timers : []).map(function(t) {
 			var sc = ([ 'all', 'guest', 'led', 'reboot' ].indexOf(t.scope) >= 0) ? t.scope : 'all';
@@ -297,7 +303,7 @@ return view.extend({
 					mesh_id: meshIdIn.value,
 					mesh_key: meshKeyIn.value,
 					mesh_rssi_threshold: Number(meshRssiIn.value),
-					woe_offload: true,
+					woe_offload: woeChk.checked,
 					market_sign: marketSignIn.value,
 					mesh_v2: meshV2Chk.checked,
 					wps_gate_1905: wpsGateChk.checked,
@@ -472,6 +478,13 @@ return view.extend({
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Backhaul Mesh ID')), meshIdIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Backhaul Key')), meshKeyIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Min Join RSSI')), meshRssiIn ]),
+					E('div', { 'class': 'zmesh-row' }, [
+						E('label', {}, _('Wireless Hardware Offload (WOE)')),
+						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
+							woeChk,
+							(' ' + woeHint)
+						])
+					]),
 					E('div', { 'class': 'zmesh-row' }, [
 						E('label', {}, _('New Device Pairing Window Gate')),
 						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [

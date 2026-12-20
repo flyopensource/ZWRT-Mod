@@ -1750,3 +1750,15 @@ msgstr ""
 
 msgid "Inspect recent pairing handshake events and nearby Mesh beacons for troubleshooting"
 msgstr ""
+
+msgid "Not supported by the Wi-Fi driver of this router"
+msgstr ""
+
+msgid "Takes effect after this router reboots (the driver reads it only at load time); a zte_woe_en=0 written by hand in /etc/modules.d is left alone"
+msgstr ""
+
+msgid "Changed, reboot to apply"
+msgstr ""
+
+msgid "Turned off by hand in /etc/modules.d"
+msgstr ""

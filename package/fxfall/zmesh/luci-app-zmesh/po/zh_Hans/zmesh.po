@@ -1854,3 +1854,15 @@ msgstr "光路弱光"
 
 msgid "Optical Details"
 msgstr "光路详情"
+
+msgid "Not supported by the Wi-Fi driver of this router"
+msgstr "本机无线驱动不支持"
+
+msgid "Takes effect after this router reboots (the driver reads it only at load time); a zte_woe_en=0 written by hand in /etc/modules.d is left alone"
+msgstr "本机重启后生效（驱动只在加载时读取）；/etc/modules.d 里手动写的 zte_woe_en=0 不会被改动"
+
+msgid "Changed, reboot to apply"
+msgstr "已修改，重启后生效"
+
+msgid "Turned off by hand in /etc/modules.d"
+msgstr "已在 /etc/modules.d 中手动关闭"

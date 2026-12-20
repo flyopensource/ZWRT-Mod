@@ -25,6 +25,96 @@ const LED_NETDEV_MODES = [
 
 const _port_max_spd = {};
 
+/*
+ * ZTE WOE (Wi-Fi offload engine) in the patched mt76: zte_woe_en is a
+ * read-only module parameter read once at probe, so the switch is kept as a
+ * module option in the kmod's modules.d file and applies on the next boot.
+ * A marker records that we wrote zte_woe_en=0; a hand-written one has no
+ * marker and is never removed here.
+ */
+const WOE_MODS = [ 'mt7915e', 'mt7996e' ];
+const WOE_OWNER_PREFIX = '/etc/zmesh-woe-off.';
+
+/* null: no modules.d entry; true/false: zte_woe_en on the next load */
+function woe_configured(mod) {
+	const cur = readfile(`/etc/modules.d/${mod}`);
+	if (cur == null)
+		return null;
+	for (let l in split(cur, '\n')) {
+		const t = split(trim(l), /[ \t]+/);
+		if (t[0] != mod)
+			continue;
+		for (let i = 1; i < length(t); i++) {
+			const m = match(t[i], /^zte_woe_en=(.*)$/);
+			if (m)
+				return !(m[1] in [ '0', 'N', 'n' ]);
+		}
+		return true;
+	}
+	return null;
+}
+
+function woe_status() {
+	for (let mod in WOE_MODS) {
+		const v = readfile(`/sys/module/${mod}/parameters/zte_woe_en`);
+		if (v == null)
+			continue;
+		const active = (trim(v) in [ 'Y', '1' ]);
+		const conf = woe_configured(mod);
+		return {
+			supported: true,
+			module: mod,
+			active: active,
+			configured: (conf == null) ? active : conf,
+			reboot_required: (conf != null && conf != active),
+			manual_off: (conf === false && !access(WOE_OWNER_PREFIX + mod))
+		};
+	}
+	return { supported: false, active: false, configured: false,
+		 reboot_required: false, manual_off: false };
+}
+
+function woe_apply(enable) {
+	for (let mod in WOE_MODS) {
+		const conf_path = `/etc/modules.d/${mod}`;
+		const owner = WOE_OWNER_PREFIX + mod;
+		if (!access(`/sys/module/${mod}/parameters/zte_woe_en`))
+			continue;
+		const cur = readfile(conf_path);
+		if (cur == null)
+			continue;
+		const conf = woe_configured(mod);
+		const owned = !!access(owner);
+		/* Only undo our own zte_woe_en=0; leave an existing "off" alone */
+		if (enable ? !owned : (conf === false))
+			continue;
+		const out = [];
+		let found = false;
+		for (let l in split(cur, '\n')) {
+			const t = split(trim(l), /[ \t]+/);
+			if (t[0] != mod) {
+				push(out, l);
+				continue;
+			}
+			found = true;
+			/* Keep other options; the driver default is WOE on */
+			const keep = filter(t, (x) => length(x) && !match(x, /^zte_woe_en=/));
+			if (!enable)
+				push(keep, 'zte_woe_en=0');
+			push(out, join(' ', keep));
+		}
+		if (!found)
+			continue;
+		const next = join('\n', out);
+		if (next != cur)
+			writefile(conf_path, next);
+		if (enable)
+			unlink(owner);
+		else
+			writefile(owner, `luci-app-zmesh wrote zte_woe_en=0 in ${conf_path}\n`);
+	}
+}
+
 const VALID_ARCH_MODES = [
 	'zmesh_hybrid',
 	'zwrt_hybrid',
@@ -2345,6 +2435,7 @@ const methods = {
 				mesh_key: g.mesh_key || '',
 				mesh_rssi_threshold: +(g.mesh_rssi_threshold || -78),
 				woe_offload: opt_bool(g, 'fast_roam_offload', 'woe_offload', true),
+				woe: woe_status(),
 				market_sign: g.market_sign || '8000',
 				mesh_v2: g.mesh_v2 == '1',
 				acl_mode: (g.acl_mode in [ 'deny', 'allow' ]) ? g.acl_mode : 'disabled',
@@ -3062,11 +3153,13 @@ const methods = {
 			}
 
 			uci.commit('zmesh');
+			if (p.woe_offload != null || p.fast_roam_offload != null)
+				woe_apply(woe_val);
 			const is_en = (uci.get('zmesh', 'global', 'enabled') == '1');
 			if (is_en)
 				sync_local_wifi(true);
 			const running = is_en ? ensure_zmeshd(true, false, null) : false;
-			return { ok: true, enabled: is_en, service_running: running };
+			return { ok: true, enabled: is_en, service_running: running, woe: woe_status() };
 		}
 	},
 

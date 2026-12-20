@@ -15,7 +15,7 @@ Based on Heroicus/ZWRT-G100S-17N3 d98ce4e48554de1b293092c094da3e32c18bbdc2
 
 ---
 diff --git a/mt7996/debugfs.c b/mt7996/debugfs.c
-index f301d2b..5c38de2 100644
+index 79dec72..b6e176d 100644
 --- a/mt7996/debugfs.c
 +++ b/mt7996/debugfs.c
 @@ -635,6 +635,52 @@ mt7996_hw_queue_read(struct seq_file *s, u32 size,
@@ -162,9 +162,9 @@ index f301d2b..5c38de2 100644
  	/* ple queue */
  	val = mt76_rr(dev, MT_PLE_FREEPG_CNT);
  	head = mt76_get_field(dev, MT_PLE_FREEPG_HEAD_TAIL, GENMASK(11, 0));
-@@ -870,6 +986,46 @@ mt7996_rf_regval_set(void *data, u64 val)
- DEFINE_DEBUGFS_ATTRIBUTE(fops_rf_regval, mt7996_rf_regval_get,
- 			 mt7996_rf_regval_set, "0x%08llx\n");
+@@ -905,6 +1021,47 @@ static int mt7996_vow_atf_get(void *data, u64 *val)
+ DEFINE_DEBUGFS_ATTRIBUTE(fops_vow_atf, mt7996_vow_atf_get, mt7996_vow_atf_set,
+ 			 "%lld\n");
  
 +static int mt7996_woe_drop_show(struct seq_file *s, void *data)
 +{
@@ -206,10 +206,11 @@ index f301d2b..5c38de2 100644
 +}
 +DEFINE_SHOW_ATTRIBUTE(mt7996_woe_drop);
 +
++
  int mt7996_init_debugfs(struct mt7996_dev *dev)
  {
  	struct dentry *dir;
-@@ -883,6 +1039,9 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
+@@ -916,6 +1073,9 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
  	debugfs_create_file("xmit-queues", 0400, dir, dev,
  			    &mt7996_xmit_queues_fops);
  	debugfs_create_file("tx_stats", 0400, dir, dev, &mt7996_tx_stats_fops);
@@ -220,10 +221,10 @@ index f301d2b..5c38de2 100644
  			    &mt7996_sys_recovery_ops);
  	debugfs_create_file("fw_debug_wm", 0600, dir, dev, &fops_fw_debug_wm);
 diff --git a/mt7996/mac.c b/mt7996/mac.c
-index ea3d0e9..9a8e975 100644
+index 5b72dae..925191d 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -1338,6 +1338,66 @@ out:
+@@ -1346,6 +1346,66 @@ out:
  	mt76_put_txwi(mdev, t);
  }
  
@@ -290,7 +291,7 @@ index ea3d0e9..9a8e975 100644
  static void
  mt7996_mac_tx_free(struct mt7996_dev *dev, void *data, int len)
  {
-@@ -1352,7 +1412,9 @@ mt7996_mac_tx_free(struct mt7996_dev *dev, void *data, int len)
+@@ -1360,7 +1420,9 @@ mt7996_mac_tx_free(struct mt7996_dev *dev, void *data, int len)
  	struct sk_buff *skb, *tmp;
  	void *end = data + len;
  	bool wake = false;
@@ -301,7 +302,7 @@ index ea3d0e9..9a8e975 100644
  	u8 ver;
  
  	/* clean DMA queues and unmap buffers first */
-@@ -1389,6 +1451,14 @@ mt7996_mac_tx_free(struct mt7996_dev *dev, void *data, int len)
+@@ -1397,6 +1459,14 @@ mt7996_mac_tx_free(struct mt7996_dev *dev, void *data, int len)
  			unsigned int id;
  			u16 idx;
  
@@ -316,7 +317,7 @@ index ea3d0e9..9a8e975 100644
  			idx = FIELD_GET(MT_TXFREE_INFO_WLAN_ID, info);
  			wcid = mt76_wcid_ptr(dev, idx);
  			sta = wcid_to_sta(wcid);
-@@ -1423,15 +1493,18 @@ next:
+@@ -1431,15 +1501,18 @@ next:
  				cur_info++;
  			continue;
  		} else if (info & MT_TXFREE_INFO_HEADER) {
@@ -340,7 +341,7 @@ index ea3d0e9..9a8e975 100644
  
  			wcid->stats.tx_retries += tx_retries;
  			wcid->stats.tx_failed += tx_failed;
-@@ -1445,6 +1518,7 @@ next:
+@@ -1453,6 +1526,7 @@ next:
  
  			count++;
  			if (mt7996_zte_woe_tx_free_collect(dev, msdu)) {
@@ -348,7 +349,7 @@ index ea3d0e9..9a8e975 100644
  				mt7996_zte_woe_tx_free_sta(dev, link_sta, wcid);
  				continue;
  			}
-@@ -1452,11 +1526,16 @@ next:
+@@ -1460,11 +1534,16 @@ next:
  			if (!txwi)
  				continue;
  
@@ -366,10 +367,10 @@ index ea3d0e9..9a8e975 100644
  
  	if (wake)
 diff --git a/mt7996/main.c b/mt7996/main.c
-index 09aa8fa..91a02a8 100644
+index d1865c9..becfa78 100644
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -1101,6 +1101,9 @@ mt7996_mac_sta_init_link(struct mt7996_dev *dev,
+@@ -1175,6 +1175,9 @@ mt7996_mac_sta_init_link(struct mt7996_dev *dev,
  	INIT_LIST_HEAD(&msta_link->rc_list);
  	INIT_LIST_HEAD(&msta_link->wcid.poll_list);
  	msta_link->sta = msta;
@@ -380,12 +381,12 @@ index 09aa8fa..91a02a8 100644
  	msta_link->wcid.idx = idx;
  	msta_link->wcid.link_id = link_id;
 diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
-index c320e43..fb84146 100644
+index 5263db2..cb64b56 100644
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h
-@@ -240,10 +240,20 @@ struct mt7996_twt_flow {
- 
- DECLARE_EWMA(avg_signal, 10, 8)
+@@ -287,10 +287,20 @@ enum vow_drr_ctrl_id {
+ 	VOW_DRR_CTRL_STA_PAUSE = 0x30,
+ };
  
 +/* Slots are never recycled until this link is reinitialized. */
 +struct mt7996_v7_drop {

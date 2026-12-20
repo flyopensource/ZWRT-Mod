@@ -17,10 +17,10 @@ Based on Heroicus/ZWRT-G100S-17N3 e68ae7c09c1bc5ede2f968c5950e7601acc4ae9c
 
 ---
 diff --git a/mt7996/main.c b/mt7996/main.c
-index 5c817ed..09aa8fa 100644
+index dfa7442..d1865c9 100644
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -1321,6 +1321,9 @@ mt7996_mac_sta_event(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+@@ -1415,6 +1415,9 @@ mt7996_mac_sta_event(struct mt7996_dev *dev, struct ieee80211_vif *vif,
  
  		switch (ev) {
  		case MT76_STA_EVENT_ASSOC:

@@ -167,7 +167,7 @@ index 3d34caf..845721f 100644
  		if (sn_less)
  			goto out;
 diff --git a/dma.c b/dma.c
-index 7121736..4f22bcd 100644
+index 704c679..2d7596e 100644
 --- a/dma.c
 +++ b/dma.c
 @@ -1193,6 +1193,13 @@ mt76_dma_rx_queue_init(struct mt76_dev *dev, enum mt76_rxq_id qid,
@@ -207,10 +207,10 @@ index 7121736..4f22bcd 100644
  	init_completion(&dev->mmio.wed_reset_complete);
  
 diff --git a/mac80211.c b/mac80211.c
-index 4c36bd3..3a70f5b 100644
+index 2471a00..5be74a8 100644
 --- a/mac80211.c
 +++ b/mac80211.c
-@@ -1571,7 +1571,8 @@ void mt76_rx_poll_complete(struct mt76_dev *dev, enum mt76_rxq_id q,
+@@ -1583,7 +1583,8 @@ void mt76_rx_poll_complete(struct mt76_dev *dev, enum mt76_rxq_id q,
  		mt76_check_sta(dev, skb);
  		if (mtk_wed_device_active(&dev->mmio.wed) ||
  		    mt76_npu_device_active(dev) ||
@@ -221,10 +221,10 @@ index 4c36bd3..3a70f5b 100644
  		else
  			mt76_rx_aggr_reorder(skb, &frames);
 diff --git a/mt76.h b/mt76.h
-index 2ed39a3..6a56bf8 100644
+index d62d943..977f7c9 100644
 --- a/mt76.h
 +++ b/mt76.h
-@@ -433,6 +433,10 @@ struct mt76_wcid {
+@@ -430,6 +430,10 @@ struct mt76_wcid {
  	struct list_head poll_list;
  
  	struct mt76_wcid *def_wcid;
@@ -235,7 +235,7 @@ index 2ed39a3..6a56bf8 100644
  };
  
  struct mt76_txq {
-@@ -484,6 +488,10 @@ struct mt76_rx_tid {
+@@ -481,6 +485,10 @@ struct mt76_rx_tid {
  	u8 num;
  
  	u8 started:1, stopped:1, timer_pending:1;
@@ -246,7 +246,7 @@ index 2ed39a3..6a56bf8 100644
  
  	struct sk_buff *reorder_buf[];
  };
-@@ -756,6 +764,10 @@ struct mt76_rx_status {
+@@ -755,6 +763,10 @@ struct mt76_rx_status {
  
  	u8 phy_idx:2;
  	u8 aggr:1;
@@ -257,7 +257,7 @@ index 2ed39a3..6a56bf8 100644
  	u8 qos_ctl;
  	u16 seqno;
  
-@@ -976,6 +988,17 @@ struct mt76_dev {
+@@ -979,6 +991,17 @@ struct mt76_dev {
  #ifdef CONFIG_MT7915_ZTE_WOE
  	const struct mt76_zte_woe_ops *woe_ops;
  	void *woe;
@@ -275,7 +275,7 @@ index 2ed39a3..6a56bf8 100644
  #endif
  	const struct mt76_queue_ops *queue_ops;
  	int tx_dma_idx[4];
-@@ -2081,6 +2104,59 @@ static inline bool mt76_zte_woe_active(const struct mt76_dev *dev)
+@@ -2093,6 +2116,59 @@ static inline bool mt76_zte_woe_active(const struct mt76_dev *dev)
  #endif
  }
  
@@ -336,10 +336,10 @@ index 2ed39a3..6a56bf8 100644
  {
  	return IS_ENABLED(CONFIG_MT7915_ZTE_WOE) &&
 diff --git a/mt7915/debugfs.c b/mt7915/debugfs.c
-index e80d154..dcfb460 100644
+index 7e561a4..b7fc75d 100644
 --- a/mt7915/debugfs.c
 +++ b/mt7915/debugfs.c
-@@ -1334,8 +1334,10 @@ int mt7915_init_debugfs(struct mt7915_phy *phy)
+@@ -1347,8 +1347,10 @@ int mt7915_init_debugfs(struct mt7915_phy *phy)
  					    mt7915_rdd_monitor);
  	}
  
@@ -352,7 +352,7 @@ index e80d154..dcfb460 100644
  	return 0;
  }
 diff --git a/mt7915/mac.c b/mt7915/mac.c
-index 70fdc21..bbc6cbf 100644
+index 3de22c6..40414b2 100644
 --- a/mt7915/mac.c
 +++ b/mt7915/mac.c
 @@ -281,6 +281,7 @@ mt7915_mac_fill_rx(struct mt7915_dev *dev, struct sk_buff *skb,
@@ -371,7 +371,7 @@ index 70fdc21..bbc6cbf 100644
  
  	if ((rxd1 & MT_RXD1_NORMAL_BAND_IDX) && !phy->mt76->band_idx) {
  		mphy = dev->mt76.phys[MT_BAND1];
-@@ -530,6 +532,7 @@ mt7915_mac_fill_rx(struct mt7915_dev *dev, struct sk_buff *skb,
+@@ -533,6 +535,7 @@ mt7915_mac_fill_rx(struct mt7915_dev *dev, struct sk_buff *skb,
  			const struct ieee80211_bar *bar =
  				(const struct ieee80211_bar *)hdr;
  			struct mt7915_sta *bar_msta = msta;
@@ -379,7 +379,7 @@ index 70fdc21..bbc6cbf 100644
  			u16 ctrl = le16_to_cpu(bar->control);
  			u16 ssn = le16_to_cpu(bar->start_seq_num) >> 4;
  			u8 tid = (ctrl & IEEE80211_BAR_CTRL_TID_INFO_MASK) >>
-@@ -547,13 +550,27 @@ mt7915_mac_fill_rx(struct mt7915_dev *dev, struct sk_buff *skb,
+@@ -550,13 +553,27 @@ mt7915_mac_fill_rx(struct mt7915_dev *dev, struct sk_buff *skb,
  				if (bar_sta)
  					bar_msta = (struct mt7915_sta *)bar_sta->drv_priv;
  			}
@@ -410,10 +410,10 @@ index 70fdc21..bbc6cbf 100644
  				return -ECANCELED;
  		}
 diff --git a/mt7915/main.c b/mt7915/main.c
-index f1900b0..dc923ad 100644
+index 6bf349e..5cfed90 100644
 --- a/mt7915/main.c
 +++ b/mt7915/main.c
-@@ -1027,9 +1027,12 @@ mt7915_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+@@ -1050,9 +1050,12 @@ mt7915_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  		if (!ret)
  			mt7915_zte_woe_ba_start(dev, vif, msta->wcid.idx, tid,
  						params->buf_size, ssn);

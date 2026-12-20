@@ -34,12 +34,12 @@ mt7996e.zte_woe_en=0 turns it off at load time.
 Signed-off-by: vhu231
 ---
 diff --git a/Makefile b/Makefile
-index f1ba6de..d96357b 100644
+index adb968d..31de52e 100644
 --- a/Makefile
 +++ b/Makefile
 @@ -1,6 +1,18 @@
  # SPDX-License-Identifier: BSD-3-Clause-Clear
- EXTRA_CFLAGS += -Werror -DCONFIG_MT76_LEDS
+ ccflags-y += -Werror -DCONFIG_MT76_LEDS
  obj-m := mt76.o
 +
 +# ZTE ZX279133 hardware WOE for mt7996e (MT7993): the core needs the same
@@ -57,10 +57,10 @@ index f1ba6de..d96357b 100644
  obj-$(CONFIG_MT76_SDIO) += mt76-sdio.o
  obj-$(CONFIG_MT76x02_LIB) += mt76x02-lib.o
 diff --git a/mt7996/Makefile b/mt7996/Makefile
-index 69d2d4b..c5fa56d 100644
+index 28ecee3..5820c3f 100644
 --- a/mt7996/Makefile
 +++ b/mt7996/Makefile
-@@ -7,3 +7,8 @@ mt7996e-y := pci.o init.o dma.o eeprom.o main.o mcu.o mac.o \
+@@ -8,3 +8,8 @@ mt7996e-y := pci.o init.o dma.o eeprom.o main.o mcu.o mac.o \
  
  mt7996e-$(CONFIG_MT7996_NPU) += npu.o
  mt7996e-$(CONFIG_DEV_COREDUMP) += coredump.o
@@ -70,10 +70,10 @@ index 69d2d4b..c5fa56d 100644
 +endif
 +endif
 diff --git a/mt7996/debugfs.c b/mt7996/debugfs.c
-index ef9a920..f301d2b 100644
+index cd5d07e..79dec72 100644
 --- a/mt7996/debugfs.c
 +++ b/mt7996/debugfs.c
-@@ -904,6 +904,7 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
+@@ -938,6 +938,7 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
  				    mt7996_rdd_monitor);
  
  	dev->debugfs_dir = dir;
@@ -82,10 +82,10 @@ index ef9a920..f301d2b 100644
  	return 0;
  }
 diff --git a/mt7996/init.c b/mt7996/init.c
-index 6899fb9..4ccabdc 100644
+index ca85b4f..748ed26 100644
 --- a/mt7996/init.c
 +++ b/mt7996/init.c
-@@ -1770,7 +1770,9 @@ int mt7996_register_device(struct mt7996_dev *dev)
+@@ -1795,7 +1795,9 @@ int mt7996_register_device(struct mt7996_dev *dev)
  	if (ret)
  		return ret;
  
@@ -95,7 +95,7 @@ index 6899fb9..4ccabdc 100644
  
  	ret = mt76_register_device(&dev->mt76, true, mt76_rates,
  				   ARRAY_SIZE(mt76_rates));
-@@ -1809,6 +1811,7 @@ void mt7996_unregister_device(struct mt7996_dev *dev)
+@@ -1836,6 +1838,7 @@ void mt7996_unregister_device(struct mt7996_dev *dev)
  	mt7996_unregister_thermal(&dev->phy);
  	mt7996_coredump_unregister(dev);
  	mt76_unregister_device(&dev->mt76);
@@ -104,10 +104,10 @@ index 6899fb9..4ccabdc 100644
  	mt7996_mcu_exit(dev);
  	mt7996_tx_token_put(dev);
 diff --git a/mt7996/mac.c b/mt7996/mac.c
-index f0b9065..ea3d0e9 100644
+index c3fc5e8..5b72dae 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -1444,6 +1444,10 @@ next:
+@@ -1452,6 +1452,10 @@ next:
  				continue;
  
  			count++;
@@ -118,7 +118,7 @@ index f0b9065..ea3d0e9 100644
  			txwi = mt76_token_release(mdev, msdu, &wake);
  			if (!txwi)
  				continue;
-@@ -2333,6 +2337,8 @@ mt7996_mac_restart(struct mt7996_dev *dev)
+@@ -2331,6 +2335,8 @@ mt7996_mac_restart(struct mt7996_dev *dev)
  	mt7996_tx_token_put(dev);
  	idr_init(&dev->mt76.token);
  
@@ -127,7 +127,7 @@ index f0b9065..ea3d0e9 100644
  	mt7996_dma_reset(dev, true);
  
  	mt76_for_each_q_rx(mdev, i) {
-@@ -2367,6 +2373,10 @@ mt7996_mac_restart(struct mt7996_dev *dev)
+@@ -2365,6 +2371,10 @@ mt7996_mac_restart(struct mt7996_dev *dev)
  	if (ret)
  		goto out;
  
@@ -138,7 +138,7 @@ index f0b9065..ea3d0e9 100644
  	if (mtk_wed_device_active(&dev->mt76.mmio.wed) &&
  	    mt7996_has_hwrro(dev)) {
  		u32 wed_irq_mask = dev->mt76.mmio.irqmask |
-@@ -2415,6 +2425,8 @@ mt7996_mac_restart(struct mt7996_dev *dev)
+@@ -2413,6 +2423,8 @@ mt7996_mac_restart(struct mt7996_dev *dev)
  	}
  
  out:
@@ -147,7 +147,7 @@ index f0b9065..ea3d0e9 100644
  	/* reset done */
  	mt7996_for_each_phy(dev, phy)
  		clear_bit(MT76_RESET, &phy->mt76->state);
-@@ -2622,9 +2634,12 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -2607,9 +2619,12 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	}
  	napi_disable(&dev->mt76.tx_napi);
  
@@ -160,7 +160,7 @@ index f0b9065..ea3d0e9 100644
  		mt7996_dma_reset(dev, false);
  
  		mt7996_tx_token_put(dev);
-@@ -2639,6 +2654,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -2624,6 +2639,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
  
  	/* enable DMA Rx/Tx and interrupt */
  	mt7996_dma_start(dev, false, false);
@@ -169,10 +169,10 @@ index f0b9065..ea3d0e9 100644
  	if (!is_mt7996(&dev->mt76) && dev->mt76.hwrro_mode == MT76_HWRRO_V3)
  		mt76_set(dev, MT_RRO_3_0_EMU_CONF, MT_RRO_3_0_EMU_CONF_EN_MASK);
 diff --git a/mt7996/main.c b/mt7996/main.c
-index feafbe0..5c817ed 100644
+index 77e39b1..dfa7442 100644
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -386,6 +386,10 @@ int mt7996_vif_link_add(struct mt76_phy *mphy, struct ieee80211_vif *vif,
+@@ -405,6 +405,10 @@ int mt7996_vif_link_add(struct mt76_phy *mphy, struct ieee80211_vif *vif,
  		}
  	}
  
@@ -183,26 +183,37 @@ index feafbe0..5c817ed 100644
  	return 0;
  }
  
-@@ -404,6 +408,9 @@ void mt7996_vif_link_remove(struct mt76_phy *mphy, struct ieee80211_vif *vif,
- 	};
- 	int idx = msta_link->wcid.idx;
+@@ -427,6 +431,9 @@ static void mt7996_vif_link_destroy(struct mt7996_phy *phy,
+ 	if (!link_conf)
+ 		link_conf = &vif->bss_conf;
  
 +	if (!mlink->wcid->offchannel)
 +		mt7996_zte_woe_vif_remove(dev, vif, mlink->band_idx);
 +
  	if (!mlink->wcid->offchannel)
- 		ieee80211_iter_keys(mphy->hw, vif, mt7996_key_iter, &it);
+ 		ieee80211_iter_keys(phy->mt76->hw, vif, mt7996_key_iter, &it);
  
-@@ -1147,6 +1154,8 @@ mt7996_mac_sta_remove_links(struct mt7996_dev *dev, struct ieee80211_vif *vif,
- 		if (!msta_link)
- 			continue;
+@@ -1260,10 +1267,18 @@ mt7996_mac_sta_remove_links(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 			    struct ieee80211_sta *sta, unsigned long links,
+ 			    bool flush)
+ {
++	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
+ 	unsigned int link_id;
  
-+		mt7996_zte_woe_sta_update(dev, vif, sta, msta_link->wcid.idx,
-+					  false);
- 		mt7996_mac_wtbl_update(dev, msta_link->wcid.idx,
- 				       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
- 		mt7996_mac_sta_deinit_link(dev, msta_link);
-@@ -1326,13 +1335,23 @@ mt7996_mac_sta_event(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+-	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS)
++	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
++		struct mt7996_sta_link *msta_link;
++
++		msta_link = mt76_dereference(msta->link[link_id], &dev->mt76);
++		if (msta_link)
++			mt7996_zte_woe_sta_update(dev, vif, sta,
++						  msta_link->wcid.idx, false);
+ 		mt7996_mac_sta_remove_link(dev, sta, link_id, flush);
++	}
+ }
+ 
+ static int
+@@ -1414,13 +1429,23 @@ mt7996_mac_sta_event(struct mt7996_dev *dev, struct ieee80211_vif *vif,
  			msta_link->wcid.tx_info |= MT_WCID_TX_INFO_SET;
  			break;
  		case MT76_STA_EVENT_AUTHORIZE:
@@ -226,7 +237,7 @@ index feafbe0..5c817ed 100644
  			for (i = 0; i < ARRAY_SIZE(msta_link->twt.flow); i++)
  				mt7996_mac_twt_teardown_flow(dev, link,
  							     msta_link, i);
-@@ -1824,6 +1843,8 @@ static void mt7996_sta_statistics(struct ieee80211_hw *hw,
+@@ -1915,6 +1940,8 @@ static void mt7996_sta_statistics(struct ieee80211_hw *hw,
  		-(s8)ewma_avg_signal_read(&msta_link->avg_ack_signal);
  	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_ACK_SIGNAL_AVG);
  
@@ -235,7 +246,7 @@ index feafbe0..5c817ed 100644
  	if (mtk_wed_device_active(&dev->mt76.mmio.wed)) {
  		sinfo->tx_bytes = msta_link->wcid.stats.tx_bytes;
  		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BYTES64);
-@@ -1983,6 +2004,12 @@ static void mt7996_sta_set_decap_offload(struct ieee80211_hw *hw,
+@@ -2083,6 +2110,12 @@ static void mt7996_sta_set_decap_offload(struct ieee80211_hw *hw,
  		if (!msta_link)
  			continue;
  
@@ -248,7 +259,7 @@ index feafbe0..5c817ed 100644
  		if (enabled)
  			set_bit(MT_WCID_FLAG_HDR_TRANS,
  				&msta_link->wcid.flags);
-@@ -2302,6 +2329,42 @@ out:
+@@ -2402,6 +2435,42 @@ out:
  	return ret;
  }
  
@@ -291,7 +302,7 @@ index feafbe0..5c817ed 100644
  static int
  mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
  			     struct ieee80211_vif *vif,
-@@ -2315,6 +2378,12 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+@@ -2415,6 +2484,12 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
  	struct mt7996_sta_link *msta_link;
  	struct mt7996_vif_link *link;
  
@@ -305,10 +316,10 @@ index feafbe0..5c817ed 100644
  	if (!link)
  		return -EIO;
 diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
-index 1245dad..c320e43 100644
+index 673be6d..5263db2 100644
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h
-@@ -415,6 +415,9 @@ struct mt7996_dev {
+@@ -463,6 +463,9 @@ struct mt7996_dev {
  	struct mt7996_hif *hif2;
  	struct mt7996_reg_desc reg;
  	u8 q_id[MT7996_MAX_QUEUE];
@@ -318,7 +329,7 @@ index 1245dad..c320e43 100644
  	u32 q_int_mask[MT7996_MAX_QUEUE];
  	u32 q_wfdma_mask;
  
-@@ -837,6 +840,8 @@ static inline void mt7996_irq_disable(struct mt7996_dev *dev, u32 mask)
+@@ -899,6 +902,8 @@ static inline void mt7996_irq_disable(struct mt7996_dev *dev, u32 mask)
  void mt7996_memcpy_fromio(struct mt7996_dev *dev, void *buf, u32 offset,
  			  size_t len);
  
@@ -328,7 +339,7 @@ index 1245dad..c320e43 100644
  {
  	int max_nss = hweight16(phy->orig_antenna_mask);
 diff --git a/mt7996/pci.c b/mt7996/pci.c
-index 12523dd..6fcd02e 100644
+index b7d9193..115f4b7 100644
 --- a/mt7996/pci.c
 +++ b/mt7996/pci.c
 @@ -192,6 +192,8 @@ static int mt7996_pci_probe(struct pci_dev *pdev,

@@ -15,10 +15,10 @@ Based on Heroicus/ZWRT-G100S-17N3 7d2563045506f0851b83f32b4b66e8f8816d5a48
 
 ---
 diff --git a/mt76_connac_mcu.h b/mt76_connac_mcu.h
-index fd9cf9c..605e498 100644
+index 98a2240..3d952da 100644
 --- a/mt76_connac_mcu.h
 +++ b/mt76_connac_mcu.h
-@@ -1309,6 +1309,7 @@ enum {
+@@ -1346,6 +1346,7 @@ enum {
  	MCU_UNI_CMD_CHANNEL_SWITCH = 0x34,
  	MCU_UNI_CMD_THERMAL = 0x35,
  	MCU_UNI_CMD_VOW = 0x37,
@@ -27,10 +27,10 @@ index fd9cf9c..605e498 100644
  	MCU_UNI_CMD_RSSI_MONITOR = 0x41,
  	MCU_UNI_CMD_TESTMODE_CTRL = 0x46,
 diff --git a/mt7996/Makefile b/mt7996/Makefile
-index c5fa56d..0eefb67 100644
+index 5820c3f..e80c456 100644
 --- a/mt7996/Makefile
 +++ b/mt7996/Makefile
-@@ -9,6 +9,6 @@ mt7996e-$(CONFIG_MT7996_NPU) += npu.o
+@@ -10,6 +10,6 @@ mt7996e-$(CONFIG_MT7996_NPU) += npu.o
  mt7996e-$(CONFIG_DEV_COREDUMP) += coredump.o
  ifneq ($(CONFIG_MT7996_ZTE_WOE),)
  ifneq ($(CONFIG_ZTE_ZX279133_ETH),)
@@ -39,10 +39,10 @@ index c5fa56d..0eefb67 100644
  endif
  endif
 diff --git a/mt7996/debugfs.c b/mt7996/debugfs.c
-index 09a4b17..4db5030 100644
+index bdb6b32..427fcd5 100644
 --- a/mt7996/debugfs.c
 +++ b/mt7996/debugfs.c
-@@ -1090,6 +1090,7 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
+@@ -1126,6 +1126,7 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
  
  	dev->debugfs_dir = dir;
  	mt7996_zte_woe_debugfs(dev, dir);
@@ -51,10 +51,10 @@ index 09a4b17..4db5030 100644
  	return 0;
  }
 diff --git a/mt7996/mac.c b/mt7996/mac.c
-index 9a8e975..43160f5 100644
+index 925191d..d41c234 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -2590,6 +2590,8 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+@@ -2571,6 +2571,8 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
  	mt76_abort_scan(&dev->mt76);
  
  	mutex_lock(&dev->mt76.mutex);
@@ -63,7 +63,7 @@ index 9a8e975..43160f5 100644
  	for (i = 0; i < 10; i++) {
  		if (!mt7996_mac_restart(dev))
  			break;
-@@ -2637,6 +2639,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -2622,6 +2624,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	struct ieee80211_hw *hw;
  	struct mt7996_dev *dev;
  	struct mt7996_phy *phy;
@@ -71,7 +71,7 @@ index 9a8e975..43160f5 100644
  	int i;
  
  	dev = container_of(work, struct mt7996_dev, reset_work);
-@@ -2695,6 +2698,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -2680,6 +2683,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	}
  
  	mutex_lock(&dev->mt76.mutex);
@@ -79,7 +79,7 @@ index 9a8e975..43160f5 100644
  
  	mt76_worker_disable(&dev->mt76.tx_worker);
  	mt76_for_each_q_rx(&dev->mt76, i) {
-@@ -2725,11 +2729,11 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -2710,11 +2714,11 @@ void mt7996_mac_reset_work(struct work_struct *work)
  		idr_init(&dev->mt76.token);
  
  		mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_DMA_INIT);
@@ -93,7 +93,7 @@ index 9a8e975..43160f5 100644
  
  	/* enable DMA Rx/Tx and interrupt */
  	mt7996_dma_start(dev, false, false);
-@@ -2790,6 +2794,9 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -2775,6 +2779,9 @@ void mt7996_mac_reset_work(struct work_struct *work)
  
  	ieee80211_wake_queues(hw);
  	mt7996_update_beacons(dev);
@@ -103,7 +103,7 @@ index 9a8e975..43160f5 100644
  
  	mutex_unlock(&dev->mt76.mutex);
  
-@@ -3097,6 +3104,8 @@ void mt7996_mac_work(struct work_struct *work)
+@@ -3082,6 +3089,8 @@ void mt7996_mac_work(struct work_struct *work)
  
  	mutex_lock(&mphy->dev->mutex);
  
@@ -113,12 +113,12 @@ index 9a8e975..43160f5 100644
  	if (++mphy->mac_work_count == 5) {
  		mphy->mac_work_count = 0;
 diff --git a/mt7996/main.c b/mt7996/main.c
-index 91a02a8..0eb1449 100644
+index becfa78..f9516ee 100644
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -408,8 +408,11 @@ void mt7996_vif_link_remove(struct mt76_phy *mphy, struct ieee80211_vif *vif,
- 	};
- 	int idx = msta_link->wcid.idx;
+@@ -431,8 +431,11 @@ static void mt7996_vif_link_destroy(struct mt7996_phy *phy,
+ 	if (!link_conf)
+ 		link_conf = &vif->bss_conf;
  
 -	if (!mlink->wcid->offchannel)
 +	if (!mlink->wcid->offchannel) {
@@ -128,8 +128,8 @@ index 91a02a8..0eb1449 100644
 +	}
  
  	if (!mlink->wcid->offchannel)
- 		ieee80211_iter_keys(mphy->hw, vif, mt7996_key_iter, &it);
-@@ -960,6 +963,11 @@ mt7996_link_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 		ieee80211_iter_keys(phy->mt76->hw, vif, mt7996_key_iter, &it);
+@@ -1034,6 +1037,11 @@ mt7996_link_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  			mt7996_get_rates_table(phy, info, true, false);
  
  		mt7996_mcu_add_beacon(hw, vif, info, info->enable_beacon);
@@ -141,7 +141,7 @@ index 91a02a8..0eb1449 100644
  	}
  
  	if (changed & (BSS_CHANGED_UNSOL_BCAST_PROBE_RESP |
-@@ -1040,6 +1048,11 @@ mt7996_post_channel_switch(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+@@ -1114,6 +1122,11 @@ mt7996_post_channel_switch(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  	ieee80211_iterate_stations_mtx(hw, mt7996_mcu_update_sta_rec_bw, link);
  
  	ret = mt7996_mcu_rdd_resume_tx(phy);
@@ -154,7 +154,7 @@ index 91a02a8..0eb1449 100644
  out:
  	mutex_unlock(&dev->mt76.mutex);
 diff --git a/mt7996/mcu.c b/mt7996/mcu.c
-index 54fb32d..abdbffe 100644
+index d42ac8c..3592ba0 100644
 --- a/mt7996/mcu.c
 +++ b/mt7996/mcu.c
 @@ -244,6 +244,13 @@ mt7996_mcu_parse_response(struct mt76_dev *mdev, int cmd,
@@ -172,10 +172,10 @@ index 54fb32d..abdbffe 100644
  		skb_pull(skb, sizeof(*rxd) - 4);
  		ret = *skb->data;
 diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
-index 81c6025..663fe16 100644
+index 0a8dfa7..040c182 100644
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h
-@@ -434,6 +434,10 @@ struct mt7996_dev {
+@@ -482,6 +482,10 @@ struct mt7996_dev {
  	u8 q_id[MT7996_MAX_QUEUE];
  #ifdef CONFIG_MT7996_ZTE_WOE
  	bool zte_woe_rro_host;
@@ -186,7 +186,7 @@ index 81c6025..663fe16 100644
  #endif
  	struct mt7996_woe_rate_stats woe_rate;
  	u32 q_int_mask[MT7996_MAX_QUEUE];
-@@ -767,6 +771,22 @@ int mt7996_mcu_add_rate_ctrl(struct mt7996_dev *dev, struct mt7996_sta *msta,
+@@ -817,6 +821,22 @@ int mt7996_mcu_add_rate_ctrl(struct mt7996_dev *dev, struct mt7996_sta *msta,
  			     struct ieee80211_vif *vif, u8 link_id,
  			     bool changed);
  int mt7996_set_channel(struct mt76_phy *mphy);

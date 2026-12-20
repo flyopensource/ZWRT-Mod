@@ -437,13 +437,6 @@ static void mark_node_unbound(struct zmeshd_state *st, const uint8_t al_mac[6])
 	st->unbound[slot].until_ms = now_ms + ZMESH_UNBIND_HOLD_MS;
 }
 
-/* Log form of a MAC: OUI and last byte only ("aa:bb:cc:xx:xx:ff") */
-static void format_mac_masked(const uint8_t mac[6], char out[18])
-{
-	(void)snprintf(out, 18U, "%02x:%02x:%02x:xx:xx:%02x",
-		       mac[0], mac[1], mac[2], mac[5]);
-}
-
 static int enrolled_idx(const struct zmeshd_state *st, const uint8_t al_mac[6])
 {
 	size_t i;
@@ -604,7 +597,7 @@ static bool wsc_m1_admit(struct zmeshd_state *st, const uint8_t src_mac[6],
 
 	if (!st->wps_gate)
 		return true;
-	format_mac_masked(al_mac, ms);
+	zmesh_format_mac(al_mac, ms);
 	if (pair_open) {
 		enrolled_add(st, al_mac);
 		return true;
@@ -1669,7 +1662,6 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 			}
 			if (m1_ok) {
 				struct zmesh_node_ir wnode;
-				char src_s[18], ruid_s[18];
 				memset(&wnode, 0, sizeof(wnode));
 				memcpy(wnode.al_mac,
 				       !zmesh_mac_is_zero(st->wsc_sess.enrollee_mac) ?
@@ -1688,11 +1680,10 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 						       sizeof(wnode.serial_number), "%s",
 						       st->wsc_sess.peer_serial);
 				(void)upsert_node_idx(st, &wnode, NULL);
-				format_mac_masked(src_mac, src_s);
-				format_mac_masked(ruid, ruid_s);
 				fprintf(stderr,
-					"zmeshd: WSC M1 rx src=%s ruid=%s(%s) auth=0x%04x rf=0x%02x m1=%zu\n",
-					src_s, ruid_s,
+					"zmeshd: WSC M1 rx src=%02x:%02x:%02x:%02x:%02x:%02x ruid=%02x:%02x:%02x:%02x:%02x:%02x(%s) auth=0x%04x rf=0x%02x m1=%zu\n",
+					src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5],
+					ruid[0], ruid[1], ruid[2], ruid[3], ruid[4], ruid[5],
 					(rbc && rbc->len >= 6U) ? "0x85" : ((rid && rid->len >= 6U) ? "0x82" : "fallback"),
 					(unsigned)st->wsc_sess.peer_auth_flags,
 					(unsigned)st->wsc_sess.peer_rf_bands,

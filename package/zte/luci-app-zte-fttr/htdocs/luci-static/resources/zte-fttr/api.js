@@ -215,6 +215,18 @@ function pill(tone, text) {
 	return E('span', { 'class': 'zfttr-pill zfttr-pill-' + tone }, text);
 }
 
+/* Marker for levels zte-fttrd corrected from dBuW (30 dB high); raw levels in the tooltip */
+function opticalFixMark(o) {
+	if (!o || !o.onu_optical_fixed)
+		return '';
+	return E('span', {
+		'class': 'zfttr-pill zfttr-pill-warn',
+		'style': 'margin-left:5px;cursor:help;',
+		'title': '该光猫按 1 µW 基准上报光功率（偏高 30 dB），已自动纠正。原始上报：收光 ' +
+			fmtDbm(o.onu_rx_raw_dbm) + ' / 发光 ' + fmtDbm(o.onu_tx_raw_dbm)
+	}, '已纠偏');
+}
+
 function upstreamWavelength(mode) {
 	var m = String(mode || 'gpon').toLowerCase();
 	if (m === 'xgpon' || m === 'xgspon' || m === '10gepon_sym')
@@ -430,6 +442,7 @@ return baseclass.extend({
 	fmtOnuState: fmtOnuState,
 	fmtBytes: fmtBytes,
 	pill: pill,
+	opticalFixMark: opticalFixMark,
 	fmtTripTime: fmtTripTime,
 	hwGuardTrips: hwGuardTrips,
 	hwGuardHeldText: hwGuardHeldText,

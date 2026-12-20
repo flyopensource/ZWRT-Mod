@@ -611,7 +611,9 @@ const methods = {
 				t3_ranged: valid_t3(g.t3_ranged || '', T3_RANGED_MAX) ? (g.t3_ranged || '') : '',
 				keepalive_by_burst: g.keepalive_by_burst == '1',
 				request_password: g.request_password == '1',
-				o5_burst_watchdog: g.o5_burst_watchdog != '0'
+				o5_burst_watchdog: g.o5_burst_watchdog != '0',
+				/* dBuW optical levels from known third-party slaves */
+				onu_optical_fix: g.onu_optical_fix != '0'
 			};
 			const mgmt = mgmt_config(uci);
 
@@ -650,6 +652,9 @@ const methods = {
 						olt_rx_dbm: valid_dbm(o.olt_rx_dbm),
 						onu_rx_dbm: valid_dbm(o.onu_rx_dbm),
 						onu_tx_dbm: valid_dbm(o.onu_tx_dbm),
+						onu_optical_fixed: !!o.onu_optical_fixed,
+						onu_rx_raw_dbm: o.onu_optical_fixed ? valid_dbm(o.onu_rx_raw_dbm) : null,
+						onu_tx_raw_dbm: o.onu_optical_fixed ? valid_dbm(o.onu_tx_raw_dbm) : null,
 						data_gem: o.data_gem,
 						uptime_s: o.uptime_s || 0,
 						unis: o.unis || [],
@@ -680,6 +685,9 @@ const methods = {
 						olt_rx_dbm: null,
 						onu_rx_dbm: null,
 						onu_tx_dbm: null,
+						onu_optical_fixed: false,
+						onu_rx_raw_dbm: null,
+						onu_tx_raw_dbm: null,
 						data_gem: 0,
 						uptime_s: 0,
 						unis: [],
@@ -734,6 +742,7 @@ const methods = {
 					relocks: +(daemon?.relocks || 0),
 					rogue_alarm: rogue_alarm,
 					rogue_slot: rogue_alarm ? (daemon?.rogue_slot ?? -1) : -1,
+					onu_optical_fix: (daemon?.onu_optical_fix != null) ? !!daemon.onu_optical_fix : null,
 					online_count: daemon?.online_count || 0,
 					loid_auth: daemon?.loid_auth || null,
 					loid_invalid: !!daemon?.loid_invalid,
@@ -781,6 +790,8 @@ const methods = {
 			if (p.hw_upstream != null)
 				uci.set('zte_fttr', 'global', 'hw_upstream', p.hw_upstream ? '1' : '0');
 			uci.set('zte_fttr', 'global', 'rogue_detect', p.rogue_detect ? '1' : '0');
+			if (p.onu_optical_fix != null)
+				uci.set('zte_fttr', 'global', 'onu_optical_fix', p.onu_optical_fix ? '1' : '0');
 			uci.set('zte_fttr', 'global', 'dba_mode', new_dba);
 			if (g_mbps >= 0)
 				uci.set('zte_fttr', 'global', 'guaranteed_mbps', '' + g_mbps);

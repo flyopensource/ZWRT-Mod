@@ -43,10 +43,11 @@ return view.extend({
 				E('td', {}, api.fmtDbm(olt.tx_dbm)),
 				E('td', {}, [
 					E('span', {}, api.fmtDbm(o.onu_rx_dbm)),
-					(rxSt && rxSt.tone !== 'ok' && rxSt.tone !== 'muted') ? E('span', { 'style': 'margin-left:5px;' }, api.pill(rxSt.tone, rxSt.text)) : ''
+					(rxSt && rxSt.tone !== 'ok' && rxSt.tone !== 'muted') ? E('span', { 'style': 'margin-left:5px;' }, api.pill(rxSt.tone, rxSt.text)) : '',
+					api.opticalFixMark(o)
 				]),
 				E('td', {}, loss),
-				E('td', {}, api.fmtDbm(o.onu_tx_dbm)),
+				E('td', {}, [ E('span', {}, api.fmtDbm(o.onu_tx_dbm)), api.opticalFixMark(o) ]),
 				E('td', {}, o.onu_id >= 0 ? E('button', {
 					'type': 'button',
 					'class': 'zfttr-btn ' + (o.blocked ? '' : 'zfttr-btn-danger'),

@@ -493,6 +493,9 @@ struct fttr_onu {
 	double olt_rx_dbm;	/* OLT burst RX power via 0x03022d + UX3326 */
 	double onu_rx_dbm;	/* ONU remote RX power via OMCI ME 263 */
 	double onu_tx_dbm;	/* ONU remote TX power via OMCI ME 263 */
+	double onu_rx_raw_dbm;	/* ME 263 levels as the ONU sent them */
+	double onu_tx_raw_dbm;
+	bool onu_optical_fixed;	/* onu_rx/tx_dbm corrected from dBuW (onu_optical_fix) */
 	uint16_t omci_gem;
 	uint16_t data_gem;
 	uint16_t alloc_id;
@@ -662,6 +665,7 @@ struct fttr_cfg {
 	bool keepalive_by_burst;	/* counted bursts refresh last_seen */
 	bool request_password;	/* Request_Password after ranging, reply logged masked */
 	bool o5_burst_watchdog;	/* native: deactivate a silent ONU early (default on) */
+	bool onu_optical_fix;	/* correct ANI-G levels of vendors known to send dBuW (default on) */
 	uint8_t dba_mode;	/* enum fttr_dba_mode, read at start only */
 	/* hw DBA only. 0 = stock: assured 200000 B/s, max 1230/2460 Mb/s */
 	uint32_t guaranteed_mbps;
@@ -994,6 +998,7 @@ bool omci_olt_provision_tick(struct fttr_ctx *ctx);
 int omci_olt_poll_onu_telemetry(struct fttr_ctx *ctx, struct fttr_onu *onu);
 void omci_olt_mgmt_changed(struct fttr_ctx *ctx);
 void omci_olt_onu_forget(struct fttr_onu *onu);
+void omci_olt_optical_apply(const struct fttr_ctx *ctx, struct fttr_onu *onu);
 const char *omci_olt_mgmt_state_name(const struct fttr_ctx *ctx, const struct fttr_onu *onu);
 void omci_olt_close(struct fttr_ctx *ctx);
 

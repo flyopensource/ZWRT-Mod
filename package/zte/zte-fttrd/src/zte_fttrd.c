@@ -568,6 +568,8 @@ static void load_uci_config(struct fttr_ctx *ctx)
 	ctx->cfg.keepalive_by_burst = false;
 	ctx->cfg.request_password = false;
 	ctx->cfg.o5_burst_watchdog = true;
+	/* Not in a config kept from an older release: on */
+	ctx->cfg.onu_optical_fix = true;
 	/* No 'mgmt' section (a config kept from an older release): off */
 	ctx->cfg.mgmt_enabled = false;
 	ctx->cfg.mgmt_vid = FTTR_MGMT_VID_DEF;
@@ -649,6 +651,8 @@ static void load_uci_config(struct fttr_ctx *ctx)
 					ctx->cfg.request_password = atoi(v) != 0;
 				if ((v = uci_lookup_option_string(u, s, "o5_burst_watchdog")))
 					ctx->cfg.o5_burst_watchdog = atoi(v) != 0;
+				if ((v = uci_lookup_option_string(u, s, "onu_optical_fix")))
+					ctx->cfg.onu_optical_fix = atoi(v) != 0;
 				if ((v = uci_lookup_option_string(u, s, "drift_control_interval"))) {
 					int n = atoi(v);
 
@@ -973,6 +977,7 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	/* LOID settings in effect; never the LOID or the password themselves */
 	blobmsg_add_string(&b, "loid_auth", fttr_loid_mode_name(g_ctx.cfg.loid_mode));
 	blobmsg_add_u8(&b, "loid_invalid", g_ctx.cfg.loid_invalid);
+	blobmsg_add_u8(&b, "onu_optical_fix", g_ctx.cfg.onu_optical_fix);
 
 	void *arr = blobmsg_open_array(&b, "onus");
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
@@ -1010,6 +1015,12 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 		blobmsg_add_double(&b, "olt_rx_dbm", o->olt_rx_dbm);
 		blobmsg_add_double(&b, "onu_rx_dbm", o->onu_rx_dbm);
 		blobmsg_add_double(&b, "onu_tx_dbm", o->onu_tx_dbm);
+		/* Levels corrected from dBuW; the raw ones as the ONU sent them */
+		blobmsg_add_u8(&b, "onu_optical_fixed", o->onu_optical_fixed);
+		if (o->onu_optical_fixed) {
+			blobmsg_add_double(&b, "onu_rx_raw_dbm", o->onu_rx_raw_dbm);
+			blobmsg_add_double(&b, "onu_tx_raw_dbm", o->onu_tx_raw_dbm);
+		}
 		blobmsg_add_u32(&b, "data_gem", o->data_gem);
 		blobmsg_add_u32(&b, "uptime_s", up_s);
 		blobmsg_add_string(&b, "auth_state", fttr_auth_state_name(o->auth_state));
@@ -1229,6 +1240,9 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 		for (int i = 0; i < FTTR_MAX_ONUS; i++)
 			g_ctx.onus[i].online = false;
 	}
+	/* onu_optical_fix shows at once, not at the next ANI-G reply */
+	for (int i = 0; i < FTTR_MAX_ONUS; i++)
+		omci_olt_optical_apply(&g_ctx, &g_ctx.onus[i]);
 	fttr_sync_datapath_sysfs(&g_ctx, true);
 	/* Provisioned slaves get the new management VLAN MEs (MIB reset) */
 	if (mgmt_changed && g_ctx.hw_ready && g_ctx.cfg.enabled)

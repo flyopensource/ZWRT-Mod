@@ -1,7 +1,7 @@
 From: ZWRT-Mod <dev@zwrt.local>
-Subject: [PATCH] net: zx279133: preserve FTTR UNI 56 in_port, punt pon-untagged->Wi-Fi in D-21, and fix Connac3 WOE/reload band hints
+Subject: [PATCH] net: zx279133: fix FTTR SDT 0x0c Width-1 ZCAM, hairpin/isolation PPU, slave D-21 punt, and Connac3 WOE/reload band hints
 
-Four targeted fixes for ZX279133 FTTR and G100P Connac3 WOE datapaths:
+Six targeted fixes for ZX279133 FTTR and G100P Connac3 WOE datapaths:
 
 1. drivers/net/ethernet/zte/zx279133-np.c (zx279133_zfp_x2g5_in_fttr_prog):
    CALL 2643 strips the 0x0702/0x0703 FTTR header and leaves
@@ -11,7 +11,24 @@ Four targeted fixes for ZX279133 FTTR and G100P Connac3 WOE datapaths:
    in_port = 56 from r14[5:0] into r3[31:26] via ZFP_COPY_INSN (clr=0,
    preserving r3[15:0] GEM port) with a 1-cycle RAW guard before ST_META.
 
-2. drivers/net/ethernet/zte/zx279133-np.c (zx279133_ppu_l2br_build_prog):
+2. drivers/net/ethernet/zte/zx279133-fttr.c (zx279133_fttr_zcam_program_one):
+   SDT 0x0c is configured with tf=0x45 (Width-1 = 4 words = 16 bytes,
+   as_rsp=1 -> r56..r57, age=0). Writing 8-word Width-2 rows placed the
+   valid header byte at offset 31 and left offset 15 zero, causing 100%
+   SDT 0x0c misses (broadcast GEM 0x0ffe reflection and complete bypass of
+   zfp-fttr-hp). Switch ZX279133_FTTR_ZCAM_WORDS to 4U and pack r56 into
+   bytes[3..6], gemport into bytes[1..2] (r57[31:16], read by OEM PC 2824
+   0x040001cc000001c9), and UNI 56 into bytes[0][7:2] (r57[15:10]).
+
+3. drivers/net/ethernet/zte/zx279133-np.c & zx279133.h (zfp-fttr-l2hp,
+   zfp-fttr-hp, zfp-fttr-hp-miss):
+   Compare r2[27:10] against r57[27:10] (no nonexistent r58 in Width-1
+   rows) with full 1-cycle RAW guards; when fttr_client_isolate=1, discard
+   56->56 directly at zfp-fttr-l2hp; add zfp-fttr-hp-miss (11404..11411,
+   inside fttr-olt-hw lane 11384..11447) on SDT 0x0c MISS to discard any
+   UNI 56 ingress frame rather than broadcasting it back on GEM 0x0ffe.
+
+4. drivers/net/ethernet/zte/zx279133-np.c (zx279133_ppu_l2br_build_prog):
    On FTTR/GPON slave bridges in mode=pon-untagged (D-13u_in, in_port=6),
    untagged downstream PON frames entering D-21 Wi-Fi egress (PC 4842 ->
    d16a_low_133) carry GPON ingress metadata that QMG drops (qmg enq_drop),
@@ -21,12 +38,12 @@ Four targeted fixes for ZX279133 FTTR and G100P Connac3 WOE datapaths:
    0 golden slots). LAN->Wi-Fi, Wi-Fi->PON (D-13u_eg), FTTR UNI 56->Wi-Fi,
    and all Master/non-pon-untagged PPU images stay unchanged.
 
-3. drivers/net/ethernet/zte/zx279133-woe.c (zte_woe_133_program_mt7916_fmt):
+5. drivers/net/ethernet/zte/zx279133-woe.c (zte_woe_133_program_mt7916_fmt):
    Match stock G100P np.ko woe_rx_setup by setting BIT(1)
    (rxdring_rdp_minus1_en=1) in ZX133_WOE_RING_STEP_CFG (0x4d8c) when
    w->rx_connac3 is true; keep 0x00000000U on non-Connac3 boards (AV5).
 
-4. drivers/net/ethernet/zte/zx279133-wifi.c (zx279133_wifi_classify_netdev):
+6. drivers/net/ethernet/zte/zx279133-wifi.c (zx279133_wifi_classify_netdev):
    Guard strstr(n, "phy1") || strstr(n, "phy2") with !strstr(n, ".0-") so
    single-wiphy multi-radio band-0 interfaces after mt7996e reload (such as
    phy1.0-ap0 / phy2.0-ap0) classify as band 0 (even vport 16) immediately
@@ -34,11 +51,96 @@ Four targeted fixes for ZX279133 FTTR and G100P Connac3 WOE datapaths:
 
 Signed-off-by: ZWRT-Mod <dev@zwrt.local>
 ---
+diff --git a/drivers/net/ethernet/zte/zx279133-fttr.c b/drivers/net/ethernet/zte/zx279133-fttr.c
+index 9ae8f4f..e8fdc5e 100644
+--- a/drivers/net/ethernet/zte/zx279133-fttr.c
++++ b/drivers/net/ethernet/zte/zx279133-fttr.c
+@@ -33,7 +33,8 @@
+ 
+ #include "zx279133.h"
+ 
+-#define ZX279133_FTTR_ZCAM_WORDS	8U
++#define ZX279133_FTTR_ZCAM_WORDS	4U
++static_assert(ZX279133_FTTR_ZCAM_WORDS == 4U);
+ /*
+  * 8 slaves with many clients each overflowed 512. The SDT 0x0c rows share
+  * the 4 x 5 x 256 host ZCAM, so stay well below it; a row that does not fit
+@@ -212,10 +213,10 @@ static int zx279133_fttr_zcam_program_one(struct zx279133_eth *eth,
+ 					  const u8 *mac, u16 vid, u16 gemport)
+ {
+ 	struct zte_nppt *np = eth->flow_offload;
+-	u8 key[8], rsp[16] = {}, hash_key[16] = {};
+-	u8 *header;
++	u8 key[8], hash_key[16] = {};
++	u8 *bytes, *header;
+ 	u32 actual[16];
+-	u32 r56, r57;
++	u32 r56;
+ 	unsigned int i;
+ 	int ret;
+ 
+@@ -233,22 +234,20 @@ static int zx279133_fttr_zcam_program_one(struct zx279133_eth *eth,
+ 	memcpy(hash_key, key, sizeof(key));
+ 
+ 	/*
+-	 * 16-byte SDT 0x0c (tf=0x45, as_rsp=1) response -> PPU r56..r59:
++	 * 4-word (16-byte) Width-1 SDT 0x0c (tf=0x45, as_rsp=1, age=0) row:
+ 	 *  - SE hardware sets r56[31]=1 on ZCAM MISS (OEM PC 2727..2729 & 2815);
+ 	 *    a valid ZCAM HIT response MUST keep r56[31]=0.
+-	 *  - r56 (rsp[12..15] LE): qid[24:22] | hw_port[21:16] | 0x0702[15:0]
+-	 *  - r57 (rsp[8..11]  LE): gemport[15:0]
+-	 *  - r58 (rsp[4..7]   LE): (56 << 12) | gemport[11:0], compared by
+-	 *    zfp-fttr-hp with [in-port][ingress GEM] of the frame
++	 *  - bytes[15]     header: BIT(7) | (1 << 5) | miniolt_hash_table_id
++	 *  - bytes[7..14]  8-byte key: mac[5..0], vid_lo, vid_hi
++	 *  - bytes[3..6]   r56 LE: qid[24:22] | hw_port[21:16] | 0x0702[15:0]
++	 *  - bytes[1..2]   r57[31:16] LE: gemport[11:0] (read by OEM PC 2824
++	 *    0x040001cc000001c9 ST_PKT16 [h1+14] <- r57[31:16])
++	 *  - bytes[0]      r57[15:8]: (UNI 56 << 2) -> r57[15:10] = 56, so
++	 *    r57[27:10] = (egress_gem[11:0] << 6) | 56 for zfp-fttr-hp
+ 	 */
+ 	r56 = (((u32)(ZX279133_FTTR_SSCH_QID & 0x7U)) << 22) |
+ 	      (((u32)(eth->primary_hw_port & 0x3fU)) << 16) |
+ 	      (u32)ZX279133_ZX201_FTTR_TPID;
+-	r57 = (u32)gemport;
+-	put_unaligned_le32(((u32)ZX279133_ZX201_FTTR_UNI_PORT << 12) |
+-			   (gemport & 0x0fffU), rsp + 4);
+-	put_unaligned_le32(r57, rsp + 8);
+-	put_unaligned_le32(r56, rsp + 12);
+ 
+ 	ret = zte_nppt_zcam_alloc(np, hash_key, eth->miniolt_hash_table_id,
+ 				  &row->block, &row->cell, &row->addr);
+@@ -263,8 +262,11 @@ static int zx279133_fttr_zcam_program_one(struct zx279133_eth *eth,
+ 	}
+ 
+ 	memset(row->installed, 0, sizeof(row->installed));
+-	header = (u8 *)(row->installed + ZX279133_FTTR_ZCAM_WORDS) - 1;
+-	memcpy(header - sizeof(key) - sizeof(rsp), rsp, sizeof(rsp));
++	bytes = (u8 *)row->installed;
++	header = bytes + ZX279133_FTTR_ZCAM_WORDS * sizeof(u32) - 1U;
++	bytes[0] = (u8)((ZX279133_ZX201_FTTR_UNI_PORT & 0x3fU) << 2);
++	put_unaligned_le16(gemport & 0x0fffU, &bytes[1]);
++	put_unaligned_le32(r56, &bytes[3]);
+ 	memcpy(header - sizeof(key), key, sizeof(key));
+ 	*header = BIT(7) | ((ZX279133_FTTR_ZCAM_WORDS / 4U) << 5) |
+ 		  (eth->miniolt_hash_table_id & 0x1fU);
 diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
-index 313163e..091b68c 100644
+index 313163e..40221ef 100644
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -8385,16 +8385,18 @@ static const u64 zx279133_ppu_comp_d20_core_prog[ZX279133_PPU_COMP_D20_CORE_WORD
+@@ -5427,7 +5427,10 @@ static_assert(ZFP_WOE_HIGH_OVERLAY_PC + ZFP_WOE_HIGH_OVERLAY_WORDS == ZFP_L2B_WI
+ 	      (ZFP_FTTR_L2HP_WORDS % 4U) == 0U &&
+ 	      ZFP_FTTR_L2HP_PC + ZFP_FTTR_L2HP_WORDS == ZFP_FTTR_HP_PC &&
+ 	      (ZFP_FTTR_HP_WORDS % 4U) == 0U &&
+-	      ZFP_FTTR_HP_PC + ZFP_FTTR_HP_WORDS <= ZFP_FTTR_OLT_LANE_END &&
++	      ZFP_FTTR_HP_PC + ZFP_FTTR_HP_WORDS == ZFP_FTTR_HP_MISS_PC &&
++	      (ZFP_FTTR_HP_MISS_PC % 4U) == 0U &&
++	      (ZFP_FTTR_HP_MISS_WORDS % 4U) == 0U &&
++	      ZFP_FTTR_HP_MISS_PC + ZFP_FTTR_HP_MISS_WORDS <= ZFP_FTTR_OLT_LANE_END &&
+ 	      ZFP_FTTR_OLT_LANE_END <= ZFP_ZONE_E2A_END);
+ static_assert(ZFP_ZONE_E2A_END == ZFP_ZONE_E2B_START &&
+ 	      ZFP_TUN_PC == ZFP_ZONE_E2B_START &&
+@@ -8385,16 +8388,18 @@ static const u64 zx279133_ppu_comp_d20_core_prog[ZX279133_PPU_COMP_D20_CORE_WORD
  #define ZFP_RSS2_EXIT_B_PC		(ZFP_RSS2_PC + 167U)
  
  static const u64 zx279133_zfp_x2g5_in_fttr_prog[ZFP_X2G5_IN_WORDS] = {
@@ -63,7 +165,175 @@ index 313163e..091b68c 100644
  	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
  	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
  };
-@@ -9526,7 +9528,8 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+@@ -8519,7 +8524,8 @@ static_assert(ZX279133_D13_EG_UNTAG_PC == 5457U &&
+  * when armed, continues to the egress for 56 -> 56. Disarmed, the block
+  * behaves exactly like the original word.
+  */
+-static void zx279133_fttr_l2hp_build(u64 prog[ZFP_FTTR_L2HP_WORDS], bool arm)
++static void zx279133_fttr_l2hp_build(u64 prog[ZFP_FTTR_L2HP_WORDS], bool arm,
++				     bool isolate)
+ {
+ 	static const u16 cont[2] = {
+ 		ZX279133_D13_EG_UNTAG_PC + 1U, ZX279133_D13_EXT_EG_TAG_PC + 1U,
+@@ -8534,8 +8540,10 @@ static void zx279133_fttr_l2hp_build(u64 prog[ZFP_FTTR_L2HP_WORDS], bool arm)
+ 		prog[4U * e + 1U] = ZFP_CBR_INSN(ZFP_L2B_SAME_PORT_PUNT_PC, 14U, 0U,
+ 						 6U, ZX279133_ZX201_FTTR_UNI_PORT,
+ 						 1U);
+-		prog[4U * e + 2U] = ZX279133_PPU_JMP_INSN(arm ? cont[e] :
+-							  ZFP_L2B_SAME_PORT_PUNT_PC,
++		prog[4U * e + 2U] = ZX279133_PPU_JMP_INSN(isolate ?
++							  ZFP_PPU_DISCARD_PC :
++							  (arm ? cont[e] :
++							   ZFP_L2B_SAME_PORT_PUNT_PC),
+ 							  pc + 2U);
+ 		prog[4U * e + 3U] = ZX279133_PPU_IDLE_INSN;
+ 	}
+@@ -8544,7 +8552,7 @@ static void zx279133_fttr_l2hp_build(u64 prog[ZFP_FTTR_L2HP_WORDS], bool arm)
+ /*
+  * zfp-fttr-hp @ Zone E2A PC 11392..11403, entered from the zfp-fttr ZCAM HIT
+  * path (ZFP_FTTR_TX_PC + 6). meta[0x1858]: [31:26] in-port, [11:0] ingress
+- * GEM. r58 = (56 << 12) | egress GEM, so one 18-bit compare drops a frame
++ * GEM. r57[27:10] = (egress GEM << 6) | 56, so one 18-bit compare drops a frame
+  * that would leave by the GEM it entered on; with client isolation every
+  * 56 -> 56 frame drops. Only bridged frames get here from in-port 56:
+  * zx279133_flow_parse() keeps routed UNI 56 -> UNI 56 flows on the CPU.
+@@ -8557,34 +8565,53 @@ static void zx279133_fttr_hp_build(u64 prog[ZFP_FTTR_HP_WORDS], bool isolate,
+ {
+ 	prog[0] = ZFP_LD_META_1858_R2_INSN;
+ 	prog[1] = 0x0000000000000000ULL; /* load-use guard */
+-	prog[2] = ZFP_COPY_INSN(2U, 12U, 2U, 26U, 6U); /* r2[17:12] <- in-port */
++	prog[2] = ZFP_COPY_INSN(2U, 16U, 2U, 0U, 12U); /* r2[27:16] <- in-gem */
+ 	prog[3] = 0x0000000000000000ULL; /* RAW guard */
+-	prog[4] = isolate ?
+-		  ZFP_CBR_INSN(ZFP_PPU_DISCARD_PC, 2U, 12U, 6U,
++	prog[4] = ZFP_COPY_INSN(2U, 10U, 2U, 26U, 6U); /* r2[15:10] <- in-port */
++	prog[5] = 0x0000000000000000ULL; /* RAW guard */
++	prog[6] = isolate ?
++		  ZFP_CBR_INSN(ZFP_PPU_DISCARD_PC, 2U, 10U, 6U,
+ 			       ZX279133_ZX201_FTTR_UNI_PORT, 0U) :
+-		  0x0000000000000000ULL;
+-	prog[5] = ZFP_CBR_REG_INSN(ZFP_PPU_DISCARD_PC, 2U, 0U, 58U, 0U, 18U, 0U);
+-	prog[6] = ZFP_FTTR_TX_HIT_ST_INSN;
++		  ZFP_CBR_REG_INSN(ZFP_PPU_DISCARD_PC, 2U, 10U, 57U, 10U,
++				   18U, 0U);
++	prog[7] = ZFP_FTTR_TX_HIT_ST_INSN;
+ 	/*
+ 	 * r2 = r56[31] as PC 11319 leaves it (0 on HIT), what 739 returns to
+ 	 * OEM PC 346/923 with; no OEM reader there is proven or excluded.
+ 	 */
+-	prog[7] = ZFP_FTTR_TX_MISS_FLAG_INSN;
++	prog[8] = ZFP_FTTR_TX_MISS_FLAG_INSN;
+ 	/*
+ 	 * G24 runtime word: a frame whose flow chose the FTTR priority queue
+ 	 * (r16[18:16] == 5; zfp-l2b leaves 0 there for bridged frames) returns
+ 	 * at once (a "ret" below 8192, CBR cannot reach E2A) instead of taking
+ 	 * the Q4 stamp at ZFP_FTTR_TX_PC + 7.
+ 	 */
+-	prog[8] = prio ?
++	prog[9] = prio ?
+ 		  ZFP_CBR_INSN(ZFP_FTTR_RET_PC, 16U, 16U, 3U,
+ 			       ZX279133_FTTR_PRIO_QID, 0U) :
+ 		  0x0000000000000000ULL;
+-	prog[9] = ZX279133_PPU_JMP_INSN(ZFP_FTTR_TX_PC + 7U, ZFP_FTTR_HP_PC + 9U);
+-	prog[10] = ZX279133_PPU_IDLE_INSN;
++	prog[10] = ZX279133_PPU_JMP_INSN(ZFP_FTTR_TX_PC + 7U, ZFP_FTTR_HP_PC + 10U);
+ 	prog[11] = ZX279133_PPU_IDLE_INSN;
+ }
+ 
++/*
++ * zfp-fttr-hp-miss @ Zone E2A PC 11404..11411, entered on SDT 0x0c MISS
++ * (ZFP_FTTR_TX_PC + 5): discard any UNI 56 ingress frame instead of sending
++ * it back onto broadcast GEM 0x0ffe (preventing reflection / L2 storms).
++ * WAN/LAN/Wi-Fi BC/MC frames continue to ZFP_FTTR_MISS_PC (11325 / mcgem).
++ */
++static const u64 zx279133_zfp_fttr_hp_miss_prog[ZFP_FTTR_HP_MISS_WORDS] = {
++	ZFP_LD_META_1858_R2_INSN,
++	0x0000000000000000ULL, /* load-use guard */
++	ZFP_CBR_INSN(ZFP_PPU_DISCARD_PC, 2U, 26U, 6U,
++		     ZX279133_ZX201_FTTR_UNI_PORT, 0U),
++	ZFP_FTTR_TX_MISS_FLAG_INSN,
++	ZX279133_PPU_JMP_INSN(ZFP_FTTR_MISS_PC, ZFP_FTTR_HP_MISS_PC + 4U),
++	ZX279133_PPU_IDLE_INSN,
++	ZX279133_PPU_IDLE_INSN,
++	ZX279133_PPU_IDLE_INSN,
++};
++
+ static const u64 zx279133_zfp_x2g5_core_fttr_prog[ZFP_X2G5_CORE_WORDS +
+ 						  ZFP_X2G5_STUB_C_WORDS] = {
+ 	/*  5324 */ ZFP_CBR_CMP_INSN(5339U, 20U, 0U, 14U, 60U, 5U),
+@@ -8637,7 +8664,8 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
+ 		u64 hp[ZFP_FTTR_L2HP_WORDS + ZFP_FTTR_HP_WORDS];
+ 		bool hp_ok = !zx279133_ppu_check_idle_range(fw, ZFP_FTTR_L2HP_PC,
+ 							    ZFP_FTTR_L2HP_WORDS +
+-							    ZFP_FTTR_HP_WORDS);
++							    ZFP_FTTR_HP_WORDS +
++							    ZFP_FTTR_HP_MISS_WORDS);
+ 
+ 		memcpy(tx, zx279133_zfp_fttr_tx_prog, sizeof(tx));
+ 		WRITE_ONCE(eth->fttr_hp_loaded, false);
+@@ -8645,7 +8673,7 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
+ 		WRITE_ONCE(eth->fttr_hp_isolate, false);
+ 		WRITE_ONCE(eth->fttr_hp_prio, false);
+ 		if (hp_ok) {
+-			zx279133_fttr_l2hp_build(hp, false);
++			zx279133_fttr_l2hp_build(hp, false, false);
+ 			zx279133_fttr_hp_build(hp + ZFP_FTTR_L2HP_WORDS, false,
+ 					       false);
+ 			for (i = 0; i < ARRAY_SIZE(hp); i += 4) {
+@@ -8654,13 +8682,23 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
+ 				if (ret)
+ 					return ret;
+ 			}
++			for (i = 0; i < ZFP_FTTR_HP_MISS_WORDS; i += 4) {
++				ret = zx279133_ppu_hash_write(
++					eth, ZFP_FTTR_HP_MISS_PC + i,
++					&zx279133_zfp_fttr_hp_miss_prog[i]);
++				if (ret)
++					return ret;
++			}
++			tx[5] = ZX279133_PPU_BR_INSN(ZFP_FTTR_HP_MISS_PC,
++						     ZFP_FTTR_TX_PC + 6U,
++						     0x1000U);
+ 			tx[6] = ZX279133_PPU_JMP_INSN(ZFP_FTTR_HP_PC,
+ 						      ZFP_FTTR_TX_PC + 6U);
+ 		} else {
+ 			dev_warn(eth->dev,
+ 				 "FTTR hairpin PCs %u..%u not idle; slave to slave stays on the CPU\n",
+ 				 ZFP_FTTR_L2HP_PC,
+-				 ZFP_FTTR_HP_PC + ZFP_FTTR_HP_WORDS - 1U);
++				 ZFP_FTTR_HP_MISS_PC + ZFP_FTTR_HP_MISS_WORDS - 1U);
+ 		}
+ 		for (i = 0; i < ZFP_FTTR_TX_WORDS; i += 4) {
+ 			ret = zx279133_ppu_hash_write(
+@@ -8854,6 +8892,7 @@ static int zx279133_fttr_hp_words_sync_locked(struct zx279133_eth *eth,
+ 					      bool arm, bool isolate, bool prio)
+ {
+ 	u64 hp[ZFP_FTTR_L2HP_WORDS + ZFP_FTTR_HP_WORDS];
++	bool l2hp_dirty;
+ 	unsigned int i;
+ 	u32 gate;
+ 	int ret = 0;
+@@ -8868,7 +8907,9 @@ static int zx279133_fttr_hp_words_sync_locked(struct zx279133_eth *eth,
+ 	if (arm == eth->fttr_l2hp_armed && isolate == eth->fttr_hp_isolate &&
+ 	    prio == eth->fttr_hp_prio)
+ 		return 0;
+-	zx279133_fttr_l2hp_build(hp, arm);
++	l2hp_dirty = (arm != eth->fttr_l2hp_armed) ||
++		     (isolate != eth->fttr_hp_isolate);
++	zx279133_fttr_l2hp_build(hp, arm, isolate);
+ 	zx279133_fttr_hp_build(hp + ZFP_FTTR_L2HP_WORDS, isolate, prio);
+ 	mutex_lock(&eth->np_ind_lock);
+ 	gate = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
+@@ -8885,7 +8926,7 @@ static int zx279133_fttr_hp_words_sync_locked(struct zx279133_eth *eth,
+ 		if (!ret)
+ 			WRITE_ONCE(eth->fttr_hp_prio, prio);
+ 	}
+-	for (i = 0; !ret && arm != eth->fttr_l2hp_armed &&
++	for (i = 0; !ret && l2hp_dirty &&
+ 	     i < ZFP_FTTR_L2HP_WORDS; i += 4) {
+ 		ret = zx279133_ppu_hash_write(eth, ZFP_FTTR_L2HP_PC + i, &hp[i]);
+ 		if (!ret && i + 4U == ZFP_FTTR_L2HP_WORDS)
+@@ -9523,7 +9564,8 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
  		ut->armed = (u8)ut_idx;
  	}
  	{
@@ -73,8 +343,7 @@ index 313163e..091b68c 100644
  
  		memset(d21_prog, 0,
  		       sizeof(u64) * ZX279133_PPU_L2BR_D21_WORDS);
-@@ -9601,9 +9604,33 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
- 			if (!want_d21_tagged)
+@@ -9602,8 +9644,32 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
  				d21_prog[10] = zx279133_ppu_cbr_raw(1591U, 2U,
  								    4U, 1U,
  								    0U, true);
@@ -109,7 +378,8 @@ index 313163e..091b68c 100644
  			/*
  			 * Two or more isolated VAPs in one hardware bridge:
  			 * route Wi-Fi egress through zfp-l2b-wifi-iso. With none
-@@ -9626,9 +9653,11 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+@@ -9625,10 +9691,12 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+ 				}
  			}
  			if (want_iso) {
 +				u16 jmp_idx = want_pon_untag_wifi ? 13U : 11U;
@@ -123,6 +393,25 @@ index 313163e..091b68c 100644
  			}
  
  			ut->fall_target = ZX279133_PPU_L2BR_D21_PC;
+@@ -11380,7 +11448,7 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+ 				u64 l2hp[ZFP_FTTR_L2HP_WORDS];
+ 				unsigned int i;
+ 
+-				zx279133_fttr_l2hp_build(l2hp, false);
++				zx279133_fttr_l2hp_build(l2hp, false, false);
+ 				for (i = 0; i < ZFP_FTTR_L2HP_WORDS; i += 4)
+ 					(void)zx279133_ppu_hash_write(
+ 						eth, ZFP_FTTR_L2HP_PC + i,
+@@ -11423,7 +11491,8 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+ 			if (had_fttr && READ_ONCE(eth->fttr_hp_loaded)) {
+ 				usleep_range(10, 20);
+ 				(void)zx279133_ppu_scrub_idle_range(
+-					eth, ZFP_FTTR_HP_PC, ZFP_FTTR_HP_WORDS);
++					eth, ZFP_FTTR_HP_PC,
++					ZFP_FTTR_HP_WORDS + ZFP_FTTR_HP_MISS_WORDS);
+ 				/* zfp-l2b may still jump here: leave it disarmed */
+ 				if (!READ_ONCE(eth->ppu_l2br_ext_active))
+ 					(void)zx279133_ppu_scrub_idle_range(
 diff --git a/drivers/net/ethernet/zte/zx279133-wifi.c b/drivers/net/ethernet/zte/zx279133-wifi.c
 index c5943db..f659276 100644
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
@@ -158,3 +447,22 @@ index 9b84a2d..d7ee6eb 100644
  
  	/*
  	 * OEM f7005mv3/np.ko woeExtModeQueueInit + woeOtherSetting:
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index d72f716..0aac26a 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -196,11 +196,13 @@
+  * check of the zfp-fttr encap (entered by JMP from ZFP_FTTR_TX_PC + 6).
+  */
+ #define ZFP_FTTR_OLT_LANE_PC			11384U	/* fttr-olt-hw lane */
+-#define ZFP_FTTR_OLT_LANE_END			11448U	/* 11404..11447 reserve */
++#define ZFP_FTTR_OLT_LANE_END			11448U	/* 11412..11447 reserve */
+ #define ZFP_FTTR_L2HP_PC			ZFP_FTTR_OLT_LANE_PC
+ #define ZFP_FTTR_L2HP_WORDS			8U
+ #define ZFP_FTTR_HP_PC				(ZFP_FTTR_L2HP_PC + ZFP_FTTR_L2HP_WORDS)
+ #define ZFP_FTTR_HP_WORDS			12U
++#define ZFP_FTTR_HP_MISS_PC			(ZFP_FTTR_HP_PC + ZFP_FTTR_HP_WORDS)
++#define ZFP_FTTR_HP_MISS_WORDS			8U
+ /* Wired/WAN lane of Zone E2A: everything of that lane stays in here. */
+ #define ZFP_WIRED_WAN_START			11576U
+ #define ZFP_WIRED_WAN_END			11608U

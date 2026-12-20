@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Configurations kept from older versions have wan_interface 'wan'. On a
+# router without a network interface named 'wan' that leaves the slaves'
+# WAN LED state unknown: switch to auto-detect. Idempotent.
+
+[ "$(uci -q get zte_roompon.global.wan_interface)" = "wan" ] || exit 0
+[ "$(uci -q get network.wan)" = "interface" ] && exit 0
+
+uci -q set zte_roompon.global.wan_interface='auto'
+uci -q commit zte_roompon
+
+exit 0

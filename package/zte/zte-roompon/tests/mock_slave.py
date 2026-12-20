@@ -65,7 +65,7 @@ NAMES = {
 SLAVE_HANDLED = [11, 4, 5, 8, 22, 10, 9, 13, 7, 14, 18, 21, 31, 17, 35, 36]
 NO_MF = [i for i in SLAVE_HANDLED if i != 31]
 SLAVE_BINARY = list(range(1, 24)) + list(range(30, 36))
-MASTER_CAP = list(range(0, 24)) + list(range(30, 37)) + [44, 46]
+MASTER_CAP = list(range(0, 24)) + list(range(30, 37)) + [46]   # 44 only by list master_cap
 
 fails = 0
 procs = []
@@ -423,11 +423,11 @@ def main():
           "CAP answer: type 1, rpcMethod Response, Status 0 (AV5 0x142bc)")
     check("31/ID_FTTR_MF_CMDREQ_M_TO_S" in mc and "32/ID_FTTR_MF_CMDRESP_S_TO_M" in mc
           and "5/ID_FTTR_WANLEDSTATUS_MASTER_TO_SLAVE" in mc
-          and "44/ID_FTTR_ZSCP_PERF_DATA_SLAVE_AND_MASTER" in mc
+          and "44/ID_FTTR_ZSCP_PERF_DATA_SLAVE_AND_MASTER" not in mc
           and "46/ID_FTTR_CUSTOMIZE_END" in mc,
-          "MasterCapInStr has '%d/%s' entries for 5, 31, 32, 44, 46")
+          "MasterCapInStr has '%d/%s' entries for 5, 31, 32, 46, not 44 (perf off by default)")
     check(all("/" in x for x in mc) and len(mc) == len(MASTER_CAP),
-          "MasterCapInStr: %d entries 0-23, 30-36, 44, 46" % len(mc))
+          "MasterCapInStr: %d entries 0-23, 30-36, 46" % len(mc))
     check(p.get("BinaryCmptlist") == [NAMES[i] for i in SLAVE_BINARY + [44, 45]],
           "BinaryCmptlist = G1615 own list + 44, 45 (AV5 names)")
 
@@ -711,6 +711,7 @@ def main():
     check(json.load(open(state)) == [], "forget clears the state file")
 
     zscp_tests(restart_with)
+    wan_cap_tests(restart_with, srv)
 
 
 def zscp_tests(restart_with):
@@ -940,6 +941,100 @@ def stall_test():
           "timed-out queued MF SET never sent late: MF sent %s" % sent)
     check(out.get("mf", {}).get("error") == "send failed" and out.get("via") == "zscp",
           "queued MF SET dropped at its timeout, then ZSCP: %s" % out)
+
+
+def wan_cap_tests(restart_with, srv):
+    # 19. list master_cap: 44 (ZSCP perf) advertised only when listed
+    restart_with("".join("\tlist master_cap '%d'\n" % i for i in MASTER_CAP[:-1] + [44, 46]))
+    t, r = post_json(cap_msg(SLAVE_MAC17, SLAVE_HANDLED + [44]), compress="stock")
+    mc = r.get("parameter", {}).get("MasterCapInStr", [])
+    check("44/ID_FTTR_ZSCP_PERF_DATA_SLAVE_AND_MASTER" in mc and len(mc) == len(MASTER_CAP) + 1
+          and mc[-1] == "46/ID_FTTR_CUSTOMIZE_END",
+          "list master_cap with 44: perf advertised, %d entries, end marker last" % len(mc))
+
+    # 20. WAN auto-detect (wan_interface auto) against a fake netifd
+    fake = os.path.join(QROOT, "fake_netifd")
+    if not os.path.exists(fake):
+        print("skip  WAN auto-detect: no %s (build tests/fake_netifd.c)" % fake)
+        return
+    dumpf = os.path.join(WORK, "netifd.json")
+
+    def netifd(*ifs):
+        with open(dumpf + ".tmp", "w") as f:
+            json.dump({"interface": list(ifs)}, f)
+        os.replace(dumpf + ".tmp", dumpf)
+
+    def ifc(name, proto, up, route=None):
+        d = {"interface": name, "proto": proto, "up": up, "route": []}
+        if route:
+            d["route"] = [{"target": route, "mask": 0, "nexthop": "192.0.2.1"}]
+        return d
+
+    def wan():
+        rc, st, _ = ubus("status")
+        return (st or {}).get("wan_state"), (st or {}).get("wan_interface")
+
+    def wait_wan(want, tmo=14):
+        end = time.time() + tmo
+        while time.time() < end:
+            w = wan()
+            if w == want:
+                return w
+            time.sleep(1)
+        return wan()
+
+    def led(n0):
+        return [e[2] for e in srv.events[n0:] if e[1] == 5]
+
+    lan = ifc("lan", "static", True, "0.0.0.0")
+    netifd(lan, ifc("loopback", "static", True), ifc("fttr0", "dhcp", True, "0.0.0.0"))
+    procs.insert(1, subprocess.Popen(q(fake, "-s", SOCK, dumpf)))
+    time.sleep(0.5)
+    restart_with("")
+    n0 = len(srv.events)
+    register(SLAVE_IP, SLAVE_MAC, SLAVE_MAC17, SLAVE_HANDLED)
+    srv.wait(n0 + 3)
+    time.sleep(0.5)
+    check(wan() == ("unknown", None) and not led(n0),
+          "WAN auto: lan/loopback/fttr0 only -> unknown, no event 5: %s %s" % (wan(), led(n0)))
+
+    n0 = len(srv.events)
+    netifd(lan, ifc("wg0", "wireguard", True, "0.0.0.0"), ifc("vpn0", "openvpn", True, "::"),
+           ifc("iptv", "dhcp", True), ifc("guest", "static", True))
+    restart_with("")
+    time.sleep(1)
+    check(wan() == ("unknown", None) and not led(n0),
+          "WAN auto: VPN protos and candidates without a default route -> unknown, no event 5")
+
+    n0 = len(srv.events)
+    netifd(lan, ifc("wg0", "wireguard", True, "0.0.0.0"), ifc("wan", "pppoe", True, "0.0.0.0"))
+    restart_with("")
+    time.sleep(1)
+    w = wan()
+    check(w == ("up", "wan") and led(n0) == [b"\x01\0\0\0"],
+          "WAN auto: pppoe wan with a default route -> up on wan, LED on pushed: %s %s"
+          % (w, led(n0)))
+
+    n0 = len(srv.events)
+    netifd(lan, ifc("wg0", "wireguard", True, "0.0.0.0"), ifc("wan", "pppoe", False))
+    w = wait_wan(("down", "wan"))
+    time.sleep(0.5)
+    check(w == ("down", "wan") and led(n0) == [b"\0\0\0\0"],
+          "WAN auto: picked wan loses its route -> down on wan, LED off pushed: %s %s"
+          % (w, led(n0)))
+
+    n0 = len(srv.events)
+    netifd(lan, ifc("wg0", "wireguard", True, "0.0.0.0"))
+    w = wait_wan(("unknown", None))
+    check(w == ("unknown", None) and not led(n0),
+          "WAN auto: wan gone from netifd -> unknown, no event 5: %s %s" % (w, led(n0)))
+
+    n0 = len(srv.events)
+    netifd(lan, ifc("wan6", "dhcpv6", True, "::"))
+    w = wait_wan(("up", "wan6"))
+    time.sleep(0.5)
+    check(w == ("up", "wan6") and led(n0) == [b"\x01\0\0\0"],
+          "WAN auto: dhcpv6 wan6 with ::/0 -> up, LED on pushed: %s %s" % (w, led(n0)))
 
 
 try:

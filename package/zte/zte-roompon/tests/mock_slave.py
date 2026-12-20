@@ -579,6 +579,18 @@ def main():
     send_event(12, cjson_print(wifi("AA:BB:CC:00:00:01", clear=True,
                                     name="FSU_WIFI_BSSID_CONFLICT")))
     check(active() == [], "BSSID_CONFLICT_CLEAR clears it")
+    send_event(12, cjson_print(wifi("AA:BB:CC:00:00:03")))
+    send_event(12, cjson_print(wifi("AA:BB:CC:00:00:04")))
+    check(len(active()) == 2, "two instances before zero-BSSID clear")
+    send_event(12, cjson_print(wifi("00:00:00:00:00:00", clear=True)))
+    check(active() == [], "_CLEAR with all-zero BSSID clears every instance")
+    long_name = "X" * 300 + "PON_EXCEPTION"
+    send_event(12, cjson_print({"eventName": long_name, "eventType": "ALARM",
+                                "parameters": {"reason": "lowercase-" + "r" * 300}}))
+    time.sleep(0.5)
+    rc, info, _ = ubus("info", {"mac": SLAVE_MAC17})
+    check(rc == 0 and info.get("alarms_active") == [],
+          "over-long alarm name is not kept active, daemon still answers")
 
     def pon(reason, power, clear=False):
         return {"eventName": "FSU_UPLINK_PON_EXCEPTION" + ("_CLEAR" if clear else ""),

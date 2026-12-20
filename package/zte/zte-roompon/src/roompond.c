@@ -1767,11 +1767,13 @@ static json_object *parse_body_json(const uint8_t *b, size_t len)
  * Active alarms are keyed by name + instance field. Stock builds the raise
  * and its _CLEAR from the same record, so the field is the same in both:
  * cspd sends FSU_UPLINK_PON_EXCEPTION[_CLEAR] with parameters.reason
- * TRANSMIT_OPTICAL_POWER or RECEIVE_OPTICAL_POWER (two instances), mqttd
- * zscp_deal_wifi_{name,bssid}_conflict(rec, raise) fills BSSID from the
- * same record for raise and clear. SSID_NAME is not used: a name conflict
- * is fixed by renaming. Other names have one instance. A _CLEAR without
- * the field clears every instance of the name.
+ * TRANSMIT_OPTICAL_POWER or RECEIVE_OPTICAL_POWER (two instances). For the
+ * WiFi conflicts BSSID is inferred, not traced to the FSU sender: the AV5
+ * FMU twin zscp_deal_wifi_{name,bssid}_conflict(rec, raise) fills SSID and
+ * BSSID from one record for raise and clear, and the fttr builders have the
+ * same layout. SSID_NAME is not used: a name conflict is fixed by renaming.
+ * Other names have one instance. A _CLEAR without the field (or with an
+ * all-zero BSSID) clears every instance of the name.
  */
 static const char *zscp_alarm_inst(const char *name, json_object *o)
 {
@@ -1786,7 +1788,9 @@ static const char *zscp_alarm_inst(const char *name, json_object *o)
 	if (!f || !json_object_object_get_ex(o, "parameters", &p))
 		return "";
 	v = jstr(p, f);
-	return v ? v : "";
+	if (!v || !strcmp(v, "00:00:00:00:00:00"))
+		return "";
+	return v;
 }
 
 static void zscp_alarm(struct rp_slave *s, json_object *o)
@@ -1800,6 +1804,8 @@ static void zscp_alarm(struct rp_slave *s, json_object *o)
 	if (!name || !*name)
 		return;
 	nl = strlen(name);
+	if (nl >= sizeof(base))	/* stock names fit in 64 bytes */
+		return;
 	if (nl > 6 && !strcmp(name + nl - 6, "_CLEAR")) {
 		snprintf(base, sizeof(base), "%.*s", (int)(nl - 6), name);
 		inst = zscp_alarm_inst(base, o);

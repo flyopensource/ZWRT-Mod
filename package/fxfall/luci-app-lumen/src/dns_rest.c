@@ -468,14 +468,14 @@ static int dns_dynv6(bool is_del, const char *id, const char *ukey,
 		norm[--flen] = '\0';
 
 	if (!is_del && flen > 0 && (strcmp(rtype, "A") == 0 || strcmp(rtype, "AAAA") == 0)) {
-		char ez[256], etok[192], eval[128], pq[512], url[640];
+		char ez[256], etok[192], eval[128], pq[640], url[704];
 		lumen_url_encode(norm, ez, sizeof(ez));
 		lumen_url_encode(tok ? tok : "", etok, sizeof(etok));
 		lumen_url_encode(val, eval, sizeof(eval));
 		snprintf(pq, sizeof(pq), "/api/update?zone=%s&token=%s&%s=%s",
 			ez, etok, strcmp(rtype, "AAAA") == 0 ? "ipv6" : "ipv4", eval);
 		tls_ep(url, sizeof(url), "dynv6", "com", pq);
-		lumen_http_req_t ureq = { .method = "GET", .url = url };
+		lumen_http_req_t ureq = { .method = "GET", .url = url, .timeout_sec = 20 };
 		lumen_http_resp_t uresp;
 		lumen_http_perform(&ureq, &uresp);
 		bool ok = uresp.ok;
@@ -487,7 +487,7 @@ static int dns_dynv6(bool is_del, const char *id, const char *ukey,
 	snprintf(h_auth, sizeof(h_auth), "%s%s: %s %s", "Author", "ization", "Bearer", tok ? tok : "");
 	const char *hdrs[2] = { "Content-Type: application/json", h_auth };
 	tls_ep(url, sizeof(url), "dynv6", "com", "/api/v2/zones");
-	lumen_http_req_t zreq = { .method = "GET", .url = url, .headers = hdrs, .header_count = 2 };
+	lumen_http_req_t zreq = { .method = "GET", .url = url, .headers = hdrs, .header_count = 2, .timeout_sec = 20 };
 	lumen_http_resp_t zresp;
 	lumen_http_perform(&zreq, &zresp);
 	if (!zresp.ok) {
@@ -540,7 +540,8 @@ static int dns_dynv6(bool is_del, const char *id, const char *ukey,
 		json_object_object_add(zb, "ipv4address", json_object_new_string(val));
 		lumen_http_req_t zpreq = {
 			.method = "PATCH", .url = zurl, .headers = hdrs, .header_count = 2,
-			.body = json_object_to_json_string_ext(zb, JSON_C_TO_STRING_PLAIN)
+			.body = json_object_to_json_string_ext(zb, JSON_C_TO_STRING_PLAIN),
+			.timeout_sec = 20
 		};
 		lumen_http_resp_t zpresp;
 		lumen_http_perform(&zpreq, &zpresp);
@@ -555,7 +556,7 @@ static int dns_dynv6(bool is_del, const char *id, const char *ukey,
 	char rpq[128];
 	snprintf(rpq, sizeof(rpq), "/api/v2/zones/%lld/records", (long long)zid);
 	tls_ep(url, sizeof(url), "dynv6", "com", rpq);
-	lumen_http_req_t lreq = { .method = "GET", .url = url, .headers = hdrs, .header_count = 2 };
+	lumen_http_req_t lreq = { .method = "GET", .url = url, .headers = hdrs, .header_count = 2, .timeout_sec = 20 };
 	lumen_http_resp_t lresp;
 	lumen_http_perform(&lreq, &lresp);
 	int64_t rid = 0;
@@ -564,14 +565,14 @@ static int dns_dynv6(bool is_del, const char *id, const char *ukey,
 			struct json_object *it = json_object_array_get_idx(lresp.json, i), *iv = NULL;
 			const char *inm = jstr_r(it, "name");
 			const char *itp = jstr_r(it, "type");
-			if (!itp || strcmp(itp, rtype) != 0 || strcmp(inm ? inm : "", sub) != 0) continue;
+			if (!itp || strcasecmp(itp, rtype) != 0 || strcasecmp(inm ? inm : "", sub) != 0) continue;
 			if (json_object_object_get_ex(it, "id", &iv)) {
 				int64_t cur = json_object_get_int64(iv);
 				if (is_del) {
 					char dpq[192], durl[320];
 					snprintf(dpq, sizeof(dpq), "/api/v2/zones/%lld/records/%lld", (long long)zid, (long long)cur);
 					tls_ep(durl, sizeof(durl), "dynv6", "com", dpq);
-					lumen_http_req_t dreq = { .method = "DELETE", .url = durl, .headers = hdrs, .header_count = 2 };
+					lumen_http_req_t dreq = { .method = "DELETE", .url = durl, .headers = hdrs, .header_count = 2, .timeout_sec = 20 };
 					lumen_http_resp_t dresp;
 					lumen_http_perform(&dreq, &dresp);
 					lumen_http_resp_free(&dresp);
@@ -596,7 +597,8 @@ static int dns_dynv6(bool is_del, const char *id, const char *ukey,
 	}
 	lumen_http_req_t mreq = {
 		.method = method, .url = url, .headers = hdrs, .header_count = 2,
-		.body = json_object_to_json_string_ext(b, JSON_C_TO_STRING_PLAIN)
+		.body = json_object_to_json_string_ext(b, JSON_C_TO_STRING_PLAIN),
+		.timeout_sec = 20
 	};
 	lumen_http_resp_t mresp;
 	lumen_http_perform(&mreq, &mresp);

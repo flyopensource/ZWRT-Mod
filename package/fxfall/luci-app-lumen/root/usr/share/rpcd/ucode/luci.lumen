@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Native in-process rpcd ucode backend for luci-app-lumen
 
-import { access, readfile, writefile, stat, popen, open, chmod, unlink, lsdir } from 'fs';
+import { access, readfile, writefile, stat, popen, open, chmod, unlink, lsdir, mkdir, rename } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
 
@@ -69,6 +69,40 @@ function is_lock_free(path) {
 	if (ok) fd.lock('u');
 	fd.close();
 	return ok ? true : false;
+}
+
+function spawn_acme_worker(worker_cmd, job_obj) {
+	if (!is_lock_free(ACME_LOCK_FILE)) {
+		return { ok: false, already_running: true, error: '已有证书签发或巡检任务正在后台运行，请稍候' };
+	}
+	try { mkdir(RUNTIME_DIR); } catch (e) {}
+	tmp_seq++;
+	let tmpf = ACME_JOB_FILE + '.tmp.' + time() + '.' + tmp_seq;
+	try {
+		writefile(tmpf, sprintf('%J\n', job_obj));
+		rename(tmpf, ACME_JOB_FILE);
+	} catch (e) {
+		try { unlink(tmpf); } catch (e2) {}
+		return { ok: false, error: 'failed to initialize ACME job state' };
+	}
+	let pidf = RUNTIME_DIR + '/acme_worker.pid';
+	try { unlink(pidf); } catch (e) {}
+	let cmd = 'start-stop-daemon -S -b -m -p ' + shell_quote(pidf) + ' -x ' + CTL + ' -- ' + worker_cmd + ' </dev/null >/dev/null 2>&1';
+	let rc = system(cmd);
+	if (rc !== 0) {
+		let fb_cmd = 'setsid ' + CTL + ' ' + worker_cmd + ' </dev/null >/dev/null 2>&1 &';
+		rc = system(fb_cmd);
+	}
+	if (rc !== 0) {
+		job_obj.running = false;
+		job_obj.done = true;
+		job_obj.ok = false;
+		job_obj.stage = '无法启动后台 ACME 任务';
+		job_obj.error = 'failed to spawn ACME worker';
+		try { writefile(ACME_JOB_FILE, sprintf('%J\n', job_obj)); } catch (e) {}
+		return { ok: false, error: 'failed to spawn ACME worker' };
+	}
+	return null;
 }
 
 function parse_ipv4_u32(ip) {
@@ -543,7 +577,17 @@ const methods = {
 			}
 			if (act === 'acme_renew_all') {
 				invalidate_caches();
-				return run_ctl_json(CTL + ' acme-renew-all 2>/dev/null');
+				let err = spawn_acme_worker('acme-renew-worker', {
+					id: '',
+					kind: 'renew_all',
+					running: true,
+					done: false,
+					ok: false,
+					stage: '正在按续签周期策略检查 ACME 证书有效期...',
+					updated_at: time()
+				});
+				if (err) return err;
+				return { ok: true, started: true, async: true, kind: 'renew_all' };
 			}
 			if (act === 'clear_logs') {
 				try { writefile(LOG_FILE, ''); } catch (e) {}
@@ -578,7 +622,17 @@ const methods = {
 			let force = request.args?.force;
 			let fflag = (force === true || force === 1 || force === '1' || force === 'true') ? '1' : '0';
 			invalidate_caches();
-			return run_ctl_json(CTL + ' acme-issue ' + shell_quote(cid) + ' ' + fflag + ' 2>/dev/null');
+			let err = spawn_acme_worker('acme-issue-worker ' + shell_quote(cid) + ' ' + fflag, {
+				id: cid,
+				kind: 'issue',
+				running: true,
+				done: false,
+				ok: false,
+				stage: '已启动后台 ACME 证书签发引擎...',
+				updated_at: time()
+			});
+			if (err) return err;
+			return { ok: true, started: true, async: true, id: cid };
 		}
 	},
 
@@ -590,7 +644,18 @@ const methods = {
 				return { ok: false, error: 'invalid cert id' };
 			let force = request.args?.force;
 			let fflag = (force === false || force === 0 || force === '0' || force === 'false') ? '0' : '1';
-			return run_ctl_json(CTL + ' acme-issue-start ' + shell_quote(cid) + ' ' + fflag + ' 2>/dev/null');
+			invalidate_caches();
+			let err = spawn_acme_worker('acme-issue-worker ' + shell_quote(cid) + ' ' + fflag, {
+				id: cid,
+				kind: 'issue',
+				running: true,
+				done: false,
+				ok: false,
+				stage: '已启动后台 ACME 证书签发引擎...',
+				updated_at: time()
+			});
+			if (err) return err;
+			return { ok: true, started: true, id: cid };
 		}
 	},
 

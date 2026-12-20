@@ -17,6 +17,7 @@
 #include <netdb.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -180,23 +181,68 @@ static bool has_header_prefix(const lumen_http_req_t *req, const char *prefix)
 	return false;
 }
 
-static int write_all_stream(int fd, SSL *ssl, const char *buf, size_t len)
+static int64_t http_mono_ms(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+		return (int64_t)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+	return 0;
+}
+
+static bool ssl_wait_io(int fd, int serr, int saved_errno, int64_t deadline_ms, bool *timed_out)
+{
+	/* On blocking sockets with SO_RCVTIMEO/SO_SNDTIMEO, EAGAIN/EWOULDBLOCK means the
+	 * kernel socket timeout already expired; OpenSSL maps this to WANT_READ/WANT_WRITE. */
+	if (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK) {
+		if (timed_out) *timed_out = true;
+		return false;
+	}
+	int64_t rem = deadline_ms - http_mono_ms();
+	if (rem <= 0) {
+		if (timed_out) *timed_out = true;
+		return false;
+	}
+	if (serr == SSL_ERROR_SYSCALL && saved_errno == EINTR)
+		return true;
+	if (serr == SSL_ERROR_WANT_READ || serr == SSL_ERROR_WANT_WRITE) {
+		struct pollfd pfd;
+		pfd.fd = fd;
+		pfd.events = (serr == SSL_ERROR_WANT_WRITE) ? POLLOUT : POLLIN;
+		pfd.revents = 0;
+		int prc = poll(&pfd, 1, rem > 30000 ? 30000 : (int)rem);
+		if (prc > 0)
+			return true;
+		if (prc == 0 && timed_out)
+			*timed_out = true;
+		return (prc < 0 && errno == EINTR && http_mono_ms() < deadline_ms);
+	}
+	return false;
+}
+
+static int write_all_stream(int fd, SSL *ssl, const char *buf, size_t len,
+                            int64_t deadline_ms, bool *timed_out)
 {
 	size_t off = 0;
 	while (off < len) {
+		if (http_mono_ms() >= deadline_ms) {
+			if (timed_out) *timed_out = true;
+			return -1;
+		}
 		if (ssl) {
 			ERR_clear_error();
+			errno = 0;
 			int n = SSL_write(ssl, buf + off, (int)(len - off));
 			if (n > 0) {
 				off += (size_t)n;
 				continue;
 			}
+			int saved_errno = errno;
 			int serr = SSL_get_error(ssl, n);
-			if (serr == SSL_ERROR_WANT_READ || serr == SSL_ERROR_WANT_WRITE ||
-			    (serr == SSL_ERROR_SYSCALL && errno == EINTR))
+			if (ssl_wait_io(fd, serr, saved_errno, deadline_ms, timed_out))
 				continue;
 			return -1;
 		} else {
+			errno = 0;
 			ssize_t n = send(fd, buf + off, len - off, 0);
 			if (n > 0) {
 				off += (size_t)n;
@@ -204,6 +250,8 @@ static int write_all_stream(int fd, SSL *ssl, const char *buf, size_t len)
 			}
 			if (n < 0 && errno == EINTR)
 				continue;
+			if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && timed_out)
+				*timed_out = true;
 			return -1;
 		}
 	}
@@ -266,6 +314,9 @@ int lumen_http_perform(const lumen_http_req_t *req, lumen_http_resp_t *resp)
 	if (fd < 0)
 		return -1;
 
+	int64_t deadline_ms = http_mono_ms() + (int64_t)timeout_s * 1000LL;
+	bool timed_out = false;
+
 	SSL_CTX *sctx = NULL;
 	SSL *ssl = NULL;
 	if (use_tls) {
@@ -292,8 +343,22 @@ int lumen_http_perform(const lumen_http_req_t *req, lumen_http_resp_t *resp)
 			X509_VERIFY_PARAM_set1_host(vpm, host, 0);
 		}
 
-		if (SSL_connect(ssl) != 1) {
-			snprintf(resp->err, sizeof(resp->err), "TLS handshake failed with %.64s", host);
+		int hs_rc = -1;
+		for (;;) {
+			ERR_clear_error();
+			errno = 0;
+			hs_rc = SSL_connect(ssl);
+			if (hs_rc == 1)
+				break;
+			int saved_errno = errno;
+			int serr = SSL_get_error(ssl, hs_rc);
+			if (ssl_wait_io(fd, serr, saved_errno, deadline_ms, &timed_out))
+				continue;
+			break;
+		}
+		if (hs_rc != 1) {
+			snprintf(resp->err, sizeof(resp->err), "%s with %.64s",
+				timed_out ? "TLS handshake timed out" : "TLS handshake failed", host);
 			SSL_free(ssl);
 			SSL_CTX_free(sctx);
 			close(fd);
@@ -356,13 +421,14 @@ int lumen_http_perform(const lumen_http_req_t *req, lumen_http_resp_t *resp)
 
 	w += (size_t)snprintf(hbuf + w, hdr_cap - w, "Connection: close\r\n\r\n");
 
-	int wrc = write_all_stream(fd, ssl, hbuf, w);
+	int wrc = write_all_stream(fd, ssl, hbuf, w, deadline_ms, &timed_out);
 	free(hbuf);
 	if (wrc == 0 && body_len > 0 && strcmp(method, "HEAD") != 0)
-		wrc = write_all_stream(fd, ssl, req->body, body_len);
+		wrc = write_all_stream(fd, ssl, req->body, body_len, deadline_ms, &timed_out);
 
 	if (wrc != 0) {
-		snprintf(resp->err, sizeof(resp->err), "write request failed");
+		snprintf(resp->err, sizeof(resp->err), "%s",
+			timed_out ? "HTTP write timed out" : "write request failed");
 		if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); SSL_CTX_free(sctx); }
 		close(fd);
 		return -1;
@@ -377,6 +443,10 @@ int lumen_http_perform(const lumen_http_req_t *req, lumen_http_resp_t *resp)
 	}
 
 	for (;;) {
+		if (http_mono_ms() >= deadline_ms) {
+			timed_out = true;
+			break;
+		}
 		if (rlen + 4096 + 1 > rcap) {
 			if (rcap >= HTTP_MAX_RESP_BYTES)
 				break;
@@ -390,17 +460,19 @@ int lumen_http_perform(const lumen_http_req_t *req, lumen_http_resp_t *resp)
 		}
 		if (ssl) {
 			ERR_clear_error();
+			errno = 0;
 			int n = SSL_read(ssl, raw + rlen, (int)(rcap - rlen - 1));
 			if (n > 0) {
 				rlen += (size_t)n;
 				continue;
 			}
+			int saved_errno = errno;
 			int serr = SSL_get_error(ssl, n);
-			if (serr == SSL_ERROR_WANT_READ || serr == SSL_ERROR_WANT_WRITE ||
-			    (serr == SSL_ERROR_SYSCALL && errno == EINTR))
+			if (ssl_wait_io(fd, serr, saved_errno, deadline_ms, &timed_out))
 				continue;
 			break;
 		} else {
+			errno = 0;
 			ssize_t n = recv(fd, raw + rlen, rcap - rlen - 1, 0);
 			if (n > 0) {
 				rlen += (size_t)n;
@@ -408,17 +480,26 @@ int lumen_http_perform(const lumen_http_req_t *req, lumen_http_resp_t *resp)
 			}
 			if (n < 0 && errno == EINTR)
 				continue;
+			if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+				timed_out = true;
 			break;
 		}
 	}
 	raw[rlen] = '\0';
 
 	if (ssl) {
-		SSL_shutdown(ssl);
+		if (!timed_out)
+			SSL_shutdown(ssl);
 		SSL_free(ssl);
 		SSL_CTX_free(sctx);
 	}
 	close(fd);
+
+	if (timed_out) {
+		free(raw);
+		snprintf(resp->err, sizeof(resp->err), "HTTP read timed out");
+		return -1;
+	}
 
 	char *hdr_end = memmem(raw, rlen, "\r\n\r\n", 4);
 	if (!hdr_end) {

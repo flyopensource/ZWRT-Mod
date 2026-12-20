@@ -128,21 +128,8 @@ return view.extend({
 					'type': 'button',
 					'class': 'btn cbi-button cbi-button-action',
 					'click': function() {
-						ui.showModal(_('证书续签巡检'), [
-							E('p', { 'class': 'spinning' }, _('正在按续签周期策略检查 ACME 证书有效期...'))
-						], 'cbi-modal');
-						api.action('acme_renew_all', '').then(function(r) {
-							ui.hideModal();
-							var checked = (r && r.checked) || 0;
-							var renewed = (r && r.renewed) || 0;
-							var skipped = (r && r.skipped != null) ? r.skipped : Math.max(0, checked - renewed);
-							ui.addTimeLimitedNotification(null,
-								E('p', _('已检查 ') + checked + _(' 张证书：续签 ') + renewed + _(' 张，未到续签期跳过 ') + skipped + _(' 张。')),
-								3500, (r && r.ok === false) ? 'warning' : 'info');
-							return refreshLiveState();
-						}).catch(function(err) {
-							ui.hideModal();
-							ui.addNotification(null, E('p', _('巡检失败：') + (err.message || err)), 'danger');
+						m.save(null, true).catch(function() {}).then(function() {
+							api.openAcmeRenewModal(refreshLiveState);
 						});
 					}
 				}, _('巡检续签'))

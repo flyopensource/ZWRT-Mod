@@ -245,8 +245,55 @@ remove_cron() {
 	fi
 }
 
+close_extra_fds() {
+	local _entry _fd _tgt
+	if [ -d /proc/self/fd ]; then
+		for _entry in /proc/self/fd/*; do
+			_fd="${_entry##*/}"
+			case "$_fd" in
+				''|*[!0-9]*|0|1|2) continue ;;
+			esac
+			_tgt="$(readlink "$_entry" 2>/dev/null || true)"
+			case "$_tgt" in
+				*/lumen-ctl) continue ;;
+			esac
+			eval "exec ${_fd}>&-" 2>/dev/null || true
+		done
+	else
+		for _fd in 3 4 5 6 7 8 9 11 12 13 14 15 16 17 18 19 20 1000; do
+			eval "exec ${_fd}>&-" 2>/dev/null || true
+		done
+	fi
+}
+
+detach_spawn() {
+	local _bin="$1"
+	shift
+	local _pidf="$RUNTIME_DIR/acme_worker.pid"
+	rm -f "$_pidf" 2>/dev/null || true
+	if command -v start-stop-daemon >/dev/null 2>&1; then
+		(
+			exec </dev/null >/dev/null 2>&1
+			close_extra_fds
+			exec start-stop-daemon -S -b -m -p "$_pidf" -x "$_bin" -- "$@"
+		)
+	else
+		(
+			exec </dev/null >/dev/null 2>&1
+			close_extra_fds
+			if command -v setsid >/dev/null 2>&1; then
+				setsid "$_bin" "$@" </dev/null >/dev/null 2>&1 &
+			else
+				"$_bin" "$@" </dev/null >/dev/null 2>&1 &
+			fi
+		)
+	fi
+}
+
 acme_issue_worker() {
-	local cid="$1" force="${2:-0}" res
+	local cid="$1" force="${2:-0}" res now
+	exec </dev/null >/dev/null 2>&1
+	close_extra_fds
 	exec 8>"$ACME_LOCK_FILE"
 	flock -n 8 2>/dev/null || exit 0
 	res="$("$LUMEND" acme-issue "$cid" "$force" 2>>"$LOG_FILE" || true)"
@@ -255,6 +302,11 @@ acme_issue_worker() {
 			/etc/init.d/lumen reload >/dev/null 2>&1 || true
 			;;
 	esac
+	if [ ! -s "$ACME_JOB_FILE" ] || grep -q '"running":true' "$ACME_JOB_FILE" 2>/dev/null; then
+		now="$(date +%s 2>/dev/null || echo 0)"
+		printf '{"id":"%s","kind":"issue","running":false,"done":true,"ok":false,"stage":"签发进程异常退出","error":"ACME worker exited unexpectedly","updated_at":%s}\n' \
+			"$cid" "$now" > "${ACME_JOB_FILE}.tmp.$$" && mv -f "${ACME_JOB_FILE}.tmp.$$" "$ACME_JOB_FILE"
+	fi
 	flock -u 8 2>/dev/null || true
 	exec 8>&- 2>/dev/null || true
 }
@@ -267,17 +319,52 @@ acme_issue_start() {
 	fi
 	local now
 	now="$(date +%s 2>/dev/null || echo 0)"
-	printf '{"id":"%s","running":true,"done":false,"ok":false,"stage":"已启动后台 ACME 证书签发引擎...","updated_at":%s}\n' \
+	printf '{"id":"%s","kind":"issue","running":true,"done":false,"ok":false,"stage":"已启动后台 ACME 证书签发引擎...","updated_at":%s}\n' \
 		"$cid" "$now" > "${ACME_JOB_FILE}.tmp.$$" && mv -f "${ACME_JOB_FILE}.tmp.$$" "$ACME_JOB_FILE"
 
-	(
-		exec </dev/null >/dev/null 2>&1
-		for _fd in 3 4 5 6 7 8 9 10 11 12 1000; do
-			eval "exec ${_fd}>&-" 2>/dev/null || true
-		done
-		/usr/libexec/lumen/lumen-ctl acme-issue-worker "$cid" "$force" &
-	)
+	detach_spawn /usr/libexec/lumen/lumen-ctl acme-issue-worker "$cid" "$force"
 	printf '{"ok":true,"started":true,"id":"%s"}\n' "$cid"
+}
+
+acme_renew_worker() {
+	local res now
+	exec </dev/null >/dev/null 2>&1
+	close_extra_fds
+	exec 8>"$ACME_LOCK_FILE"
+	flock -n 8 2>/dev/null || exit 0
+	res="$("$LUMEND" acme-renew-all "$@" 2>>"$LOG_FILE" || true)"
+	case "$res" in
+		*'"renewed_any":true'*|*'"renewed_any": true'*)
+			/etc/init.d/lumen reload >/dev/null 2>&1 || true
+			;;
+	esac
+	now="$(date +%s 2>/dev/null || echo 0)"
+	case "$res" in
+		'{'*'}')
+			printf '%s\n' "${res%\}},\"kind\":\"renew_all\",\"running\":false,\"done\":true,\"stage\":\"巡检完成\",\"updated_at\":${now}}" \
+				> "${ACME_JOB_FILE}.tmp.$$" && mv -f "${ACME_JOB_FILE}.tmp.$$" "$ACME_JOB_FILE"
+			;;
+		*)
+			printf '{"kind":"renew_all","running":false,"done":true,"ok":false,"checked":0,"renewed":0,"skipped":0,"failed":1,"stage":"续签巡检异常退出","error":"ACME renew worker failed","updated_at":%s}\n' \
+				"$now" > "${ACME_JOB_FILE}.tmp.$$" && mv -f "${ACME_JOB_FILE}.tmp.$$" "$ACME_JOB_FILE"
+			;;
+	esac
+	flock -u 8 2>/dev/null || true
+	exec 8>&- 2>/dev/null || true
+}
+
+acme_renew_start() {
+	if is_acme_locked; then
+		printf '{"ok":false,"already_running":true,"error":"已有证书签发或巡检任务正在后台运行，请稍候"}\n'
+		return 0
+	fi
+	local now
+	now="$(date +%s 2>/dev/null || echo 0)"
+	printf '{"id":"","kind":"renew_all","running":true,"done":false,"ok":false,"stage":"正在按续签周期策略检查 ACME 证书有效期...","updated_at":%s}\n' \
+		"$now" > "${ACME_JOB_FILE}.tmp.$$" && mv -f "${ACME_JOB_FILE}.tmp.$$" "$ACME_JOB_FILE"
+
+	detach_spawn /usr/libexec/lumen/lumen-ctl acme-renew-worker "$@"
+	printf '{"ok":true,"started":true,"async":true,"kind":"renew_all"}\n'
 }
 
 acme_job_status() {
@@ -442,6 +529,14 @@ case "${1:-status}" in
 	acme-issue-worker)
 		shift
 		acme_issue_worker "${1:-}" "${2:-1}"
+		;;
+	acme-renew-start)
+		shift
+		acme_renew_start "$@"
+		;;
+	acme-renew-worker)
+		shift
+		acme_renew_worker "$@"
 		;;
 	acme-job-status)
 		acme_job_status

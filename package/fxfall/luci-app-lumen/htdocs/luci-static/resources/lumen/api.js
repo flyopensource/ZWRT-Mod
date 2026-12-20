@@ -513,6 +513,99 @@ function openAcmeIssueModal(certId, onFinished) {
 	});
 }
 
+/* Async ACME batch renewal modal with live 2s polling (non-blocking rpcd) */
+function openAcmeRenewModal(onFinished) {
+	var stageEl = E('p', { 'class': 'spinning', 'style': 'margin:8px 0;' },
+		_('正在按续签周期策略检查 ACME 证书有效期...'));
+	var timerEl = E('div', { 'style': 'font-size:12px;color:var(--text-color-medium,#6b7280);margin-bottom:8px;' },
+		_('已用时 0 秒'));
+
+	var closed = false;
+	var pollTimer = null;
+	var startTs = Date.now();
+
+	var stopPolling = function() {
+		closed = true;
+		if (pollTimer) {
+			window.clearTimeout(pollTimer);
+			pollTimer = null;
+		}
+	};
+
+	ui.showModal(_('证书续签巡检'), [
+		stageEl,
+		timerEl,
+		E('div', { 'class': 'button-row' }, [
+			E('button', {
+				'type': 'button',
+				'class': 'btn cbi-button cbi-button-neutral',
+				'click': function() {
+					stopPolling();
+					ui.hideModal();
+				}
+			}, _('后台运行并关闭窗口'))
+		])
+	], 'cbi-modal');
+
+	var showSummary = function(r) {
+		var checked = (r && r.checked) || 0;
+		var renewed = (r && r.renewed) || 0;
+		var skipped = (r && r.skipped != null) ? r.skipped : Math.max(0, checked - renewed);
+		ui.addTimeLimitedNotification(null,
+			E('p', _('已检查 ') + checked + _(' 张证书：续签 ') + renewed + _(' 张，未到续签期跳过 ') + skipped + _(' 张。')),
+			3500, (r && r.ok === false) ? 'warning' : 'info');
+	};
+
+	var pollLoop = function() {
+		if (closed) return;
+		var sec = Math.max(0, Math.round((Date.now() - startTs) / 1000));
+		timerEl.textContent = _('已用时 ') + sec + _(' 秒');
+
+		callAcmeJobStatus().then(function(job) {
+			if (closed) return;
+			if (job && job.stage)
+				stageEl.textContent = job.stage;
+
+			if (job && job.running === false && job.done) {
+				stopPolling();
+				ui.hideModal();
+				showSummary(job);
+				if (typeof onFinished === 'function')
+					onFinished(job);
+				return;
+			}
+			pollTimer = window.setTimeout(pollLoop, 2000);
+		}).catch(function() {
+			if (!closed)
+				pollTimer = window.setTimeout(pollLoop, 2500);
+		});
+	};
+
+	return applyIfDirty().then(function() {
+		return callAction('acme_renew_all', '');
+	}).then(function(res) {
+		if (!res || (!res.ok && !res.already_running)) {
+			stopPolling();
+			ui.hideModal();
+			ui.addNotification(null, E('p', _('巡检失败：') + ((res && res.error) || 'error')), 'danger');
+			return;
+		}
+		if (res.started || res.already_running) {
+			pollTimer = window.setTimeout(pollLoop, 1200);
+			return;
+		}
+		stopPolling();
+		ui.hideModal();
+		showSummary(res);
+		if (typeof onFinished === 'function')
+			onFinished(res);
+	}).catch(function(err) {
+		stopPolling();
+		ui.hideModal();
+		ui.addNotification(null, E('p', _('巡检失败：') + (err.message || err)), 'danger');
+	});
+}
+
 function applyIfDirty() {
 	var hasLocal = !!(uci.state && uci.state.changes && uci.state.changes.lumen && uci.state.changes.lumen.length > 0);
 	var p = hasLocal ? uci.save().catch(function() {}) : Promise.resolve();
@@ -703,6 +796,7 @@ return baseclass.extend({
 	addAcmeRenewalOptions: addAcmeRenewalOptions,
 	bindAcmeRenewalLinkage: bindAcmeRenewalLinkage,
 	openAcmeIssueModal: openAcmeIssueModal,
+	openAcmeRenewModal: openAcmeRenewModal,
 	applyIfDirty: applyIfDirty,
 	statusSignature: statusSignature,
 	renderStatusBar: renderStatusBar,

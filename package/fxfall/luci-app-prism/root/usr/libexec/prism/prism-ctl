@@ -2954,7 +2954,32 @@ emit_prism_nft_file() {
 			fi
 		fi
 
+		if [ "$CFG_BYPASS_QUIC" = "1" ] && [ "$CFG_MODE" != "direct" ]; then
+			printf '\tchain quic_block {\n'
+			printf '\t\tiifname != { %s } return\n' "$lan_set"
+			printf '\t\toifname { %s } return\n' "$lan_set"
+			printf '\t\tmeta mark %s return\n' "$CFG_ROUTING_MARK"
+			if [ "$ACL_EFF_LAN_MODE" = "blacklist" ]; then
+				[ -n "$ACL_LAN_MAC" ] && printf '\t\tether saddr @acl_lan_mac return\n'
+				[ -n "$ACL_LAN_V4" ] && printf '\t\tip saddr @acl_lan_v4 return\n'
+				[ -n "$ACL_LAN_V6" ] && printf '\t\tip6 saddr @acl_lan_v6 return\n'
+			elif [ "$ACL_EFF_LAN_MODE" = "whitelist" ]; then
+				printf '\t\tjump lan_wl_mangle\n'
+			fi
+			printf '\t\tip daddr %s reject\n' "${CFG_FAKE4:-198.18.0.0/15}"
+			if [ "$CFG_IPV6" = "1" ] && [ -n "$CFG_FAKE6" ]; then
+				printf '\t\tip6 daddr %s reject\n' "$CFG_FAKE6"
+			fi
+			printf '\t\tip daddr @local_v4 return\n'
+			printf '\t\tip6 daddr @local_v6 return\n'
+			printf '\t\treject\n'
+			printf '\t}\n'
+		fi
+
 		printf '\tchain forward {\n\t\ttype filter hook forward priority filter - 5; policy accept;\n'
+		if [ "$CFG_BYPASS_QUIC" = "1" ] && [ "$CFG_MODE" != "direct" ]; then
+			printf '\t\tmeta l4proto udp udp dport 443 jump quic_block\n'
+		fi
 		printf '\t\tiifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n' "$CFG_TUN_DEV"
 		printf '\t\tiifname "%s" accept\n' "$CFG_TUN_DEV"
 		printf '\t\toifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n' "$CFG_TUN_DEV"
@@ -3002,7 +3027,8 @@ build_and_apply_firewall() {
 	fi
 
 	if [ "$CFG_BYPASS_QUIC" = "1" ]; then
-		udp_ports="443"
+		# Keep udp:443 bypassed from NPU direct-TUN so LAN QUIC packets fall back to
+		# Linux nftables forward chain and are rejected there (do not add 443 to bypass_udp_ports).
 		npu_ports="udp:443"
 		npu_port_cnt=1
 	fi
@@ -3203,7 +3229,13 @@ build_and_apply_firewall() {
 					npu_cmd=""
 				else
 					local fb_ports="none"
-					[ "$eff_mode" = "hybrid" ] && fb_ports="tcp:1-65535"
+					if [ "$eff_mode" = "hybrid" ] && [ "$CFG_BYPASS_QUIC" = "1" ]; then
+						fb_ports="tcp:1-65535,udp:443"
+					elif [ "$eff_mode" = "hybrid" ]; then
+						fb_ports="tcp:1-65535"
+					elif [ "$CFG_BYPASS_QUIC" = "1" ]; then
+						fb_ports="udp:443"
+					fi
 					npu_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=%s bypass_ips=none acl_mode=blacklist acl_macs=none' \
 						"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "$npu_fake6" "$fb_ports")"
 				fi

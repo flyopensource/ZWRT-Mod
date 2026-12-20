@@ -55,7 +55,6 @@ never armed, PC 42/591/288/5718 keep their stock words and the Zone E2A
 range stays IDLE, so 6in4 flows stay in software exactly as without this
 patch. Enable with fnoffload.tun_6in4_offload=1 and
 nf_flow_table.hw_6in4=1 (patch 762).
-
 diff --git a/drivers/net/ethernet/zte/Makefile b/drivers/net/ethernet/zte/Makefile
 index 4f91fac..80f8e19 100644
 --- a/drivers/net/ethernet/zte/Makefile
@@ -571,7 +570,7 @@ index 0000000..e8d00da
 +	info->hook_lost = zfp_6in4.hook_lost;
 +}
 diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
-index 6e748d8..55be9cc 100644
+index f690fec..c1fc643 100644
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
 @@ -1450,8 +1450,10 @@ static bool zx279133_wanid_fits(const struct zx279133_wanid_slot *slot,
@@ -1089,7 +1088,7 @@ index cbcf963..5a06230 100644
  		profile.tun_4in6 = spec.tun_4in6;
  		if (spec.tun_4in6 == ZX279133_WANID_4IN6_ENCAP) {
  			memcpy(profile.sipv6, spec.tun_sipv6,
-@@ -3414,6 +3603,10 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+@@ -3414,6 +3603,10 @@ out_put_wanid:
  	}
  	zte_nppt_wanid_put(offload->np, entry->wanid, entry->nat_users);
  out_release_stat:
@@ -1146,7 +1145,7 @@ index cbcf963..5a06230 100644
  				continue;
  			if (!zx279133_flow_entry_remove(offload, entry, index, NULL, true))
 diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
-index 73c1c26..cb6afaf 100644
+index ded9f88..703cd92 100644
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
 @@ -179,6 +179,13 @@
@@ -1163,7 +1162,7 @@ index 73c1c26..cb6afaf 100644
  /* FTTR GEM CPU tail, entered from the zfp-rss RX hash exits at PC 8891/8903 */
  #define ZFP_FTTR_GEM_TAIL_PC			11328U
  #define ZFP_FTTR_GEM_TAIL_WORDS			8U
-@@ -2016,6 +2023,13 @@ void zx279133_program_spa_cpu_mac(struct zx279133_eth *eth,
+@@ -2021,6 +2028,13 @@ void zx279133_program_spa_cpu_mac(struct zx279133_eth *eth,
  				  const unsigned char *addr);
  int zx279133_program_wanid_cpu_mac(struct zx279133_eth *eth,
  				   const unsigned char *addr);

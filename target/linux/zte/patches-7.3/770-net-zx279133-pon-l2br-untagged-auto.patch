@@ -22,7 +22,7 @@ many times the bridge was armed.
 Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 ---
 diff --git a/drivers/net/ethernet/zte/zx279133-pon.c b/drivers/net/ethernet/zte/zx279133-pon.c
-index 74f4670..e1418df 100644
+index 94b932b..f2c6f0c 100644
 --- a/drivers/net/ethernet/zte/zx279133-pon.c
 +++ b/drivers/net/ethernet/zte/zx279133-pon.c
 @@ -157,7 +157,99 @@ static const struct kernel_param_ops zx279133_pon_l2br_gpon_untagged_ops = {
@@ -126,7 +126,7 @@ index 74f4670..e1418df 100644
  
  static int initial_mode = -1;
  module_param(initial_mode, int, 0444);
-@@ -4832,7 +4924,9 @@ static int zx279133_pon_untagged_flow(struct zx279133_pon *pon, u16 *gem_id,
+@@ -4855,7 +4947,9 @@ static int zx279133_pon_untagged_flow(struct zx279133_pon *pon, u16 *gem_id,
  	}
  	spin_unlock_bh(&pon->path_lock);
  
@@ -137,7 +137,7 @@ index 74f4670..e1418df 100644
  }
  
  static int zx279133_pon_resolve_l2br_info(u16 subif_vid, u8 subif_pcp,
-@@ -5002,10 +5096,17 @@ static int zx279133_pon_resolve_l2br_info(u16 subif_vid, u8 subif_pcp,
+@@ -5025,10 +5119,17 @@ static int zx279133_pon_resolve_l2br_info(u16 subif_vid, u8 subif_pcp,
  	}
  
  	if (!subif_vid) {
@@ -157,7 +157,7 @@ index 74f4670..e1418df 100644
  
  			/*
  			 * No PUSH_ANI rule for untagged UNI traffic: the CPU
-@@ -5013,8 +5114,15 @@ static int zx279133_pon_resolve_l2br_info(u16 subif_vid, u8 subif_pcp,
+@@ -5036,8 +5137,15 @@ static int zx279133_pon_resolve_l2br_info(u16 subif_vid, u8 subif_pcp,
  			 * the wire, so offload the bridge with zfp-l2b-epon
  			 * using the GEM port and T-CONT the slowpath uses.
  			 */

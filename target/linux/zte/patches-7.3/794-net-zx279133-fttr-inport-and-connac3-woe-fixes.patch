@@ -125,7 +125,7 @@ index 9ae8f4f..e8fdc5e 100644
  	*header = BIT(7) | ((ZX279133_FTTR_ZCAM_WORDS / 4U) << 5) |
  		  (eth->miniolt_hash_table_id & 0x1fU);
 diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
-index 313163e..40221ef 100644
+index 6a01123..7fb089a 100644
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
 @@ -5427,7 +5427,10 @@ static_assert(ZFP_WOE_HIGH_OVERLAY_PC + ZFP_WOE_HIGH_OVERLAY_WORDS == ZFP_L2B_WI
@@ -140,7 +140,7 @@ index 313163e..40221ef 100644
  	      ZFP_FTTR_OLT_LANE_END <= ZFP_ZONE_E2A_END);
  static_assert(ZFP_ZONE_E2A_END == ZFP_ZONE_E2B_START &&
  	      ZFP_TUN_PC == ZFP_ZONE_E2B_START &&
-@@ -8385,16 +8388,18 @@ static const u64 zx279133_ppu_comp_d20_core_prog[ZX279133_PPU_COMP_D20_CORE_WORD
+@@ -8459,16 +8462,18 @@ static const u64 zx279133_ppu_comp_d20_core_prog[ZX279133_PPU_COMP_D20_CORE_WORD
  #define ZFP_RSS2_EXIT_B_PC		(ZFP_RSS2_PC + 167U)
  
  static const u64 zx279133_zfp_x2g5_in_fttr_prog[ZFP_X2G5_IN_WORDS] = {
@@ -165,7 +165,7 @@ index 313163e..40221ef 100644
  	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
  	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
  };
-@@ -8519,7 +8524,8 @@ static_assert(ZX279133_D13_EG_UNTAG_PC == 5457U &&
+@@ -8593,7 +8598,8 @@ static_assert(ZX279133_D13_EG_UNTAG_PC == 5457U &&
   * when armed, continues to the egress for 56 -> 56. Disarmed, the block
   * behaves exactly like the original word.
   */
@@ -175,7 +175,7 @@ index 313163e..40221ef 100644
  {
  	static const u16 cont[2] = {
  		ZX279133_D13_EG_UNTAG_PC + 1U, ZX279133_D13_EXT_EG_TAG_PC + 1U,
-@@ -8534,8 +8540,10 @@ static void zx279133_fttr_l2hp_build(u64 prog[ZFP_FTTR_L2HP_WORDS], bool arm)
+@@ -8608,8 +8614,10 @@ static void zx279133_fttr_l2hp_build(u64 prog[ZFP_FTTR_L2HP_WORDS], bool arm)
  		prog[4U * e + 1U] = ZFP_CBR_INSN(ZFP_L2B_SAME_PORT_PUNT_PC, 14U, 0U,
  						 6U, ZX279133_ZX201_FTTR_UNI_PORT,
  						 1U);
@@ -188,7 +188,7 @@ index 313163e..40221ef 100644
  							  pc + 2U);
  		prog[4U * e + 3U] = ZX279133_PPU_IDLE_INSN;
  	}
-@@ -8544,7 +8552,7 @@ static void zx279133_fttr_l2hp_build(u64 prog[ZFP_FTTR_L2HP_WORDS], bool arm)
+@@ -8618,7 +8626,7 @@ static void zx279133_fttr_l2hp_build(u64 prog[ZFP_FTTR_L2HP_WORDS], bool arm)
  /*
   * zfp-fttr-hp @ Zone E2A PC 11392..11403, entered from the zfp-fttr ZCAM HIT
   * path (ZFP_FTTR_TX_PC + 6). meta[0x1858]: [31:26] in-port, [11:0] ingress
@@ -197,7 +197,7 @@ index 313163e..40221ef 100644
   * that would leave by the GEM it entered on; with client isolation every
   * 56 -> 56 frame drops. Only bridged frames get here from in-port 56:
   * zx279133_flow_parse() keeps routed UNI 56 -> UNI 56 flows on the CPU.
-@@ -8557,34 +8565,53 @@ static void zx279133_fttr_hp_build(u64 prog[ZFP_FTTR_HP_WORDS], bool isolate,
+@@ -8631,34 +8639,53 @@ static void zx279133_fttr_hp_build(u64 prog[ZFP_FTTR_HP_WORDS], bool isolate,
  {
  	prog[0] = ZFP_LD_META_1858_R2_INSN;
  	prog[1] = 0x0000000000000000ULL; /* load-use guard */
@@ -261,7 +261,7 @@ index 313163e..40221ef 100644
  static const u64 zx279133_zfp_x2g5_core_fttr_prog[ZFP_X2G5_CORE_WORDS +
  						  ZFP_X2G5_STUB_C_WORDS] = {
  	/*  5324 */ ZFP_CBR_CMP_INSN(5339U, 20U, 0U, 14U, 60U, 5U),
-@@ -8637,7 +8664,8 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
+@@ -8711,7 +8738,8 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
  		u64 hp[ZFP_FTTR_L2HP_WORDS + ZFP_FTTR_HP_WORDS];
  		bool hp_ok = !zx279133_ppu_check_idle_range(fw, ZFP_FTTR_L2HP_PC,
  							    ZFP_FTTR_L2HP_WORDS +
@@ -271,7 +271,7 @@ index 313163e..40221ef 100644
  
  		memcpy(tx, zx279133_zfp_fttr_tx_prog, sizeof(tx));
  		WRITE_ONCE(eth->fttr_hp_loaded, false);
-@@ -8645,7 +8673,7 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
+@@ -8719,7 +8747,7 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
  		WRITE_ONCE(eth->fttr_hp_isolate, false);
  		WRITE_ONCE(eth->fttr_hp_prio, false);
  		if (hp_ok) {
@@ -280,7 +280,7 @@ index 313163e..40221ef 100644
  			zx279133_fttr_hp_build(hp + ZFP_FTTR_L2HP_WORDS, false,
  					       false);
  			for (i = 0; i < ARRAY_SIZE(hp); i += 4) {
-@@ -8654,13 +8682,23 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
+@@ -8728,13 +8756,23 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
  				if (ret)
  					return ret;
  			}
@@ -305,7 +305,7 @@ index 313163e..40221ef 100644
  		}
  		for (i = 0; i < ZFP_FTTR_TX_WORDS; i += 4) {
  			ret = zx279133_ppu_hash_write(
-@@ -8854,6 +8892,7 @@ static int zx279133_fttr_hp_words_sync_locked(struct zx279133_eth *eth,
+@@ -8928,6 +8966,7 @@ static int zx279133_fttr_hp_words_sync_locked(struct zx279133_eth *eth,
  					      bool arm, bool isolate, bool prio)
  {
  	u64 hp[ZFP_FTTR_L2HP_WORDS + ZFP_FTTR_HP_WORDS];
@@ -313,7 +313,7 @@ index 313163e..40221ef 100644
  	unsigned int i;
  	u32 gate;
  	int ret = 0;
-@@ -8868,7 +8907,9 @@ static int zx279133_fttr_hp_words_sync_locked(struct zx279133_eth *eth,
+@@ -8942,7 +8981,9 @@ static int zx279133_fttr_hp_words_sync_locked(struct zx279133_eth *eth,
  	if (arm == eth->fttr_l2hp_armed && isolate == eth->fttr_hp_isolate &&
  	    prio == eth->fttr_hp_prio)
  		return 0;
@@ -324,7 +324,7 @@ index 313163e..40221ef 100644
  	zx279133_fttr_hp_build(hp + ZFP_FTTR_L2HP_WORDS, isolate, prio);
  	mutex_lock(&eth->np_ind_lock);
  	gate = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
-@@ -8885,7 +8926,7 @@ static int zx279133_fttr_hp_words_sync_locked(struct zx279133_eth *eth,
+@@ -8959,7 +9000,7 @@ static int zx279133_fttr_hp_words_sync_locked(struct zx279133_eth *eth,
  		if (!ret)
  			WRITE_ONCE(eth->fttr_hp_prio, prio);
  	}
@@ -333,7 +333,7 @@ index 313163e..40221ef 100644
  	     i < ZFP_FTTR_L2HP_WORDS; i += 4) {
  		ret = zx279133_ppu_hash_write(eth, ZFP_FTTR_L2HP_PC + i, &hp[i]);
  		if (!ret && i + 4U == ZFP_FTTR_L2HP_WORDS)
-@@ -9523,7 +9564,8 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+@@ -9597,7 +9638,8 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
  		ut->armed = (u8)ut_idx;
  	}
  	{
@@ -343,7 +343,7 @@ index 313163e..40221ef 100644
  
  		memset(d21_prog, 0,
  		       sizeof(u64) * ZX279133_PPU_L2BR_D21_WORDS);
-@@ -9602,8 +9644,32 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+@@ -9676,8 +9718,32 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
  				d21_prog[10] = zx279133_ppu_cbr_raw(1591U, 2U,
  								    4U, 1U,
  								    0U, true);
@@ -378,7 +378,7 @@ index 313163e..40221ef 100644
  			/*
  			 * Two or more isolated VAPs in one hardware bridge:
  			 * route Wi-Fi egress through zfp-l2b-wifi-iso. With none
-@@ -9625,10 +9691,12 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+@@ -9699,10 +9765,12 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
  				}
  			}
  			if (want_iso) {
@@ -393,7 +393,7 @@ index 313163e..40221ef 100644
  			}
  
  			ut->fall_target = ZX279133_PPU_L2BR_D21_PC;
-@@ -11380,7 +11448,7 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+@@ -11454,7 +11522,7 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
  				u64 l2hp[ZFP_FTTR_L2HP_WORDS];
  				unsigned int i;
  
@@ -402,7 +402,7 @@ index 313163e..40221ef 100644
  				for (i = 0; i < ZFP_FTTR_L2HP_WORDS; i += 4)
  					(void)zx279133_ppu_hash_write(
  						eth, ZFP_FTTR_L2HP_PC + i,
-@@ -11423,7 +11491,8 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+@@ -11497,7 +11565,8 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
  			if (had_fttr && READ_ONCE(eth->fttr_hp_loaded)) {
  				usleep_range(10, 20);
  				(void)zx279133_ppu_scrub_idle_range(
@@ -413,7 +413,7 @@ index 313163e..40221ef 100644
  				if (!READ_ONCE(eth->ppu_l2br_ext_active))
  					(void)zx279133_ppu_scrub_idle_range(
 diff --git a/drivers/net/ethernet/zte/zx279133-wifi.c b/drivers/net/ethernet/zte/zx279133-wifi.c
-index a99d93c..599198d 100644
+index dbc2418..2df4b29 100644
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
 @@ -631,9 +631,13 @@ static bool zx279133_wifi_classify_netdev(const struct net_device *dev,
@@ -448,7 +448,7 @@ index 7077506..0808e85 100644
  	/*
  	 * OEM f7005mv3/np.ko woeExtModeQueueInit + woeOtherSetting:
 diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
-index 18a41cb..544a826 100644
+index 4ae588f..6c7a8ec 100644
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
 @@ -197,11 +197,13 @@

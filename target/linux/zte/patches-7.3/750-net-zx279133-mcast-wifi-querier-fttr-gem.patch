@@ -124,7 +124,7 @@ index 474ff6f..7187f9b 100644
  	&dev_attr_fttr_isolate_stats.attr,
  	&dev_attr_fttr_onu_mask.attr,
 diff --git a/drivers/net/ethernet/zte/zx279133-idm.c b/drivers/net/ethernet/zte/zx279133-idm.c
-index 73ef54e..b1bfc25 100644
+index 6d39045..ab0110b 100644
 --- a/drivers/net/ethernet/zte/zx279133-idm.c
 +++ b/drivers/net/ethernet/zte/zx279133-idm.c
 @@ -31,6 +31,7 @@
@@ -135,7 +135,7 @@ index 73ef54e..b1bfc25 100644
  
  void zx279133_idm_set_masked(struct zx279133_eth *eth, u32 mask, bool masked)
  {
-@@ -2107,6 +2108,16 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+@@ -2124,6 +2125,16 @@ deliver_skb:
  			if (unlikely(READ_ONCE(eth->l2br_active_count) > 0))
  				zx279133_nppt_l2br_observe_rx_skb(eth, rx_ndev,
  								  skb);
@@ -521,7 +521,7 @@ index 519f421..f61b0d5 100644
  	g->bank = 0;
  	g->group_id_start = gid_start;
  	g->zblock = zb;
-@@ -589,7 +869,7 @@ static int zx279133_mcast_install_group_locked(struct zx279133_mcast_manager *mc
+@@ -589,7 +869,7 @@ err_sdt3:
  	(void)zx279133_np_mcast_group_clear(eth, gid_start);
  err_acls:
  	while (acl_ok--)
@@ -993,7 +993,7 @@ index a52f8ea..9ff4acd 100644
  void zx279133_mcast_show(struct zx279133_mcast_manager *mcast, struct seq_file *s);
  void zx279133_nppt_mcast_show(struct zx279133_eth *eth, struct seq_file *s);
 diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
-index 8e57ed6..2f9cd3b 100644
+index de6aaea..ba6d951 100644
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
 @@ -49,6 +49,18 @@ bool zx279133_np_tun_classify_enabled(const struct zx279133_eth *eth)
@@ -1030,7 +1030,7 @@ index 8e57ed6..2f9cd3b 100644
  static_assert(ZFP_ZONE_E2A_END == ZFP_ZONE_E2B_START &&
  	      ZFP_TUN_PC == ZFP_ZONE_E2B_START &&
  	      ZFP_TUN_PC + ZFP_TUN_WORDS == ZFP_FRAG_PC &&
-@@ -8279,6 +8297,39 @@ static const u64 zx279133_zfp_fttr_tx_prog[ZFP_FTTR_TX_WORDS] = {
+@@ -8353,6 +8371,39 @@ static const u64 zx279133_zfp_fttr_tx_prog[ZFP_FTTR_TX_WORDS] = {
  	0x0508000800000520ULL, /* 11327: ret */
  };
  
@@ -1070,7 +1070,7 @@ index 8e57ed6..2f9cd3b 100644
  static const u64 zx279133_zfp_x2g5_core_fttr_prog[ZFP_X2G5_CORE_WORDS +
  						  ZFP_X2G5_STUB_C_WORDS] = {
  	/*  5324 */ ZFP_CBR_CMP_INSN(5339U, 20U, 0U, 14U, 60U, 5U),
-@@ -8334,6 +8385,32 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
+@@ -8408,6 +8459,32 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
  			if (ret)
  				return ret;
  		}
@@ -1103,7 +1103,7 @@ index 8e57ed6..2f9cd3b 100644
  	}
  	for (i = 0; i < ZFP_X2G5_CORE_WORDS + ZFP_X2G5_STUB_C_WORDS; i += 4) {
  		ret = zx279133_ppu_hash_write(eth, ZFP_X2G5_CORE_PC + i,
-@@ -8513,6 +8590,71 @@ static int zx279133_fttr_up_hw_sync_locked(struct zx279133_eth *eth)
+@@ -8587,6 +8664,71 @@ static int zx279133_fttr_up_hw_sync_locked(struct zx279133_eth *eth)
  	return ret;
  }
  
@@ -1175,7 +1175,7 @@ index 8e57ed6..2f9cd3b 100644
  int zx279133_fttr_up_hw_sync(struct zx279133_eth *eth)
  {
  	int ret = 0;
-@@ -10342,6 +10484,12 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+@@ -10416,6 +10558,12 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
  			if (had_fttr)
  				(void)zx279133_ppu_scrub_idle_range(
  					eth, ZFP_FTTR_TX_PC, ZFP_FTTR_TX_WORDS);
@@ -1188,7 +1188,7 @@ index 8e57ed6..2f9cd3b 100644
  		}
  		zx279133_pps_agclk_put(eth, fttr_gate);
  	}
-@@ -10848,6 +10996,7 @@ int zx279133_np_prepare(struct zx279133_eth *eth)
+@@ -10922,6 +11070,7 @@ int zx279133_np_prepare(struct zx279133_eth *eth)
  	    !READ_ONCE(eth->fttr_stopping))
  		schedule_work(&eth->fttr_zcam_work);
  	(void)zx279133_fttr_up_hw_sync_locked(eth);
@@ -1197,7 +1197,7 @@ index 8e57ed6..2f9cd3b 100644
  	return 0;
  
 diff --git a/drivers/net/ethernet/zte/zx279133-wifi.c b/drivers/net/ethernet/zte/zx279133-wifi.c
-index 2739b89..05d2828 100644
+index b32319e..9500b1c 100644
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
 @@ -52,6 +52,7 @@
@@ -1273,7 +1273,7 @@ index 2739b89..05d2828 100644
  	if (retry)
  		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work,
 diff --git a/drivers/net/ethernet/zte/zx279133-wifi.h b/drivers/net/ethernet/zte/zx279133-wifi.h
-index e0edba0..bbc662c 100644
+index 8e83d78..32c764d 100644
 --- a/drivers/net/ethernet/zte/zx279133-wifi.h
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.h
 @@ -166,6 +166,9 @@ bool zx279133_wifi_dev_owned(const struct zx279133_eth *eth,
@@ -1287,7 +1287,7 @@ index e0edba0..bbc662c 100644
  						u8 vport);
  void zx279133_wifi_idm_egress_xmit(struct zx279133_eth *eth,
 diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
-index 6153ca0..2a4ead7 100644
+index fbd916d..a9761c3 100644
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
 @@ -46,6 +46,14 @@
@@ -1331,7 +1331,7 @@ index 6153ca0..2a4ead7 100644
  	u32 fttr_tag_map_addr;
  	atomic64_t fttr_rx_no_gem;
  	atomic64_t fttr_isolate_tx_drops;
-@@ -2088,6 +2108,7 @@ u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid);
+@@ -2093,6 +2113,7 @@ u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid);
  void zx279133_fttr_touch_mac(struct zx279133_eth *eth, const u8 *mac);
  u16 zx279133_fttr_rx_no_gem(struct zx279133_eth *eth, const u8 *sa, u16 vid);
  int zx279133_fttr_up_hw_sync(struct zx279133_eth *eth);
@@ -1407,7 +1407,7 @@ diff --git a/net/bridge/br_multicast.c b/net/bridge/br_multicast.c
 index f90b823..6c19728 100644
 --- a/net/bridge/br_multicast.c
 +++ b/net/bridge/br_multicast.c
-@@ -5220,6 +5220,83 @@ bool br_multicast_has_deliverable_router_adjacent(struct net_device *dev,
+@@ -5220,6 +5220,83 @@ unlock:
  }
  EXPORT_SYMBOL_GPL(br_multicast_has_deliverable_router_adjacent);
  

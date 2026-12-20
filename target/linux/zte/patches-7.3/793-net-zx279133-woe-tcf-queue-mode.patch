@@ -40,7 +40,7 @@ and mt_wifi.ko (ZTE_get_tcf_qid / ZTE_offload_StaId_tbl_cfg):
 ---diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
 index 0ad7443..313163e 100644
 diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
-index 0ad7443..313163e 100644
+index 43bc403..6a01123 100644
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
 @@ -7332,7 +7332,7 @@ int zx279133_np_wltbl_init_locked(struct zx279133_eth *eth, bool woe_hw_active,
@@ -621,7 +621,7 @@ index 0000000..8b0cf60
 +
 +#endif /* _ZX279133_TCF_H */
 diff --git a/drivers/net/ethernet/zte/zx279133-wifi.c b/drivers/net/ethernet/zte/zx279133-wifi.c
-index 9fca88f..a99d93c 100644
+index c49a5e2..dbc2418 100644
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
 @@ -25,6 +25,7 @@
@@ -1281,7 +1281,7 @@ index 9fca88f..a99d93c 100644
  	seq_puts(s, "vport\tifname\tband\trole\tup\tflags\tbssid\tup_ppu_pkts\tup_ppu_bytes\tup_punt_pkts\tdn_xmit_pkts\tdn_xmit_bytes\tdn_drops\n");
  
  	mutex_lock(&zx279133_wifi_reg_lock);
-@@ -4116,6 +4528,7 @@ static void zx279133_wifi_cleanup_action(void *data)
+@@ -4196,6 +4608,7 @@ static void zx279133_wifi_cleanup_action(void *data)
  			eth->wifi_stas[i].tid_programmed = false;
  		}
  		bitmap_zero(eth->wifi_wcid_valid, ZX279133_WIFI_MAX_WCIDS);
@@ -1289,7 +1289,7 @@ index 9fca88f..a99d93c 100644
  		hash_init(eth->wifi_sta_by_mac);
  		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
  	}
-@@ -4210,6 +4623,7 @@ int zx279133_wifi_init(struct zx279133_eth *eth)
+@@ -4291,6 +4704,7 @@ int zx279133_wifi_init(struct zx279133_eth *eth)
  	atomic_set(&eth->wifi_rx_rls_active, 0);
  	bitmap_zero(eth->wifi_sta_slot_used, ZX279133_WIFI_MAX_STA_SLOTS);
  	bitmap_zero(eth->wifi_wcid_valid, ZX279133_WIFI_MAX_WCIDS);
@@ -1298,7 +1298,7 @@ index 9fca88f..a99d93c 100644
  	for (i = 0; i < ZX279133_WIFI_MAX_WCIDS; i++) {
  		INIT_HLIST_NODE(&eth->wifi_stas[i].mac_node);
 diff --git a/drivers/net/ethernet/zte/zx279133-wifi.h b/drivers/net/ethernet/zte/zx279133-wifi.h
-index 91ad491..ddd197c 100644
+index 7584b7d..2042547 100644
 --- a/drivers/net/ethernet/zte/zx279133-wifi.h
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.h
 @@ -52,6 +52,7 @@ struct seq_file;
@@ -1818,7 +1818,7 @@ index c4f3774..7077506 100644
  	w->reorder_off = ZTE_WOE_REORDER_DDR_OFFSET;
  	if (!soc->is_zx279132 && w->has_reserved_ddr)
 diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
-index 9cd0556..18a41cb 100644
+index 9071116..4ae588f 100644
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
 @@ -1730,15 +1730,24 @@ struct zx279133_eth {

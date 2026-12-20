@@ -32,7 +32,7 @@ touched.
 Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 ---
 diff --git a/drivers/net/ethernet/zte/zx279133-wifi.c b/drivers/net/ethernet/zte/zx279133-wifi.c
-index c2e0088..2739b89 100644
+index e94b3a5..b32319e 100644
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
 @@ -31,9 +31,11 @@
@@ -294,10 +294,10 @@ index c2e0088..2739b89 100644
  			struct zx279133_wifi_ba_entry *e =
  				&eth->wifi_bas[sync_baid];
  
-@@ -3483,6 +3707,98 @@ static int zx279133_wifi_debugfs_show(struct seq_file *s, void *unused)
+@@ -3563,6 +3787,98 @@ static int zx279133_reorder_debugfs_show(struct seq_file *s, void *unused)
  	return 0;
  }
- DEFINE_SHOW_ATTRIBUTE(zx279133_wifi_debugfs);
+ DEFINE_SHOW_ATTRIBUTE(zx279133_reorder_debugfs);
 +
 +static struct dentry *zx279133_wifi_reo_debugfs;
 +
@@ -393,19 +393,19 @@ index c2e0088..2739b89 100644
  #endif
  
  static bool zx279133_mtk_woe_available(struct zx279133_eth *eth)
-@@ -3595,6 +3911,8 @@ static void zx279133_wifi_cleanup_action(void *data)
- 	}
+@@ -3676,6 +3992,8 @@ static void zx279133_wifi_cleanup_action(void *data)
  #ifdef CONFIG_DEBUG_FS
+ 	debugfs_remove(eth->wifi_reorder_debugfs);
  	debugfs_remove(eth->wifi_debugfs);
 +	debugfs_remove(zx279133_wifi_reo_debugfs);
 +	zx279133_wifi_reo_debugfs = NULL;
  #endif
  }
  
-@@ -3717,6 +4035,10 @@ int zx279133_wifi_init(struct zx279133_eth *eth)
- #ifdef CONFIG_DEBUG_FS
- 	eth->wifi_debugfs = debugfs_create_file(
- 		"zx279133_wifi", 0400, NULL, eth, &zx279133_wifi_debugfs_fops);
+@@ -3801,6 +4119,10 @@ int zx279133_wifi_init(struct zx279133_eth *eth)
+ 	eth->wifi_reorder_debugfs = debugfs_create_file(
+ 		"zx279133_reorder", 0400, NULL, eth,
+ 		&zx279133_reorder_debugfs_fops);
 +	if (!zx279133_wifi_reo_debugfs)
 +		zx279133_wifi_reo_debugfs = debugfs_create_file(
 +			"zx279133_wifi_reorder", 0400, NULL, eth,

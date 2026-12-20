@@ -31,7 +31,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
 ---
 --- a/drivers/net/ethernet/zte/zx279133-fttr.c
 +++ b/drivers/net/ethernet/zte/zx279133-fttr.c
-@@ -306,7 +306,8 @@
+@@ -306,7 +306,8 @@ void zx279133_fttr_hw_sync_locked(struct zx279133_eth *eth)
  	}
  
  	if (READ_ONCE(eth->fttr_stopping) || !eth->companion_fttr ||
@@ -41,7 +41,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  		return;
  
  	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
-@@ -595,6 +596,151 @@
+@@ -595,6 +596,151 @@ void zx279133_fttr_learn_rx(struct zx279133_eth *eth, const u8 *sa,
  		zx279133_fttr_learn_one(eth, sa, 0, gemport);
  }
  
@@ -193,7 +193,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid)
  {
  	struct zx279133_fttr_fdb_entry *e;
-@@ -795,7 +941,6 @@
+@@ -795,7 +941,6 @@ static int zx279133_fttr_scrub_local_macs(struct zx279133_eth *eth)
  	return ret;
  }
  
@@ -201,7 +201,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  static bool zx279133_fttr_is_fttr_dev(const struct net_device *dev,
  				      const struct net_device *fndev)
  {
-@@ -815,6 +960,104 @@
+@@ -815,6 +960,104 @@ static bool zx279133_fttr_is_fttr_dev(const struct net_device *dev,
  	return false;
  }
  
@@ -306,7 +306,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  /*
   * Atomic/BH-safe eviction invoked when the Linux bridge learns a MAC on any
   * non-fttr0 port (wired LAN, Wi-Fi, USB eth, etc.). Prevents a 300s roaming
-@@ -1087,6 +1330,10 @@
+@@ -1087,6 +1330,10 @@ static netdev_tx_t zx279133_companion_fttr_xmit(struct sk_buff *skb,
  		      VLAN_VID_MASK;
  
  	in_gem = zx279133_fttr_skb_take_ingress(skb, ndev);
@@ -317,7 +317,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  	if (unlikely(READ_ONCE(eth->fttr_client_isolate))) {
  		const u8 *sa = skb->data + ETH_ALEN;
  
-@@ -1171,8 +1418,12 @@
+@@ -1171,8 +1418,12 @@ static int zx279133_companion_fttr_open(struct net_device *ndev)
  
  	if (!netif_running(eth->ndev))
  		return -ENETDOWN;
@@ -330,7 +330,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  	return 0;
  }
  
-@@ -1181,6 +1432,9 @@
+@@ -1181,6 +1432,9 @@ static int zx279133_companion_fttr_stop(struct net_device *ndev)
  	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
  	unsigned int queue, slot;
  
@@ -340,7 +340,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  	netif_tx_disable(ndev);
  	spin_lock_bh(&eth->tx_lock);
  	for (queue = 0; queue < ZX279133_CPU_TX_QUEUES; queue++) {
-@@ -1277,6 +1531,7 @@
+@@ -1277,6 +1531,7 @@ static ssize_t fttr_enable_store(struct device *dev,
  	}
  	zx279133_miniolt_update_carrier(eth);
  	if (en != prev) {
@@ -348,7 +348,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  		zx279133_qos_companion_pace(eth);
  		/* Move routed lan1 flows onto, or off, the shared Q0. */
  		if (eth->zx201_tagging && eth->companion_fttr)
-@@ -1635,7 +1890,7 @@
+@@ -1635,7 +1890,7 @@ static int zx279133_fttr_debugfs_show(struct seq_file *s, void *unused)
  	rcu_read_unlock();
  
  	seq_printf(s,
@@ -357,7 +357,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  		   READ_ONCE(eth->fttr_enabled) ? 1U : 0U,
  		   READ_ONCE(eth->zfp_fttr_active) ? 1U : 0U,
  		   ZX279133_ZX201_FTTR_UNI_PORT, eth->miniolt_hash_table_id,
-@@ -1656,7 +1911,8 @@
+@@ -1656,7 +1911,8 @@ static int zx279133_fttr_debugfs_show(struct seq_file *s, void *unused)
  		   zx279133_fttr_l2hp_hooked(eth) ? 1U : 0U,
  		   READ_ONCE(eth->fttr_l2hp_armed) ? 1U : 0U,
  		   READ_ONCE(eth->fttr_hp_isolate) ? 1U : 0U,
@@ -367,7 +367,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  	return 0;
  }
  DEFINE_SHOW_ATTRIBUTE(zx279133_fttr_debugfs);
-@@ -1745,6 +2001,9 @@
+@@ -1745,6 +2001,9 @@ int zx279133_fttr_init(struct zx279133_eth *eth)
  	atomic64_set(&eth->fttr_isolate_tx_drops, 0);
  	atomic64_set(&eth->fttr_isolate_rx_drops, 0);
  	atomic64_set(&eth->fttr_rx_no_gem, 0);
@@ -379,7 +379,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  }
 --- a/drivers/net/ethernet/zte/zx279133-host.c
 +++ b/drivers/net/ethernet/zte/zx279133-host.c
-@@ -1052,6 +1052,12 @@
+@@ -1052,6 +1052,12 @@ void zx279133_hosts_l2br_sync(struct zx279133_host_manager *manager)
  		spin_unlock_bh(&manager->event_lock);
  	}
  
@@ -392,7 +392,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  	kfree(wifi_snaps);
  	kvfree(agg);
  	kvfree(snap);
-@@ -1082,6 +1088,8 @@
+@@ -1082,6 +1088,8 @@ void zx279133_hosts_age_poll_locked(struct zx279133_host_manager *manager)
  		if (host->wifi_sta)
  			zx279133_nppt_wifi_note_sta_active(manager->np,
  							   host->mac);
@@ -403,7 +403,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  
 --- a/drivers/net/ethernet/zte/zx279133-idm.c
 +++ b/drivers/net/ethernet/zte/zx279133-idm.c
-@@ -2054,6 +2054,11 @@
+@@ -2071,6 +2071,11 @@ deliver_skb:
  						rx_fixup(skb);
  						len = skb->len;
  					}
@@ -417,7 +417,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  				}
 --- a/drivers/net/ethernet/zte/zx279133-netdev.c
 +++ b/drivers/net/ethernet/zte/zx279133-netdev.c
-@@ -609,6 +609,7 @@
+@@ -609,6 +609,7 @@ netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
  				pon_ctrl = (pon_ctrl & ~0x00070000U) |
  					   ((u32)qid << 16);
  		}
@@ -427,7 +427,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  	dma = dma_map_single(eth->dev, skb->data, skb->len, DMA_TO_DEVICE);
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -2225,6 +2225,8 @@
+@@ -2225,6 +2225,8 @@ static int zx279133_l2br_debug_show(struct seq_file *s, void *unused)
  	}
  	seq_printf(s, "punt foreign=%llu\n",
  		   (u64)atomic64_read(&eth->l2br_punt_foreign));
@@ -436,7 +436,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  	mutex_unlock(&eth->datapath_lock);
  	return 0;
  }
-@@ -8973,7 +8975,8 @@
+@@ -9047,7 +9049,8 @@ static int zx279133_fttr_up_hw_sync_locked(struct zx279133_eth *eth)
  	 * Client isolation no longer needs the CPU: with zfp-fttr-hp loaded the
  	 * PPU drops every 56 -> 56 frame and the rest stays in hardware.
  	 */
@@ -448,7 +448,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  	 * Isolation word before the tag map switch, hairpin arm after it. If the
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
-@@ -3366,8 +3366,12 @@
+@@ -3366,8 +3366,12 @@ void zx279133_nppt_hosts_age_poll(struct zte_nppt *np)
  	eth = np->eth;
  	if (eth) {
  		mutex_lock(&eth->datapath_lock);
@@ -465,7 +465,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  	mutex_unlock(&np->access);
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -1391,6 +1391,7 @@
+@@ -1391,6 +1391,7 @@ struct zx279133_eth {
  	bool companion_miniolt;
  	bool companion_fttr;
  	bool fttr_enabled;
@@ -473,9 +473,9 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  	bool fttr_hairpin_en;
  	bool fttr_client_isolate;
  	bool fttr_up_hw;
-@@ -1782,6 +1783,13 @@
- #ifdef CONFIG_DEBUG_FS
- 	struct dentry *wifi_debugfs;
+@@ -1787,6 +1788,13 @@ struct zx279133_eth {
+ 	atomic64_t wifi_reo_bar_traps;
+ 	u32 wifi_reo_last_dw[4];
  #endif
 +	spinlock_t pon_echo_lock;
 +	struct {
@@ -487,7 +487,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  	int irqs[ZX279133_NUM_IRQS];
  };
  
-@@ -2239,6 +2247,16 @@
+@@ -2244,6 +2252,16 @@ static inline bool zx279133_fttr_rx_check(struct zx279133_eth *eth,
  }
  u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid);
  void zx279133_fttr_touch_mac(struct zx279133_eth *eth, const u8 *mac);

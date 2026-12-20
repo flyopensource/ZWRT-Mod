@@ -402,7 +402,7 @@ index e8e33a7..a1bcec1 100644
  	}
  
 diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
-index bb705c4..5a48bb7 100644
+index 4ccad7b..5e9a2db 100644
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
 @@ -66,10 +66,10 @@ module_param(pon_sdt_wan_port, uint, 0644);
@@ -513,7 +513,7 @@ index bb705c4..5a48bb7 100644
  		return -EINVAL;
  	/* Preserve both vendor READ_CLEARs in one serialized clock window. */
  	mutex_lock(&eth->np_ind_lock);
-@@ -2178,6 +2187,172 @@ int zx279133_fast_age_read_clear(struct zx279133_eth *eth, u32 age,
+@@ -2178,6 +2187,172 @@ out:
  	return ret;
  }
  
@@ -943,7 +943,7 @@ index bb705c4..5a48bb7 100644
  static_assert(ZFP_SQM_PC == ZFP_ZONE_E2A_START &&
  	      ZFP_SQM_PC + ZFP_SQM_WORDS == ZFP_ACL_PC &&
  	      ZFP_ACL_PC + ZFP_ACL_WORDS == ZFP_WIFI_TX_PC &&
-@@ -8932,8 +9220,45 @@ int zx279133_np_tun_runtime_sync(struct zx279133_eth *eth)
+@@ -9006,8 +9294,45 @@ out_gate:
  static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
  					u64 *img, u32 first)
  {
@@ -991,7 +991,7 @@ index bb705c4..5a48bb7 100644
  
  	for (pc = 0; pc < first; pc++) {
  		u64 w = img[pc];
-@@ -8943,38 +9268,125 @@ static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
+@@ -9017,38 +9342,125 @@ static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
  			u64 mid = (w >> 16) & 0xffffULL;
  			u64 sdt = (mid >> 5) & 0x7fULL;
  			u64 b29 = (mid >> 4) & 1ULL;
@@ -1143,7 +1143,7 @@ index bb705c4..5a48bb7 100644
  		} else if ((w >> 48) == 0x0018 && (w & 0xfffULL) == 0x002ULL &&
  			   (w & BIT_ULL(25))) {
  			img[pc] = w & ~BIT_ULL(25);
-@@ -9003,87 +9415,231 @@ static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
+@@ -9077,87 +9489,231 @@ static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
  	}
  
  	dev_info(eth->dev,
@@ -1429,7 +1429,7 @@ index bb705c4..5a48bb7 100644
  }
  
  static int zx279133_ppu_usb_d22_prepare(struct zx279133_eth *eth,
-@@ -9160,6 +9716,7 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+@@ -9234,6 +9790,7 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
  	int ret;
  
  	WRITE_ONCE(eth->ppu_firmware_crc32, 0);
@@ -1437,7 +1437,7 @@ index bb705c4..5a48bb7 100644
  	eth->ppu_prolog_active = false;
  	eth->ppu_usb_d22_loaded = false;
  	WRITE_ONCE(eth->vid_key_active, false);
-@@ -9359,6 +9916,9 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+@@ -9433,6 +9990,9 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
  			if (ret)
  				goto out_gate;
  		}
@@ -1447,7 +1447,7 @@ index bb705c4..5a48bb7 100644
  	}
  	p = fw->data + 8 * inst_num + 16;
  	end = fw->data + fw->size;
-@@ -9460,8 +10020,10 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+@@ -9534,8 +10094,10 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
  	}
  
  out_gate:
@@ -1459,7 +1459,7 @@ index bb705c4..5a48bb7 100644
  	zx279133_pps_agclk_put(eth, agclk);
  	release_firmware(fw);
  	return ret;
-@@ -9527,6 +10089,7 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+@@ -9601,6 +10163,7 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
  		}
  		zx279133_pps_agclk_put(eth, fttr_gate);
  	}
@@ -2585,7 +2585,7 @@ index ae39e1e..e1944d1 100644
  			goto out_clear_ikey;
  		}
  	}
-@@ -2700,7 +3002,7 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+@@ -2700,7 +3002,7 @@ out_put_wanid:
  out_release_stat:
  	zx279133_stat_put(offload, entry);
  out_release_age:
@@ -2594,7 +2594,7 @@ index ae39e1e..e1944d1 100644
  out_release_storage:
  	if (!full)
  		__clear_bit(entry->ikey, offload->ikey_used);
-@@ -2715,7 +3017,8 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+@@ -2715,7 +3017,8 @@ out_free:
  			zte_nppt_vlan_abandon(offload->np, entry->vlan_in);
  	}
  	mutex_unlock(&offload->lock);
@@ -3202,7 +3202,7 @@ index ae39e1e..e1944d1 100644
  #if IS_ENABLED(CONFIG_IPV6)
  	ret = register_inet6addr_notifier(&zx279133_offload_inet6addr_nb);
  	if (ret)
-@@ -4932,6 +5386,8 @@ static int __init zx279133_fnoffload_init(void)
+@@ -4932,6 +5386,8 @@ err_inet6:
  err_inet:
  #endif
  	unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
@@ -3294,7 +3294,7 @@ index 42bfe94..4e186ee 100644
  
  	return 0;
 diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
-index 84abebb..bb72b2b 100644
+index fe97430..592669d 100644
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
 @@ -35,7 +35,8 @@
@@ -3370,7 +3370,7 @@ index 84abebb..bb72b2b 100644
  	bool ppu_usb_d22_loaded;
  	u32 ppu_firmware_crc32;
  	bool vid_key_active;
-@@ -1638,8 +1656,22 @@ static inline u32 zx279133_eram_pre_qmg_block(const struct zx279133_eth *eth,
+@@ -1643,8 +1661,22 @@ static inline u32 zx279133_eram_pre_qmg_block(const struct zx279133_eth *eth,
  static inline u32 zx279133_eram_post_qmg_block(const struct zx279133_eth *eth,
  					       u32 blk133)
  {
@@ -3395,7 +3395,7 @@ index 84abebb..bb72b2b 100644
  }
  
  static inline u8 zx279133_pon_hw_port(const struct zx279133_eth *eth)
-@@ -1891,6 +1923,8 @@ int zx279133_fast_stats_read(struct zx279133_eth *eth, u16 flow_id,
+@@ -1896,6 +1928,8 @@ int zx279133_fast_stats_read(struct zx279133_eth *eth, u16 flow_id,
  			     u64 *packets, u64 *bytes);
  int zx279133_fast_age_read_clear(struct zx279133_eth *eth, u32 age,
  				 bool *used);

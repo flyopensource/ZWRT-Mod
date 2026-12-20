@@ -60,7 +60,7 @@ Not bench-verified; the unified acceptance covers it.
 Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 ---
 diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
-index 9b55633..0ed4030 100644
+index 4250d64..13b51ca 100644
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
 @@ -2170,7 +2170,7 @@ static int zx279133_l2br_debug_show(struct seq_file *s, void *unused)
@@ -81,7 +81,7 @@ index 9b55633..0ed4030 100644
  	}
  	for (k = 0; k < READ_ONCE(eth->l2br_diag_count) &&
  		    k < ZX279133_MAX_L2BR_DIAGS; k++) {
-@@ -8170,6 +8170,46 @@ static const u64 zx279133_l2br_d13_ext_tmpl[ZX279133_PPU_L2BR_D13_EXT_WORDS] = {
+@@ -8244,6 +8244,46 @@ static const u64 zx279133_l2br_d13_ext_tmpl[ZX279133_PPU_L2BR_D13_EXT_WORDS] = {
  	/*  5624 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x029030182046e40fULL, 0x01080afe0a840520ULL,
  };
  
@@ -128,7 +128,7 @@ index 9b55633..0ed4030 100644
  static u64 zx279133_ppu_jmp_raw(u16 target_pc, u16 cur_pc)
  {
  	return ZX279133_PPU_JMP_INSN(target_pc, cur_pc);
-@@ -9365,7 +9405,7 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+@@ -9439,7 +9479,7 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
  		ut->armed = (u8)ut_idx;
  	}
  	{
@@ -137,7 +137,7 @@ index 9b55633..0ed4030 100644
  
  		memset(d21_prog, 0,
  		       sizeof(u64) * ZX279133_PPU_L2BR_D21_WORDS);
-@@ -9409,8 +9449,40 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+@@ -9483,8 +9523,40 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
  				eth->zx201_tagging ?
  				ZX279133_PPU_COMP_D20_STUB_C_PC : 921U,
  				15U, 4U, 2U, 3U, false);
@@ -261,7 +261,7 @@ index b0a2224..629a3fc 100644
  	return BIT(31) | BIT(27) | BIT(25) | flags |
  	       FIELD_PREP(GENMASK(21, 20), peer->pdev_id) |
 diff --git a/drivers/net/ethernet/zte/zx279133-wifi.c b/drivers/net/ethernet/zte/zx279133-wifi.c
-index b7d3a00..da11831 100644
+index 1877677..3cdbe44 100644
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
 @@ -114,6 +114,74 @@ module_param_cb(wifi_wmm_qos, &zx279133_wifi_wmm_qos_ops, &wifi_wmm_qos, 0644);
@@ -369,10 +369,10 @@ index b7d3a00..da11831 100644
  			   READ_ONCE(sl->is_mesh_backhaul) ? 'B' : '-',
  			   sl->bssid,
 diff --git a/drivers/net/ethernet/zte/zx279133-wifi.h b/drivers/net/ethernet/zte/zx279133-wifi.h
-index bbc662c..6d7af95 100644
+index 32c764d..05eceb4 100644
 --- a/drivers/net/ethernet/zte/zx279133-wifi.h
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.h
-@@ -246,6 +246,8 @@ struct zte_woe_ops {
+@@ -284,6 +284,8 @@ struct zte_woe_ops {
  };
  
  bool zx279133_wifi_wmm_qos_enabled(void);

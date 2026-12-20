@@ -768,7 +768,7 @@ index f61b0d5..748022c 100644
  			if (ZX279133_MCAST_PORT(m) >= ZX279133_WIFI_VPORT_BASE)
  				/* Wi-Fi station: <vport>w<wcid> */
 diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
-index 2f9cd3b..7ad5259 100644
+index ba6d951..a976fbf 100644
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
 @@ -5356,6 +5356,8 @@ static_assert(ZFP_WOE_HIGH_OVERLAY_PC + ZFP_WOE_HIGH_OVERLAY_WORDS == ZFP_L2B_WI
@@ -780,7 +780,7 @@ index 2f9cd3b..7ad5259 100644
  	      ZFP_MCAST_BLOCK_END <= ZFP_ZONE_E2A_END);
  static_assert(ZFP_ZONE_E2A_END == ZFP_ZONE_E2B_START &&
  	      ZFP_TUN_PC == ZFP_ZONE_E2B_START &&
-@@ -8655,6 +8657,226 @@ int zx279133_fttr_mc_gem_sync(struct zx279133_eth *eth)
+@@ -8729,6 +8731,226 @@ int zx279133_fttr_mc_gem_sync(struct zx279133_eth *eth)
  	return ret;
  }
  
@@ -1007,7 +1007,7 @@ index 2f9cd3b..7ad5259 100644
  int zx279133_fttr_up_hw_sync(struct zx279133_eth *eth)
  {
  	int ret = 0;
-@@ -10493,6 +10715,20 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+@@ -10567,6 +10789,20 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
  		}
  		zx279133_pps_agclk_put(eth, fttr_gate);
  	}
@@ -1029,7 +1029,7 @@ index 2f9cd3b..7ad5259 100644
  	eth->ppu_prolog_active = false;
  	eth->ppu_usb_d22_loaded = false;
 diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
-index 2a4ead7..703488e 100644
+index a9761c3..637e059 100644
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
 @@ -50,7 +50,9 @@
@@ -1064,7 +1064,7 @@ index 2a4ead7..703488e 100644
  	u32 fttr_tag_map_addr;
  	atomic64_t fttr_rx_no_gem;
  	atomic64_t fttr_isolate_tx_drops;
-@@ -2109,6 +2118,7 @@ void zx279133_fttr_touch_mac(struct zx279133_eth *eth, const u8 *mac);
+@@ -2114,6 +2123,7 @@ void zx279133_fttr_touch_mac(struct zx279133_eth *eth, const u8 *mac);
  u16 zx279133_fttr_rx_no_gem(struct zx279133_eth *eth, const u8 *sa, u16 vid);
  int zx279133_fttr_up_hw_sync(struct zx279133_eth *eth);
  int zx279133_fttr_mc_gem_sync(struct zx279133_eth *eth);

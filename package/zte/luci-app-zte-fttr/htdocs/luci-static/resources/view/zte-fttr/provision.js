@@ -102,8 +102,23 @@ return view.extend({
 			['itu_256', '只用 ITU ONU-G (ME 256)']
 		], cfg.loid_me || 'auto'));
 		var loidIn = E('input', { 'class': 'zfttr-input', 'maxlength': '24', 'value': cfg.loid || '', 'placeholder': '最长 24 个字符' });
-		var lpwIn = E('input', { 'class': 'zfttr-input', 'type': 'password', 'maxlength': '12', 'autocomplete': 'new-password',
-			'placeholder': cfg.loid_password_set ? '已设置，留空则保持不变' : '未设置，最长 12 个字符' });
+		/* Stored password prefilled; the button reveals it, like LuCI's own password fields */
+		var lpwIn = E('input', { 'class': 'zfttr-input', 'type': 'password', 'maxlength': '12', 'autocomplete': 'off',
+			'value': cfg.loid_password || '',
+			'placeholder': cfg.loid_password_set ? '留空则保持已保存的密码' : '未设置，最长 12 个字符' });
+		var lpwBox = E('div', { 'style': 'display:flex;align-items:center;gap:6px;' }, [
+			lpwIn,
+			E('button', {
+				'type': 'button',
+				'class': 'cbi-button cbi-button-neutral',
+				'title': '显示/隐藏密码',
+				'aria-label': '显示/隐藏密码',
+				'click': function(ev) {
+					lpwIn.type = (lpwIn.type === 'password') ? 'text' : 'password';
+					ev.preventDefault();
+				}
+			}, '∗')
+		]);
 		var lpwClr = E('input', { 'type': 'checkbox' });
 		var ldInput = E('input', { 'type': 'checkbox', 'checked': cfg.loid_dup_check ? 'checked' : null });
 		var lrIn = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '5', 'max': '600', 'value': String(cfg.loid_retry_sec || 30) });
@@ -133,7 +148,8 @@ return view.extend({
 		var authText = function(o) {
 			var why = { 1: '认证成功', 2: 'LOID 不符', 3: '密码错误', 4: 'LOID 重复' };
 			var st = o.auth_state || 'open';
-			var tail = o.loid ? (' · ' + o.loid) : '';
+			var tail = (o.loid ? (' · ' + o.loid) : '') +
+				(o.loid_password != null ? (' · 密码 ' + o.loid_password) : '');
 			if (!o.online)
 				return api.pill('muted', '离线');
 			if (st === 'open')
@@ -388,7 +404,7 @@ return view.extend({
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '认证模式'), laSel ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'LOID 预设'), lpSel ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'LOID（自定义预设时使用）'), loidIn ]),
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'LOID 密码（自定义预设时使用）'), lpwIn ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'LOID 密码（自定义预设时使用）'), lpwBox ]),
 					E('div', { 'class': 'zfttr-row' }, [
 						E('label', {}, '清除已保存的密码'),
 						E('label', { 'style': 'display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--zfttr-muted);' }, [ lpwClr, ' 保存时删除已保存的 LOID 密码' ])
@@ -521,7 +537,7 @@ return view.extend({
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '测距前 T3 前导字节（仅原生 1.244G）'), t3pIn ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '测距后 T3 前导字节（仅原生 1.244G）'), t3rIn ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '按收到的 burst 保活'), mkCheck(kaInput, '没有 PLOAMu 和 OMCI 时，接收端计到从光猫的 burst 也算在线；回过 OMCI 的从光猫若在 O5 里 120 秒没有 OMCI 应答，仍会下线（默认关闭）') ]),
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '测距后请求密码'), mkCheck(pwInput, '发送 Request_Password，日志只记录是否收到应答，不显示密码内容（默认关闭）') ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '测距后请求密码'), mkCheck(pwInput, '发送 Request_Password，从光猫回的密码原样写入日志和 ubus 状态（默认关闭）') ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'O5 无上行提前去激活（仅原生 1.244G）'), mkCheck(wdInput, '进入 O5 后 10 秒内既没有 burst，也没有 PLOAM/OMCI 应答时，提前让其重新注册（默认开启）') ]),
 					E('div', { 'class': 'zfttr-sub', 'style': 'margin:6px 0 10px;' }, '原生接收配置档和 wincfg/ponrst 覆盖值只在 zte-fttrd 启动时写入，改动这三项后保存会重启服务，已在线的从光猫会重新注册；其余选项保存后直接生效，不会重启。改回 legacy 即可恢复原来的寄存器值。'),
 					E('div', { 'class': 'zfttr-actions' }, [

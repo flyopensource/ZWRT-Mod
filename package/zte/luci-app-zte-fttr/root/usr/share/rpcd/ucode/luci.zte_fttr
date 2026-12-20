@@ -594,11 +594,13 @@ const methods = {
 				guaranteed_mbps: dba_mbps(g.guaranteed_mbps) ?? 0,
 				max_mbps: dba_mbps(g.max_mbps) ?? 0,
 				iptv_vlan: +(g.iptv_vlan || 0),
-				/* LOID authentication; the password itself never leaves here */
+				/* LOID authentication, stored values as they are */
 				loid_auth: (g.loid_auth in LOID_AUTH_MODES) ? g.loid_auth : (g.loid_auth ? 'invalid' : 'legacy'),
 				loid_me: g.loid_me || 'auto',
 				loid_profile: g.loid_profile || 'ct_fttr',
-				loid: valid_loid_str(g.loid, 24) ? (g.loid || '') : '',
+				loid: '' + (g.loid ?? ''),
+				loid_valid: valid_loid_str(g.loid, 24),
+				loid_password: '' + (g.loid_password ?? ''),
 				loid_password_set: !!(g.loid_password && length(g.loid_password)),
 				loid_dup_check: g.loid_dup_check == '1',
 				loid_retry_sec: +(g.loid_retry_sec || 30),
@@ -662,6 +664,12 @@ const methods = {
 						auth_status: +(o.auth_status || 0),
 						auth_me: clean_ascii(o.auth_me || 'none', 16),
 						loid: clean_ascii(o.loid || '', 24),
+						/* As the slave reported them (LOID password, Request_Password reply) */
+						loid_password: (o.loid_password != null) ? '' + o.loid_password : null,
+						loid_password_hex: (o.loid_password_hex != null) ? '' + o.loid_password_hex : null,
+						password: (o.password != null) ? '' + o.password : null,
+						password_hex: (o.password_hex != null) ? '' + o.password_hex : null,
+						password_replies: (o.password_replies != null) ? +o.password_replies : null,
 						auth_attempts: +(o.auth_attempts || 0),
 						auth_rejects: +(o.auth_rejects || 0),
 						auth_retry_s: +(o.auth_retry_s || 0),
@@ -746,6 +754,9 @@ const methods = {
 					online_count: daemon?.online_count || 0,
 					loid_auth: daemon?.loid_auth || null,
 					loid_invalid: !!daemon?.loid_invalid,
+					/* LOID and password in effect on the master */
+					loid: (daemon?.loid != null) ? '' + daemon.loid : null,
+					loid_password: (daemon?.loid_password != null) ? '' + daemon.loid_password : null,
 					urx_rx_mode: (daemon?.urx_rx_mode == 'native' || daemon?.urx_rx_mode == '2x') ? daemon.urx_rx_mode : null,
 					urx_native_profile: (daemon?.urx_native_profile in URX_NATIVE_PROFILES) ? daemon.urx_native_profile : null,
 					/* Upstream bandwidth allocation in effect */

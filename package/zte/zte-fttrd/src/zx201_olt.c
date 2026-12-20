@@ -3362,25 +3362,25 @@ static void zx201_log_garbled(uint32_t i3, uint32_t i4)
 }
 
 /*
- * Password PLOAMu (G.984.3 9.2.4.2) after uci request_password: logged once
- * per request as arrived, how long and how much of it is printable. The value
- * itself is never logged, stored or reported.
+ * Password PLOAMu (G.984.3 9.2.4.2) after uci request_password: the last
+ * reply is kept as received (ubus status) and logged once per request, as
+ * text (leading printable part) and as hex.
  */
 static void zx201_password_reply(struct fttr_onu *o, const uint8_t data[10])
 {
-	unsigned int printable = 0, zero = 0;
+	char text[11], hex[21];
 
 	if (o->pw_replies < UINT32_MAX)
 		o->pw_replies++;
+	memcpy(o->pw, data, sizeof(o->pw));
+	o->pw_got = true;
 	if (!o->pw_req_mono || o->pw_logged)
 		return;
-	for (int i = 0; i < 10; i++) {
-		printable += data[i] >= 0x20 && data[i] <= 0x7e;
-		zero += data[i] == 0;
-	}
+	fttr_printable_part(data, 10U, text);
+	fttr_hex(data, 10U, hex);
 	o->pw_logged = true;
-	fprintf(stderr, "zte-fttrd: onu=%u Password reply %llds after Request_Password: ********** (10 bytes, %u printable, %u zero; value not shown)\n",
-		o->onu_id, (long long)(fttr_mono_sec() - o->pw_req_mono), printable, zero);
+	fprintf(stderr, "zte-fttrd: onu=%u SN=%s Password reply %llds after Request_Password: \"%s\" (hex %s)\n",
+		o->onu_id, o->sn, (long long)(fttr_mono_sec() - o->pw_req_mono), text, hex);
 }
 
 /* *garbled: number of messages that arrived with a CRC error */
@@ -3573,7 +3573,7 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 				}
 			}
 			/* Optional for the OLT (G.984.3 9.2.1); stock sends it
-			 * after ranging. The reply is only logged.
+			 * after ranging. The reply is logged and kept.
 			 */
 			if (ctx->cfg.request_password) {
 				static const uint8_t none[10];

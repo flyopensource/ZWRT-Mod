@@ -244,6 +244,30 @@ bool fttr_loid_check(const uint8_t raw[FTTR_LOID_LEN], char out[FTTR_LOID_LEN + 
 	return ok && end > 0U;
 }
 
+/* Leading printable ASCII of raw[0..n), NUL terminated; out has n + 1 bytes */
+void fttr_printable_part(const uint8_t *raw, unsigned int n, char *out)
+{
+	unsigned int end = 0;
+
+	while (end < n && raw[end] >= 0x20U && raw[end] <= 0x7eU) {
+		out[end] = (char)raw[end];
+		end++;
+	}
+	out[end] = '\0';
+}
+
+/* Lower case hex of raw[0..n); out has 2 * n + 1 bytes */
+void fttr_hex(const uint8_t *raw, unsigned int n, char *out)
+{
+	static const char digits[] = "0123456789abcdef";
+
+	for (unsigned int i = 0; i < n; i++) {
+		out[2U * i] = digits[raw[i] >> 4];
+		out[2U * i + 1U] = digits[raw[i] & 0x0fU];
+	}
+	out[2U * n] = '\0';
+}
+
 /* Constant time: the time taken says nothing about the configured password */
 bool fttr_loid_pw_equal(const uint8_t a[FTTR_LOID_PW_LEN], const uint8_t b[FTTR_LOID_PW_LEN])
 {
@@ -288,6 +312,9 @@ void fttr_onu_auth_reset(const struct fttr_ctx *ctx, struct fttr_onu *o)
 	o->auth_pw_ok = false;
 	memset(o->auth_loid, 0, sizeof(o->auth_loid));
 	memset(o->loid, 0, sizeof(o->loid));
+	o->auth_pw_got = false;
+	memset(o->auth_pw, 0, sizeof(o->auth_pw));
+	memset(o->loid_pw, 0, sizeof(o->loid_pw));
 	o->auth_backoff = ctx->cfg.loid_retry_sec ? ctx->cfg.loid_retry_sec :
 			  FTTR_LOID_RETRY_DEF;
 	o->auth_retry_mono = 0;

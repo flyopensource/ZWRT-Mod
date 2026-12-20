@@ -5,8 +5,21 @@
 [ -x /bin/ubus ] || exit 0
 [ -n "$ACTION" ] || exit 0
 
-case "$ACTION:$OLT_EQUIPMENT_ID" in
-	fttr_ready:ZWRT-FTTR*)
+sanitize_tok() {
+	printf '%s' "$1" | LC_ALL=C tr -cd 'A-Za-z0-9._:-'
+}
+
+ACTION="$(sanitize_tok "$ACTION")"
+[ -n "$ACTION" ] || exit 0
+IFNAME="$(sanitize_tok "${IFNAME:-pon}")"
+[ -n "$IFNAME" ] || IFNAME="pon"
+PON_MODE="$(sanitize_tok "$PON_MODE")"
+OLT_EQUIPMENT_ID="$(sanitize_tok "$OLT_EQUIPMENT_ID" | cut -c1-20)"
+AUTH_STATUS="$(sanitize_tok "$AUTH_STATUS")"
+[ -n "$AUTH_STATUS" ] || AUTH_STATUS="0"
+
+case "$ACTION:$AUTH_STATUS:$OLT_EQUIPMENT_ID" in
+	fttr_ready:1:ZWRT-FTTR*)
 		if [ "$(uci -q get zte_mesh.global.enabled)" != "1" ]; then
 			onb="$(uci -q get zte_mesh.global.onboard_state)"
 			udis="$(uci -q get zte_mesh.global.user_disabled)"
@@ -33,15 +46,14 @@ case "$ACTION:$OLT_EQUIPMENT_ID" in
 esac
 
 if ! ubus -S list zte.mesh >/dev/null 2>&1; then
-	# zte-meshd is off (for example after an FTTR unbind, which keeps pon in
-	# br-lan) and nothing else sets the NPU bridge offload for the bridged
-	# bare pon. The parameter is runtime only and resets on every boot, so
-	# do what zte-meshd's fttr_pon_event would do: offload behind a ZWRT
-	# master, CPU path behind any other OLT.
+	# zte-meshd is off and nothing else sets the NPU bridge offload for a
+	# manually bridged bare pon. The parameter is runtime only and resets
+	# on every boot: offload only behind an authenticated ZWRT master, CPU
+	# path behind any other OLT or unauthenticated link.
 	L2BR=/sys/module/npu_pon/parameters/l2br_gpon_untagged
 	[ -e "$L2BR" ] || exit 0
-	case "$ACTION:$OLT_EQUIPMENT_ID" in
-		fttr_ready:ZWRT-FTTR*)
+	case "$ACTION:$AUTH_STATUS:$OLT_EQUIPMENT_ID" in
+		fttr_ready:1:ZWRT-FTTR*)
 			# netifd may add pon to br-lan after O5
 			(
 				i=0
@@ -61,4 +73,16 @@ if ! ubus -S list zte.mesh >/dev/null 2>&1; then
 	esac
 	exit 0
 fi
-ubus -t 2 call zte.mesh fttr_pon_event "{\"action\":\"$ACTION\",\"ifname\":\"${IFNAME:-pon}\",\"olt_equipment_id\":\"$OLT_EQUIPMENT_ID\",\"pon_mode\":\"$PON_MODE\"}" >/dev/null 2>&1 &
+
+[ -r /usr/share/libubox/jshn.sh ] || exit 0
+. /usr/share/libubox/jshn.sh
+
+json_init
+json_add_string "action" "$ACTION"
+json_add_string "ifname" "$IFNAME"
+json_add_string "olt_equipment_id" "$OLT_EQUIPMENT_ID"
+json_add_string "pon_mode" "$PON_MODE"
+json_add_string "auth_status" "$AUTH_STATUS"
+PAYLOAD="$(json_dump)"
+
+ubus -t 2 call zte.mesh fttr_pon_event "$PAYLOAD" >/dev/null 2>&1 &

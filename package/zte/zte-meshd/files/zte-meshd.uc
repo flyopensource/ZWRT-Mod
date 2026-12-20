@@ -29,6 +29,7 @@ const WIRELESS_PENDING_SENTINEL = '/etc/zte-mesh-pending';
 const NET_BAK_DIR = '/etc/zte-mesh-net.bak';
 const NET_PENDING_SENTINEL = '/etc/zte-mesh-net-pending';
 const PON_LISTEN_FLAG = '/var/run/zte-mesh-pon-listen';
+const PON_FTTR_STATE_PATH = '/tmp/zte-pon-fttr.state';
 const DNSMASQ_HOLD_CONF = '/tmp/dnsmasq.d/zmesh-hold.conf';
 const LED_TRIG_CACHE = '/tmp/zte-mesh-led-triggers.json';
 const LED_SNAP_CACHE = '/tmp/zte-mesh-led-snapshot.json';
@@ -1082,21 +1083,118 @@ function select_hal() {
 function restore_network_backup(force_default_fallback, is_explicit_unbind) {
 	let restored = false;
 	const uci_chk = cursor();
-	const is_active_fttr_slave = !!(is_explicit_unbind &&
-		(access('/sys/class/net/br-lan/brif/pon') ||
-		 (uci_chk.load('network') && uci_chk.get('network', 'lan', 'fttr_slave') == '1')));
+	let had_fttr_pon = !!access('/sys/class/net/br-lan/brif/pon');
+	if (uci_chk.load('network')) {
+		if (uci_chk.get('network', 'lan', 'fttr_slave') == '1')
+			had_fttr_pon = true;
+		uci_chk.foreach('network', 'device', (d) => {
+			if (d.name == 'br-lan') {
+				const ports = (type(d.ports) == 'array') ? d.ports :
+					      (d.ports ? [ d.ports ] : []);
+				if ('pon' in ports)
+					had_fttr_pon = true;
+			}
+		});
+	}
 
-	if (is_active_fttr_slave) {
-		if (state.net_rollback_timer) {
-			state.net_rollback_timer.cancel();
-			state.net_rollback_timer = null;
+	if (is_explicit_unbind && state.net_rollback_timer) {
+		state.net_rollback_timer.cancel();
+		state.net_rollback_timer = null;
+	}
+
+	for (let f in [ 'network', 'dhcp', 'firewall', 'wireless', 'zte_mesh' ]) {
+		const bp = `${NET_BAK_DIR}/${f}`;
+		if (access(bp)) {
+			const content = readfile(bp);
+			if (content) {
+				writefile(`/etc/config/${f}`, content);
+				restored = true;
+			}
+			if (is_explicit_unbind)
+				unlink(bp);
 		}
-		for (let f in [ 'network', 'dhcp', 'firewall', 'wireless', 'zte_mesh' ])
-			unlink(`${NET_BAK_DIR}/${f}`);
-		const uci = cursor();
+	}
+
+	const uci = cursor();
+	let net_dirty = false;
+	let restore_dhcp_srv = false;
+	let pon_removed = false;
+
+	if (is_explicit_unbind || force_default_fallback) {
+		if (uci.load('network')) {
+			uci.foreach('network', 'device', (d) => {
+				if (d.name == 'br-lan') {
+					const ports = (type(d.ports) == 'array') ? d.ports :
+						      (d.ports ? [ d.ports ] : []);
+					if ('pon' in ports) {
+						const filtered = [];
+						for (let p in ports) {
+							if (p != 'pon')
+								push(filtered, p);
+						}
+						uci.set('network', d['.name'], 'ports', filtered);
+						net_dirty = true;
+						pon_removed = true;
+					}
+				}
+			});
+			if (uci.get('network', 'lan', 'fttr_slave')) {
+				uci.delete('network', 'lan', 'fttr_slave');
+				net_dirty = true;
+				pon_removed = true;
+			}
+			if (had_fttr_pon || pon_removed) {
+				uci.foreach('network', 'interface', (s) => {
+					const dev = '' + (s.device || s.ifname || '');
+					if ((dev == 'pon' || index(dev, 'pon.') == 0) && s.auto == '0') {
+						uci.delete('network', s['.name'], 'auto');
+						net_dirty = true;
+					}
+				});
+			}
+			if ((!restored && force_default_fallback) ||
+			    ((is_explicit_unbind || had_fttr_pon || pon_removed) &&
+			     uci.get('network', 'lan', 'proto') == 'dhcp')) {
+				uci.set('network', 'lan', 'proto', 'static');
+				uci.set('network', 'lan', 'ipaddr', '192.168.1.1');
+				uci.set('network', 'lan', 'netmask', '255.255.255.0');
+				uci.delete('network', 'lan', 'hostname');
+				uci.delete('network', 'lan', 'reqopts');
+				if (uci.get('network', 'wan'))
+					uci.delete('network', 'wan', 'auto');
+				if (uci.get('network', 'wan6'))
+					uci.delete('network', 'wan6', 'auto');
+				net_dirty = true;
+				restore_dhcp_srv = true;
+			}
+			if (net_dirty) {
+				uci.commit('network');
+				restored = true;
+			}
+		}
+
+		if (had_fttr_pon || pon_removed) {
+			if (access('/sys/module/npu_pon/parameters/l2br_gpon_untagged'))
+				writefile('/sys/module/npu_pon/parameters/l2br_gpon_untagged', 'N\n');
+			if (access('/sys/class/net/br-lan/brif/pon'))
+				system('ip link set pon nomaster >/dev/null 2>&1');
+		}
+
+		if (restore_dhcp_srv && uci.load('dhcp') && uci.get('dhcp', 'lan')) {
+			uci.delete('dhcp', 'lan', 'ignore');
+			uci.set('dhcp', 'lan', 'dhcpv4', 'server');
+			uci.set('dhcp', 'lan', 'ra', 'server');
+			uci.set('dhcp', 'lan', 'dhcpv6', 'server');
+			uci.delete('dhcp', 'lan', 'ndp');
+			uci.commit('dhcp');
+		}
+	}
+
+	if (is_explicit_unbind || (!restored && force_default_fallback)) {
 		uci.load('zte_mesh');
 		uci.set('zte_mesh', 'global', 'enabled', '0');
-		uci.set('zte_mesh', 'global', 'user_disabled', '1');
+		if (is_explicit_unbind)
+			uci.set('zte_mesh', 'global', 'user_disabled', '1');
 		uci.set('zte_mesh', 'global', 'role', 'auto');
 		uci.set('zte_mesh', 'global', 'onboard_state', 'unconfigured');
 		uci.delete('zte_mesh', 'global', 'controller_id');
@@ -1105,74 +1203,8 @@ function restore_network_backup(force_default_fallback, is_explicit_unbind) {
 			uci.delete('zte_mesh', nsec_u);
 		uci.commit('zte_mesh');
 		teardown_managed_wireless();
-		system('/sbin/wifi reload >/dev/null 2>&1 &');
-	} else {
-		for (let f in [ 'network', 'dhcp', 'firewall', 'wireless', 'zte_mesh' ]) {
-			const bp = `${NET_BAK_DIR}/${f}`;
-			if (access(bp)) {
-				const content = readfile(bp);
-				if (content) {
-					writefile(`/etc/config/${f}`, content);
-					restored = true;
-				}
-				if (is_explicit_unbind)
-					unlink(bp);
-			}
-		}
-
-		if (is_explicit_unbind && restored) {
-			const uci = cursor();
-			uci.load('zte_mesh');
-			uci.set('zte_mesh', 'global', 'enabled', '0');
-			uci.set('zte_mesh', 'global', 'user_disabled', '1');
-			uci.set('zte_mesh', 'global', 'role', 'auto');
-			uci.set('zte_mesh', 'global', 'onboard_state', 'unconfigured');
-			uci.delete('zte_mesh', 'global', 'controller_id');
-			const nsec_u = `node_${sanitize_uci_sec(state.node_id)}`;
-			if (uci.get('zte_mesh', nsec_u))
-				uci.delete('zte_mesh', nsec_u);
-			uci.commit('zte_mesh');
-			teardown_managed_wireless();
-		} else if (!restored && force_default_fallback) {
-			const uci = cursor();
-			uci.load('network');
-			const keep_fttr_lan = (uci.get('network', 'lan', 'fttr_slave') == '1' ||
-					       access('/sys/class/net/br-lan/brif/pon'));
-			if (!keep_fttr_lan) {
-				uci.set('network', 'lan', 'proto', 'static');
-				uci.set('network', 'lan', 'ipaddr', '192.168.1.1');
-				uci.set('network', 'lan', 'netmask', '255.255.255.0');
-				uci.delete('network', 'lan', 'hostname');
-				if (uci.get('network', 'wan'))
-					uci.delete('network', 'wan', 'auto');
-				if (uci.get('network', 'wan6'))
-					uci.delete('network', 'wan6', 'auto');
-				uci.commit('network');
-
-				uci.load('dhcp');
-				if (uci.get('dhcp', 'lan')) {
-					uci.delete('dhcp', 'lan', 'ignore');
-					uci.set('dhcp', 'lan', 'dhcpv4', 'server');
-					uci.set('dhcp', 'lan', 'ra', 'server');
-					uci.set('dhcp', 'lan', 'dhcpv6', 'server');
-					uci.commit('dhcp');
-				}
-			}
-
-			uci.load('zte_mesh');
-			uci.set('zte_mesh', 'global', 'enabled', '0');
-			if (is_explicit_unbind)
-				uci.set('zte_mesh', 'global', 'user_disabled', '1');
-			uci.set('zte_mesh', 'global', 'role', 'auto');
-			uci.set('zte_mesh', 'global', 'onboard_state', 'unconfigured');
-			uci.delete('zte_mesh', 'global', 'controller_id');
-			const nsec_u = `node_${sanitize_uci_sec(state.node_id)}`;
-			if (uci.get('zte_mesh', nsec_u))
-				uci.delete('zte_mesh', nsec_u);
-			uci.commit('zte_mesh');
-			teardown_managed_wireless();
-			restored = !keep_fttr_lan;
-		}
+		if (!restored)
+			system('/sbin/wifi reload >/dev/null 2>&1 &');
 	}
 
 	unlink(NET_PENDING_SENTINEL);
@@ -2869,6 +2901,21 @@ function apply_agent_network(bundle, ctrl_mac, rx_ifname) {
 	 * differs, and apply Wi-Fi.
 	 */
 	if (fttr_joined || already_dhcp_rebind) {
+		if (state.cfg.fttr_cascade && (fttr_joined || access('/sys/class/net/br-lan/brif/pon'))) {
+			let stp_dirty = false;
+			if (uci.load('network')) {
+				uci.foreach('network', 'device', (d) => {
+					if (d.name == 'br-lan' && d.stp != '1') {
+						uci.set('network', d['.name'], 'stp', '1');
+						stp_dirty = true;
+					}
+				});
+				if (stp_dirty)
+					uci.commit('network');
+			}
+			if (access('/sys/class/net/br-lan/bridge/stp_state'))
+				writefile('/sys/class/net/br-lan/bridge/stp_state', '1\n');
+		}
 		state.auto_bootstrapped = false;
 		state.pair_until = 0;
 		state.pair_mode = 'idle';
@@ -2988,9 +3035,13 @@ function apply_agent_network(bundle, ctrl_mac, rx_ifname) {
 						push(ports, merge_port);
 						uci.set('network', d['.name'], 'ports', ports);
 					}
+					if (merge_port == 'pon' && state.cfg.fttr_cascade)
+						uci.set('network', d['.name'], 'stp', '1');
 				}
 			});
 			if (merge_port == 'pon') {
+				if (state.cfg.fttr_cascade && access('/sys/class/net/br-lan/bridge/stp_state'))
+					writefile('/sys/class/net/br-lan/bridge/stp_state', '1\n');
 				if (access('/sys/module/npu_pon/parameters/l2br_gpon_untagged'))
 					writefile('/sys/module/npu_pon/parameters/l2br_gpon_untagged', 'Y\n');
 				if (!state.cfg.fttr_cascade && is_local_fttr_olt_enabled()) {
@@ -6282,6 +6333,77 @@ function invalidate_status_cache(full) {
 	}
 }
 
+function handle_fttr_pon_event(act, olt, auth_status) {
+	const auth_ok = (auth_status == '1');
+	if (act == 'fttr_ready' && auth_ok && index(olt, 'ZWRT-FTTR') == 0) {
+		state.fttr_pon_olt_ready = true;
+		if (access('/sys/class/net/br-lan/brif/pon')) {
+			set_pon_l2br_offload(true);
+			if (state.cfg.fttr_cascade && access('/sys/class/net/br-lan/bridge/stp_state'))
+				writefile('/sys/class/net/br-lan/bridge/stp_state', '1\n');
+		}
+		/* If fiber moved to another master OLT, allow immediate migration on next wired_ctrl_announce */
+		if (state.role == 'agent') {
+			state.last_ctrl_seen_ts = 0;
+			state.ctrl_ever_seen = false;
+		}
+		if (state.cfg.enabled && !state.onboard_inflight &&
+		    (state.cfg.fttr_cascade || !is_local_fttr_olt_enabled())) {
+			sync_transport_config({ rebind: true });
+			const tier = compute_role_tier();
+			if (tier <= ZWRT_TIER_AUTO_STANDALONE) {
+				bus_call('zte.mesh.net', 'i1905_action', { cmd: 'l2_onboard_req' });
+				uloop.timer(1500, () => {
+					if (state.fttr_pon_olt_ready && !state.onboard_inflight &&
+					    compute_role_tier() <= ZWRT_TIER_AUTO_STANDALONE)
+						bus_call('zte.mesh.net', 'i1905_action', { cmd: 'l2_onboard_req' });
+				});
+			}
+		}
+		return { ok: true, state: 'ready' };
+	}
+	if (act == 'fttr_down') {
+		state.fttr_pon_olt_ready = false;
+		sync_transport_config();
+		return { ok: true, state: 'down' };
+	}
+	if (act == 'fttr_ready') {
+		/* Not an authenticated ZWRT master: keep the PON port on the CPU path */
+		state.fttr_pon_olt_ready = false;
+		set_pon_l2br_offload(false);
+	}
+	return { ok: true, ignored: true };
+}
+
+function reconcile_pon_fttr_state_file() {
+	if (!access(PON_FTTR_STATE_PATH))
+		return false;
+	const raw = readfile(PON_FTTR_STATE_PATH);
+	if (!raw)
+		return false;
+	const st = {};
+	for (let ln in split(raw, '\n')) {
+		const s = trim(ln);
+		const eq = index(s, '=');
+		if (eq > 0)
+			st[substr(s, 0, eq)] = substr(s, eq + 1);
+	}
+	const act = '' + (st.ACTION || '');
+	const olt = '' + (st.OLT_EQUIPMENT_ID || '');
+	const auth = '' + (st.AUTH_STATUS || '0');
+	if (!length(act))
+		return false;
+	if (act == 'fttr_ready' && auth == '1' && index(olt, 'ZWRT-FTTR') == 0) {
+		handle_fttr_pon_event(act, olt, auth);
+		return true;
+	}
+	if (act == 'fttr_ready' || act == 'fttr_down') {
+		handle_fttr_pon_event(act, olt, auth);
+		return true;
+	}
+	return false;
+}
+
 const ubus_methods = {
 	status: {
 		call: function() {
@@ -6363,7 +6485,7 @@ const ubus_methods = {
 		call: function() {
 			invalidate_status_cache(true);
 			if (state.role == 'agent' && state.cfg.onboard_state == 'bound') {
-				restore_network_backup(true);
+				restore_network_backup(true, true);
 				load_config();
 				set_wps_led('solid5s');
 				return { ok: true, action: 'unbound_to_standalone' };
@@ -7840,45 +7962,12 @@ const ubus_methods = {
 	},
 
 	fttr_pon_event: {
-		args: { action: '', ifname: '', olt_equipment_id: '', pon_mode: '' },
+		args: { action: '', ifname: '', olt_equipment_id: '', pon_mode: '', auth_status: '' },
 		call: function(req) {
 			const act = '' + (req.args?.action || '');
 			const olt = '' + (req.args?.olt_equipment_id || '');
-			if (act == 'fttr_ready' && index(olt, 'ZWRT-FTTR') == 0) {
-				state.fttr_pon_olt_ready = true;
-				if (access('/sys/class/net/br-lan/brif/pon'))
-					set_pon_l2br_offload(true);
-				/* If fiber moved to another master OLT, allow immediate migration on next wired_ctrl_announce */
-				if (state.role == 'agent') {
-					state.last_ctrl_seen_ts = 0;
-					state.ctrl_ever_seen = false;
-				}
-				if (state.cfg.enabled && !state.onboard_inflight &&
-				    (state.cfg.fttr_cascade || !is_local_fttr_olt_enabled())) {
-					sync_transport_config({ rebind: true });
-					const tier = compute_role_tier();
-					if (tier <= ZWRT_TIER_AUTO_STANDALONE) {
-						bus_call('zte.mesh.net', 'i1905_action', { cmd: 'l2_onboard_req' });
-						uloop.timer(1500, () => {
-							if (state.fttr_pon_olt_ready && !state.onboard_inflight &&
-							    compute_role_tier() <= ZWRT_TIER_AUTO_STANDALONE)
-								bus_call('zte.mesh.net', 'i1905_action', { cmd: 'l2_onboard_req' });
-						});
-					}
-				}
-				return { ok: true, state: 'ready' };
-			}
-			if (act == 'fttr_down') {
-				state.fttr_pon_olt_ready = false;
-				sync_transport_config();
-				return { ok: true, state: 'down' };
-			}
-			if (act == 'fttr_ready') {
-				/* Not a ZWRT master: keep the PON port on the CPU path */
-				state.fttr_pon_olt_ready = false;
-				set_pon_l2br_offload(false);
-			}
-			return { ok: true, ignored: true };
+			const auth = '' + (req.args?.auth_status ?? '');
+			return handle_fttr_pon_event(act, olt, auth);
 		}
 	},
 
@@ -7935,24 +8024,22 @@ if (state.cfg.enabled && (state.role == 'controller' || state.role == 'master'))
  * VAPs. Later starts find the managed sections and skip this. */
 if (state.cfg.enabled && state.role == 'controller' && controller_wireless_unmanaged())
 	bootstrap_local_controller('controller', false);
-/* zte-pond can reach O5 behind a ZWRT master before this daemon is on ubus;
- * its fttr_ready hotplug event is then dropped. Pick that state up once. */
-if (access('/usr/bin/pondctl')) {
-	const pp = popen('pondctl status --json 2>/dev/null', 'r');
-	const raw = pp ? pp.read('all') : null;
-	if (pp)
-		pp.close();
-	let ps = null;
-	try { ps = raw ? json(raw) : null; } catch (e) { ps = null; }
-	if (type(ps) == 'object' && ps.backend_state == 'ready' &&
-	    index('' + (ps.olt_equipment_id || ''), 'ZWRT-FTTR') == 0) {
-		state.fttr_pon_olt_ready = true;
-		if (access('/sys/class/net/br-lan/brif/pon'))
-			set_pon_l2br_offload(true);
-	}
-}
 if (_ubus_conn) {
 	_ubus_conn.publish('zte.mesh', ubus_methods);
+	/* Reconcile /tmp/zte-pon-fttr.state right after ubus registration so a
+	 * zte-pond fttr_ready emitted before zte-meshd came up is never missed. */
+	if (!reconcile_pon_fttr_state_file() && access('/usr/bin/pondctl')) {
+		const pp = popen('pondctl status --json 2>/dev/null', 'r');
+		const raw = pp ? pp.read('all') : null;
+		if (pp)
+			pp.close();
+		let ps = null;
+		try { ps = raw ? json(raw) : null; } catch (e) { ps = null; }
+		if (type(ps) == 'object' && ps.backend_state == 'ready' &&
+		    (ps.authentication_status == null || ps.authentication_status == 1) &&
+		    index('' + (ps.olt_equipment_id || ''), 'ZWRT-FTTR') == 0)
+			handle_fttr_pon_event('fttr_ready', '' + ps.olt_equipment_id, '1');
+	}
 	_ubus_conn.listener('wps_credentials', (ev, msg) => {
 		if (type(msg) != 'object' || !length(msg.ssid || ''))
 			return;

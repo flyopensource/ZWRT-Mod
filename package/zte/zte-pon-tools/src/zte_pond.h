@@ -541,6 +541,7 @@ struct zte_pond_ctx {
 	 */
 	bool olt_is_zwrt_fttr;
 	bool fttr_event_ready;
+	bool last_event_auth_ok;
 	char last_event_olt_id[24];
 	int auth_status; /* -1=unreported, 0=init, 1=ok, 2=loid_err, 3=pwd_err, 4=conflict */
 	bool auth_status_dirty;

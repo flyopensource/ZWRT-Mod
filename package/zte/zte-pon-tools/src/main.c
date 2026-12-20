@@ -345,6 +345,146 @@ static void ensure_ipc_server_alive(struct zte_pond_ctx *ctx,
 		zte_pond_log_event(ctx, "init", "IPC socket %s ready", sock_path);
 }
 
+#define ZTE_PON_FTTR_STATE_PATH	"/tmp/zte-pon-fttr.state"
+
+static void sanitize_fttr_token(const char *src, char *dst, size_t dst_sz,
+				size_t max_len)
+{
+	size_t i = 0;
+
+	if (!dst || dst_sz == 0U)
+		return;
+	if (max_len >= dst_sz)
+		max_len = dst_sz - 1U;
+	if (!src) {
+		dst[0] = '\0';
+		return;
+	}
+	for (; *src && i < max_len; src++) {
+		unsigned char c = (unsigned char)*src;
+
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		    (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+		    c == ':' || c == '-')
+			dst[i++] = (char)c;
+	}
+	dst[i] = '\0';
+}
+
+static void write_pon_fttr_state_file(const char *action, const char *ifname,
+				      const char *pon_mode, const char *olt_id,
+				      bool auth_ok)
+{
+	char tmpl[] = "/tmp/.zte-pon-fttr.state.XXXXXX";
+	char buf[256];
+	int fd, len;
+	ssize_t wr;
+
+	fd = mkstemp(tmpl);
+	if (fd < 0)
+		return;
+	(void)fchmod(fd, 0644);
+	len = snprintf(buf, sizeof(buf),
+		       "ACTION=%s\nIFNAME=%s\nPON_MODE=%s\nOLT_EQUIPMENT_ID=%s\nAUTH_STATUS=%s\n",
+		       action ? action : "",
+		       (ifname && *ifname) ? ifname : "pon",
+		       (pon_mode && *pon_mode) ? pon_mode : "gpon",
+		       olt_id ? olt_id : "",
+		       auth_ok ? "1" : "0");
+	if (len <= 0 || (size_t)len >= sizeof(buf)) {
+		close(fd);
+		unlink(tmpl);
+		return;
+	}
+	wr = write(fd, buf, (size_t)len);
+	if (close(fd) != 0 || wr != (ssize_t)len) {
+		unlink(tmpl);
+		return;
+	}
+	if (rename(tmpl, ZTE_PON_FTTR_STATE_PATH) != 0)
+		unlink(tmpl);
+}
+
+/*
+ * Non-blocking zero-polling hotplug notification (/sbin/hotplug-call zte-pon)
+ * emitted on OMCI OLT-G identity / service_ready transitions so zte-meshd
+ * can react immediately without polling or linking libubus into zte-pond.
+ */
+static void emit_pon_hotplug_event(const struct zte_pond_ctx *ctx,
+				   const char *action, const char *olt_id,
+				   bool auth_ok)
+{
+	char safe_action[24], safe_if[24], safe_mode[24], safe_olt[21];
+	const char *auth_str = auth_ok ? "1" : "0";
+	pid_t pid;
+
+	if (!ctx || !action)
+		return;
+	sanitize_fttr_token(action, safe_action, sizeof(safe_action), 23U);
+	if (!safe_action[0])
+		return;
+	sanitize_fttr_token(ctx->cfg.netdev[0] ? ctx->cfg.netdev : "pon",
+			    safe_if, sizeof(safe_if), 23U);
+	if (!safe_if[0])
+		snprintf(safe_if, sizeof(safe_if), "pon");
+	sanitize_fttr_token(ctx->cfg.mode_str[0] ? ctx->cfg.mode_str : "gpon",
+			    safe_mode, sizeof(safe_mode), 23U);
+	if (!safe_mode[0])
+		snprintf(safe_mode, sizeof(safe_mode), "gpon");
+	sanitize_fttr_token(olt_id ? olt_id : "", safe_olt, sizeof(safe_olt), 20U);
+
+	write_pon_fttr_state_file(safe_action, safe_if, safe_mode, safe_olt,
+				  auth_ok);
+
+	if (access("/sbin/hotplug-call", X_OK) != 0)
+		return;
+	pid = fork();
+	if (pid < 0)
+		return;
+	if (pid == 0) {
+		pid_t gpid = fork();
+		if (gpid != 0)
+			_exit(0);
+		setenv("ACTION", safe_action, 1);
+		setenv("IFNAME", safe_if, 1);
+		setenv("PON_MODE", safe_mode, 1);
+		setenv("OLT_EQUIPMENT_ID", safe_olt, 1);
+		setenv("AUTH_STATUS", auth_str, 1);
+		execl("/sbin/hotplug-call", "hotplug-call", "zte-pon", (char *)NULL);
+		_exit(127);
+	}
+	(void)waitpid(pid, NULL, 0);
+}
+
+static void sync_pon_fttr_event(struct zte_pond_ctx *ctx, bool ready)
+{
+	char safe_olt[21];
+	bool auth_ok;
+
+	sanitize_fttr_token(ctx->olt_equipment_id, safe_olt, sizeof(safe_olt), 20U);
+	auth_ok = ready && (ctx->auth_status == 1 || ctx->auth_status < 0);
+	if (ready && safe_olt[0]) {
+		if (!ctx->fttr_event_ready ||
+		    ctx->last_event_auth_ok != auth_ok ||
+		    strcmp(ctx->last_event_olt_id, safe_olt) != 0) {
+			ctx->fttr_event_ready = true;
+			ctx->last_event_auth_ok = auth_ok;
+			snprintf(ctx->last_event_olt_id, sizeof(ctx->last_event_olt_id),
+				 "%s", safe_olt);
+			emit_pon_hotplug_event(ctx, "fttr_ready",
+					       ctx->last_event_olt_id, auth_ok);
+		}
+	} else if (ctx->fttr_event_ready) {
+		char prev[24];
+
+		snprintf(prev, sizeof(prev), "%s", ctx->last_event_olt_id);
+		ctx->fttr_event_ready = false;
+		ctx->last_event_auth_ok = false;
+		ctx->last_event_olt_id[0] = '\0';
+		emit_pon_hotplug_event(ctx, "fttr_down", prev, false);
+	}
+}
+
 static void push_auth_state_to_kernel(struct zte_pond_ctx *ctx)
 {
 	uint32_t st;
@@ -354,55 +494,8 @@ static void push_auth_state_to_kernel(struct zte_pond_ctx *ctx)
 	ctx->auth_status_dirty = false;
 	st = (ctx->auth_status >= 0) ? (uint32_t)ctx->auth_status : 0xffU;
 	(void)ioctl(ctx->pon_fd, ZTE_PON_IOC_SET_AUTH_STATE, &st);
-}
-
-/*
- * Non-blocking zero-polling hotplug notification (/sbin/hotplug-call zte-pon)
- * emitted on OMCI OLT-G identity / service_ready transitions so zte-meshd
- * can react immediately without polling or linking libubus into zte-pond.
- */
-static void emit_pon_hotplug_event(const struct zte_pond_ctx *ctx,
-				   const char *action, const char *olt_id)
-{
-	pid_t pid;
-
-	if (!ctx || !action || access("/sbin/hotplug-call", X_OK) != 0)
-		return;
-	pid = fork();
-	if (pid < 0)
-		return;
-	if (pid == 0) {
-		pid_t gpid = fork();
-		if (gpid != 0)
-			_exit(0);
-		setenv("ACTION", action, 1);
-		setenv("IFNAME", ctx->cfg.netdev[0] ? ctx->cfg.netdev : "pon", 1);
-		setenv("PON_MODE", ctx->cfg.mode_str[0] ? ctx->cfg.mode_str : "gpon", 1);
-		setenv("OLT_EQUIPMENT_ID", olt_id ? olt_id : "", 1);
-		execl("/sbin/hotplug-call", "hotplug-call", "zte-pon", (char *)NULL);
-		_exit(127);
-	}
-	(void)waitpid(pid, NULL, 0);
-}
-
-static void sync_pon_fttr_event(struct zte_pond_ctx *ctx, bool ready)
-{
-	if (ready && ctx->olt_equipment_id[0]) {
-		if (!ctx->fttr_event_ready ||
-		    strcmp(ctx->last_event_olt_id, ctx->olt_equipment_id) != 0) {
-			ctx->fttr_event_ready = true;
-			snprintf(ctx->last_event_olt_id, sizeof(ctx->last_event_olt_id),
-				 "%s", ctx->olt_equipment_id);
-			emit_pon_hotplug_event(ctx, "fttr_ready", ctx->last_event_olt_id);
-		}
-	} else if (ctx->fttr_event_ready) {
-		char prev[24];
-
-		snprintf(prev, sizeof(prev), "%s", ctx->last_event_olt_id);
-		ctx->fttr_event_ready = false;
-		ctx->last_event_olt_id[0] = '\0';
-		emit_pon_hotplug_event(ctx, "fttr_down", prev);
-	}
+	if (ctx->channel_available && ctx->service_ready)
+		sync_pon_fttr_event(ctx, true);
 }
 
 static bool mgmt_state_equal(const struct zte_mgmt_state *a,

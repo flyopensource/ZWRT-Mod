@@ -1,0 +1,251 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: harden FTTR teardown disarm and pure-L2/PPPoE FDB keepalive/aging
+
+Harden ZX279133 FTTR OLT hardware teardown and pure-L2/PPPoE FDB aging
+(preserving strict rtnl_lock -> np->access -> datapath_lock -> fttr_up_lock ->
+np_ind_lock and datapath_lock -> fttr_fdb_lock lock ordering):
+
+1. Track fttr0 interface running state via atomic bool eth->fttr_ndev_up
+   (set in zx279133_companion_fttr_open(), cleared in
+   zx279133_companion_fttr_stop()) and gate zx279133_fttr_up_hw_sync_locked()
+   on both READ_ONCE(eth->fttr_enabled) and READ_ONCE(eth->fttr_ndev_up).
+2. In zx279133_companion_fttr_stop(), immediately disarm fttr_up_hw (reverting
+   SMMU0 tag_map to 0x8039c045 and disarming zfp-fttr-l2hp) and flush all
+   fttr_fdb_ht entries plus SDT 0x0c ZCAM rows via zx279133_fttr_flush_onu().
+3. In fttr_enable_store(), call zx279133_fttr_up_hw_sync() whenever en != prev
+   so fttr_enable=0 immediately disarms fttr_up_hw_active and l2hp_armed.
+4. Keep pure-L2 / PPPoE clients behind fttr0 alive in fttr_fdb_ht from
+   zx279133_hosts_l2br_sync() and zx279133_hosts_age_poll_locked(), and run
+   zx279133_fttr_fdb_l2_sync() on the 30s host age poll to refresh entries
+   still present on fttr0 in Linux br-lan FDB and evict stale entries past
+   ZX279133_FTTR_FDB_AGE (reclaiming their SDT 0x0c ZCAM rows).
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-fttr.c
++++ b/drivers/net/ethernet/zte/zx279133-fttr.c
+@@ -306,7 +306,8 @@
+ 	}
+ 
+ 	if (READ_ONCE(eth->fttr_stopping) || !eth->companion_fttr ||
+-	    !READ_ONCE(eth->fttr_enabled) || !hw_ready || !eth->flow_offload)
++	    !READ_ONCE(eth->fttr_enabled) || !READ_ONCE(eth->fttr_ndev_up) ||
++	    !hw_ready || !eth->flow_offload)
+ 		return;
+ 
+ 	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
+@@ -795,7 +796,6 @@
+ 	return ret;
+ }
+ 
+-#if IS_ENABLED(CONFIG_NET_SWITCHDEV)
+ static bool zx279133_fttr_is_fttr_dev(const struct net_device *dev,
+ 				      const struct net_device *fndev)
+ {
+@@ -815,6 +815,104 @@
+ 	return false;
+ }
+ 
++static bool zx279133_fttr_br_has_mac_rcu(struct net_device *fndev,
++					 const u8 *mac, u16 vid)
++{
++	struct net_device *br_dev, *port_dev;
++	struct net_device_path_ctx ctx = {};
++	struct net_device_path path = {};
++
++	if (!fndev || !is_valid_ether_addr(mac))
++		return false;
++	br_dev = netdev_master_upper_dev_get_rcu(fndev);
++	if (!br_dev || !netif_is_bridge_master(br_dev) ||
++	    !br_dev->netdev_ops || !br_dev->netdev_ops->ndo_fill_forward_path ||
++	    ether_addr_equal(mac, br_dev->dev_addr))
++		return false;
++
++	ctx.dev = br_dev;
++	ether_addr_copy(ctx.daddr, mac);
++	if (vid && br_vlan_enabled(br_dev)) {
++		u16 br_proto = 0;
++
++		if (br_vlan_get_proto(br_dev, &br_proto))
++			return false;
++		ctx.num_vlans = 1;
++		ctx.vlan[0].id = vid;
++		ctx.vlan[0].proto = htons(br_proto);
++	}
++	if (br_dev->netdev_ops->ndo_fill_forward_path(&ctx, &path) < 0 ||
++	    !ctx.dev || ctx.dev == br_dev)
++		return false;
++	port_dev = dev_get_by_index_rcu(dev_net(br_dev), ctx.dev->ifindex);
++	return port_dev && zx279133_fttr_is_fttr_dev(port_dev, fndev);
++}
++
++/*
++ * Pure-L2 / PPPoE keepalive and periodic aging for fttr_fdb_ht: refresh
++ * entries still live on fttr0 in Linux br-lan FDB and age out stale entries
++ * (reclaiming their SDT 0x0c ZCAM rows via fttr_zcam_work).
++ */
++void zx279133_fttr_fdb_l2_sync(struct zx279133_eth *eth)
++{
++	struct zx279133_fttr_fdb_entry *e;
++	struct hlist_node *tmp;
++	struct net_device *fndev;
++	unsigned long now;
++	bool need_gc = false, removed = false;
++	unsigned int bkt;
++
++	if (!eth || !eth->companion_fttr || !READ_ONCE(eth->fttr_enabled) ||
++	    READ_ONCE(eth->fttr_stopping) || !READ_ONCE(eth->fttr_fdb_count))
++		return;
++
++	now = jiffies;
++	spin_lock_bh(&eth->fttr_fdb_lock);
++	rcu_read_lock();
++	fndev = rcu_dereference(eth->companion_fttr_ndev);
++	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
++		hlist_for_each_entry_safe(e, tmp, &eth->fttr_fdb_ht[bkt], hnode) {
++			if (!time_after(now, READ_ONCE(e->updated) +
++					ZX279133_FTTR_FDB_AGE))
++				continue;
++			if (zx279133_fttr_br_has_mac_rcu(fndev, e->addr, e->vid)) {
++				WRITE_ONCE(e->updated, now);
++				continue;
++			}
++			if (e->zrow.words) {
++				struct zx279133_fttr_zcam_row *old;
++
++				old = kmemdup(&e->zrow, sizeof(*old),
++					      GFP_ATOMIC);
++				if (!old)
++					continue;
++				list_add_tail(&old->gc_node,
++					      &eth->fttr_zcam_gc);
++				need_gc = true;
++				e->zrow.words = 0;
++			}
++			hlist_del_rcu(&e->hnode);
++			if (eth->fttr_fdb_count > 0)
++				WRITE_ONCE(eth->fttr_fdb_count,
++					   eth->fttr_fdb_count - 1);
++			dev_dbg(eth->dev,
++				"fttr0: aged out stale FDB %pM vid=%u gem=0x%04x\n",
++				e->addr, e->vid, e->gemport);
++			kfree_rcu(e, rcu);
++			removed = true;
++		}
++	}
++	if (removed)
++		zx279133_fttr_refresh_onu_mask_locked(eth);
++	rcu_read_unlock();
++	spin_unlock_bh(&eth->fttr_fdb_lock);
++
++	if (need_gc && !READ_ONCE(eth->fttr_stopping))
++		schedule_work(&eth->fttr_zcam_work);
++}
++
++#if IS_ENABLED(CONFIG_NET_SWITCHDEV)
++
+ /*
+  * Atomic/BH-safe eviction invoked when the Linux bridge learns a MAC on any
+  * non-fttr0 port (wired LAN, Wi-Fi, USB eth, etc.). Prevents a 300s roaming
+@@ -1171,8 +1269,12 @@
+ 
+ 	if (!netif_running(eth->ndev))
+ 		return -ENETDOWN;
++	WRITE_ONCE(eth->fttr_ndev_up, true);
++	(void)zx279133_fttr_up_hw_sync(eth);
+ 	zx279133_miniolt_update_carrier(eth);
+ 	netif_tx_start_all_queues(ndev);
++	if (READ_ONCE(eth->fttr_enabled) && !READ_ONCE(eth->fttr_stopping))
++		schedule_work(&eth->fttr_zcam_work);
+ 	return 0;
+ }
+ 
+@@ -1181,6 +1283,9 @@
+ 	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
+ 	unsigned int queue, slot;
+ 
++	WRITE_ONCE(eth->fttr_ndev_up, false);
++	(void)zx279133_fttr_up_hw_sync(eth);
++	zx279133_fttr_flush_onu(eth, 0xffU);
+ 	netif_tx_disable(ndev);
+ 	spin_lock_bh(&eth->tx_lock);
+ 	for (queue = 0; queue < ZX279133_CPU_TX_QUEUES; queue++) {
+@@ -1277,6 +1382,7 @@
+ 	}
+ 	zx279133_miniolt_update_carrier(eth);
+ 	if (en != prev) {
++		(void)zx279133_fttr_up_hw_sync(eth);
+ 		zx279133_qos_companion_pace(eth);
+ 		/* Move routed lan1 flows onto, or off, the shared Q0. */
+ 		if (eth->zx201_tagging && eth->companion_fttr)
+--- a/drivers/net/ethernet/zte/zx279133-host.c
++++ b/drivers/net/ethernet/zte/zx279133-host.c
+@@ -1052,6 +1052,12 @@
+ 		spin_unlock_bh(&manager->event_lock);
+ 	}
+ 
++	for (j = 0; j < agg_cnt; j++) {
++		if (!agg[j].conflict && agg[j].mask && !agg[j].aged &&
++		    agg[j].port == ZTE_NPPT_ZX201_FTTR_PORT)
++			zte_nppt_fttr_touch_mac(manager->np, agg[j].mac);
++	}
++
+ 	kfree(wifi_snaps);
+ 	kvfree(agg);
+ 	kvfree(snap);
+@@ -1082,6 +1088,8 @@
+ 		if (host->wifi_sta)
+ 			zx279133_nppt_wifi_note_sta_active(manager->np,
+ 							   host->mac);
++		if (host->port == ZTE_NPPT_ZX201_FTTR_PORT)
++			zte_nppt_fttr_touch_mac(manager->np, host->mac);
+ 		if (!manager->l2_fdb_cache)
+ 			continue;
+ 
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -8973,7 +8973,8 @@
+ 	 * Client isolation no longer needs the CPU: with zfp-fttr-hp loaded the
+ 	 * PPU drops every 56 -> 56 frame and the rest stays in hardware.
+ 	 */
+-	want = READ_ONCE(eth->fttr_up_hw) && READ_ONCE(eth->fttr_up_gem_ok) &&
++	want = READ_ONCE(eth->fttr_enabled) && READ_ONCE(eth->fttr_ndev_up) &&
++	       READ_ONCE(eth->fttr_up_hw) && READ_ONCE(eth->fttr_up_gem_ok) &&
+ 	       (!isolate || READ_ONCE(eth->fttr_hp_loaded));
+ 	/*
+ 	 * Isolation word before the tag map switch, hairpin arm after it. If the
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -3366,8 +3366,12 @@
+ 	eth = np->eth;
+ 	if (eth) {
+ 		mutex_lock(&eth->datapath_lock);
+-		if (eth->multi_port_mode && eth->hardware_prepared)
+-			zx279133_hosts_age_poll_locked(np->hosts);
++		if (eth->hardware_prepared) {
++			if (eth->multi_port_mode)
++				zx279133_hosts_age_poll_locked(np->hosts);
++			if (eth->companion_fttr)
++				zx279133_fttr_fdb_l2_sync(eth);
++		}
+ 		mutex_unlock(&eth->datapath_lock);
+ 	}
+ 	mutex_unlock(&np->access);
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1391,6 +1391,7 @@
+ 	bool companion_miniolt;
+ 	bool companion_fttr;
+ 	bool fttr_enabled;
++	bool fttr_ndev_up;
+ 	bool fttr_hairpin_en;
+ 	bool fttr_client_isolate;
+ 	bool fttr_up_hw;
+@@ -2239,6 +2240,7 @@
+ }
+ u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid);
+ void zx279133_fttr_touch_mac(struct zx279133_eth *eth, const u8 *mac);
++void zx279133_fttr_fdb_l2_sync(struct zx279133_eth *eth);
+ u16 zx279133_fttr_rx_no_gem(struct zx279133_eth *eth, const u8 *sa, u16 vid);
+ int zx279133_fttr_up_hw_sync(struct zx279133_eth *eth);
+ int zx279133_fttr_mc_gem_sync(struct zx279133_eth *eth);

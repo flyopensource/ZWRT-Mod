@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Add the default management VLAN section on kept zte_fttr configs that
+# predate it. On Lite slaves where global.enabled='0', zte-fttr-mgmt remains
+# inert; on Full masters (and G100P Lite daisy-chain OLT mode), management
+# VLAN 4000 works immediately after a keep-config sysupgrade.
+
+[ -n "$(uci -q get zte_fttr.global)" ] || exit 0
+[ -z "$(uci -q get zte_fttr.mgmt)" ] || exit 0
+
+uci -q set zte_fttr.mgmt='mgmt'
+uci -q set zte_fttr.mgmt.enabled='1'
+uci -q set zte_fttr.mgmt.vid='4000'
+uci -q set zte_fttr.mgmt.ipaddr='172.31.254.1'
+uci -q set zte_fttr.mgmt.netmask='255.255.255.0'
+uci -q set zte_fttr.mgmt.lan_access='1'
+uci -q commit zte_fttr
+
+exit 0

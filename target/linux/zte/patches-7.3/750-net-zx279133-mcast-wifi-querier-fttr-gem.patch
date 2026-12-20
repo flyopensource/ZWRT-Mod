@@ -1267,7 +1267,7 @@ index 2739b89..05d2828 100644
 +	/* multicast station members are vport | wcid << 8: drop or add them
 +	 * now, before a reused WCID gets another station's copies
 +	 */
-+	if (sta_changed)
++	if (topology_changed)
 +		zx279133_mcast_kick();
  
  	if (retry)

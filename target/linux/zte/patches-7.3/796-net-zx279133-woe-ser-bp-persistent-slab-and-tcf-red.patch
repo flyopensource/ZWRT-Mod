@@ -1,0 +1,383 @@
+From: ZWRT Datapath Hardening <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: fix WOE SER BP reset, persistent RX slab, TCF RED & IDM IRQ affinity
+
+- Add zte_woe_tcf_wait_empty() (with CONFIG_ZTE_ZX279133_ETH inline stub) so
+  Wi-Fi drivers can wait for ZX279133 TCF queues to drain before pointer reset.
+- Relax TCF queues Q24..191 (in_guard=0, in_max=0) and IDM_IN_SHARE_MAX=0x0c00
+  whenever WOE RED relaxation is active under TCF mode (including late TCF
+  activation after initial RED relax), restoring saved state on disable.
+- Fix ZX279133 IDM_WOE_BP SER reset: zero BP_WR_PTR before RPTR_RST, deassert
+  BP_SER before publishing BP_WR_PTR, align buf_ring[] if BP_RD_PTR is non-zero,
+  verify BP_WR_PTR readback, and expose live bp_rd/bp_wr/bp_ser/tok_rd/tok_wr
+  in /sys/kernel/debug/zx279133_woe.
+- Keep persistent RX slab free_ring and slot_in_pool[] intact across Wi-Fi
+  reload/SER so PAs trapped in IDM FREE_RING2's 32-entry coalescing FIFO
+  recycle cleanly without dup recycles or Ring 8/9 DMA buffer aliasing.
+- Default zx279133-idm-local (irqs[4]) affinity to CPU0 on 2-core ZX279133
+  (keeping CPU1 on 4-core ZX279132) to isolate NPU/IDM from CPU1 Wi-Fi/WOE.
+
+--- a/include/linux/zte_woe.h
++++ b/include/linux/zte_woe.h
+@@ -497,6 +497,14 @@
+ bool zte_woe_rx_connac3(void);
+ bool zte_woe_any_enabled(void);
+ bool zte_woe_tcf_is_active(void);
++#if IS_ENABLED(CONFIG_ZTE_ZX279133_ETH)
++int zte_woe_tcf_wait_empty(unsigned int timeout_ms);
++#else
++static inline int zte_woe_tcf_wait_empty(unsigned int timeout_ms)
++{
++	return 0;
++}
++#endif
+ int zte_woe_get_tcf_status(struct zte_woe_tcf_status *st);
+ int zte_woe_get_ring_info(u32 woe_id, struct zte_woe_ring_info *info);
+ int zte_woe_register_wifi_ops(u32 woe_id, const struct zte_woe_wifi_ops *ops,
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1730,7 +1730,8 @@
+ 	bool wifi_woe_hw_active;
+ 	bool wifi_woe_ppu_armed;
+ 	bool wifi_red_relaxed;
+-	u32 wifi_red_saved[3];
++	bool wifi_tcf_red_relaxed;
++	u32 wifi_red_saved[4];
+ 	bool wifi_reorder_enabled;
+ 	u32 wifi_reorder_max_baids;
+ 	bool wifi_tcf_active;
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -381,6 +381,39 @@
+ 		WRITE_ONCE(eth->wifi_tcf_active, active);
+ 	rcu_read_unlock();
+ }
++
++int zte_woe_tcf_wait_empty(unsigned int timeout_ms)
++{
++	struct zx279133_eth *eth;
++	unsigned int polls = timeout_ms * 10U;
++	int ret = 0;
++
++	rcu_read_lock();
++	eth = rcu_dereference(zx279133_wifi_primary_eth);
++	rcu_read_unlock();
++	if (!eth || eth->is_zx279132 || !READ_ONCE(eth->wifi_tcf_active) ||
++	    !READ_ONCE(eth->hardware_prepared) ||
++	    !READ_ONCE(eth->woe_sch_prepared))
++		return 0;
++
++	do {
++		u32 gate;
++
++		mutex_lock(&eth->np_ind_lock);
++		gate = zx279133_nppt_gate_get(eth, ZX279133_SCH_AUTO_GATE_BIT);
++		ret = zx133_tcf_all_empty_locked(eth->base);
++		zx279133_nppt_gate_put(eth, gate);
++		mutex_unlock(&eth->np_ind_lock);
++		if (ret != -EBUSY)
++			return ret;
++		if (!polls)
++			break;
++		udelay(100);
++	} while (polls--);
++
++	return -EBUSY;
++}
++EXPORT_SYMBOL_GPL(zte_woe_tcf_wait_empty);
+ 
+ void zx279133_wifi_tcf_fill_stats(struct zte_woe_tcf_status *st)
+ {
+--- a/drivers/net/ethernet/zte/zx279133-tm.c
++++ b/drivers/net/ethernet/zte/zx279133-tm.c
+@@ -651,6 +651,7 @@
+ 		zx279133_red_np1_restore(eth);
+ 	}
+ 	eth->wifi_red_relaxed = false;
++	eth->wifi_tcf_red_relaxed = false;
+ 	eth->red_prepared = false;
+ }
+ 
+@@ -678,6 +679,24 @@
+  *    inside_qbuf_133 .rodata+0xf928: in_guard=0, in_max=0 in RAM 2).
+  * Restores exact saved OEM registers and queue thresholds on disable.
+  */
++static void zx279133_tm_woe_tcf_red_relax_locked(struct zx279133_eth *eth)
++{
++	u32 q;
++
++	if (eth->is_zx279132 || eth->wifi_tcf_red_relaxed)
++		return;
++	if (!READ_ONCE(eth->wifi_tcf_active) && !zte_woe_tcf_is_active())
++		return;
++
++	/* Keep TCF queues Q24..191 out of 135-entry internal SRAM */
++	for (q = ZX133_TCF_B0_SHARED_QID; q < ZX133_TCF_B1_SHARED_QID; q++)
++		zx279133_tm_red_set_queue_limits(eth, q, 0U, 0U, 0x0e00U);
++	for (q = ZX133_TCF_B1_SHARED_QID;
++	     q < ZX133_TCF_B1_STA_BASE + ZX133_TCF_B1_STA_COUNT; q++)
++		zx279133_tm_red_set_queue_limits(eth, q, 0U, 0U, 0x1000U);
++	eth->wifi_tcf_red_relaxed = true;
++}
++
+ int zx279133_tm_woe_red_relax_locked(struct zx279133_eth *eth, bool enable)
+ {
+ 	u32 q_woe0 = eth->is_zx279132 ? ZTE_TM_RED_Q_WOE0 : ZX133_TM_RED_Q_WOE0;
+@@ -689,8 +708,10 @@
+ 		return -ENODEV;
+ 
+ 	if (enable) {
+-		if (eth->wifi_red_relaxed)
++		if (eth->wifi_red_relaxed) {
++			zx279133_tm_woe_tcf_red_relax_locked(eth);
+ 			return 0;
++		}
+ 
+ 		if (eth->is_zx279132) {
+ 			eth->wifi_red_saved[0] =
+@@ -721,6 +742,8 @@
+ 				readl(eth->base + ZX279133_RED_WOE_IN_SHARE_MAX);
+ 			eth->wifi_red_saved[2] =
+ 				readl(eth->base + ZX279133_RED_IDM_DESC_WATERMARK);
++			eth->wifi_red_saved[3] =
++				readl(eth->base + ZX279133_RED_IDM_IN_SHARE_MAX);
+ 
+ 			val = (eth->wifi_red_saved[0] & ~ZX279133_RED_SHARE14_MASK) |
+ 			      0x1000U;
+@@ -731,6 +754,9 @@
+ 			/* OEM f7005mv3 woeOtherSetting sets [31:16]=0xffff on 133 */
+ 			val = 0xffff1000U;
+ 			writel(val, eth->base + ZX279133_RED_IDM_DESC_WATERMARK);
++			val = (eth->wifi_red_saved[3] & ~ZX279133_RED_SHARE15_MASK) |
++			      0x0c00U;
++			writel(val, eth->base + ZX279133_RED_IDM_IN_SHARE_MAX);
+ 
+ 			for (r = 0; r < 6U; r++)
+ 				zx279133_tm_red_set_queue_limits(
+@@ -738,6 +764,7 @@
+ 					0U, 0U, 0x0e00U);
+ 			zx279133_tm_red_set_queue_limits(eth, q_woe1,
+ 							 0U, 0U, 0x1000U);
++			zx279133_tm_woe_tcf_red_relax_locked(eth);
+ 		}
+ 
+ 		eth->wifi_red_relaxed = true;
+@@ -765,10 +792,22 @@
+ 		       eth->base + ZX279133_RED_WOE_IN_SHARE_MAX);
+ 		writel(eth->wifi_red_saved[2],
+ 		       eth->base + ZX279133_RED_IDM_DESC_WATERMARK);
++		writel(eth->wifi_red_saved[3],
++		       eth->base + ZX279133_RED_IDM_IN_SHARE_MAX);
+ 		for (r = 0; r < 6U; r++)
+ 			zx279133_tm_red_set_queue_limits(
+ 				eth, ZX133_TM_RED_Q_WOE0 + r,
+ 				0U, 0U, 0x0e00U);
++		if (eth->wifi_tcf_red_relaxed) {
++			u32 q;
++
++			for (q = ZX133_TCF_B0_SHARED_QID;
++			     q < ZX133_TCF_B1_STA_BASE +
++				 ZX133_TCF_B1_STA_COUNT; q++)
++				zx279133_tm_red_set_queue_limits(
++					eth, q, 0x20U, 0x0834U, 0x0c00U);
++			eth->wifi_tcf_red_relaxed = false;
++		}
+ 	}
+ 
+ 	eth->wifi_red_relaxed = false;
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -1070,8 +1070,54 @@
+ 	}
+ }
+ 
++/*
++ * Publish ZX279133 IDM_WOE_BP_WR_PTR strictly AFTER BP_SER is cleared and
++ * align buf_ring[] to live IDM_WOE_BP_RD_PTR if RPTR_RST left it non-zero.
++ */
++static void zte_woe_133_publish_bp_wr_locked(struct zte_woe_dev *w,
++					     struct zte_woe_port_ctx *p,
++					     void __iomem *idm, u32 band)
++{
++	u32 hw_bp_rd, hw_bp_wr;
++	u32 nbuf = zte_woe_port_buf_count(p);
++
++	if (!idm || !p->buf_ring_depth || !nbuf)
++		return;
++
++	hw_bp_rd = readl(idm + ZX133_IDM_WOE_BP_RD_PTR(band));
++	if (unlikely(hw_bp_rd != 0U && hw_bp_rd < p->buf_ring_depth)) {
++		__be32 *buf_ring = (__be32 *)((u8 *)p->ddr_virt +
++					      p->buf_ring_off);
++		u32 pool_pa = lower_32_bits(p->ddr_phys +
++					    ZTE_WOE_TX_BUF_POOL_OFFSET);
++		u32 buf_sz = zte_woe_tx_buf_size(w);
++		u32 i;
++
++		for (i = 0; i < nbuf; i++)
++			buf_ring[(hw_bp_rd + i) % p->buf_ring_depth] =
++				cpu_to_be32(pool_pa + i * buf_sz);
++		for (; i < p->buf_ring_depth; i++)
++			buf_ring[(hw_bp_rd + i) % p->buf_ring_depth] = 0;
++		p->buf_ring_wr = (hw_bp_rd + nbuf - 1U) % p->buf_ring_depth;
++		dma_wmb();
++		dev_warn_ratelimited(w->dev,
++				     "WOE%u IDM_WOE_BP_RD_PTR non-zero (%u) after SER reset, aligned buf_ring_wr=%u\n",
++				     p->woe_id, hw_bp_rd, p->buf_ring_wr);
++	}
++
++	writel(p->buf_ring_wr, idm + ZX133_IDM_WOE_BP_WR_PTR(band));
++	hw_bp_wr = readl(idm + ZX133_IDM_WOE_BP_WR_PTR(band));
++	if (unlikely(hw_bp_wr != p->buf_ring_wr))
++		dev_warn_ratelimited(w->dev,
++				     "WOE%u IDM_WOE_BP_WR_PTR readback mismatch (wrote %u, read %u, rd=%u, ser=%#x)\n",
++				     p->woe_id, p->buf_ring_wr, hw_bp_wr,
++				     hw_bp_rd,
++				     readl(idm + ZX133_IDM_WOE_BP_SER));
++}
++
+ /* Pre-populate TX_BUF_RING & TX_TOK_RING (132 LE / 133 BE32+BE16) */
+-static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
++static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p,
++					 bool defer_133_bp_wr)
+ {
+ 	struct zte_woe_dev *w = p->parent;
+ 	u32 pool_pa = lower_32_bits(p->ddr_phys + ZTE_WOE_TX_BUF_POOL_OFFSET);
+@@ -1162,8 +1208,9 @@
+ 			       idm + ZX133_IDM_WOE_BP_MAX_LEN(band));
+ 			writel(buf_sz,
+ 			       idm + ZX133_IDM_WOE_BP_FILL_MAX_LEN);
+-			writel(p->buf_ring_wr,
+-			       idm + ZX133_IDM_WOE_BP_WR_PTR(band));
++			if (!defer_133_bp_wr)
++				zte_woe_133_publish_bp_wr_locked(w, p, idm,
++								 band);
+ 		}
+ 
+ 		writel(lower_32_bits(p->ddr_phys + ZTE_WOE_TX_TOKRING_OFFSET),
+@@ -2674,7 +2721,7 @@
+ 	base_pa = lower_32_bits(p->ddr_phys);
+ 	if (zte_woe_is_132(w)) {
+ 		zte_woe_132_program_mt7916_fmt(p);
+-		zte_woe_seed_tx_rings_locked(p);
++		zte_woe_seed_tx_rings_locked(p, false);
+ 
+ 		zte_woe_writel(p, ZX132_WOE_TX_TXD_RING_BASE,
+ 			       base_pa + ZTE_WOE_TX_TXDRING_OFFSET);
+@@ -2721,7 +2768,7 @@
+ 
+ 		zte_woe_133_program_mt7916_fmt(w);
+ 		zte_woe_133_tcf_activate_locked(w);
+-		zte_woe_seed_tx_rings_locked(p);
++		zte_woe_seed_tx_rings_locked(p, false);
+ 
+ 		writel(base_pa + zte_woe_tx_txd_off(p),
+ 		       w->base + ZX133_WOE_TX_TXD_RING_BASE(ring));
+@@ -3126,7 +3173,7 @@
+ 		zte_woe_writel(p, ZX132_WOE_TX_TXD_RING_RD, 0U);
+ 		zte_woe_writel(p, ZX132_WOE_TX_INT_STATUS, 0U);
+ 		(void)zte_woe_readl(p, ZX132_WOE_TX_INT_STATUS);
+-		zte_woe_seed_tx_rings_locked(p);
++		zte_woe_seed_tx_rings_locked(p, false);
+ 	} else {
+ 		u32 band = zte_woe_133_band(woe_id);
+ 		u32 ring = zte_woe_133_ring(woe_id);
+@@ -3149,14 +3196,24 @@
+ 		if (idm) {
+ 			writel(readl(idm + ZX133_IDM_WOE_BP_SER) | BIT(band),
+ 			       idm + ZX133_IDM_WOE_BP_SER);
++			(void)readl(idm + ZX133_IDM_WOE_BP_SER);
++			/* Zero WR_PTR before RPTR_RST so prefetch FSM starts clean */
++			writel(0U, idm + ZX133_IDM_WOE_BP_WR_PTR(band));
++			(void)readl(idm + ZX133_IDM_WOE_BP_WR_PTR(band));
+ 			writel(1U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
+-			udelay(5);
++			(void)readl(idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
++			udelay(10);
+ 			writel(0U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
+-		}
+-		zte_woe_seed_tx_rings_locked(p);
+-		if (idm)
++			(void)readl(idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
++		}
++		zte_woe_seed_tx_rings_locked(p, true);
++		if (idm) {
+ 			writel(readl(idm + ZX133_IDM_WOE_BP_SER) & ~BIT(band),
+ 			       idm + ZX133_IDM_WOE_BP_SER);
++			(void)readl(idm + ZX133_IDM_WOE_BP_SER);
++			udelay(2);
++			zte_woe_133_publish_bp_wr_locked(w, p, idm, band);
++		}
+ 		writel(readl(w->base + ZX133_WOE_PTR_SET_EN) & ~BIT(6U + ring),
+ 		       w->base + ZX133_WOE_PTR_SET_EN);
+ 		spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
+@@ -3889,11 +3946,13 @@
+ 
+ 	if (slab->active) {
+ 		if (slab->num_chunks >= want_chunks) {
+-			unsigned long flags;
+-
+-			spin_lock_irqsave(&slab->prod_lock, flags);
+-			zte_woe_rx_slab_seed_locked(slab);
+-			spin_unlock_irqrestore(&slab->prod_lock, flags);
++			/*
++			 * Keep live free_ring & slot_in_pool[] intact across
++			 * Wi-Fi reload/SER: 1..31 PAs may remain coalesced in
++			 * IDM FREE_RING2's 32-entry FIFO with slot_in_pool==0;
++			 * re-seeding would cause dup recycles and live DMA
++			 * buffer aliasing on the first 32 packets after reload.
++			 */
+ 			mutex_unlock(&w->lock);
+ 			zx279133_wifi_sync_rls_irq();
+ 			return 0;
+@@ -4479,13 +4538,31 @@
+ 			   (long long)atomic64_read(&p->irq_storm_heals),
+ 			   (long long)atomic64_read(&p->tx_dup_free),
+ 			   (long long)atomic64_read(&p->tx_bad_didx));
+-		if (p->initialized)
+-			seq_printf(s,
+-				   "  tx_bp: depth=%u bufs=%u tok_ring=%u tokens=%u..%u cpu_ring=%u bp_off=%#x\n",
+-				   p->buf_ring_depth, zte_woe_port_buf_count(p),
+-				   p->tok_ring_depth, p->token_start,
+-				   p->token_start + p->token_count - 1U,
+-				   zte_woe_cpu_depth(p), p->buf_ring_off);
++		if (p->initialized) {
++			if (!zte_woe_is_132(w)) {
++				void __iomem *idm = zte_woe_idm_base();
++				u32 band = zte_woe_133_band(i);
++
++				seq_printf(s,
++					   "  tx_bp: depth=%u bufs=%u tok_ring=%u tokens=%u..%u cpu_ring=%u bp_off=%#x bp_rd=%u bp_wr=%u bp_ser=%#x tok_rd=%u tok_wr=%u\n",
++					   p->buf_ring_depth, zte_woe_port_buf_count(p),
++					   p->tok_ring_depth, p->token_start,
++					   p->token_start + p->token_count - 1U,
++					   zte_woe_cpu_depth(p), p->buf_ring_off,
++					   idm ? readl(idm + ZX133_IDM_WOE_BP_RD_PTR(band)) : 0U,
++					   idm ? readl(idm + ZX133_IDM_WOE_BP_WR_PTR(band)) : 0U,
++					   idm ? readl(idm + ZX133_IDM_WOE_BP_SER) : 0U,
++					   readl(w->base + ZX133_WOE_TX_TOK_RING_RD(band)),
++					   readl(w->base + ZX133_WOE_TX_TOK_RING_WR(band)));
++			} else {
++				seq_printf(s,
++					   "  tx_bp: depth=%u bufs=%u tok_ring=%u tokens=%u..%u cpu_ring=%u bp_off=%#x\n",
++					   p->buf_ring_depth, zte_woe_port_buf_count(p),
++					   p->tok_ring_depth, p->token_start,
++					   p->token_start + p->token_count - 1U,
++					   zte_woe_cpu_depth(p), p->buf_ring_off);
++			}
++		}
+ 		if (smp_load_acquire(&p->rx_slab.active)) {
+ 			seq_printf(s,
+ 				   "  rx_slab: chunks=%u slots=%u avail=%u pa=%#x..%#x pop=%lld rec=%lld dup=%lld unk=%lld empty=%lld\n",
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -2233,7 +2233,9 @@
+ 	irq_set_affinity_and_hint(eth->irqs[3],
+ 				  cpumask_of(cpumask_local_spread(0, dev_to_node(dev))));
+ 	irq_set_affinity_and_hint(eth->irqs[4],
+-				  cpumask_of(cpumask_local_spread(1, dev_to_node(dev))));
++				  cpumask_of(cpumask_local_spread(
++					eth->is_zx279132 ? 1 : 0,
++					dev_to_node(dev))));
+ 	ret = devm_add_action_or_reset(dev, zx279133_rx_affinity_clear, eth);
+ 	if (ret)
+ 		return ret;

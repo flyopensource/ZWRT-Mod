@@ -57,7 +57,8 @@ zte_wifi_tune_irqs() {
 		ath_mask=8
 	else
 		# 2-core ZX279133 (1-HIF, 2-HIF MT7916, or QCN9224): isolate all
-		# Wi-Fi/WOE/PCIe-MSI IRQs onto CPU1 (0x2) away from NPU/IDM CPU0.
+		# Wi-Fi/WOE/PCIe-MSI IRQs onto CPU1 (0x2) while pinning NPU/IDM
+		# (zx279133-idm-local) onto CPU0 (0x1).
 		mt_pri_mask=2
 		mt_hif_mask=2
 		ath_mask=2
@@ -126,6 +127,11 @@ zte_wifi_tune_irqs() {
 			;;
 		*ath12k*)
 			zte_wifi_set_irq_mask "$irq" "$ath_mask"
+			;;
+		*zx279133-idm-local*)
+			if [ "$ncpu" -lt 4 ]; then
+				zte_wifi_set_irq_mask "$irq" 1
+			fi
 			;;
 		esac
 	done < /proc/interrupts

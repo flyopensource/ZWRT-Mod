@@ -1,0 +1,176 @@
+From: ZWRT Datapath Hardening <dev@zwrt.local>
+Subject: [PATCH] mt7915: woe: restore MPDU tx_retries/tx_failed and expose TX_FREE drop telemetry
+
+- Re-enable MT_TX_FREE_MPDU_HEADER(_V3) tx_retries/tx_failed accounting in
+  mt7915_mac_tx_free() when ZTE WOE is active so WA/PLE drops surface in
+  wcid stats and iw station dump.
+- Count non-STA WOE TX_FREE returns (tx_free_nosta) and non-zero MPDU drop
+  status headers (tx_free_stat_err) via mt7915_zte_woe_note_tx_drop() and
+  expose them in debugfs (mt76/zte_woe).
+
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -962,6 +962,9 @@
+ 				if (sta && wcid)
+ 					mt7915_zte_woe_tx_free_sta(dev, sta, wcid,
+ 								   woe_pkts);
++				else
++					mt7915_zte_woe_note_tx_drop(dev, woe_pkts,
++								    true);
+ 				woe_pkts = 0;
+ 			}
+ 
+@@ -977,8 +980,7 @@
+ 			continue;
+ 		}
+ 
+-		if (!mtk_wed_device_active(&mdev->mmio.wed) &&
+-		    !mt7915_zte_woe_is_active(dev) && wcid) {
++		if (!mtk_wed_device_active(&mdev->mmio.wed) && wcid) {
+ 			u32 tx_retries = 0, tx_failed = 0, count;
+ 
+ 			if (v3 && (info & MT_TX_FREE_MPDU_HEADER_V3)) {
+@@ -994,6 +996,11 @@
+ 			}
+ 			wcid->stats.tx_retries += tx_retries;
+ 			wcid->stats.tx_failed += tx_failed;
++			if (unlikely(tx_failed > tx_retries &&
++				     mt7915_zte_woe_is_active(dev)))
++				mt7915_zte_woe_note_tx_drop(dev,
++							    tx_failed - tx_retries,
++							    false);
+ 		}
+ 
+ 		if (v3 && (info & MT_TX_FREE_MPDU_HEADER_V3))
+@@ -1028,8 +1035,12 @@
+ 		}
+ 	}
+ 
+-	if (woe_pkts && sta && wcid)
+-		mt7915_zte_woe_tx_free_sta(dev, sta, wcid, woe_pkts);
++	if (woe_pkts) {
++		if (sta && wcid)
++			mt7915_zte_woe_tx_free_sta(dev, sta, wcid, woe_pkts);
++		else
++			mt7915_zte_woe_note_tx_drop(dev, woe_pkts, true);
++	}
+ 
+ 	mt7915_mac_tx_free_done(dev, &free_list, wake);
+ }
+--- a/mt7915/zte_woe.h
++++ b/mt7915/zte_woe.h
+@@ -36,6 +36,8 @@
+ void mt7915_zte_woe_tx_free_sta(struct mt7915_dev *dev,
+ 				struct ieee80211_sta *sta,
+ 				struct mt76_wcid *wcid, u32 pkts);
++void mt7915_zte_woe_note_tx_drop(struct mt7915_dev *dev, u32 pkts,
++				 bool no_sta);
+ void mt7915_zte_woe_refresh_sta_active(struct mt7915_phy *phy,
+ 				       struct ieee80211_sta *sta,
+ 				       struct mt76_wcid *wcid);
+@@ -180,6 +182,13 @@
+ 	(void)pkts;
+ }
+ static inline void
++mt7915_zte_woe_note_tx_drop(struct mt7915_dev *dev, u32 pkts, bool no_sta)
++{
++	(void)dev;
++	(void)pkts;
++	(void)no_sta;
++}
++static inline void
+ mt7915_zte_woe_refresh_sta_active(struct mt7915_phy *phy,
+ 				  struct ieee80211_sta *sta,
+ 				  struct mt76_wcid *wcid)
+--- a/mt7915/zte_woe.c
++++ b/mt7915/zte_woe.c
+@@ -400,10 +400,13 @@
+ 		       MT7916_WTBL_SIZE * MT7915_ZTE_WOE_BA_TIDS);
+ 	DECLARE_BITMAP(sta_valid, MT7916_WTBL_SIZE);
+ 	unsigned long sta_active_next[MT7916_WTBL_SIZE];
++	atomic64_t tx_free_nosta;
++	atomic64_t tx_free_stat_err;
+ 	struct mt7915_woe_band bands[ZTE_WOE_MAX_PORTS];
+ 	struct mt7915_woe_reo *reo;
+ 	struct delayed_work reo_work;
+ 	struct dentry *reo_dbg;
++	struct dentry *woe_dbg;
+ };
+ 
+ static struct mt7915_woe_band *
+@@ -1916,6 +1919,8 @@
+ 	WRITE_ONCE(ctx->active, false);
+ 	WRITE_ONCE(dev->mt76.woe, NULL);
+ 	/* waits for readers that still hold ctx (mt76 debugfs goes later) */
++	debugfs_remove(ctx->woe_dbg);
++	ctx->woe_dbg = NULL;
+ 	debugfs_remove(ctx->reo_dbg);
+ 	ctx->reo_dbg = NULL;
+ 	cancel_delayed_work_sync(&ctx->reo_work);
+@@ -2380,6 +2385,21 @@
+ 		}
+ 	}
+ 	rcu_read_unlock();
++}
++
++void mt7915_zte_woe_note_tx_drop(struct mt7915_dev *dev, u32 pkts, bool no_sta)
++{
++	struct mt7915_zte_woe_ctx *ctx;
++
++	if (!dev || !pkts)
++		return;
++	ctx = READ_ONCE(dev->mt76.woe);
++	if (!ctx)
++		return;
++	if (no_sta)
++		atomic64_add(pkts, &ctx->tx_free_nosta);
++	else
++		atomic64_add(pkts, &ctx->tx_free_stat_err);
+ }
+ 
+ void mt7915_zte_woe_refresh_sta_active(struct mt7915_phy *phy,
+@@ -3287,6 +3307,35 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(mt7915_woe_reo_debugfs);
+ 
++static int mt7915_woe_debugfs_show(struct seq_file *s, void *unused)
++{
++	struct mt7915_dev *dev = s->private;
++	struct mt7915_zte_woe_ctx *ctx = READ_ONCE(dev->mt76.woe);
++	u32 i;
++
++	if (!ctx) {
++		seq_puts(s, "active=0\n");
++		return 0;
++	}
++	seq_printf(s, "active=%u ser=%u reorder=%u red_relaxed=%u\n",
++		   READ_ONCE(ctx->active), READ_ONCE(ctx->ser_in_progress),
++		   ctx->reorder_ready, ctx->red_relaxed);
++	seq_printf(s, "tx_free_nosta=%lld tx_free_stat_err=%lld\n",
++		   (long long)atomic64_read(&ctx->tx_free_nosta),
++		   (long long)atomic64_read(&ctx->tx_free_stat_err));
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct mt7915_woe_band *b = &ctx->bands[i];
++
++		if (!b->configured)
++			continue;
++		seq_printf(s, "band%u: woe%u en=%u tokens=%u..%u (%u)\n", i,
++			   b->woe_id, READ_ONCE(b->enabled), b->token_start,
++			   b->token_end, b->token_end - b->token_start + 1U);
++	}
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mt7915_woe_debugfs);
++
+ void mt7915_zte_woe_debugfs(struct mt7915_dev *dev, struct dentry *dir)
+ {
+ 	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
+@@ -3296,6 +3345,8 @@
+ 	/* removed in mt7915_zte_woe_exit() before ctx is freed */
+ 	ctx->reo_dbg = debugfs_create_file("zte_woe_reorder", 0400, dir, dev,
+ 					   &mt7915_woe_reo_debugfs_fops);
++	ctx->woe_dbg = debugfs_create_file("zte_woe", 0400, dir, dev,
++					   &mt7915_woe_debugfs_fops);
+ }
+ 
+ /* mac80211 VIF / STA / BA control-plane hooks */

@@ -521,7 +521,7 @@ static bool ux3326_try_read_ini(const char *path, struct ux3326_ctx *b,
 	uint64_t seen = 0;
 	uint32_t crc;
 
-	if (ux3326_cal_desc_of(b) != &ux3326_cal)
+	if (b->chip != FTTR_BOB_UX3326)
 		return false;
 	fp = fopen(path, "r");
 	if (!fp)

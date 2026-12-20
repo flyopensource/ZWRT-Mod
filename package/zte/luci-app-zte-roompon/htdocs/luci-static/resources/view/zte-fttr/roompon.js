@@ -630,7 +630,7 @@ return view.extend({
 		o.default = 'auto';
 
 		o = s.option(form.Flag, 'allow_mf_set', '允许修改从光猫设置',
-			'射频设置等（原厂 MF SET_FU_RADIO_INFO 等 SET_* 指令，以及 START_SEGMENT_SPEED、TRIGGER_WHOLE_NET_WIFI_CHANNEL_AUTO_SELECT），从光猫会保存到闪存。');
+			'射频设置等（原厂 MF SET_FU_RADIO_INFO 等 SET_* 指令），从光猫会保存到闪存；也放行会改变从光猫状态的 START_SEGMENT_SPEED 和 TRIGGER_WHOLE_NET_WIFI_CHANNEL_AUTO_SELECT。');
 		o.default = '0';
 
 		o = s.option(form.ListValue, 'debug', '日志');

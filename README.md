@@ -12,7 +12,7 @@ ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支�
 | :--- | :--- | :--- | :--- | :--- |
 | 中兴 G7615AV5（移动版 `vid=104`） | Full / Lite | Full：FTTR 主光猫 + Mesh 控制器；Lite：FTTR 从光猫，零配置入网 | [ZWRT-G7615AV5](https://github.com/vhu231/ZWRT-G7615AV5) | [`v2026.12.21-86eb748cca`](https://github.com/vhu231/ZWRT-Mod/releases/tag/v2026.12.21-86eb748cca)（正式版，已实机验收） |
 | 中兴 G100P / G100S-17N3（512 MiB 闪存） | Full / Lite | 同上 | [ZWRT-G100P-17N3](https://github.com/vhu231/ZWRT-G100P-17N3) | [`v2026.12.21-86eb748cca-g100p`](https://github.com/vhu231/ZWRT-Mod/releases/tag/v2026.12.21-86eb748cca-g100p)（正式版：Full 已在 G100P 上实机验收；Lite 和 G100S 未实机验证） |
-| 中兴 F7005MV3（移动版 `vid=5`，无 Wi-Fi） | Full | 普通光猫 / 路由；不含 FTTR 与 Mesh 这批改动 | [ZWRT-F7005MV3](https://github.com/vhu231/ZWRT-F7005MV3) | [`v2026.12.18-116744a71e`](https://github.com/vhu231/ZWRT-Mod/releases/tag/v2026.12.18-116744a71e)（基于较旧的上游 `ba90ad2c4f`） |
+| 中兴 F7005MV3（移动版 `vid=5`，无 Wi-Fi） | Full | 普通光猫 / 路由（无 Wi-Fi，不装 Mesh）；当前版本还不含本轮改动 | [ZWRT-F7005MV3](https://github.com/vhu231/ZWRT-F7005MV3) | [`v2026.12.18-116744a71e`](https://github.com/vhu231/ZWRT-Mod/releases/tag/v2026.12.18-116744a71e)（基于较旧的上游 `ba90ad2c4f`）；**将随下一个预发布版一起更新**（合入新上游与本轮改动，先以预发布发出，未在运营商 OLT 下实机验收前不覆盖机型仓库的固件） |
 
 - **Full 与 Lite** 的区别在机型仓库的首次开机默认设置：Full 打开 FTTR 口的迷你 OLT，并默认作为 Mesh 控制器；Lite 默认作为有线回程的 Mesh agent，插光纤或网线自动入网。软件包上 Lite 只是 ZWRT 默认软件集加少量工具，不含存储、共享、VPN 等应用。
 - G7615AV5 的发布固件不含 `cpufreq` / `luci-app-cpufreq`；各版本实际包含的软件包以 Release 附带的 `.manifest` 为准。

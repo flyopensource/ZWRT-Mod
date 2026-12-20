@@ -79,6 +79,38 @@ function preJson(obj) {
 		JSON.stringify(obj, null, 2));
 }
 
+/*
+ * Management channel chosen by zte-roompond per slave: MF (needs mf_mqtt
+ * on the slave) or ZSCP (handled by the slave's fttr; no reboot, reset or
+ * upgrade, and other answer layouts).
+ */
+var MGMT_REASONS = {
+	config: '按设置指定',
+	mf_answered: '从光猫应答过 MF 指令',
+	region_code_0: '从光猫区域码为 0，未运行 mf_mqtt',
+	mf_unanswered: 'MF 指令多次无应答',
+	capabilities: '从光猫只声明了 ZSCP',
+	'default': '默认'
+};
+
+function isZscp(s) {
+	return s && s.mgmt === 'zscp';
+}
+
+function canQuery(s) {
+	if (!s || !s.registered)
+		return false;
+	return isZscp(s) ? !!s.zscp : !!s.mf;
+}
+
+function mgmtText(s) {
+	var name = isZscp(s) ? 'ZSCP' : 'MF';
+	var why = MGMT_REASONS[s.mgmt_reason] || s.mgmt_reason || '';
+	return why ? name + '（' + why + '）' : name;
+}
+
+var ZSCP_NA = '该从光猫通过 ZSCP 管理，ZSCP 不支持此操作。';
+
 return view.extend({
 	load: function() {
 		return Promise.all([
@@ -103,7 +135,13 @@ return view.extend({
 		ui.showModal(title, [ E('p', { 'class': 'spinning' }, '正在向从光猫查询…') ]);
 		return promise.then(function(res) {
 			var body;
-			if (res && res.ok === false)
+			if (res && res.ok === false && res.response)
+				/* ZSCP: answered, but result.Status is not "0" */
+				body = E('div', {}, [
+					E('p', {}, '从光猫返回失败（可能不支持该操作）：' + (res.error || '')),
+					preJson(res.response)
+				]);
+			else if (res && res.ok === false)
 				body = E('p', {}, '从光猫未应答：' + (res.error || '未知错误'));
 			else
 				body = preJson(res && res.response ? res.response : res);
@@ -137,7 +175,9 @@ return view.extend({
 				[ '软件版本', report.SoftwareVersion || '-' ],
 				[ '上行类型', report.UpLinkType || '-' ],
 				[ '端口', report.SupportedUniPorts || '-' ],
-				[ 'LAN 地址', info.ip || '-' ]
+				[ 'LAN 地址', info.ip || '-' ],
+				[ '区域码', info.region_code != null ? String(info.region_code) : '-' ],
+				[ '管理通道', mgmtText(info) ]
 			];
 			var sfu = info.sfu_info || null;
 			if (sfu) {
@@ -179,14 +219,17 @@ return view.extend({
 				].concat(staRows)) : E('p', {}, '无'),
 				alarms.length ? E('h4', {}, '最近告警') : '',
 				alarms.length ? preJson(alarms) : '',
-				E('h4', {}, '实时查询（MF 指令）'),
-				E('div', {}, s.mf ? [
+				E('h4', {}, isZscp(info) ? '实时查询（ZSCP 指令）' : '实时查询（MF 指令）'),
+				E('div', {}, canQuery(info) ? [
 					btn('设备信息', function() { self.showResult('设备信息', callSfuInfo(mac)); }), ' ',
 					btn('终端列表', function() { self.showResult('终端列表', callClients(mac)); }), ' ',
 					btn('Wi-Fi', function() { self.showResult('Wi-Fi', callWifi(mac)); }), ' ',
 					btn('射频', function() { self.showResult('射频', callRadio(mac)); }), ' ',
-					btn('射频设置…', function() { self.editRadio(s); })
-				] : E('p', {}, '该从光猫未声明支持 MF 指令。')),
+					isZscp(info) ?
+						E('p', {}, '射频设置：' + ZSCP_NA + 'ZSCP 的 Wi-Fi 应答不含密码。') :
+						btn('射频设置…', function() { self.editRadio(s); })
+				] : E('p', {}, isZscp(info) ? '该从光猫未声明支持 ZSCP 指令。' :
+					'该从光猫未声明支持 MF 指令。')),
 				E('h4', {}, 'WAN 指示灯'),
 				E('p', {}, '默认跟随主光猫的 WAN 状态自动下发；这里可手动下发一次。'),
 				E('div', {}, [
@@ -209,6 +252,8 @@ return view.extend({
 		ui.showModal('射频设置 ' + mac, [ E('p', { 'class': 'spinning' }, '正在向从光猫读取射频参数…') ]);
 		callRadio(mac).then(function(res) {
 			var radios = findKey(res, 'radioInfo');
+			if (res && res.mgmt === 'zscp')
+				throw new Error(ZSCP_NA);
 			if (res && res.ok === false)
 				throw new Error(res.error || '从光猫未应答');
 			if (!Array.isArray(radios) || !radios.length)
@@ -295,6 +340,10 @@ return view.extend({
 	},
 
 	doReboot: function(s) {
+		if (isZscp(s)) {
+			ui.addNotification(null, E('p', {}, ZSCP_NA), 'warning');
+			return;
+		}
 		if (!confirm('重启从光猫 ' + s.mac + '？'))
 			return;
 		this.showResult('重启', callReboot(s.mac));
@@ -302,6 +351,10 @@ return view.extend({
 
 	doUpgrade: function(s) {
 		var self = this;
+		if (isZscp(s)) {
+			ui.addNotification(null, E('p', {}, ZSCP_NA), 'warning');
+			return;
+		}
 		ui.uploadFile(FW_PATH).then(function() {
 			if (!confirm('把上传的原厂固件推送给从光猫 ' + s.mac + ' 并在升级后自动重启？\n' +
 				     '只接受与该型号匹配的 ZTE 原厂升级包。'))
@@ -374,9 +427,11 @@ return view.extend({
 			var acts = [
 				E('button', { 'class': 'btn cbi-button', 'click': function() { self.openDetails(s); } }, '详情'), ' ',
 				E('button', { 'class': 'btn cbi-button', 'click': function() { self.doReboot(s); },
-					'disabled': (!s.registered || !s.mf) ? 'disabled' : null }, '重启'), ' ',
+					'title': isZscp(s) ? ZSCP_NA : null,
+					'disabled': (!s.registered || !s.mf || isZscp(s)) ? 'disabled' : null }, '重启'), ' ',
 				E('button', { 'class': 'btn cbi-button', 'click': function() { self.doUpgrade(s); },
-					'disabled': (!s.registered || !s.mf) ? 'disabled' : null }, '升级'), ' ',
+					'title': isZscp(s) ? ZSCP_NA : null,
+					'disabled': (!s.registered || !s.mf || isZscp(s)) ? 'disabled' : null }, '升级'), ' ',
 				E('button', { 'class': 'btn cbi-button', 'click': function() { self.doResync(s); } }, '重新同步'), ' ',
 				E('button', { 'class': 'btn cbi-button cbi-button-remove',
 					'click': function() { self.doForget(s, container); } }, '移除')
@@ -391,7 +446,8 @@ return view.extend({
 					 (onu.distance_m ? ' · ' + Math.round(onu.distance_m) + ' m' : '')) : '-'),
 				E('td', { 'class': 'td' }, [
 					badge(s.online, '在线', '离线'), E('br'),
-					s.registered ? fmtAge(s.since) : '未注册'
+					s.registered ? fmtAge(s.since) : '未注册', E('br'),
+					E('span', { 'title': mgmtText(s) }, '管理：' + (isZscp(s) ? 'ZSCP' : 'MF'))
 				]),
 				E('td', { 'class': 'td' }, String(s.clients || 0)),
 				E('td', { 'class': 'td' }, acts)
@@ -451,6 +507,15 @@ return view.extend({
 		o = s.option(form.Value, 'poll_interval', '状态刷新间隔（秒）', '0 表示不定期查询从光猫的设备信息。');
 		o.datatype = 'range(0,3600)';
 		o.placeholder = '60';
+
+		o = s.option(form.ListValue, 'mgmt_backend', '管理通道',
+			'MF 需要从光猫运行 mf_mqtt（区域码为 0 的原厂 G1615 不运行）；ZSCP 由从光猫的 fttr 直接处理，' +
+			'可查询设备信息、终端、Wi-Fi 和射频，但不能重启、恢复出厂或升级。' +
+			'自动：区域码为 0、或 MF 指令连续无应答时改用 ZSCP。');
+		o.value('auto', '自动');
+		o.value('mf', 'MF');
+		o.value('zscp', 'ZSCP');
+		o.default = 'auto';
 
 		o = s.option(form.ListValue, 'mesh_enable', '下发的 Mesh 开关');
 		o.value('auto', '跟随本机 Mesh 组网设置');

@@ -413,6 +413,213 @@ void rp_mask_secrets(char *json)
 	}
 }
 
+char *rp_zscp_body_text(const uint8_t *b, size_t len, size_t max_out,
+			size_t *outlen)
+{
+	char *out;
+	size_t n = len;
+
+	if (!b || !len)
+		return NULL;
+	/* G1615 sub_29D60: buf[0] = 0, compress2(level 9) of the text after it. */
+	if (b[0] == 0x00)
+		return rp_inflate(b + 1, len - 1, max_out, outlen);
+	while (n && b[n - 1] == '\0')
+		n--;
+	if (!n || n + 1 > max_out || memchr(b, '\0', n))
+		return NULL;
+	out = malloc(n + 1);
+	if (!out)
+		return NULL;
+	memcpy(out, b, n);
+	out[n] = '\0';
+	*outlen = n;
+	return out;
+}
+
+struct sbuf {
+	char *p;
+	size_t len, cap;
+	int err;
+};
+
+static void sb_add(struct sbuf *b, const char *s, size_t n)
+{
+	char *np;
+	size_t nc;
+
+	if (b->err)
+		return;
+	if (b->len + n + 1 > b->cap) {
+		nc = b->cap ? b->cap : 256;
+		while (nc < b->len + n + 1)
+			nc *= 2;
+		np = realloc(b->p, nc);
+		if (!np) {
+			b->err = 1;
+			return;
+		}
+		b->p = np;
+		b->cap = nc;
+	}
+	memcpy(b->p + b->len, s, n);
+	b->len += n;
+	b->p[b->len] = '\0';
+}
+
+static void sb_str(struct sbuf *b, const char *s)
+{
+	sb_add(b, s, strlen(s));
+}
+
+/* JSON string literal; bytes >= 0x80 pass through (UTF-8 SSIDs). */
+static void sb_jstr(struct sbuf *b, const char *s)
+{
+	static const char hx[] = "0123456789abcdef";
+	char esc[7];
+
+	sb_add(b, "\"", 1);
+	for (; s && *s; s++) {
+		unsigned char c = (unsigned char)*s;
+
+		if (c == '"' || c == '\\') {
+			esc[0] = '\\';
+			esc[1] = (char)c;
+			sb_add(b, esc, 2);
+		} else if (c < 0x20) {
+			memcpy(esc, "\\u00", 4);
+			esc[4] = hx[c >> 4];
+			esc[5] = hx[c & 15];
+			sb_add(b, esc, 6);
+		} else {
+			sb_add(b, (const char *)&c, 1);
+		}
+	}
+	sb_add(b, "\"", 1);
+}
+
+char *rp_zscp_req_build(const char *id, const char *cmd, const char *seq,
+			const char *const *kv, size_t nkv)
+{
+	struct sbuf b = { 0 };
+	size_t i;
+
+	if (!id || !cmd || !seq)
+		return NULL;
+	sb_str(&b, "{\"id\":");
+	sb_jstr(&b, id);
+	sb_str(&b, ",\"jsonrpc\":\"2.0\",\"parameter\":{\"CmdType\":");
+	sb_jstr(&b, cmd);
+	sb_str(&b, ",\"SequenceId\":");
+	sb_jstr(&b, seq);
+	for (i = 0; i < nkv; i++) {
+		if (!kv[2 * i] || !kv[2 * i + 1])
+			continue;
+		sb_str(&b, ",");
+		sb_jstr(&b, kv[2 * i]);
+		sb_str(&b, ":");
+		sb_jstr(&b, kv[2 * i + 1]);
+	}
+	sb_str(&b, "}}");
+	if (b.err) {
+		free(b.p);
+		return NULL;
+	}
+	return b.p;
+}
+
+static int all_digits(const char *s)
+{
+	if (!s || !*s)
+		return 0;
+	for (; *s; s++)
+		if (*s < '0' || *s > '9')
+			return 0;
+	return 1;
+}
+
+int rp_zscp_check_ssid_set(const char *const *kv, size_t nkv, const char **err)
+{
+	const char *idx = NULL, *ssid = NULL, *enc = NULL, *pwd = NULL;
+	const char *en = NULL, *adv = NULL;
+	size_t i, l;
+	long v;
+
+	for (i = 0; i < nkv; i++) {
+		const char *k = kv[2 * i], *val = kv[2 * i + 1];
+
+		if (!k || !val) {
+			*err = "empty field";
+			return -1;
+		}
+		if (!strcmp(k, "SSIDIndex"))
+			idx = val;
+		else if (!strcmp(k, "SSID"))
+			ssid = val;
+		else if (!strcmp(k, "ENCRYPT"))
+			enc = val;
+		else if (!strcmp(k, "PWD"))
+			pwd = val;
+		else if (!strcmp(k, "Enable"))
+			en = val;
+		else if (!strcmp(k, "SSIDAdvertisementEnabled"))
+			adv = val;
+		else {
+			*err = "unknown field (allowed: SSIDIndex SSID ENCRYPT PWD Enable SSIDAdvertisementEnabled)";
+			return -1;
+		}
+	}
+	/* sub_39160: "0" or a positive atoi; the slave checks <= 4 * WlanNum. */
+	if (!all_digits(idx) || strlen(idx) > 2 || (v = strtol(idx, NULL, 10)) < 1) {
+		*err = "SSIDIndex must be a number from 1";
+		return -1;
+	}
+	if (!ssid && !enc && !pwd && !en && !adv) {
+		*err = "nothing to set";
+		return -1;
+	}
+	if (ssid && ((l = strlen(ssid)) < 1 || l > 32)) {
+		*err = "SSID must be 1..32 bytes";
+		return -1;
+	}
+	if (enc) {
+		/* Table 0x6AEB8: 0..13 without 5 and 6 (WEP). */
+		if (!all_digits(enc) || strlen(enc) > 2 ||
+		    (v = strtol(enc, NULL, 10)) > 13 || v == 5 || v == 6) {
+			*err = "ENCRYPT must be 0-4 or 7-13";
+			return -1;
+		}
+	}
+	if (pwd) {
+		const char *p;
+
+		l = strlen(pwd);
+		if (l < 8 || l > 63) {
+			*err = "PWD must be 8..63 characters";
+			return -1;
+		}
+		for (p = pwd; *p; p++)
+			if ((unsigned char)*p < 0x20 || *p == 0x7f) {
+				*err = "PWD has a control character";
+				return -1;
+			}
+		/* The slave applies PWD only together with a non-open ENCRYPT. */
+		if (!enc || !strcmp(enc, "0")) {
+			*err = "PWD needs ENCRYPT (not 0) in the same request";
+			return -1;
+		}
+	}
+	if (en && strcmp(en, "0") && strcmp(en, "1")) {
+		*err = "Enable must be 0 or 1";
+		return -1;
+	}
+	if (adv && strcmp(adv, "true") && strcmp(adv, "false")) {
+		*err = "SSIDAdvertisementEnabled must be true or false";
+		return -1;
+	}
+	return 0;
+}
+
 int rp_check_stock_image(const uint8_t *hdr, size_t len, const char *model)
 {
 	static const uint8_t magic[12] = {

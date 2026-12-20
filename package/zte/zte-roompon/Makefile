@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-roompon
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=2
+PKG_RELEASE:=4
 PKG_FILE_DEPENDS:=$(CURDIR)/src $(CURDIR)/files
 PKG_LICENSE:=GPL-2.0-only
 
@@ -20,7 +20,8 @@ define Package/zte-roompon/description
  Master side of RoomPON, the ZTE FTTR master/slave protocol over IP
  (TCP 23003/23002), so that stock ZTE FTTR slaves such as the G1615
  register behind a ZWRT FTTR master and can be managed from it:
- status, clients, Wi-Fi/radio info, reboot, upgrade, WAN LED.
+ status, clients, Wi-Fi/radio info, reboot, upgrade, WAN LED, over MF
+ (mf_mqtt) or, for slaves without mf_mqtt, over ZSCP.
 endef
 
 define Package/zte-roompon/conffiles

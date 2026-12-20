@@ -243,6 +243,96 @@ static void t_image(void)
 	CHECK(rp_check_stock_image(h, sizeof(h), "G1615") == -1);
 }
 
+static void t_zscp_req(void)
+{
+	static const char *const kv[] = {
+		"MAC", "A0B1C2D3E4F5",
+		"SSID", "a\"b\\c\x01",
+	};
+	char *js;
+
+	/* lowercase "parameter", string id, string values (G1615 sub_284FC/sub_2844C) */
+	js = rp_zscp_req_build("zwrt7", "GET_FSU_INFO", "7", kv, 1);
+	CHECK(js && !strcmp(js, "{\"id\":\"zwrt7\",\"jsonrpc\":\"2.0\",\"parameter\":"
+			  "{\"CmdType\":\"GET_FSU_INFO\",\"SequenceId\":\"7\","
+			  "\"MAC\":\"A0B1C2D3E4F5\"}}"));
+	free(js);
+	js = rp_zscp_req_build("i", "GET_EX_STA_INFO", "8", NULL, 0);
+	CHECK(js && !strcmp(js, "{\"id\":\"i\",\"jsonrpc\":\"2.0\",\"parameter\":"
+			  "{\"CmdType\":\"GET_EX_STA_INFO\",\"SequenceId\":\"8\"}}"));
+	free(js);
+	/* escaping: quote, backslash, control character */
+	js = rp_zscp_req_build("i", "SET_FSU_WLAN_SSID_INFO", "9", kv + 2, 1);
+	CHECK(js && strstr(js, "\"SSID\":\"a\\\"b\\\\c\\u0001\"}}") != NULL);
+	free(js);
+	CHECK(rp_zscp_req_build(NULL, "X", "1", NULL, 0) == NULL);
+}
+
+static void t_zscp_body(void)
+{
+	static const char js[] = "{\n\t\"errCode\":\t\"0\",\n\t\"result\":\t{}\n}";
+	uint8_t wire[512], z[512];
+	uLongf zl = sizeof(z);
+	size_t ol;
+	char *out;
+
+	/* plain: cJSON_Print text, no NUL (G1615 sub_29D60) */
+	out = rp_zscp_body_text((const uint8_t *)js, strlen(js), RP_MAX_INFLATE, &ol);
+	CHECK(out && ol == strlen(js) && !strcmp(out, js));
+	free(out);
+	/* a trailing NUL is tolerated, an embedded one is not */
+	memcpy(wire, js, sizeof(js));
+	out = rp_zscp_body_text(wire, sizeof(js), RP_MAX_INFLATE, &ol);
+	CHECK(out && ol == strlen(js));
+	free(out);
+	wire[3] = 0;
+	CHECK(rp_zscp_body_text(wire, sizeof(js), RP_MAX_INFLATE, &ol) == NULL);
+	/* compressed: 0x00 + compress2(level 9) of the text without NUL */
+	CHECK(compress2(z, &zl, (const Bytef *)js, strlen(js), 9) == Z_OK);
+	wire[0] = 0;
+	memcpy(wire + 1, z, zl);
+	out = rp_zscp_body_text(wire, zl + 1, RP_MAX_INFLATE, &ol);
+	CHECK(out && ol == strlen(js) && !strcmp(out, js));
+	free(out);
+	CHECK(rp_zscp_body_text(wire, zl / 2, RP_MAX_INFLATE, &ol) == NULL);
+	CHECK(rp_zscp_body_text(wire, 1, RP_MAX_INFLATE, &ol) == NULL);
+	CHECK(rp_zscp_body_text(wire, 0, RP_MAX_INFLATE, &ol) == NULL);
+	CHECK(rp_zscp_body_text((const uint8_t *)js, strlen(js), 8, &ol) == NULL);
+}
+
+static void t_zscp_ssid_check(void)
+{
+	const char *err = NULL;
+#define KV(...) ((const char *const[]){ __VA_ARGS__ })
+#define NKV(...) (sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(char *) / 2)
+#define OK(...) CHECK(rp_zscp_check_ssid_set(KV(__VA_ARGS__), NKV(__VA_ARGS__), &err) == 0)
+#define BAD(...) CHECK(rp_zscp_check_ssid_set(KV(__VA_ARGS__), NKV(__VA_ARGS__), &err) == -1)
+
+	OK("SSIDIndex", "1", "SSID", "home");
+	OK("SSIDIndex", "5", "ENCRYPT", "3", "PWD", "12345678");
+	OK("SSIDIndex", "2", "Enable", "0", "SSIDAdvertisementEnabled", "false");
+	BAD("SSID", "home");					/* no SSIDIndex */
+	BAD("SSIDIndex", "0", "SSID", "home");
+	BAD("SSIDIndex", "x", "SSID", "home");
+	BAD("SSIDIndex", "1");					/* nothing to set */
+	BAD("SSIDIndex", "1", "SSID", "");
+	BAD("SSIDIndex", "1", "SSID", "123456789012345678901234567890123");
+	BAD("SSIDIndex", "1", "ENCRYPT", "5");			/* WEP, not in 0x6AEB8 */
+	BAD("SSIDIndex", "1", "ENCRYPT", "6");
+	BAD("SSIDIndex", "1", "ENCRYPT", "14");
+	BAD("SSIDIndex", "1", "PWD", "12345678");		/* ignored without ENCRYPT */
+	BAD("SSIDIndex", "1", "ENCRYPT", "0", "PWD", "12345678");
+	BAD("SSIDIndex", "1", "ENCRYPT", "3", "PWD", "1234567");
+	BAD("SSIDIndex", "1", "Enable", "true");
+	BAD("SSIDIndex", "1", "SSIDAdvertisementEnabled", "1");
+	BAD("SSIDIndex", "1", "CmdList", "x");			/* not allowed */
+	CHECK(err != NULL);
+#undef KV
+#undef NKV
+#undef OK
+#undef BAD
+}
+
 int main(void)
 {
 	t_names();
@@ -255,6 +345,9 @@ int main(void)
 	t_mac_hex();
 	t_mask();
 	t_image();
+	t_zscp_req();
+	t_zscp_body();
+	t_zscp_ssid_check();
 	if (fails) {
 		fprintf(stderr, "%d failure(s)\n", fails);
 		return 1;

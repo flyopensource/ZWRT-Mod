@@ -165,4 +165,42 @@ void rp_mask_secrets(char *json);
 /* Stock firmware image check for SET_SFU_UPGRADE (own design guard). */
 int rp_check_stock_image(const uint8_t *hdr, size_t len, const char *model);
 
+/*
+ * ZSCP over RoomPON: requests in event 17 (master -> slave, same binary
+ * frame as event 31), answers in event 16 (slave -> master, new session
+ * to 23003). Handled inside the G1615 /bin/fttr (zscp_slave_recv_cmd_req
+ * sub_29D60), so it works without mf_mqtt. Request:
+ *   {"id":"<str>","jsonrpc":"2.0","parameter":{"CmdType":"..",
+ *    "SequenceId":"..", <op fields, all JSON strings>}}
+ * ("parameter" is lowercase: strcmp in sub_28590/sub_284FC; values must
+ * be strings: sub_2844C accepts cJSON strings only.)
+ * Answer body: JSON text, or 0x00 + zlib(JSON) when the text is 16256
+ * bytes or more (sub_29D60 tail). Correlation is by "id",
+ * result.CmdType and result.SequenceId; success is result.Status "0".
+ */
+
+/*
+ * Event 16 body to a NUL-terminated JSON text (malloc'd), inflating the
+ * 0x00 + zlib form. NULL on an empty, bad or oversized body.
+ */
+char *rp_zscp_body_text(const uint8_t *b, size_t len, size_t max_out,
+			size_t *outlen);
+
+/*
+ * Build a ZSCP request. kv holds nkv key/value string pairs (2 * nkv
+ * pointers) added to "parameter" after CmdType and SequenceId. Returns
+ * a malloc'd JSON text without a trailing NUL on the wire (send strlen).
+ */
+char *rp_zscp_req_build(const char *id, const char *cmd, const char *seq,
+			const char *const *kv, size_t nkv);
+
+/*
+ * Check SET_FSU_WLAN_SSID_INFO fields before sending them (G1615
+ * zscp_wlan_ssidinfo_set sub_3929C). Returns 0, or -1 with *err set to
+ * a static message. Refuses what the slave would refuse, and a PWD
+ * without a non-open ENCRYPT, which the slave silently ignores while
+ * still answering success.
+ */
+int rp_zscp_check_ssid_set(const char *const *kv, size_t nkv, const char **err);
+
 #endif

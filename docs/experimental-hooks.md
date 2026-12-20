@@ -22,6 +22,7 @@
 | 6in4 / 6rd 双向硬件转发 `zfp-6in4` | 762 + 763 | `nf_flow_table.hw_6in4`（N）+ `fnoffload.tun_6in4_offload`（N） | Zone E2A `11448..11539`（登记 `11448..11575`）；挂钩 `PC 42`、`591`、`288`、`5718` | 未实机验证，默认不启用，仅展示接口 |
 | USB WAN 经 vport 47 直出 | 771 | `npu.usb_wan_egress`（`loop`） | `zfp-usb` Zone E2A `11136..11163`、Disp1936 `PC 5317` 槽；vport 47 保留 | 未实机验证，默认不启用，仅展示接口 |
 | 隔离 Wi-Fi VAP 留在硬件桥（D-21 isolated） | 783 | `npu.wifi_d21_isolated`（N） | Zone E2A `11608..11627`（登记 `11608..11671`）；改 `zfp-l2b-wifi` 第 11 字（`PC 11111`） | 未实机验证，默认不启用，仅展示接口 |
+| WOE 省电站点切 IDM Q11 上送（PS → Q11） | 793 | `npu.woe_ps_q11_punt`（N） | 无新增槽位（复用原厂 D-16a `PC 4887` 检查 SDT `0x65` `r36[29]` → trap `0x64` IDM Q11） | 未实机验证，默认不启用，仅展示接口 |
 
 ## 751 `zfp-mcast-route`：路由组播硬件复制
 
@@ -98,6 +99,20 @@
 - **已知限制**：
   - 只对 MT7916 WOE VAP 有效（AV5），其它隔离端口仍不进硬件桥。
   - 同 VAP 流量仍被 `zfp-l2b` 的同口检查上送；泛洪和未知 DA 仍走 CPU。所以隔离↔隔离在硬件里永远不会转发。
+- **状态**：未实机验证，默认不启用，仅展示接口。
+
+## 793：WOE 省电站点切 IDM Q11 上送（PS → Q11）
+
+- **做什么**：留出内核接口 `zte_wifi_vport_set_ps_punt(u8 vport, bool asleep)` 与只读查询 `zte_wifi_ps_q11_punt_enabled()`。当参数打开且无线驱动显式调用该接口时，在 SDT `0x65`（BSSID 表）对应 vport 的 `bnode[3]`（`r36`）中置位 / 清除 `ZX279133_WIFI_VPORT_F_IDM`（`BIT(29)`）。原厂 D-16a 单播出口路径在 `PC 4887` 检查 `r36[29]`，置位时分支至 `PC 4934 → 4940` 触发 trap `0x64` 上送 IDM Q11，由 CPU / mac80211 接管省电缓存。
+- **为什么只是口子**：对 G100P 原厂 `np.ko` 与 `mt_wifi.ko` / `mt7993.ko` 的逆向分析确认，原厂固件里**没有**按站点省电状态把硬件转发切到 IDM Q11 的机制（原厂仅靠 TCF 每站点独立队列与 MT7993 固件自身处理省电）。按规则仅留默认关闭的实验口子，不主动挂载任何 `mt7996e` PS 回调。
+- **开 / 关**：
+  - 开：`echo 1 > /sys/module/npu/parameters/woe_ps_q11_punt`（只解除接口门控；没有无线驱动调用 `zte_wifi_vport_set_ps_punt()` 时不会改写任何表项）
+  - 关：`echo 0 > /sys/module/npu/parameters/woe_ps_q11_punt`。写回 0 会清掉所有动态 vport 的 `ps_punt` 标志并触发 `wifi_sync_work` 把 SDT `0x65` `r36[29]` 恢复为 0。
+  - 查看：debugfs `zx279133_wifi` 的 `policy:` 行里的 `ps_q11_punt=` 与切换计数 `sw=`。
+- **PPU 槽位**：无。不占用任何 Zone E2A / E2B 槽位，不改写 PPU 微码，关闭状态下 `zte_wifi_vport_set_ps_punt()` 直接返回 `-EOPNOTSUPP`，不持锁、不写 ERAM/ZCAM/PPU。
+- **已知限制**：
+  - SDT `0x65` 是按 vport（16..46）索引的，共享 VAP 的 vport 上置 `r36[29]` 会把该 VAP 上所有流都切到 IDM Q11；如果要做到真正的单 STA 隔离，还必须为省电站点分配独立 vport（本补丁未引入单 STA 独立 vport 生命周期）。
+  - 目前 `mt7996e` / `mt7915e` 不调用该接口，需台架独立验证后再决定是否对接。
 - **状态**：未实机验证，默认不启用，仅展示接口。
 
 ## 看过但不算口子的默认关闭开关

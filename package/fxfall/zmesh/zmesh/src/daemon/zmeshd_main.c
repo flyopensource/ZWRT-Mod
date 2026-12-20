@@ -65,6 +65,7 @@ struct zmesh_cmdu_reasm {
 };
 
 #define ZMESH_UNBIND_HOLD_MS         3600000ULL
+#define ZMESH_ACL_MAX                64U
 
 struct zmesh_cred_entry {
 	bool                   used;
@@ -118,6 +119,13 @@ struct zmeshd_state {
 	uint64_t                   last_roam_ms;
 	uint64_t                   wsc_handshakes;
 	uint64_t                   sync_count;
+	/* Local AP policy mirrored to OEM agents through the host API */
+	bool                       ssid_hidden;
+	bool                       wifi5_compat;
+	uint16_t                   beacon_int_ms;
+	uint8_t                    acl_policy;
+	uint8_t                    acl_mac_cnt;
+	uint8_t                    acl_macs[ZMESH_ACL_MAX][6];
 };
 
 static void on_signal(int sig)
@@ -1005,6 +1013,14 @@ static void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *h
 	host->next_mid = host_next_mid;
 	host->get_node_cred = host_get_node_cred;
 	host->is_node_unbound = host_is_node_unbound;
+
+	host->is_controller = (st->role == ZMESH_ROLE_CONTROLLER);
+	host->ssid_hidden = st->ssid_hidden;
+	host->wifi5_compat = st->wifi5_compat;
+	host->beacon_int_ms = st->beacon_int_ms;
+	host->acl_policy = st->acl_policy;
+	host->acl_mac_cnt = st->acl_mac_cnt;
+	host->acl_macs = (const uint8_t (*)[6])st->acl_macs;
 }
 
 /* ---- IEEE 1905.1a Multi-Fragment Reassembly ---- */
@@ -2382,6 +2398,11 @@ static void print_usage(const char *prog)
 		"  --ubus-user <user>    Default OpenWrt/QWRT ubus username (default root)\n"
 		"  --ubus-pass <pass>    Default OpenWrt/QWRT ubus password\n"
 		"  --udp-port <port>     Optional UDP fallback port (0=disabled, e.g. 19051)\n"
+		"  --hidden              Cluster SSID is hidden (mirrored to OEM agents)\n"
+		"  --wifi5-compat        Wi-Fi 5 compatibility mode (mirrored to OEM agents)\n"
+		"  --beacon-interval <ms> Beacon interval (default 100)\n"
+		"  --acl-mode <mode>     disabled | allow | deny (mirrored to OEM agents)\n"
+		"  --acl-mac <mac>       ACL station MAC, repeatable (max 64)\n"
 		"  --dump-modules        Print loaded modules & profiles JSON and exit\n",
 		prog, ZMESH_DEFAULT_SOCK_PATH, ZMESH_DEFAULT_MOD_DIR,
 		ZMESH_DEFAULT_PROFILE_DIR, ZMESH_DEFAULT_HOOK_DIR);
@@ -2416,6 +2437,7 @@ int main(int argc, char **argv)
 	st->intent.band_steering = true;
 	st->intent.roam_11k = true;
 	st->intent.roam_11v = true;
+	st->beacon_int_ms = 100U;
 
 	for (i = 1; i < argc; ++i) {
 		if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc)
@@ -2442,6 +2464,22 @@ int main(int argc, char **argv)
 			(void)snprintf(st->default_pass, sizeof(st->default_pass), "%s", argv[++i]);
 		else if (strcmp(argv[i], "--udp-port") == 0 && i + 1 < argc)
 			st->udp_port = (uint16_t)atoi(argv[++i]);
+		else if (strcmp(argv[i], "--hidden") == 0)
+			st->ssid_hidden = true;
+		else if (strcmp(argv[i], "--wifi5-compat") == 0)
+			st->wifi5_compat = true;
+		else if (strcmp(argv[i], "--beacon-interval") == 0 && i + 1 < argc) {
+			int bi = atoi(argv[++i]);
+			st->beacon_int_ms = (bi >= 20 && bi <= 1000) ? (uint16_t)bi : 100U;
+		} else if (strcmp(argv[i], "--acl-mode") == 0 && i + 1 < argc) {
+			const char *am = argv[++i];
+			st->acl_policy = (strcmp(am, "allow") == 0) ? 1U :
+					 ((strcmp(am, "deny") == 0) ? 2U : 0U);
+		} else if (strcmp(argv[i], "--acl-mac") == 0 && i + 1 < argc) {
+			uint8_t am[6];
+			if (zmesh_parse_mac(argv[++i], am) && st->acl_mac_cnt < ZMESH_ACL_MAX)
+				memcpy(st->acl_macs[st->acl_mac_cnt++], am, 6U);
+		}
 		else if (strcmp(argv[i], "--role") == 0 && i + 1 < argc) {
 			const char *r = argv[++i];
 			if (strcmp(r, "agent") == 0)

@@ -92,6 +92,19 @@ struct zmesh_mod_host_api {
 	bool (*get_node_cred)(void *host_ctx, const uint8_t al_mac[6],
 			      const char *mgmt_ip, struct zmesh_node_cred *out);
 	bool (*is_node_unbound)(void *host_ctx, const uint8_t al_mac[6]);
+
+	/*
+	 * Local controller AP policy, for modules that mirror it to OEM agents
+	 * (ZTE ACD replies). Appended: modules built against the older layout
+	 * never read past is_node_unbound.
+	 */
+	bool           is_controller;
+	bool           ssid_hidden;
+	bool           wifi5_compat;
+	uint16_t       beacon_int_ms;
+	uint8_t        acl_policy;    /* 0=off, 1=allow, 2=deny */
+	uint8_t        acl_mac_cnt;
+	const uint8_t (*acl_macs)[6];
 };
 
 struct zmesh_proto_ops {

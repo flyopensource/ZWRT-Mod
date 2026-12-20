@@ -120,6 +120,10 @@ test: bins plugins
 		tests/test_aimesh_twin.c -lpthread \
 		-o $(BUILD_DIR)/tests/test_aimesh_twin
 	$(BUILD_DIR)/tests/test_aimesh_twin
+	$(CC) $(CFLAGS) $(SAN_FLAGS) -DZMESH_MOD_BUILTIN -DZMESH_BUILTIN_MOD_ZTE_OEM \
+		$(COMMON_SRCS) src/modules/proto_zte_oem.c tests/test_zte_oem_acd.c \
+		-o $(BUILD_DIR)/tests/test_zte_oem_acd
+	$(BUILD_DIR)/tests/test_zte_oem_acd
 
 clean:
 	rm -rf $(BUILD_DIR)

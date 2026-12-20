@@ -7,5 +7,10 @@ case "$BUTTON" in
 	*) exit 0 ;;
 esac
 [ -x /usr/bin/zmesh-ctl ] && [ -S /var/run/zmesh/zmeshd.sock ] || exit 0
+# Opening a pairing window lifts an earlier FTTR unbind (user_disabled=1)
+for c in zmesh zte_mesh; do
+	[ "$(uci -q get $c.global.user_disabled)" = 1 ] || continue
+	uci -q delete $c.global.user_disabled && uci -q commit $c
+done
 /usr/bin/zmesh-ctl --sock /var/run/zmesh/zmeshd.sock pair 120 >/dev/null 2>&1 &
 exit 0

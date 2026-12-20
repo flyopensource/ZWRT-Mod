@@ -584,6 +584,17 @@ static void test_t6_l2_guard_zmesh_first(const char *root)
 	write_text(zm, "config zmesh 'global'\n\toption user_disabled '0'\n");
 	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
 
+	/*
+	 * Re-enabling Mesh or opening a pairing window (luci.zmesh, the WPS
+	 * hotplug) deletes user_disabled from both configs: eligible again.
+	 * Deleting it only from zmesh would leave the zte_mesh fallback armed.
+	 */
+	write_text(zm, "config zmesh 'global'\n\toption enabled '1'\n");
+	write_text(zt, "config mesh 'global'\n\toption user_disabled '1'\n");
+	assert(!zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	write_text(zt, "config mesh 'global'\n\toption enabled '0'\n");
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+
 	write_text(zm, "config zmesh 'global'\n\toption auto_adopt_fttr '0'\n");
 	write_text(zt, "config mesh 'global'\n\toption enabled '0'\n");
 	assert(!zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));

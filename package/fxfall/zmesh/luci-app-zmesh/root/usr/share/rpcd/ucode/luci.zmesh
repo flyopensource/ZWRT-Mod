@@ -344,6 +344,22 @@ function mesh_cfg_enabled() {
 	return (uci.get('zmesh', 'global', 'enabled') == '1');
 }
 
+/*
+ * An FTTR unbind (zmesh-agent --fttr-unbind) sets user_disabled=1 so the
+ * slave is not re-adopted at once. Re-enabling Mesh or opening a pairing
+ * window is the user asking for Mesh again: drop the flag (zmesh and the
+ * legacy zte_mesh config) so the unit becomes eligible again.
+ */
+function clear_user_disabled() {
+	for (let conf in [ 'zmesh', 'zte_mesh' ]) {
+		const c = cursor();
+		if (!c.load(conf) || c.get(conf, 'global', 'user_disabled') == null)
+			continue;
+		c.delete(conf, 'global', 'user_disabled');
+		c.commit(conf);
+	}
+}
+
 function call_ctl(args) {
 	if (!access(CTL_BIN) || !access(SOCK_PATH))
 		return { ok: false, daemon_online: false, error: 'zmeshd 服务未就绪' };
@@ -2793,8 +2809,10 @@ const methods = {
 			}
 
 			uci.commit('zmesh');
-			if (want_en)
+			if (want_en) {
+				clear_user_disabled();
 				sync_local_wifi(true);
+			}
 			const running = ensure_zmeshd(want_en, want_en, ssid);
 			return { ok: true, enabled: want_en, service_running: running };
 		}
@@ -3182,6 +3200,7 @@ const methods = {
 			const local_id = get_local_controller_id(g, st_d.ok ? st_d.result : null);
 
 			if (cmd == 'wps_press' || cmd == 'open_pair') {
+				clear_user_disabled();
 				const r = zmesh_call_ready([ 'pair', 'start' ]);
 				if (!r.ok)
 					return { ok: false, error: r.error || 'zmeshd 服务未就绪' };

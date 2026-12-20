@@ -31,9 +31,11 @@ touched.
 
 Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 ---
+diff --git a/drivers/net/ethernet/zte/zx279133-wifi.c b/drivers/net/ethernet/zte/zx279133-wifi.c
+index c2e0088..2739b89 100644
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
-@@ -30,9 +30,11 @@
+@@ -31,9 +31,11 @@
  #include <linux/if_bridge.h>
  #include <linux/if_pppox.h>
  #include <linux/if_vlan.h>
@@ -42,13 +44,14 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  #include <net/cfg80211.h>
  #include <linux/ipv6.h>
 +#include <linux/jiffies.h>
+ #include <linux/unaligned.h>
  #include <linux/moduleparam.h>
  #include <linux/netdevice.h>
- #include <linux/rcupdate.h>
-@@ -2696,6 +2698,209 @@
+@@ -2947,6 +2949,209 @@ zx279133_wifi_ba_slot_free(const struct zx279133_wifi_ba_entry *e)
+ 	return !e->valid && !e->hw_programmed && !e->companion_reserved;
  }
  
- /*
++/*
 + * Issue #12 (WOE Wi-Fi RX stalls): HW BA reorder diagnostics.
 + *  - Per-BAID head tracking: every IND_CMD BIT(17) BA state read updates
 + *    the last seen cur_ssn and the jiffies when it last moved, so a frozen
@@ -251,11 +254,10 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +}
 +EXPORT_SYMBOL_GPL(zte_woe_ba_query);
 +
-+/*
+ /*
   * Atomic-safe Hardware BA Reorder allocator & session controller.
   * Safe to invoke from mt_wifi RxReRingLock spinlock / softirq or mt7915
-  * ampdu_action: allocates a 0..max_baids-1 slot under wifi_sta_lock and
-@@ -2817,6 +3022,8 @@
+@@ -3069,6 +3274,8 @@ int zte_woe_ba_alloc_and_setup(u16 wcid, u8 vport, u8 tid, u16 win_size,
  	if (need_work)
  		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work, 0);
  	rcu_read_unlock();
@@ -264,7 +266,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	return found >= 0 ? found : -ENOSPC;
  }
  EXPORT_SYMBOL_GPL(zte_woe_ba_alloc_and_setup);
-@@ -2894,8 +3101,25 @@
+@@ -3146,8 +3353,25 @@ void zte_woe_ba_bar_ssn_update(u16 wcid, u8 vport, u8 tid, u16 ssn)
  	}
  	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
  	if (sync_baid >= 0) {
@@ -292,7 +294,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			struct zx279133_wifi_ba_entry *e =
  				&eth->wifi_bas[sync_baid];
  
-@@ -3213,6 +3437,98 @@
+@@ -3483,6 +3707,98 @@ static int zx279133_wifi_debugfs_show(struct seq_file *s, void *unused)
  	return 0;
  }
  DEFINE_SHOW_ATTRIBUTE(zx279133_wifi_debugfs);
@@ -391,7 +393,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  #endif
  
  static bool zx279133_mtk_woe_available(struct zx279133_eth *eth)
-@@ -3311,6 +3627,8 @@
+@@ -3595,6 +3911,8 @@ static void zx279133_wifi_cleanup_action(void *data)
  	}
  #ifdef CONFIG_DEBUG_FS
  	debugfs_remove(eth->wifi_debugfs);
@@ -400,7 +402,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  #endif
  }
  
-@@ -3429,6 +3747,10 @@
+@@ -3717,6 +4035,10 @@ int zx279133_wifi_init(struct zx279133_eth *eth)
  #ifdef CONFIG_DEBUG_FS
  	eth->wifi_debugfs = debugfs_create_file(
  		"zx279133_wifi", 0400, NULL, eth, &zx279133_wifi_debugfs_fops);
@@ -411,9 +413,11 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  #endif
  
  	return devm_add_action_or_reset(eth->dev, zx279133_wifi_cleanup_action,
+diff --git a/drivers/net/ethernet/zte/zx279133-woe.c b/drivers/net/ethernet/zte/zx279133-woe.c
+index 7b07601..f3d4a17 100644
 --- a/drivers/net/ethernet/zte/zx279133-woe.c
 +++ b/drivers/net/ethernet/zte/zx279133-woe.c
-@@ -127,6 +127,9 @@
+@@ -127,6 +127,9 @@ struct zte_woe_rx_slab {
  	atomic64_t dup_recycle_cnt;
  	atomic64_t unknown_pa_cnt;
  	atomic64_t empty_cnt;
@@ -423,7 +427,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	atomic_t		need_wakeup;
  };
  
-@@ -215,6 +218,10 @@
+@@ -215,6 +218,10 @@ struct zte_woe_port_ctx {
  	bool tx_irq_disabled;
  	bool rx_irq_disabled;
  	struct delayed_work irq_heal_work;
@@ -434,7 +438,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  };
  
  struct zte_woe_dev {
-@@ -826,6 +833,9 @@
+@@ -826,6 +833,9 @@ static void zte_woe_irq_heal_work_fn(struct work_struct *work)
  		return;
  
  	spin_lock_irqsave(&p->tx_lock, flags);
@@ -444,7 +448,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	if (p->tx_irq_throttled) {
  		p->tx_irq_throttled = false;
  		p->consec_empty_tx_irqs = 0;
-@@ -857,6 +867,9 @@
+@@ -857,6 +867,9 @@ static void zte_woe_irq_heal_work_fn(struct work_struct *work)
  		reenable_rx = p->rx_irq_disabled;
  		p->rx_irq_disabled = false;
  		rd = zte_woe_readl(p, ZX132_WOE_RX_DESC_Q_RD);
@@ -454,7 +458,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		zte_woe_writel(p, ZX132_WOE_RX_DESC_Q_CPU_RD_PTR, rd);
  		zte_woe_writel(p, ZX132_WOE_RX_INT_CLEAR, 0U);
  		(void)zte_woe_readl(p, ZX132_WOE_RX_INT_CLEAR);
-@@ -895,22 +908,41 @@
+@@ -895,22 +908,41 @@ static void zte_woe_133_irq_heal_work_fn(struct work_struct *work)
  	if (!w || zte_woe_is_132(w))
  		return;
  
@@ -498,7 +502,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			spin_unlock_irqrestore(&p->tx_lock, pflags);
  		}
  	}
-@@ -3749,6 +3781,7 @@
+@@ -3749,6 +3781,7 @@ bool zte_woe_rx_slab_recycle_pa(u32 woe_id, u32 pa)
  
  	if (unlikely(!zte_woe_port_valid(w, woe_id) || !pa))
  		return false;
@@ -506,7 +510,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	if (likely(zte_woe_rx_slab_recycle_port(&w->ports[woe_id], pa)))
  		return true;
  	atomic64_inc(&w->ports[woe_id].rx_slab.unknown_pa_cnt);
-@@ -3768,6 +3801,7 @@
+@@ -3768,6 +3801,7 @@ void zte_woe_rx_slab_recycle_batch(u32 hint_woe_id, const u32 *pas, u32 count)
  	/* Map ZX279133 FREE_RING4 (ring 2) hint -> WOE1 (port 1) first */
  	start = (hint_woe_id < w->soc->num_ports) ? hint_woe_id :
  		(w->soc->num_ports - 1U);
@@ -514,7 +518,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  	while (off < count) {
  		u32 chunk = min_t(u32, count - off,
-@@ -3801,6 +3835,7 @@
+@@ -3801,6 +3835,7 @@ bool zte_woe_rx_slab_recycle_any(u32 hint_woe_id, u32 pa)
  	/* Map ZX279133 FREE_RING4 (ring 2) hint -> WOE1 (port 1) first */
  	start = (hint_woe_id < w->soc->num_ports) ? hint_woe_id :
  		(w->soc->num_ports - 1U);
@@ -522,7 +526,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	if (likely(zte_woe_rx_slab_recycle_port(&w->ports[start], pa)))
  		return true;
  	for (i = 0; i < w->soc->num_ports; i++) {
-@@ -3942,6 +3977,22 @@
+@@ -3998,6 +4033,22 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
  				   (long long)atomic64_read(&p->rx_slab.dup_recycle_cnt),
  				   (long long)atomic64_read(&p->rx_slab.unknown_pa_cnt),
  				   (long long)atomic64_read(&p->rx_slab.empty_cnt));
@@ -545,9 +549,11 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		}
  	}
  	return 0;
+diff --git a/include/linux/zte_woe.h b/include/linux/zte_woe.h
+index b22e2f3..51520f9 100644
 --- a/include/linux/zte_woe.h
 +++ b/include/linux/zte_woe.h
-@@ -501,6 +501,13 @@
+@@ -516,6 +516,13 @@ int zte_woe_ba_alloc_and_setup(u16 wcid, u8 vport, u8 tid, u16 win_size,
  			       u16 ssn, u8 max_amsdu);
  void zte_woe_ba_delete(u16 wcid, u8 vport, u8 tid);
  void zte_woe_ba_bar_ssn_update(u16 wcid, u8 vport, u8 tid, u16 ssn);

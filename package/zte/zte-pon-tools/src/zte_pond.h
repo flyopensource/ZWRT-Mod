@@ -308,6 +308,7 @@ struct zte_mgmt_state {
 struct zte_uci_cfg {
 	bool enabled;
 	bool enabled_set;
+	uint8_t led_los; /* 0 = always/on (default), 1 = auto, 2 = off */
 	uint8_t pon_mode;
 	char mode_str[24];
 	char netdev[16];
@@ -639,6 +640,9 @@ struct zte_pond_ctx {
 	uint64_t next_led_poll_ms;
 	uint64_t next_led_own_check_ms;
 	uint64_t next_peers_sync_ms;
+	bool pon_ever_up;
+	bool led_in_use_cached;
+	uint64_t next_led_in_use_ms;
 
 	/* Event ring */
 	struct zte_pond_event events[ZTE_MAX_EVENTS];

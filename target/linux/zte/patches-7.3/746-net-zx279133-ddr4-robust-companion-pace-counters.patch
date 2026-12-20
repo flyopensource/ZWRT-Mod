@@ -80,6 +80,8 @@ Kernel-lane follow-up to the FTTR and 4-Bulk DDR work:
 
 Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 ---
+diff --git a/drivers/net/ethernet/zte/zx279133-fttr.c b/drivers/net/ethernet/zte/zx279133-fttr.c
+index 5643c27..474ff6f 100644
 --- a/drivers/net/ethernet/zte/zx279133-fttr.c
 +++ b/drivers/net/ethernet/zte/zx279133-fttr.c
 @@ -1205,6 +1205,9 @@ static ssize_t fttr_enable_store(struct device *dev,
@@ -92,6 +94,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		zx279133_nppt_wan_port_sync(eth);
  		if (en && !READ_ONCE(eth->fttr_stopping))
  			schedule_work(&eth->fttr_zcam_work);
+diff --git a/drivers/net/ethernet/zte/zx279133-host.c b/drivers/net/ethernet/zte/zx279133-host.c
+index 5008d66..3fc379c 100644
 --- a/drivers/net/ethernet/zte/zx279133-host.c
 +++ b/drivers/net/ethernet/zte/zx279133-host.c
 @@ -1763,6 +1763,33 @@ void zx279133_hosts_destroy(struct zx279133_host_manager *manager)
@@ -128,6 +132,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  struct zte_nppt_host *zx279133_host_lookup_get(struct zx279133_host_manager *manager,
  					       const u8 *mac)
  {
+diff --git a/drivers/net/ethernet/zte/zx279133-host.h b/drivers/net/ethernet/zte/zx279133-host.h
+index b4a47b1..a5a0da8 100644
 --- a/drivers/net/ethernet/zte/zx279133-host.h
 +++ b/drivers/net/ethernet/zte/zx279133-host.h
 @@ -71,6 +71,8 @@ bool zx279133_nppt_fdb_is_pure_l2br(struct zte_nppt *np,
@@ -139,6 +145,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  void zx279133_hosts_l2br_stats(struct zx279133_host_manager *manager,
  			       const int br_ifidx[4], const u16 br_vids[4],
  			       const bool active[4], u16 *cache_used,
+diff --git a/drivers/net/ethernet/zte/zx279133-idm.c b/drivers/net/ethernet/zte/zx279133-idm.c
+index 853baed..73ef54e 100644
 --- a/drivers/net/ethernet/zte/zx279133-idm.c
 +++ b/drivers/net/ethernet/zte/zx279133-idm.c
 @@ -16,6 +16,7 @@
@@ -149,7 +157,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  #include <linux/slab.h>
  #include <linux/tcp.h>
  #include <linux/udp.h>
-@@ -1263,6 +1264,45 @@ fallback:
+@@ -1263,6 +1264,45 @@ static bool zx279133_idm_rx_try_tun(struct zx279133_eth *eth,
  	return false;
  }
  
@@ -204,7 +212,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		if (unlikely(!valid_dma)) {
  			u64_stats_inc(&stats->rx_invalid_dma);
  		} else if (!zx279133_idm_rx_take_buffer(eth, dma, &buffer)) {
-@@ -2063,8 +2105,8 @@ deliver_skb:
+@@ -2063,8 +2105,8 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
  			}
  			skb_record_rx_queue(skb, eth->xsk_pool ? 0 : (queue & 7) >> 2);
  			if (unlikely(READ_ONCE(eth->l2br_active_count) > 0))
@@ -312,6 +320,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +	.write = zx279133_idm_punt_write,
 +};
 +#endif
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index 5a48bb7..8e57ed6 100644
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
 @@ -1937,6 +1937,11 @@ static int zx279133_tm_debug_show(struct seq_file *s, void *unused)
@@ -326,7 +336,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  out_unlock:
  	mutex_unlock(&eth->datapath_lock);
-@@ -1944,6 +1949,142 @@ out_unlock:
+@@ -1944,6 +1949,142 @@ static int zx279133_tm_debug_show(struct seq_file *s, void *unused)
  }
  DEFINE_SHOW_ATTRIBUTE(zx279133_tm_debug);
  
@@ -598,7 +608,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			}
  		}
  		zx279133_age_rclr128_probe(eth);
-@@ -9619,6 +9831,26 @@ err_scrub:
+@@ -9619,6 +9831,26 @@ static int zx279133_ppu_ddr4_chain_prepare(struct zx279133_eth *eth)
  	return ret;
  }
  
@@ -662,6 +672,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	}
  	p = fw->data + 8 * inst_num + 16;
  	end = fw->data + fw->size;
+diff --git a/drivers/net/ethernet/zte/zx279133-offload-api.c b/drivers/net/ethernet/zte/zx279133-offload-api.c
+index d826b04..2ac8984 100644
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
 @@ -186,7 +186,8 @@ void zte_nppt_get_info(struct zte_nppt *np, struct zte_nppt_info *info)
@@ -862,6 +874,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  u64 zte_nppt_sqm_port_hits(struct zte_nppt *np)
  {
  	return np && np->eth ? atomic64_read(&np->eth->rx_sqm_port_hints) : 0ULL;
+diff --git a/drivers/net/ethernet/zte/zx279133-offload-debug.h b/drivers/net/ethernet/zte/zx279133-offload-debug.h
+index 9585171..b0396bc 100644
 --- a/drivers/net/ethernet/zte/zx279133-offload-debug.h
 +++ b/drivers/net/ethernet/zte/zx279133-offload-debug.h
 @@ -496,6 +496,15 @@ static ssize_t zx279133_diag_write(struct file *file, const char __user *buf,
@@ -880,6 +894,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		break;
  	case DIAG_LIST:
  		bkt = (u32)r.cookie;
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index e1944d1..3c1ec64 100644
 --- a/drivers/net/ethernet/zte/zx279133-offload.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload.c
 @@ -102,6 +102,20 @@ MODULE_PARM_DESC(tun_4in6_preserve_flowlabel, "Preserve per-flow IPv6 flowlabel
@@ -1486,6 +1502,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		if (zx279133_flow_spec_equal(&entry->spec, &new_spec))
  			continue;
  		stat = entry->stat;
+diff --git a/drivers/net/ethernet/zte/zx279133-tm.c b/drivers/net/ethernet/zte/zx279133-tm.c
+index 4e186ee..e842147 100644
 --- a/drivers/net/ethernet/zte/zx279133-tm.c
 +++ b/drivers/net/ethernet/zte/zx279133-tm.c
 @@ -908,11 +908,13 @@ u32 zx279133_ssch_companion_fill(struct zx279133_eth *eth)
@@ -1528,9 +1546,11 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	eth->se_age_done = false;
  	eth->se_hash_prepared = false;
  }
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index bb72b2b..6153ca0 100644
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -962,6 +962,18 @@ struct zx279133_idm_desc {
+@@ -963,6 +963,18 @@ struct zx279133_idm_desc {
  	__le32 metadata[6];
  };
  
@@ -1549,7 +1569,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  struct zx279133_tx_slot {
  	struct sk_buff *skb;
  	struct xdp_frame *xdpf;
-@@ -1205,6 +1217,26 @@ struct zx279133_l2br_obs_ent {
+@@ -1206,6 +1218,26 @@ struct zx279133_l2br_obs_ent {
  	unsigned long stamp;
  };
  
@@ -1576,7 +1596,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  struct zx279133_phys_port {
  	struct net_device *ndev;
  	struct zx279133_netdev_stats stats;
-@@ -1256,6 +1288,9 @@ struct zx279133_eth {
+@@ -1257,6 +1289,9 @@ struct zx279133_eth {
  	struct zx279133_l2br_slot l2br_slots[ZX279133_MAX_L2_PON_BRIDGES];
  	struct zx279133_l2br_diag l2br_diags[ZX279133_MAX_L2BR_DIAGS];
  	struct zx279133_l2br_obs_ent l2br_obs_cache[ZX279133_L2BR_OBS_CACHE_SZ];
@@ -1586,7 +1606,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	bool pon_o5_active;
  	bool primary_link_up;
  	bool ipv6_vid_key_active;
-@@ -1379,6 +1414,11 @@ struct zx279133_eth {
+@@ -1380,6 +1415,11 @@ struct zx279133_eth {
  	u32 se_hash_alg_crc_saved;
  	u32 se_hash_alg_bulk_saved;
  	u32 se_hash_alg_depth_saved[2];
@@ -1598,7 +1618,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	u32 se_hash_id_map[4];
  	u32 se_multi_idx_map;
  	u32 smct_saved[18];
-@@ -1404,6 +1444,9 @@ struct zx279133_eth {
+@@ -1405,6 +1445,9 @@ struct zx279133_eth {
  	dma_addr_t rx_normal_bp_dma;
  	dma_addr_t tx_descs_dma;
  	u16 rx_cons[ZX279133_IDM_RX_QUEUES];
@@ -1608,7 +1628,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	u16 rx_bp_prod;
  	u8 rx_poll_cursor[2];
  	u16 rx_refill_pending;
-@@ -1536,6 +1579,10 @@ struct zx279133_eth {
+@@ -1538,6 +1581,10 @@ struct zx279133_eth {
  	bool ppu_mcode_prepared;
  	bool ppu_prolog_active;
  	bool ppu_ddr4_chain_active;
@@ -1619,7 +1639,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	u8 age_rclr128_mode;
  	bool ppu_usb_d22_loaded;
  	u32 ppu_firmware_crc32;
-@@ -1856,6 +1903,9 @@ bool zx279133_dev_terminates_l3_rcu(struct net_device *dev);
+@@ -1861,6 +1908,9 @@ bool zx279133_dev_terminates_l3_rcu(struct net_device *dev);
  void zx279133_nppt_l2br_observe_skb(struct zx279133_eth *eth,
  				    struct net_device *dev,
  				    const struct sk_buff *skb);
@@ -1629,7 +1649,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  int zx279133_np_tun_runtime_sync(struct zx279133_eth *eth);
  bool zx279133_np_tun_classify_enabled(const struct zx279133_eth *eth);
  int zx279133_tun_apply_cmd(struct zx279133_eth *eth, const char *buf,
-@@ -1904,6 +1954,8 @@ int zx279133_wanid_get(struct zx279133_eth *eth, bool downstream,
+@@ -1909,6 +1959,8 @@ int zx279133_wanid_get(struct zx279133_eth *eth, bool downstream,
  void zx279133_wanid_put(struct zx279133_eth *eth, u8 wanid, u8 nat_users);
  #ifdef CONFIG_DEBUG_FS
  int zx279133_wanid_debugfs_init(struct zx279133_eth *eth);
@@ -1638,6 +1658,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  #else
  static inline int zx279133_wanid_debugfs_init(struct zx279133_eth *eth)
  {
+diff --git a/include/linux/zte_nppt_offload.h b/include/linux/zte_nppt_offload.h
+index 143d251..b11dca1 100644
 --- a/include/linux/zte_nppt_offload.h
 +++ b/include/linux/zte_nppt_offload.h
 @@ -67,6 +67,8 @@ struct seq_file;

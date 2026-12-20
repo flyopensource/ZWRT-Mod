@@ -56,7 +56,7 @@ index 4f22bcd..cb8d2c8 100644
  }
  
 diff --git a/mt7996/dma.c b/mt7996/dma.c
-index 8f5d297..91f3d12 100644
+index 8f5d297..bb25a94 100644
 --- a/mt7996/dma.c
 +++ b/mt7996/dma.c
 @@ -634,6 +634,9 @@ void mt7996_dma_rro_start(struct mt7996_dev *dev)
@@ -69,7 +69,7 @@ index 8f5d297..91f3d12 100644
  	if (is_mt7996(&dev->mt76)) {
  		mt76_queue_rx_init(dev, MT_RXQ_MSDU_PAGE_BAND1,
  				   mt76_dma_rx_poll);
-@@ -875,7 +878,7 @@ int mt7996_dma_init(struct mt7996_dev *dev)
+@@ -872,7 +875,7 @@ int mt7996_dma_init(struct mt7996_dev *dev)
  		if (ret)
  			return ret;
  
@@ -92,7 +92,7 @@ index 8f5d297..91f3d12 100644
  	mt76_dma_cleanup(&dev->mt76);
  }
 diff --git a/mt7996/zte_woe.c b/mt7996/zte_woe.c
-index 1c86a63..4e72a19 100644
+index 1c86a63..8d84b67 100644
 --- a/mt7996/zte_woe.c
 +++ b/mt7996/zte_woe.c
 @@ -90,9 +90,10 @@ struct mt7996_zte_woe_ctx {
@@ -131,7 +131,7 @@ index 1c86a63..4e72a19 100644
  		while (q->queued > 0 && q->tail != didx) {
  			q->entry[q->tail].dma_addr[0] = 0;
  			q->tail = (q->tail + 1U) % q->ndesc;
-@@ -753,7 +755,7 @@ static int mt7996_woe_op_rx_fill(struct mt76_dev *mdev, struct mt76_queue *q)
+@@ -752,7 +754,7 @@ static int mt7996_woe_op_rx_fill(struct mt76_dev *mdev, struct mt76_queue *q)
  {
  	struct mt7996_zte_woe_ctx *ctx = mt7996_woe_ctx(mdev);
  
@@ -287,7 +287,7 @@ index 1c86a63..4e72a19 100644
  	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
  		struct mt7996_woe_band *b = &ctx->bands[i];
  
-@@ -1263,6 +1296,8 @@ void mt7996_zte_woe_exit(struct mt7996_dev *dev)
+@@ -1259,6 +1292,8 @@ void mt7996_zte_woe_exit(struct mt7996_dev *dev)
  		ctx->rxc_q->flags &= ~MT_QFLAG_ZTE_WOE_RX;
  	if (ctx->refill_q)
  		ctx->refill_q->flags &= ~MT_QFLAG_ZTE_WOE_RX;
@@ -296,7 +296,7 @@ index 1c86a63..4e72a19 100644
  	ctx->rx_bound = false;
  	if (ctx->slab_ready) {
  		zte_woe_rx_slab_exit(MT7996_ZTE_WOE_RX_WOE_ID);
-@@ -1602,6 +1637,11 @@ void mt7996_zte_woe_ser_exit(struct mt7996_dev *dev)
+@@ -1599,6 +1634,11 @@ void mt7996_zte_woe_ser_exit(struct mt7996_dev *dev)
  		mt7996_woe_refill(ctx, ctx->refill_q);
  		spin_unlock_bh(&ctx->refill_q->lock);
  	}

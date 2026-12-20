@@ -41,7 +41,7 @@ value per band (stock G100P: DMAD 2048, TXD 1024).
 Signed-off-by: vhu231
 ---
 diff --git a/drivers/net/ethernet/zte/zx279133-woe.c b/drivers/net/ethernet/zte/zx279133-woe.c
-index 5a45ad5..e21ef96 100644
+index 0ab16d5..c4f3774 100644
 --- a/drivers/net/ethernet/zte/zx279133-woe.c
 +++ b/drivers/net/ethernet/zte/zx279133-woe.c
 @@ -62,7 +62,7 @@
@@ -279,7 +279,7 @@ index 5a45ad5..e21ef96 100644
  	p->tok_ring_depth = tok_depth;
  	p->token_count = tok_depth;
  	p->rx_ring_depth = rx_depth;
-@@ -4121,6 +4178,10 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
+@@ -4177,6 +4234,10 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
  			   readl(w->base + ZX133_WOE_RX_THROW_INT_STA),
  			   READ_ONCE(w->last_133_rx_stray),
  			   (long long)atomic64_read(&w->tkpla_err_count));
@@ -290,7 +290,7 @@ index 5a45ad5..e21ef96 100644
  	}
  	for (i = 0; i < w->soc->num_ports; i++) {
  		struct zte_woe_port_ctx *p = &w->ports[i];
-@@ -4146,10 +4207,11 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
+@@ -4202,10 +4263,11 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
  			   (long long)atomic64_read(&p->tx_bad_didx));
  		if (p->initialized)
  			seq_printf(s,
@@ -305,7 +305,7 @@ index 5a45ad5..e21ef96 100644
  		if (smp_load_acquire(&p->rx_slab.active)) {
  			seq_printf(s,
  				   "  rx_slab: chunks=%u slots=%u avail=%u pa=%#x..%#x pop=%lld rec=%lld dup=%lld unk=%lld empty=%lld\n",
-@@ -4184,6 +4246,60 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
+@@ -4240,6 +4302,60 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
  DEFINE_SHOW_ATTRIBUTE(zx279133_woe_debugfs);
  #endif
  
@@ -366,7 +366,7 @@ index 5a45ad5..e21ef96 100644
  static int zx279133_woe_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -4265,6 +4381,10 @@ static int zx279133_woe_probe(struct platform_device *pdev)
+@@ -4321,6 +4437,10 @@ static int zx279133_woe_probe(struct platform_device *pdev)
  	} else {
  		w->has_reserved_ddr = false;
  	}
@@ -377,7 +377,7 @@ index 5a45ad5..e21ef96 100644
  
  	if (!soc->is_zx279132) {
  		w->shared_tx_irq = platform_get_irq_optional(pdev, 0);
-@@ -4295,13 +4415,11 @@ static int zx279133_woe_probe(struct platform_device *pdev)
+@@ -4351,13 +4471,11 @@ static int zx279133_woe_probe(struct platform_device *pdev)
  		}
  
  		if (w->has_reserved_ddr) {

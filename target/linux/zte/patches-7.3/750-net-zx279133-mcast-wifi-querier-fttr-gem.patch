@@ -61,6 +61,8 @@ Extend the native multicast offload of patch 740:
 
 Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 ---
+diff --git a/drivers/net/ethernet/zte/zx279133-fttr.c b/drivers/net/ethernet/zte/zx279133-fttr.c
+index 474ff6f..7187f9b 100644
 --- a/drivers/net/ethernet/zte/zx279133-fttr.c
 +++ b/drivers/net/ethernet/zte/zx279133-fttr.c
 @@ -1289,6 +1289,49 @@ static ssize_t fttr_up_hw_active_show(struct device *dev,
@@ -121,6 +123,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	&dev_attr_fttr_client_isolate.attr,
  	&dev_attr_fttr_isolate_stats.attr,
  	&dev_attr_fttr_onu_mask.attr,
+diff --git a/drivers/net/ethernet/zte/zx279133-idm.c b/drivers/net/ethernet/zte/zx279133-idm.c
+index 73ef54e..b1bfc25 100644
 --- a/drivers/net/ethernet/zte/zx279133-idm.c
 +++ b/drivers/net/ethernet/zte/zx279133-idm.c
 @@ -31,6 +31,7 @@
@@ -148,6 +152,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			skb->protocol = eth_type_trans(skb, rx_ndev);
  			napi_gro_receive(napi, skb);
  			if ((source_port < ZX279133_WIFI_VPORT_BASE ||
+diff --git a/drivers/net/ethernet/zte/zx279133-mcast.c b/drivers/net/ethernet/zte/zx279133-mcast.c
+index 519f421..f61b0d5 100644
 --- a/drivers/net/ethernet/zte/zx279133-mcast.c
 +++ b/drivers/net/ethernet/zte/zx279133-mcast.c
 @@ -51,6 +51,8 @@
@@ -887,12 +893,12 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	 * on ingress interfaces so a local zte-iptv-msd/udpxy socket joining
 @@ -1084,6 +1567,11 @@ static void zx279133_mcast_sync_work(struct work_struct *work)
  	if (mcast->active_groups > 0 && !READ_ONCE(mcast->stopping))
- 		mod_delayed_work(system_wq, &mcast->sync_work,
+ 		mod_delayed_work(system_percpu_wq, &mcast->sync_work,
  				 msecs_to_jiffies(ZX279133_MCAST_AUDIT_DELAY_MS));
 +	else if (READ_ONCE(mcast->retry_pending) && desired_cnt == 0 &&
 +		 !READ_ONCE(mcast->stopping))
 +		/* a querier or the WOE may show up without any bridge event */
-+		mod_delayed_work(system_wq, &mcast->sync_work,
++		mod_delayed_work(system_percpu_wq, &mcast->sync_work,
 +				 msecs_to_jiffies(ZX279133_MCAST_RETRY_DELAY_MS));
  
  	mutex_unlock(&mcast->lock);
@@ -960,6 +966,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		seq_puts(s, "]\n");
  	}
  	mutex_unlock(&mcast->lock);
+diff --git a/drivers/net/ethernet/zte/zx279133-mcast.h b/drivers/net/ethernet/zte/zx279133-mcast.h
+index a52f8ea..9ff4acd 100644
 --- a/drivers/net/ethernet/zte/zx279133-mcast.h
 +++ b/drivers/net/ethernet/zte/zx279133-mcast.h
 @@ -7,6 +7,7 @@
@@ -984,6 +992,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  int zx279133_mcast_reap_locked(struct zx279133_mcast_manager *mcast, bool ready);
  void zx279133_mcast_show(struct zx279133_mcast_manager *mcast, struct seq_file *s);
  void zx279133_nppt_mcast_show(struct zx279133_eth *eth, struct seq_file *s);
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index 8e57ed6..2f9cd3b 100644
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
 @@ -49,6 +49,18 @@ bool zx279133_np_tun_classify_enabled(const struct zx279133_eth *eth)
@@ -1186,9 +1196,11 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  	return 0;
  
+diff --git a/drivers/net/ethernet/zte/zx279133-wifi.c b/drivers/net/ethernet/zte/zx279133-wifi.c
+index 2739b89..05d2828 100644
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
-@@ -50,6 +50,7 @@
+@@ -52,6 +52,7 @@
  #include "zx279133.h"
  #include "zx279133-host.h"
  #include "zx279133-wifi.h"
@@ -1196,7 +1208,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  static struct zx279133_eth __rcu *zx279133_wifi_primary_eth __read_mostly;
  static DEFINE_MUTEX(zx279133_wifi_reg_lock);
-@@ -401,6 +402,51 @@ bool zx279133_wifi_dev_tun_lan_vport(const struct zx279133_eth *eth,
+@@ -403,6 +404,51 @@ bool zx279133_wifi_dev_tun_lan_vport(const struct zx279133_eth *eth,
  	return true;
  }
  
@@ -1248,7 +1260,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static struct net_device *
  zx279133_mtk_woe_vport_ndev_rcu(const struct zx279133_eth *eth, u8 vport)
  {
-@@ -2489,6 +2535,11 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2735,6 +2781,11 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
  		zx279133_nppt_queue_l2_fdb_sync(np);
  		zx279133_flow_offload_resync(eth);
  	}
@@ -1260,9 +1272,11 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  	if (retry)
  		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work,
+diff --git a/drivers/net/ethernet/zte/zx279133-wifi.h b/drivers/net/ethernet/zte/zx279133-wifi.h
+index e0edba0..bbc662c 100644
 --- a/drivers/net/ethernet/zte/zx279133-wifi.h
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.h
-@@ -159,6 +159,9 @@ bool zx279133_wifi_dev_owned(const struct zx279133_eth *eth,
+@@ -166,6 +166,9 @@ bool zx279133_wifi_dev_owned(const struct zx279133_eth *eth,
  bool zx279133_wifi_dev_tun_lan_vport(const struct zx279133_eth *eth,
  				     const struct net_device *dev,
  				     u8 *vport_out);
@@ -1272,9 +1286,11 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  struct net_device *zx279133_wifi_vport_ndev_rcu(const struct zx279133_eth *eth,
  						u8 vport);
  void zx279133_wifi_idm_egress_xmit(struct zx279133_eth *eth,
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index 6153ca0..2a4ead7 100644
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -45,6 +45,14 @@
+@@ -46,6 +46,14 @@
   *      zfp-tun/zfp-frag @ 11800..11867, zfp-tun-class @ 11868..11879)
   *      before OEM tail (12208 / 16304)
   */
@@ -1289,7 +1305,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  #define ZFP_ZONE_G_START			5272U
  #define ZFP_CBR_TARGET_LIMIT			8192U
  #define ZFP_ZONE_E1_START			8192U
-@@ -155,6 +163,11 @@
+@@ -156,6 +164,11 @@
  #define ZFP_TNL_RSS_BODY_WORDS			116U
  #define ZFP_FTTR_TX_PC				11316U
  #define ZFP_FTTR_TX_WORDS			12U
@@ -1301,7 +1317,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  /* FTTR GEM CPU tail, entered from the zfp-rss RX hash exits at PC 8891/8903 */
  #define ZFP_FTTR_GEM_TAIL_PC			11328U
  #define ZFP_FTTR_GEM_TAIL_WORDS			8U
-@@ -1315,6 +1328,13 @@ struct zx279133_eth {
+@@ -1316,6 +1329,13 @@ struct zx279133_eth {
  	bool fttr_up_hw_active;
  	bool fttr_up_gem_ok;
  	bool fttr_gem_tail_hooked;
@@ -1315,7 +1331,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	u32 fttr_tag_map_addr;
  	atomic64_t fttr_rx_no_gem;
  	atomic64_t fttr_isolate_tx_drops;
-@@ -2083,6 +2103,7 @@ u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid);
+@@ -2088,6 +2108,7 @@ u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid);
  void zx279133_fttr_touch_mac(struct zx279133_eth *eth, const u8 *mac);
  u16 zx279133_fttr_rx_no_gem(struct zx279133_eth *eth, const u8 *sa, u16 vid);
  int zx279133_fttr_up_hw_sync(struct zx279133_eth *eth);
@@ -1323,6 +1339,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  void zx279133_fttr_flush_onu(struct zx279133_eth *eth, u8 onu_id);
  u32 zx279133_fttr_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
  				 u16 vid, bool all_backhaul);
+diff --git a/include/linux/if_bridge.h b/include/linux/if_bridge.h
+index def904e..d0ddfdb 100644
 --- a/include/linux/if_bridge.h
 +++ b/include/linux/if_bridge.h
 @@ -106,6 +106,8 @@ bool br_multicast_has_querier_adjacent(struct net_device *dev, int proto);
@@ -1366,6 +1384,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  };
  
  static inline int br_mdb_snapshot(const struct net_device *br_dev,
+diff --git a/net/bridge/br_mdb.c b/net/bridge/br_mdb.c
+index b690a80..a1fac24 100644
 --- a/net/bridge/br_mdb.c
 +++ b/net/bridge/br_mdb.c
 @@ -1768,10 +1768,12 @@ int br_mdb_snapshot(const struct net_device *br_dev,
@@ -1383,6 +1403,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  				out->port_overflow = true;
  		}
  		count++;
+diff --git a/net/bridge/br_multicast.c b/net/bridge/br_multicast.c
+index f90b823..6c19728 100644
 --- a/net/bridge/br_multicast.c
 +++ b/net/bridge/br_multicast.c
 @@ -5220,6 +5220,83 @@ bool br_multicast_has_deliverable_router_adjacent(struct net_device *dev,

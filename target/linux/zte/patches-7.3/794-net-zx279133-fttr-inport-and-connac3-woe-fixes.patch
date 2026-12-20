@@ -413,10 +413,10 @@ index 313163e..40221ef 100644
  				if (!READ_ONCE(eth->ppu_l2br_ext_active))
  					(void)zx279133_ppu_scrub_idle_range(
 diff --git a/drivers/net/ethernet/zte/zx279133-wifi.c b/drivers/net/ethernet/zte/zx279133-wifi.c
-index c5943db..f659276 100644
+index a99d93c..599198d 100644
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
-@@ -596,9 +596,13 @@ static bool zx279133_wifi_classify_netdev(const struct net_device *dev,
+@@ -631,9 +631,13 @@ static bool zx279133_wifi_classify_netdev(const struct net_device *dev,
  		/*
  		 * Distinguish 5GHz/6GHz secondary band on mac80211/mt76 across
  		 * multi-phy (phy1-ap*, wlan1*), single-wiphy multi-radio
@@ -433,7 +433,7 @@ index c5943db..f659276 100644
  		    !strncmp(n, "wlan1", 5) || !strncmp(n, "wlan2", 5) ||
  		    (dev->dev_port & 1U))
 diff --git a/drivers/net/ethernet/zte/zx279133-woe.c b/drivers/net/ethernet/zte/zx279133-woe.c
-index 9b84a2d..d7ee6eb 100644
+index 7077506..0808e85 100644
 --- a/drivers/net/ethernet/zte/zx279133-woe.c
 +++ b/drivers/net/ethernet/zte/zx279133-woe.c
 @@ -689,7 +689,9 @@ static void zte_woe_133_program_mt7916_fmt(struct zte_woe_dev *w)
@@ -448,10 +448,10 @@ index 9b84a2d..d7ee6eb 100644
  	/*
  	 * OEM f7005mv3/np.ko woeExtModeQueueInit + woeOtherSetting:
 diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
-index d72f716..0aac26a 100644
+index 18a41cb..544a826 100644
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -196,11 +196,13 @@
+@@ -197,11 +197,13 @@
   * check of the zfp-fttr encap (entered by JMP from ZFP_FTTR_TX_PC + 6).
   */
  #define ZFP_FTTR_OLT_LANE_PC			11384U	/* fttr-olt-hw lane */

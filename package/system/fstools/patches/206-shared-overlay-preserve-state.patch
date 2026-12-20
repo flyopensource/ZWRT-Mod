@@ -1,0 +1,106 @@
+From: doaster-fei <370551777+doaster-fei@users.noreply.github.com>
+Subject: libfstools: preserve a shared overlay when .fs_state is lost
+
+A boot that fails before mount_root done leaves /overlay/.owrt/.fs_state
+missing, even though upper already contains the restored/site configuration.
+On the next boot the shared overlay state is UNKNOWN, so the current code sets
+PENDING and calls overlay_delete(), wiping the restored configuration and
+forcing serial/failsafe recovery.
+
+For a shared overlay, if .fs_state is UNKNOWN but upper already contains
+data (other than sysupgrade.tgz), preserve it and mark it READY instead of
+wiping it. A fresh overlay with an empty upper still takes the normal
+initialization path. Factoryreset explicitly sets PENDING and deletes the
+contents, so deliberate resets are unaffected.
+
+Signed-off-by: doaster-fei <370551777+doaster-fei@users.noreply.github.com>
+
+--- a/libfstools/overlay.c
++++ b/libfstools/overlay.c
+@@ -549,6 +549,30 @@
+ 	close(fd);
+ }
+ 
++static bool shared_overlay_upper_has_data(const char *dir)
++{
++	char upper[128];
++	struct dirent *dt;
++	DIR *d;
++	bool has_data = false;
++
++	snprintf(upper, sizeof(upper), "%s/upper", dir);
++	d = opendir(upper);
++	if (!d)
++		return false;
++
++	while ((dt = readdir(d))) {
++		if (!strcmp(dt->d_name, ".") || !strcmp(dt->d_name, "..") ||
++		    !strcmp(dt->d_name, "sysupgrade.tgz"))
++			continue;
++		has_data = true;
++		break;
++	}
++	closedir(d);
++
++	return has_data;
++}
++
+ int mount_overlay(struct volume *v)
+ {
+ 	const char *overlay_mp = "/tmp/overlay";
+@@ -556,6 +580,7 @@
+ 	char ovl_data[64];
+ 	unsigned char rom_id[ROM_ID_LEN];
+ 	bool record = false;
++	bool preserve = false;
+ 	int err;
+ 
+ 	if (!v)
+@@ -596,19 +621,36 @@
+ 	if (fs_shared_overlay() && !read_rom_id(rom_id))
+ 		record = shared_rom_check(ovl_data, rom_id);
+ 
+-	switch (fs_state_get(ovl_data)) {
+-	case FS_STATE_UNKNOWN:
+-		fs_state_set(ovl_data, FS_STATE_PENDING);
+-		if (fs_state_get(ovl_data) != FS_STATE_PENDING) {
+-			ULOG_ERR("unable to set filesystem state\n");
++	/*
++	 * A boot that fails before mount_root done can leave .fs_state missing
++	 * even though upper already contains restored/site configuration.
++	 * Treat that as an initialized shared overlay instead of wiping it.
++	 */
++	if (fs_shared_overlay() &&
++	    fs_state_get(ovl_data) == FS_STATE_UNKNOWN &&
++	    shared_overlay_upper_has_data(ovl_data)) {
++		ULOG_WARN("overlay state is missing but %s/upper has data; preserving it\n",
++			  ovl_data);
++		if (fs_state_set(ovl_data, FS_STATE_READY))
++			ULOG_ERR("could not mark preserved overlay as ready: %m\n");
++		preserve = true;
++	}
++
++	if (!preserve) {
++		switch (fs_state_get(ovl_data)) {
++		case FS_STATE_UNKNOWN:
++			fs_state_set(ovl_data, FS_STATE_PENDING);
++			if (fs_state_get(ovl_data) != FS_STATE_PENDING) {
++				ULOG_ERR("unable to set filesystem state\n");
++				break;
++			}
++		case FS_STATE_PENDING:
++			ULOG_INFO("overlay filesystem has not been fully initialized yet\n");
++			overlay_delete(ovl_data, true);
++			break;
++		case FS_STATE_READY:
+ 			break;
+ 		}
+-	case FS_STATE_PENDING:
+-		ULOG_INFO("overlay filesystem has not been fully initialized yet\n");
+-		overlay_delete(ovl_data, true);
+-		break;
+-	case FS_STATE_READY:
+-		break;
+ 	}
+ 
+ 	/* After the state handling above, which clears everything but the backup. */

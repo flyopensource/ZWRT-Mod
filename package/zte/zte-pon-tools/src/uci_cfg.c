@@ -2163,6 +2163,15 @@ static void apply_common_pon_opt(struct zte_uci_cfg *cfg, const char *key,
 					strcasecmp(val, "off") != 0);
 			cfg->enabled_set = true;
 		}
+	} else if ((!strcmp(key, "led") || !strcmp(key, "led_los") ||
+		    !strcmp(key, "los_led")) && *val) {
+		/* on (default): normal PON/LOS LED; auto: only when in use; off: disabled */
+		if (!strcmp(val, "off") || !strcmp(val, "0"))
+			cfg->led_los = 2U;
+		else if (!strcmp(val, "auto"))
+			cfg->led_los = 1U;
+		else
+			cfg->led_los = 0U;
 	} else if (!strcmp(key, "mode") && *val && (!only_if_empty || !cfg->mode_str[0])) {
 		snprintf(cfg->mode_str, sizeof(cfg->mode_str), "%s", val);
 		cfg->pon_mode = zte_mode_from_str(val);
@@ -2762,6 +2771,7 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 				have_mac = true;
 			} else if (fac && fac->mac[0]) {
 				unsigned int b[6];
+
 				if (sscanf(fac->mac, "%x:%x:%x:%x:%x:%x",
 					   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
 					for (size_t mi = 0; mi < 6U; mi++)
@@ -2770,10 +2780,12 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 				}
 			} else {
 				FILE *mfp = fopen("/sys/class/net/br-lan/address", "r");
+
 				if (!mfp)
 					mfp = fopen("/sys/class/net/eth0/address", "r");
 				if (mfp) {
 					unsigned int b[6];
+
 					if (fscanf(mfp, "%x:%x:%x:%x:%x:%x",
 						   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
 						for (size_t mi = 0; mi < 6U; mi++)
@@ -2790,7 +2802,8 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 					snprintf(out->sn, sizeof(out->sn),
 						 "%.4s%02X%02X%02X%02X",
 						 out->vendor_id,
-						 mac_fb[2], mac_fb[3], mac_fb[4], mac_fb[5]);
+						 mac_fb[2], mac_fb[3],
+						 mac_fb[4], mac_fb[5]);
 			} else {
 				memset(&out->sn_bytes[4], 0, 4);
 			}

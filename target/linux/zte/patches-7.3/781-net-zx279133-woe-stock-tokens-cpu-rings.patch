@@ -32,6 +32,8 @@ CPU rings. ZX279132 keeps its 9 MiB split, offsets and token layout.
 
 Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 ---
+diff --git a/drivers/net/ethernet/zte/zx279133-woe.c b/drivers/net/ethernet/zte/zx279133-woe.c
+index f3d4a17..355126b 100644
 --- a/drivers/net/ethernet/zte/zx279133-woe.c
 +++ b/drivers/net/ethernet/zte/zx279133-woe.c
 @@ -62,7 +62,7 @@
@@ -472,7 +474,16 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  }
  EXPORT_SYMBOL_GPL(zte_woe_alloc_cpu_dmad);
  
-@@ -3966,6 +4129,12 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
+@@ -3972,7 +4135,7 @@ bool zte_woe_get_tx_stall_snapshot(u32 woe_id,
+ 	snap->tx_free_batches = (u64)atomic64_read(&p->tx_free_batches);
+ 	snap->valid = (hw_didx < p->tx_ring_depth &&
+ 		       woe_wr < p->tx_ring_depth &&
+-		       cpu_rd < ZTE_WOE_CPU_RING_DEPTH);
++		       cpu_rd < zte_woe_cpu_depth(p));
+ 	spin_unlock_irqrestore(&p->tx_lock, flags);
+ 	return snap->valid;
+ }
+@@ -4022,6 +4185,12 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
  			   (long long)atomic64_read(&p->irq_storm_heals),
  			   (long long)atomic64_read(&p->tx_dup_free),
  			   (long long)atomic64_read(&p->tx_bad_didx));
@@ -485,7 +496,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		if (smp_load_acquire(&p->rx_slab.active)) {
  			seq_printf(s,
  				   "  rx_slab: chunks=%u slots=%u avail=%u pa=%#x..%#x pop=%lld rec=%lld dup=%lld unk=%lld empty=%lld\n",
-@@ -4108,11 +4277,12 @@ static int zx279133_woe_probe(struct platform_device *pdev)
+@@ -4164,11 +4333,12 @@ static int zx279133_woe_probe(struct platform_device *pdev)
  
  		if (w->has_reserved_ddr) {
  			resource_size_t off =

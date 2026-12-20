@@ -59,9 +59,11 @@ Not bench-verified; the unified acceptance covers it.
 
 Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 ---
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index 9b55633..0ed4030 100644
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -2170,7 +2170,7 @@ static int zx279133_l2br_debug_show(stru
+@@ -2170,7 +2170,7 @@ static int zx279133_l2br_debug_show(struct seq_file *s, void *unused)
  			dev_get_by_index_rcu(&init_net, sl->mcast_pon_ifindex) : NULL;
  		zx279133_format_l2br_lan_ports_rcu(eth, sl, ports_str,
  						   sizeof(ports_str));
@@ -70,7 +72,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			   k, sl->has_pon ? "pon" : "local",
  			   sl->pon_untagged ? "-untagged" : "",
  			   sl->terminates_l3 ? 1U : 0U,
-@@ -2184,7 +2184,7 @@ static int zx279133_l2br_debug_show(stru
+@@ -2184,7 +2184,7 @@ static int zx279133_l2br_debug_show(struct seq_file *s, void *unused)
  			   sl->pon_tci, sl->lan_tci, sl->gem_id,
  			   sl->tcont_idx, sl->usch_qid,
  			   sl->lan_untag_mask, sl->lan_tag_mask,
@@ -79,7 +81,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	}
  	for (k = 0; k < READ_ONCE(eth->l2br_diag_count) &&
  		    k < ZX279133_MAX_L2BR_DIAGS; k++) {
-@@ -8170,6 +8170,46 @@ static const u64 zx279133_l2br_d13_ext_t
+@@ -8170,6 +8170,46 @@ static const u64 zx279133_l2br_d13_ext_tmpl[ZX279133_PPU_L2BR_D13_EXT_WORDS] = {
  	/*  5624 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x029030182046e40fULL, 0x01080afe0a840520ULL,
  };
  
@@ -126,7 +128,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static u64 zx279133_ppu_jmp_raw(u16 target_pc, u16 cur_pc)
  {
  	return ZX279133_PPU_JMP_INSN(target_pc, cur_pc);
-@@ -9365,7 +9405,7 @@ static bool zx279133_ppu_l2br_build_prog
+@@ -9365,7 +9405,7 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
  		ut->armed = (u8)ut_idx;
  	}
  	{
@@ -135,7 +137,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  		memset(d21_prog, 0,
  		       sizeof(u64) * ZX279133_PPU_L2BR_D21_WORDS);
-@@ -9409,8 +9449,40 @@ static bool zx279133_ppu_l2br_build_prog
+@@ -9409,8 +9449,40 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
  				eth->zx201_tagging ?
  				ZX279133_PPU_COMP_D20_STUB_C_PC : 921U,
  				15U, 4U, 2U, 3U, false);
@@ -178,9 +180,78 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			d21_prog[11] = zx279133_ppu_jmp_raw(
  				4842U, ZX279133_PPU_L2BR_D21_PC + 11U);
  
+diff --git a/drivers/net/ethernet/zte/zx279133-offload-api.c b/drivers/net/ethernet/zte/zx279133-offload-api.c
+index 95f44e1..797a6f6 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -2199,6 +2199,28 @@ static bool zx279133_l2br_domain_active(
+ 	return false;
+ }
+ 
++/*
++ * npu.wifi_d21_tagged=N: keep Wi-Fi out of a slot that has a tagged source
++ * (tagged LAN member or VLAN subif, tagged PON). EG_UNTAG strips the tag
++ * before D-21, so a tagged frame for a Wi-Fi STA would reach the CPU from
++ * D-21 word 10 untagged, on its ingress port (wrong VLAN). Without Wi-Fi in
++ * the slot no STA is learned for it, the DA check fails and the frame goes
++ * to the CPU before EG_UNTAG with its tag. Side effects of N: Wi-Fi ->
++ * tagged egress and untagged LAN <-> Wi-Fi of that slot go to the CPU too,
++ * and a bridge left with one hardware port (1 LAN + Wi-Fi, or tagged PON +
++ * Wi-Fi only) is not armed. Called before the port-count checks, with the
++ * PON test from uc_info (cand.has_pon/pon_untagged are set later).
++ */
++static void zx279133_l2br_d21_tagged_gate(struct zx279133_l2br_slot *cand,
++					  bool tagged_pon)
++{
++	if (!cand->has_wifi || zx279133_wifi_d21_tagged_enabled() ||
++	    (!cand->lan_tag_mask && !tagged_pon))
++		return;
++	cand->has_wifi = false;
++	cand->wifi_port_count = 0;
++}
++
+ static bool zx279133_l2br_slot_conflicts(
+ 	const struct zx279133_l2br_slot slots[ZX279133_MAX_L2_PON_BRIDGES],
+ 	u8 cnt, const struct zx279133_l2br_slot *cand)
+@@ -2396,6 +2418,8 @@ static void zx279133_l2br_discover_unfiltered(
+ 		return;
+ 	if (!rej && uc_pon_cnt != 1)
+ 		rej = ZX279133_L2BR_REJ_PON_PORT_INVALID;
++	zx279133_l2br_d21_tagged_gate(&cand, uc_pon_cnt == 1 &&
++					     !uc_info.pon_untagged);
+ 	if (!rej && !cand.lan_port_mask && !cand.wifi_port_count)
+ 		rej = ZX279133_L2BR_REJ_NO_LAN_PORTS;
+ 	if (!rej && *cnt >= ZX279133_MAX_L2_PON_BRIDGES)
+@@ -2731,6 +2755,8 @@ static void zx279133_l2br_discover_vlan_filtered(
+ 			continue;
+ 		if (!rej && uc_pon_cnt != 1)
+ 			rej = ZX279133_L2BR_REJ_PON_PORT_INVALID;
++		zx279133_l2br_d21_tagged_gate(&cand, uc_pon_cnt == 1 &&
++						     !uc_info.pon_untagged);
+ 		if (!rej && !cand.lan_port_mask && !cand.wifi_port_count)
+ 			rej = ZX279133_L2BR_REJ_NO_LAN_PORTS;
+ 		if (!rej && *cnt >= ZX279133_MAX_L2_PON_BRIDGES)
+@@ -2852,6 +2878,7 @@ static void zx279133_l2br_discover_local_unfiltered(
+ 		}
+ 	}
+ 
++	zx279133_l2br_d21_tagged_gate(&cand, false);
+ 	if (hweight32(cand.lan_port_mask) + cand.wifi_port_count < 2U)
+ 		return;
+ 	cand.has_pon = false;
+@@ -3053,6 +3080,7 @@ static void zx279133_l2br_discover_local_vlan_filtered(
+ 			}
+ 		}
+ 
++		zx279133_l2br_d21_tagged_gate(&cand, false);
+ 		if (invalid ||
+ 		    hweight32(cand.lan_port_mask) + cand.wifi_port_count < 2U)
+ 			continue;
+diff --git a/drivers/net/ethernet/zte/zx279133-qca-woe.c b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+index b0a2224..629a3fc 100644
 --- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
 +++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
-@@ -1766,7 +1766,7 @@ static u32 zx279133_woe_ap_bssid_r36(con
+@@ -1766,7 +1766,7 @@ static u32 zx279133_woe_ap_bssid_r36(const struct zte_nppt_woe_peer *peer,
  
  	if (isolate)
  		flags |= ZX279133_WIFI_VPORT_F_ISOLATE;
@@ -189,9 +260,11 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		flags |= ZX279133_WIFI_VPORT_F_HAIRPIN_CPU;
  	return BIT(31) | BIT(27) | BIT(25) | flags |
  	       FIELD_PREP(GENMASK(21, 20), peer->pdev_id) |
+diff --git a/drivers/net/ethernet/zte/zx279133-wifi.c b/drivers/net/ethernet/zte/zx279133-wifi.c
+index b7d3a00..da11831 100644
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
-@@ -112,6 +112,74 @@ module_param_cb(wifi_wmm_qos, &zx279133_
+@@ -114,6 +114,74 @@ module_param_cb(wifi_wmm_qos, &zx279133_wifi_wmm_qos_ops, &wifi_wmm_qos, 0644);
  MODULE_PARM_DESC(wifi_wmm_qos,
  		 "Map NPU-SQM v5 / OAF 3.0 queues to MT7916 WMM AC via PPU zfp-wmm (default: Y)");
  
@@ -266,7 +339,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static inline u32
  zx279133_wifi_slot_policy_flags(const struct zx279133_wifi_slot *s)
  {
-@@ -119,7 +187,7 @@ zx279133_wifi_slot_policy_flags(const st
+@@ -121,7 +189,7 @@ zx279133_wifi_slot_policy_flags(const struct zx279133_wifi_slot *s)
  
  	if (READ_ONCE(s->isolate) && !READ_ONCE(s->is_mesh_backhaul))
  		flags |= ZX279133_WIFI_VPORT_F_ISOLATE;
@@ -275,7 +348,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		flags |= ZX279133_WIFI_VPORT_F_HAIRPIN_CPU;
  	if (READ_ONCE(s->mc2uc))
  		flags |= ZX279133_WIFI_VPORT_F_MC2UC;
-@@ -3450,6 +3518,9 @@ static void zx279133_mtk_woe_debugfs_sho
+@@ -3720,6 +3788,9 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
  			   eth->is_zx279132 ? "q378" : "q393",
  			   enq1, prob1, pass1, tail1);
  	}
@@ -285,7 +358,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	seq_puts(s, "vport\tifname\tband\trole\tup\tflags\tbssid\tup_ppu_pkts\tup_ppu_bytes\tup_punt_pkts\tdn_xmit_pkts\tdn_xmit_bytes\tdn_drops\n");
  
  	mutex_lock(&zx279133_wifi_reg_lock);
-@@ -3464,7 +3535,8 @@ static void zx279133_mtk_woe_debugfs_sho
+@@ -3734,7 +3805,8 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
  			   sl->is_wan ? "WAN" : "LAN",
  			   sl->up ? 1U : 0U,
  			   READ_ONCE(sl->isolate) ? 'I' : '-',
@@ -295,9 +368,11 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			   READ_ONCE(sl->mc2uc) ? 'M' : '-',
  			   READ_ONCE(sl->is_mesh_backhaul) ? 'B' : '-',
  			   sl->bssid,
+diff --git a/drivers/net/ethernet/zte/zx279133-wifi.h b/drivers/net/ethernet/zte/zx279133-wifi.h
+index bbc662c..6d7af95 100644
 --- a/drivers/net/ethernet/zte/zx279133-wifi.h
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.h
-@@ -237,6 +237,8 @@ struct zte_woe_ops {
+@@ -246,6 +246,8 @@ struct zte_woe_ops {
  };
  
  bool zx279133_wifi_wmm_qos_enabled(void);
@@ -306,68 +381,3 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  bool zx279133_wifi_compute_is_wan(struct net_device *dev);
  void zx279133_wifi_hw_quiesce_locked(struct zx279133_eth *eth);
  bool zx279133_wifi_sta_present(const struct zx279133_eth *eth,
---- a/drivers/net/ethernet/zte/zx279133-offload-api.c
-+++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
-@@ -2199,6 +2199,28 @@ static bool zx279133_l2br_domain_active(
- 	return false;
- }
- 
-+/*
-+ * npu.wifi_d21_tagged=N: keep Wi-Fi out of a slot that has a tagged source
-+ * (tagged LAN member or VLAN subif, tagged PON). EG_UNTAG strips the tag
-+ * before D-21, so a tagged frame for a Wi-Fi STA would reach the CPU from
-+ * D-21 word 10 untagged, on its ingress port (wrong VLAN). Without Wi-Fi in
-+ * the slot no STA is learned for it, the DA check fails and the frame goes
-+ * to the CPU before EG_UNTAG with its tag. Side effects of N: Wi-Fi ->
-+ * tagged egress and untagged LAN <-> Wi-Fi of that slot go to the CPU too,
-+ * and a bridge left with one hardware port (1 LAN + Wi-Fi, or tagged PON +
-+ * Wi-Fi only) is not armed. Called before the port-count checks, with the
-+ * PON test from uc_info (cand.has_pon/pon_untagged are set later).
-+ */
-+static void zx279133_l2br_d21_tagged_gate(struct zx279133_l2br_slot *cand,
-+					  bool tagged_pon)
-+{
-+	if (!cand->has_wifi || zx279133_wifi_d21_tagged_enabled() ||
-+	    (!cand->lan_tag_mask && !tagged_pon))
-+		return;
-+	cand->has_wifi = false;
-+	cand->wifi_port_count = 0;
-+}
-+
- static bool zx279133_l2br_slot_conflicts(
- 	const struct zx279133_l2br_slot slots[ZX279133_MAX_L2_PON_BRIDGES],
- 	u8 cnt, const struct zx279133_l2br_slot *cand)
-@@ -2396,6 +2418,8 @@ static void zx279133_l2br_discover_unfil
- 		return;
- 	if (!rej && uc_pon_cnt != 1)
- 		rej = ZX279133_L2BR_REJ_PON_PORT_INVALID;
-+	zx279133_l2br_d21_tagged_gate(&cand, uc_pon_cnt == 1 &&
-+					     !uc_info.pon_untagged);
- 	if (!rej && !cand.lan_port_mask && !cand.wifi_port_count)
- 		rej = ZX279133_L2BR_REJ_NO_LAN_PORTS;
- 	if (!rej && *cnt >= ZX279133_MAX_L2_PON_BRIDGES)
-@@ -2731,6 +2755,8 @@ static void zx279133_l2br_discover_vlan_
- 			continue;
- 		if (!rej && uc_pon_cnt != 1)
- 			rej = ZX279133_L2BR_REJ_PON_PORT_INVALID;
-+		zx279133_l2br_d21_tagged_gate(&cand, uc_pon_cnt == 1 &&
-+						     !uc_info.pon_untagged);
- 		if (!rej && !cand.lan_port_mask && !cand.wifi_port_count)
- 			rej = ZX279133_L2BR_REJ_NO_LAN_PORTS;
- 		if (!rej && *cnt >= ZX279133_MAX_L2_PON_BRIDGES)
-@@ -2852,6 +2878,7 @@ static void zx279133_l2br_discover_local
- 		}
- 	}
- 
-+	zx279133_l2br_d21_tagged_gate(&cand, false);
- 	if (hweight32(cand.lan_port_mask) + cand.wifi_port_count < 2U)
- 		return;
- 	cand.has_pon = false;
-@@ -3053,6 +3080,7 @@ static void zx279133_l2br_discover_local
- 			}
- 		}
- 
-+		zx279133_l2br_d21_tagged_gate(&cand, false);
- 		if (invalid ||
- 		    hweight32(cand.lan_port_mask) + cand.wifi_port_count < 2U)
- 			continue;

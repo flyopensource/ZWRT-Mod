@@ -14,8 +14,10 @@
 				"/tmp/zte_roompon_fw.bin": [ "write" ]
 			},
 			"ubus": {
-				"zte.roompon": [ "sfu_info", "clients", "wifi", "radio", "mf",
-					"reboot", "upgrade", "wanled", "resync", "forget" ]
+				"zte.roompon": [ "sfu_info", "pon_info", "clients", "ext_clients",
+					"lan_info", "wifi", "radio", "neighbor", "perf", "mf",
+					"set_wifi", "set_radio", "reboot", "upgrade", "wanled",
+					"resync", "forget" ]
 			}
 		}
 	}

@@ -16,7 +16,10 @@
  *    (G1615 notify_roompon_slave_event_buf 0x1885c).
  *  - master -> slave binary: u32 BE event + body + u16 BE sequence
  *    (AV5 FTTR_Binary_Msg_Send 0x1f458, sequence 1..10001 at 0x1e79c).
- *  - event ids: G1615 name table 0x3f9e0 == AV5 table 0x2cb20 for 0..36.
+ *  - event ids: the master's numbering, AV5 V3.0.6P3N3 /bin/fttr name table
+ *    0x2bab4 (0..46). The G1615 V3.0.6P3N4 table 0x45934 agrees for 0..45
+ *    (it adds 46-48 and has CUSTOMIZE_END at 49); both ends map ids by name
+ *    through MasterCapInStr, so the master's own numbers go on the wire.
  */
 #ifndef ZTE_ROOMPON_PROTO_H
 #define ZTE_ROOMPON_PROTO_H
@@ -68,8 +71,21 @@ enum rp_event {
 	RP_EV_REPORT_SLAVE_CAP = 34,
 	RP_EV_MF_PERF_DATA = 35,
 	RP_EV_SLAVE_TSERVER = 36,
-	RP_EV_CUSTOMIZE_END = 37,
-	RP_EV_MAX = 38,
+	RP_EV_SLAVE_UPLINKTYPE = 38,
+	RP_EV_SLAVE_DEVRESTART = 39,
+	RP_EV_NET_LOCK_SET = 41,
+	RP_EV_WLAN_RSSIOPS_SET = 42,
+	RP_EV_WLAN_RSSIENABLE_SET = 43,
+	/*
+	 * ZSCP performance data (GPB = protobuf-c), request/answer: the master
+	 * sends u32 BE field id, the slave answers MAC[6] + u32 BE field id +
+	 * packed message (G1615 zxscp_gpb_Pd_Msg_Proc, FTTR_ASEND_Slave_to_Master
+	 * (44, ..); AV5 mqttd gpb_pd_get_slave_onu_perf_data 0x319ec).
+	 */
+	RP_EV_ZSCP_PERF_DATA = 44,
+	RP_EV_PON_DISTANCE_SET = 45,
+	RP_EV_CUSTOMIZE_END = 46,
+	RP_EV_MAX = 47,
 };
 
 /* Name of an event id in the G1615 numbering, NULL for a gap. */
@@ -77,7 +93,10 @@ const char *rp_event_name(unsigned int id);
 /* Id for a name ("ID_FTTR_..." or "<n>/ID_FTTR_..."), -1 if unknown. */
 int rp_event_by_name(const char *name);
 
-/* Event ids the stock pair exchanges as raw structs (G1615 data 0x6963c). */
+/*
+ * Event ids the stock pair exchanges as raw structs: 1-23, 30-35, 44, 45
+ * (G1615 P3N4 list 0x6965c, AV5 master list 0x426a4).
+ */
 extern const uint8_t rp_binary_cmpt_default[];
 extern const size_t rp_binary_cmpt_default_len;
 
@@ -159,10 +178,72 @@ void rp_mac_fmt17(const uint8_t mac[6], char out[18]);
 /* Hex string <-> bytes for raw pushes from UCI/ubus. */
 uint8_t *rp_hex_decode(const char *hex, size_t *outlen);
 
-/* Mask secrets in a JSON text copy before logging (in place). */
-void rp_mask_secrets(char *json);
-
 /* Stock firmware image check for SET_SFU_UPGRADE (own design guard). */
 int rp_check_stock_image(const uint8_t *hdr, size_t len, const char *model);
+
+/*
+ * ZSCP over RoomPON: requests in event 17 (master -> slave, same binary
+ * frame as event 31), answers in event 16 (slave -> master, new session
+ * to 23003). Handled inside the G1615 /bin/fttr (zscp_slave_recv_cmd_req
+ * sub_29D60), so it works without mf_mqtt. Request:
+ *   {"id":"<str>","jsonrpc":"2.0","parameter":{"CmdType":"..",
+ *    "SequenceId":"..", <op fields, all JSON strings>}}
+ * ("parameter" is lowercase: strcmp in sub_28590/sub_284FC; values must
+ * be strings: sub_2844C accepts cJSON strings only.)
+ * Answer body: JSON text, or 0x00 + zlib(JSON) when the text is 16256
+ * bytes or more (sub_29D60 tail). Correlation is by "id",
+ * result.CmdType and result.SequenceId; success is result.Status "0".
+ */
+
+/*
+ * Event 16 body to a NUL-terminated JSON text (malloc'd), inflating the
+ * 0x00 + zlib form. NULL on an empty, bad or oversized body.
+ */
+char *rp_zscp_body_text(const uint8_t *b, size_t len, size_t max_out,
+			size_t *outlen);
+
+/*
+ * Build a ZSCP request. kv holds nkv key/value string pairs (2 * nkv
+ * pointers) added to "parameter" after CmdType and SequenceId. Returns
+ * a malloc'd JSON text without a trailing NUL on the wire (send strlen).
+ */
+char *rp_zscp_req_build(const char *id, const char *cmd, const char *seq,
+			const char *const *kv, size_t nkv);
+
+/*
+ * Check SET_FSU_WLAN_SSID_INFO fields before sending them (G1615
+ * zscp_wlan_ssidinfo_set sub_3929C). Returns 0, or -1 with *err set to
+ * a static message. Refuses what the slave would refuse, and a PWD
+ * without a non-open ENCRYPT, which the slave silently ignores while
+ * still answering success.
+ */
+int rp_zscp_check_ssid_set(const char *const *kv, size_t nkv, const char **err);
+
+/*
+ * ZSCP SET_FSU_WLAN_RADIO_INFO fields (G1615 0x3705c): RadioType 2.4G or
+ * 5G (ALL is refused there), Enable, TransmitPower, Standard (StandardList
+ * spelling), Channel, FrequencyWidth. Returns 0 or -1 with *err.
+ */
+int rp_zscp_check_radio_set(const char *const *kv, size_t nkv, const char **err);
+
+/* "ALL", "2.4G" or "5G" for a RadioType in any case, NULL otherwise. */
+const char *rp_radio_type_norm(const char *v);
+
+/*
+ * Check MF fields before sending (G1615 mf_mqtt handlers, see
+ * mf-param-audit): kv holds string pairs, keys in canonical spelling.
+ * ssid_max is the highest SSIDIndex (4 * WLAN count, 8 on the G1615).
+ * GET commands pass unless a RadioType is malformed. Returns 0 or -1 with
+ * *err set to a static message.
+ */
+int rp_mf_check(const char *cmd, const char *const *kv, size_t nkv, int ssid_max,
+		const char **err);
+
+/*
+ * Event 44 answer body: MAC[6] + u32 BE field id + packed GPB message.
+ * Returns 0 and the field id and the message, -1 when too short.
+ */
+int rp_perf_parse(const uint8_t *b, size_t len, uint32_t *field,
+		  const uint8_t **msg, size_t *mlen);
 
 #endif

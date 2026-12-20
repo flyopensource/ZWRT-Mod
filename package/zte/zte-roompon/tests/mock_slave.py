@@ -38,6 +38,8 @@ Z1_IP, Z1_MAC, Z1_MAC17 = "127.0.0.4", "0011223344BB", "00:11:22:33:44:bb"
 Z2_IP, Z2_MAC, Z2_MAC17 = "127.0.0.5", "0011223344CC", "00:11:22:33:44:cc"
 # Z3 (fake): its 23002 stops accepting for a while, so frames queue up.
 Z3_IP, Z3_MAC, Z3_MAC17 = "127.0.0.6", "0011223344DD", "00:11:22:33:44:dd"
+# Z4 (fake): MF slave for the forced upgrade test.
+Z4_IP, Z4_MAC, Z4_MAC17 = "127.0.0.7", "0011223344EE", "00:11:22:33:44:ee"
 FAKE_PSK = "mockpsk-secret1"
 FAKE_VRDAT = "fake-vrdat-kept"
 
@@ -568,6 +570,15 @@ def main():
     rc, out, _ = ubus("mf", {"mac": SLAVE_MAC17, "cmd": "SET_FU_LOCKNET_INFO",
                              "params": {"LockStatus": "1"}, "confirm": "set"})
     check(rc != 0, "mf SET_* refused with allow_mf_set 0")
+    for cmd in ("TRIGGER_WHOLE_NET_WIFI_CHANNEL_AUTO_SELECT", "START_SEGMENT_SPEED"):
+        rc, out, _ = ubus("mf", {"mac": SLAVE_MAC17, "cmd": cmd, "confirm": "set"})
+        check(rc != 0 and "allow_mf_set" in (out or {}).get("error", ""),
+              "mf %s refused with allow_mf_set 0" % cmd)
+    rc, out, _ = ubus("push", {"mac": SLAVE_MAC17, "event": 5, "hex": "00000001"})
+    check(rc != 0 and "raw" in (out or {}).get("error", ""), "push needs confirm \"raw\"")
+    rc, out, _ = ubus("push", {"mac": SLAVE_MAC17, "event": 5, "hex": "00000001",
+                               "confirm": "set"})
+    check(rc != 0, "push refuses confirm other than \"raw\"")
     rc, out, _ = ubus("reboot", {"mac": SLAVE_MAC17})
     check(rc != 0 and out and "confirm" in out.get("error", ""), "reboot needs confirm")
     rc, out, _ = ubus("mf", {"mac": SLAVE_MAC17, "cmd": "GET_FU_RADIO_INFO",
@@ -577,6 +588,10 @@ def main():
     check(rc != 0, "radio refuses RadioType 6G")
     time.sleep(1)
     check(len(srv.events) == n0, "nothing sent for refused calls")
+    rc, out, evs = call(srv, "push", SLAVE_MAC17, {"event": 5, "hex": "00000001",
+                                                   "confirm": "raw"})
+    check(rc == 0 and evs and evs[0][1] == 5 and evs[0][2] == bytes.fromhex("00000001"),
+          "push with confirm \"raw\" sends the raw event")
 
     # 11. mf passthrough: RadioType ALL default, key/value spelling normalised
     mf_answers["GET_FU_RADIO_INFO"] = lambda P: {"Result": "0", "return_Parameter": {
@@ -817,6 +832,8 @@ def zscp_tests(restart_with):
     check(s2.events[-1][1] == 31 and not out.get("ok") and out.get("via") == "mf",
           "neighbor ALL: no ZSCP fallback (one band only)")
 
+    force_upgrade_test(s2)
+
     # 18. settings (allow_wifi_set, allow_mf_set), offline and rejoin, force_channel
     restart_with("\toption allow_wifi_set '1'\n\toption allow_mf_set '1'\n"
                  "\toption offline_timeout '10'\n")
@@ -856,6 +873,16 @@ def zscp_tests(restart_with):
     time.sleep(0.5)
     check(s2.events[-1][1] == 31 and out.get("via") == "mf" and not out.get("ok"),
           "set_radio 5G channel 14: MF only (the ZSCP checks refuse it), no fallback")
+    # channel auto-select and segment speed change the slave: confirm "set" too
+    for cmd in ("TRIGGER_WHOLE_NET_WIFI_CHANNEL_AUTO_SELECT", "START_SEGMENT_SPEED"):
+        n0 = len(s2.events)
+        rc, out, _ = ubus("mf", {"mac": Z2_MAC17, "cmd": cmd})
+        check(rc != 0 and "confirm" in (out or {}).get("error", "") and len(s2.events) == n0,
+              "mf %s needs confirm \"set\"" % cmd)
+        rc, out, evs = call(s2, "mf", Z2_MAC17, {"cmd": cmd, "confirm": "set"})
+        P0 = jbody(evs[0]).get("Parameter", {}) if evs else {}
+        check(evs and evs[0][1] == 31 and P0.get("CmdType") == cmd and out.get("via") == "mf",
+              "mf %s sent with allow_mf_set 1 and confirm \"set\"" % cmd)
 
     # Z1 silent past offline_timeout 10 s: offline; CAP + BR0 again: registered anew
     post_json(br0_msg(Z1_IP, Z1_MAC), ip=Z1_IP)
@@ -891,6 +918,76 @@ def zscp_tests(restart_with):
     rc, out, _ = ubus("neighbor", {"mac": Z2_MAC17})
     check(rc != 0 and "one band" in (out or {}).get("error", "") and len(s2.events) == n0,
           "force_channel zscp: neighbor ALL refused with the ZSCP reason")
+
+
+def http_get(ip, path):
+    s = socket.create_connection(("127.0.0.1", 23080), timeout=5, source_address=(ip, 0))
+    s.sendall(("GET %s HTTP/1.0\r\nHost: x\r\n\r\n" % path).encode())
+    data = b""
+    while True:
+        c = s.recv(65536)
+        if not c:
+            break
+        data += c
+    s.close()
+    return data
+
+
+def force_upgrade_test(s2):
+    """17b. An upgrade waiting for event 33 blocks the next one; force
+    drops it (its slave's info.upgrade says superseded) and starts the new."""
+    img = os.path.join(WORK, "fw.bin")
+    payload = open(img, "rb").read()
+    z4 = ZscpSlave(Z4_IP, Z4_MAC)
+    s4 = SlaveServer(Z4_IP, z4, Z4_MAC)
+    s4.start()
+    register(Z4_IP, Z4_MAC, Z4_MAC17, SLAVE_HANDLED)
+    s4.wait(3)
+    rc, out, evs = call(s2, "upgrade", Z2_MAC17, {"path": img, "confirm": "upgrade"})
+    seq_a = out.get("seq")
+    url_a = jbody(evs[0]).get("Parameter", {}).get("UpgURL", "") if evs else ""
+    check(rc == 0 and out.get("state") == "started" and seq_a and url_a,
+          "forced upgrade test: Z2 upgrade started")
+    n0 = len(s4.events)
+    rc, out, _ = ubus("upgrade", {"mac": Z4_MAC17, "path": img, "confirm": "upgrade"})
+    time.sleep(0.5)
+    check(rc != 0 and "force" in (out or {}).get("error", "") and len(s4.events) == n0,
+          "second upgrade refused while one waits, the error names force")
+    rc, out, _ = ubus("upgrade", {"mac": Z4_MAC17, "path": img, "confirm": "upgrade",
+                                  "force": "yes"})
+    check(rc != 0 and len(s4.events) == n0, "force must be a boolean")
+    rc, out, evs = call(s4, "upgrade", Z4_MAC17, {"path": img, "confirm": "upgrade",
+                                                  "force": True})
+    seq_b = out.get("seq")
+    P = jbody(evs[0]).get("Parameter", {}) if evs else {}
+    url_b = P.get("UpgURL", "")
+    check(rc == 0 and out.get("state") == "started" and seq_b and seq_b != seq_a and
+          P.get("CmdType") == "SET_SFU_UPGRADE" and P.get("SequenceId") == seq_b,
+          "force: Z4 upgrade started (seq %s, old %s)" % (seq_b, seq_a))
+    rc, info, _ = ubus("info", {"mac": Z2_MAC17})
+    u = (info or {}).get("upgrade", {})
+    check(u.get("state") == "superseded" and u.get("seq") == seq_a and "forced" in u.get("error", ""),
+          "Z2 info.upgrade: superseded, seq %s" % seq_a)
+    old = http_get(Z2_IP, url_a.split(":23080")[1]) if ":23080" in url_a else b""
+    check(b"404" in old.split(b"\r\n", 1)[0], "old image URL no longer served")
+    new = http_get(Z4_IP, url_b.split(":23080")[1]) if ":23080" in url_b else b""
+    body = new.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in new else b""
+    check(body == payload, "Z4 downloads the image from the new URL")
+    # a late event 33 for the dropped upgrade does not touch Z4's
+    send_event(33, json.dumps({"Result": "0", "return_Parameter": {
+        "Status": "0", "CmdType": "SET_SFU_UPGRADE", "SequenceId": seq_a}}).encode(),
+        Z2_IP, Z2_MAC)
+    send_event(33, json.dumps({"Result": "0", "return_Parameter": {
+        "Status": "0", "CmdType": "SET_SFU_UPGRADE", "Message": "ok",
+        "SequenceId": seq_b}}).encode(), Z4_IP, Z4_MAC)
+    time.sleep(0.5)
+    rc, info, _ = ubus("info", {"mac": Z4_MAC17})
+    u = (info or {}).get("upgrade", {})
+    check(u.get("state") == "done" and u.get("seq") == seq_b, "Z4 upgrade done by its event 33")
+    rc, info, _ = ubus("info", {"mac": Z2_MAC17})
+    check((info or {}).get("upgrade", {}).get("state") == "report",
+          "late event 33 of the dropped upgrade is kept only as a report")
+    rc, _, _ = ubus("forget", {"mac": Z4_MAC17})
 
 
 def stall_test():

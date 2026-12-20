@@ -2671,7 +2671,7 @@ static void add_slave_summary(struct rp_slave *s)
 }
 
 enum { A_MAC, A_CMD, A_PARAMS, A_PATH, A_AUTOREBOOT, A_EVENT, A_HEX, A_STATE,
-       A_CONFIRM, A_RADIO, A_FIELD, __A_MAX };
+       A_CONFIRM, A_RADIO, A_FIELD, A_FORCE, __A_MAX };
 static const struct blobmsg_policy arg_pol[__A_MAX] = {
 	[A_MAC] = { "mac", BLOBMSG_TYPE_STRING },
 	[A_CMD] = { "cmd", BLOBMSG_TYPE_STRING },
@@ -2684,6 +2684,7 @@ static const struct blobmsg_policy arg_pol[__A_MAX] = {
 	[A_CONFIRM] = { "confirm", BLOBMSG_TYPE_STRING },
 	[A_RADIO] = { "radio", BLOBMSG_TYPE_STRING },
 	[A_FIELD] = { "field", BLOBMSG_TYPE_INT32 },
+	[A_FORCE] = { "force", BLOBMSG_TYPE_BOOL },
 };
 
 static struct rp_slave *arg_slave(struct blob_attr **tb)
@@ -3159,8 +3160,10 @@ static int u_neighbor(struct ubus_context *ctx, struct ubus_object *obj,
  * g_slaveMfCmdMap @0x68a00, 23 entries). SET_SFU_REBOOT, SET_SFU_RECOVERY
  * and SET_SFU_UPGRADE have their own methods; SET_SFU_IPTV_PORT is left
  * out (on the slave it rebinds its own IPTV WAN, not what the stock master
- * means by it). The segment speed and channel commands are not checked
- * against the slave's handlers yet.
+ * means by it). TRIGGER_WHOLE_NET_WIFI_CHANNEL_AUTO_SELECT (0x247ec) calls
+ * CmWLANTriggerAutoChannel, START_SEGMENT_SPEED (0x22180) replaces the
+ * slave's segment list and starts a speed test (ASEND 0x2401 per segment):
+ * both are gated like SET_* (allow_mf_set and confirm "set").
  */
 static const char *const mf_allowed[] = {
 	"GET_SFU_UPPON_INFO", "GET_SFU_LAN_PORT_LIST_INFO", "GET_SFU_INFO",
@@ -3170,6 +3173,13 @@ static const char *const mf_allowed[] = {
 	"TRIGGER_WHOLE_NET_WIFI_CHANNEL_AUTO_SELECT", "SET_FU_RADIO_INFO",
 	"SET_FU_WIFI_TIMER", "SET_FU_LOCKNET_INFO", "SET_FU_GUEST_SSID",
 };
+
+/* Commands that change the slave or start traffic on it. */
+static bool mf_changes(const char *cmd)
+{
+	return !strncmp(cmd, "SET_", 4) || !strcmp(cmd, "START_SEGMENT_SPEED") ||
+	       !strcmp(cmd, "TRIGGER_WHOLE_NET_WIFI_CHANNEL_AUTO_SELECT");
+}
 
 static int u_mf(struct ubus_context *ctx, struct ubus_object *obj,
 		struct ubus_request_data *req, const char *method,
@@ -3195,7 +3205,7 @@ static int u_mf(struct ubus_context *ctx, struct ubus_object *obj,
 			break;
 	if (i == ARRAY_SIZE(mf_allowed))
 		return UBUS_STATUS_PERMISSION_DENIED;
-	if (!strncmp(cmd, "SET_", 4)) {
+	if (mf_changes(cmd)) {
 		bool guest = !strcmp(cmd, "SET_FU_GUEST_SSID");
 
 		if (guest ? !cfg.allow_wifi_set : !cfg.allow_mf_set)
@@ -3234,7 +3244,7 @@ static int u_mf(struct ubus_context *ctx, struct ubus_object *obj,
 		return UBUS_STATUS_UNKNOWN_ERROR;
 	}
 	m->mfp = p;
-	m->is_set = !strncmp(cmd, "SET_", 4);
+	m->is_set = mf_changes(cmd);
 	return req_start(ctx, req, s, m, 0);
 }
 
@@ -3445,7 +3455,8 @@ static int u_set_radio(struct ubus_context *ctx, struct ubus_object *obj,
  * upgrade: MF SET_SFU_UPGRADE ("Parameter" with capital P, UpgURL,
  * AutoReboot). The slave never answers it with event 32 (audit #17): the
  * call returns once the request is queued, the result comes in event 33
- * matched by SequenceId (info.upgrade, ubus event slave.report).
+ * matched by SequenceId (info.upgrade, ubus event slave.report). Only one
+ * upgrade waits at a time; "force": true drops the waiting one.
  */
 static int u_upgrade(struct ubus_context *ctx, struct ubus_object *obj,
 		     struct ubus_request_data *req, const char *method,
@@ -3453,9 +3464,10 @@ static int u_upgrade(struct ubus_context *ctx, struct ubus_object *obj,
 {
 	struct blob_attr *tb[__A_MAX];
 	struct rp_slave *s;
-	struct rp_mf *m;
+	struct rp_mf *m, *n;
 	char url[300], ip[INET_ADDRSTRLEN], model[32];
 	struct in_addr local;
+	bool force;
 	int ret;
 
 	(void)obj;
@@ -3474,11 +3486,15 @@ static int u_upgrade(struct ubus_context *ctx, struct ubus_object *obj,
 		return mgmt_refuse(ctx, req, s, method,
 				   "the slave does not list MF (event 31); ZSCP has no upgrade",
 				   UBUS_STATUS_NOT_SUPPORTED);
-	/* One image server: a second upgrade would end the first one's. */
+	/*
+	 * One image server: a second upgrade would end the first one's. force
+	 * drops the waiting one (its slave's info.upgrade says "superseded").
+	 */
+	force = tb[A_FORCE] && blobmsg_get_bool(tb[A_FORCE]);
 	list_for_each_entry(m, &mf_pending, list)
-		if (m->kind == K_UPGRADE)
+		if (m->kind == K_UPGRADE && !force)
 			return mgmt_refuse(ctx, req, s, method,
-					   "an upgrade is still waiting for its result",
+					   "an upgrade is still waiting for its result (force overrides)",
 					   UBUS_STATUS_UNKNOWN_ERROR);
 	slave_model(s, model, sizeof(model));
 	ret = upg_start(blobmsg_get_string(tb[A_PATH]), s->ip, model);
@@ -3486,6 +3502,20 @@ static int u_upgrade(struct ubus_context *ctx, struct ubus_object *obj,
 		return UBUS_STATUS_INVALID_ARGUMENT;
 	if (ret)
 		return UBUS_STATUS_UNKNOWN_ERROR;
+	list_for_each_entry_safe(m, n, &mf_pending, list) {
+		struct rp_slave *o;
+
+		if (m->kind != K_UPGRADE)
+			continue;
+		o = slave_find(m->mac);
+		rp_log(LOG_NOTICE, "upgrade of %s (seq %s) superseded by a forced upgrade of %s",
+		       o ? o->mac_str : "?", m->seq, s->mac_str);
+		if (o) {
+			upgrade_record(o, "superseded", m->seq, NULL, "replaced by a forced upgrade");
+			slave_notify(o, "slave.report", o->upgrade);
+		}
+		req_free(m);
+	}
 	local = s->local;
 	if (!local.s_addr && local_ipv4(cfg.listen_device, &local)) {
 		upg_stop();
@@ -3591,7 +3621,10 @@ static int u_resync(struct ubus_context *ctx, struct ubus_object *obj,
 	return 0;
 }
 
-/* Debug: raw binary event (hex body). */
+/*
+ * Debug: raw binary event (hex body). It bypasses every other gate (a raw
+ * event 31 or 17 can carry any SET), so it needs confirm "raw".
+ */
 static int u_push(struct ubus_context *ctx, struct ubus_object *obj,
 		  struct ubus_request_data *req, const char *method,
 		  struct blob_attr *msg)
@@ -3603,11 +3636,14 @@ static int u_push(struct ubus_context *ctx, struct ubus_object *obj,
 	uint32_t ev;
 	int ret;
 
-	(void)ctx; (void)obj; (void)req; (void)method;
+	(void)obj;
 	blobmsg_parse(arg_pol, __A_MAX, tb, blob_data(msg), blob_len(msg));
 	s = arg_slave(tb);
 	if (!s)
 		return UBUS_STATUS_NOT_FOUND;
+	if (!arg_confirm(tb, "raw"))
+		return mgmt_refuse(ctx, req, s, method, "needs confirm \"raw\"",
+				   UBUS_STATUS_INVALID_ARGUMENT);
 	if (!tb[A_EVENT])
 		return UBUS_STATUS_INVALID_ARGUMENT;
 	ev = blobmsg_get_u32(tb[A_EVENT]);

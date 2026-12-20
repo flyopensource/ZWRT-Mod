@@ -613,6 +613,9 @@ msgstr "作为母路由开启并配对 (120s)"
 msgid "Join Controller as Agent (120s)"
 msgstr "作为子路由接入母路由 (120s)"
 
+msgid "This device is an FTTR slave bridged to the master over fibre. Unbinding restores the standalone router (192.168.1.1) and stops automatic re-adoption."
+msgstr "本机是经光纤桥接到主猫的 FTTR 从猫。解绑后恢复为独立路由（192.168.1.1），并不再自动重新接入。"
+
 msgid "Unbind & Restore Standalone Router"
 msgstr "解绑恢复独立路由"
 

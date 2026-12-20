@@ -622,8 +622,40 @@ return view.extend({
 		var sum5gMlo = Number(csum.wifi_5g || 0) + Number(csum.wifi_mlo || 0);
 		var sum2g = Number(csum.wifi_2g || 0);
 		var sumWired = Number(csum.wired || 0);
+		var unbindClick = function() {
+			api.confirmModal(
+				_('Unbind & Restore Standalone Router'),
+				_('Confirm unbinding from the current Mesh cluster and restoring the standalone 192.168.1.1 router and DHCP configuration?'),
+				_('Confirm Unbind'),
+				function() {
+					self.busy = true;
+					return api.meshAction({ cmd: 'unbind' }).then(function(r) {
+						self.busy = false;
+						if (r && r.ok === false)
+							return r;
+						ui.addTimeLimitedNotification(null, E('p', {}, _('Unbind initiated; device is reverting to standalone router IP (default 192.168.1.1)')), 4000, 'notice');
+						self.refresh(container);
+						return r;
+					}).catch(function(err) {
+						self.busy = false;
+						throw err;
+					});
+				}
+			);
+		};
 
 		return E('div', { 'class': 'zmesh-root' }, [
+			(d.fttr_slave && !isAgent) ? E('div', { 'class': 'zmesh-banner' }, [
+				E('span', {}, _('This device is an FTTR slave bridged to the master over fibre. Unbinding restores the standalone router (192.168.1.1) and stops automatic re-adoption.')),
+				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, [
+					E('button', {
+						'type': 'button',
+						'class': 'zmesh-btn zmesh-btn-danger',
+						'click': unbindClick
+					}, _('Unbind & Restore Standalone Router'))
+				])
+			]) : '',
+
 			!isEnabled ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
 				E('span', {}, _('Mesh is currently disabled (background daemon stopped, using no system resources). To enable Mesh networking and wireless sync, go to Quick Setup, check “Enable Mesh”, and save.')),
 				E('a', { 'class': 'zmesh-btn zmesh-btn-primary', 'href': L.url('admin/network/zmesh/quick') }, _('Go to Enable Mesh'))
@@ -671,27 +703,7 @@ return view.extend({
 					(isAgent && d.enabled) ? E('button', {
 						'type': 'button',
 						'class': 'zmesh-btn zmesh-btn-danger',
-						'click': function() {
-							api.confirmModal(
-								_('Unbind & Restore Standalone Router'),
-								_('Confirm unbinding from the current Mesh cluster and restoring the standalone 192.168.1.1 router and DHCP configuration?'),
-								_('Confirm Unbind'),
-								function() {
-									self.busy = true;
-									return api.meshAction({ cmd: 'unbind' }).then(function(r) {
-										self.busy = false;
-										if (r && r.ok === false)
-											return r;
-										ui.addTimeLimitedNotification(null, E('p', {}, _('Unbind initiated; device is reverting to standalone router IP (default 192.168.1.1)')), 4000, 'notice');
-										self.refresh(container);
-										return r;
-									}).catch(function(err) {
-										self.busy = false;
-										throw err;
-									});
-								}
-							);
-						}
+						'click': unbindClick
 					}, _('Unbind & Restore Standalone Router')) : '',
 					ctrlUrl ? E('a', { 'class': 'zmesh-btn', 'href': ctrlUrl }, _('Open Controller Web UI')) : ''
 				])

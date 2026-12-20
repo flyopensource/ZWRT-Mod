@@ -169,7 +169,7 @@ index c3fc5e8..5b72dae 100644
  	if (!is_mt7996(&dev->mt76) && dev->mt76.hwrro_mode == MT76_HWRRO_V3)
  		mt76_set(dev, MT_RRO_3_0_EMU_CONF, MT_RRO_3_0_EMU_CONF_EN_MASK);
 diff --git a/mt7996/main.c b/mt7996/main.c
-index 77e39b1..dfa7442 100644
+index 77e39b1..505cee1 100644
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
 @@ -405,6 +405,10 @@ int mt7996_vif_link_add(struct mt76_phy *mphy, struct ieee80211_vif *vif,
@@ -237,7 +237,24 @@ index 77e39b1..dfa7442 100644
  			for (i = 0; i < ARRAY_SIZE(msta_link->twt.flow); i++)
  				mt7996_mac_twt_teardown_flow(dev, link,
  							     msta_link, i);
-@@ -1915,6 +1940,8 @@ static void mt7996_sta_statistics(struct ieee80211_hw *hw,
+@@ -1453,8 +1478,15 @@ mt7996_mac_sta_remove(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 	int i;
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+-	for (i = 0; i < ARRAY_SIZE(msta->link); i++)
++	for (i = 0; i < ARRAY_SIZE(msta->link); i++) {
++		struct mt7996_sta_link *msta_link;
++
++		msta_link = mt76_dereference(msta->link[i], &dev->mt76);
++		if (msta_link)
++			mt7996_zte_woe_sta_update(dev, vif, sta,
++						  msta_link->wcid.idx, false);
+ 		mt7996_mac_sta_remove_link(dev, sta, i, true);
++	}
+ 	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+@@ -1915,6 +1947,8 @@ static void mt7996_sta_statistics(struct ieee80211_hw *hw,
  		-(s8)ewma_avg_signal_read(&msta_link->avg_ack_signal);
  	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_ACK_SIGNAL_AVG);
  
@@ -246,7 +263,7 @@ index 77e39b1..dfa7442 100644
  	if (mtk_wed_device_active(&dev->mt76.mmio.wed)) {
  		sinfo->tx_bytes = msta_link->wcid.stats.tx_bytes;
  		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BYTES64);
-@@ -2083,6 +2110,12 @@ static void mt7996_sta_set_decap_offload(struct ieee80211_hw *hw,
+@@ -2083,6 +2117,12 @@ static void mt7996_sta_set_decap_offload(struct ieee80211_hw *hw,
  		if (!msta_link)
  			continue;
  
@@ -259,7 +276,7 @@ index 77e39b1..dfa7442 100644
  		if (enabled)
  			set_bit(MT_WCID_FLAG_HDR_TRANS,
  				&msta_link->wcid.flags);
-@@ -2402,6 +2435,42 @@ out:
+@@ -2402,6 +2442,42 @@ out:
  	return ret;
  }
  
@@ -302,7 +319,7 @@ index 77e39b1..dfa7442 100644
  static int
  mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
  			     struct ieee80211_vif *vif,
-@@ -2415,6 +2484,12 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+@@ -2415,6 +2491,12 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
  	struct mt7996_sta_link *msta_link;
  	struct mt7996_vif_link *link;
  

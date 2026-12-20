@@ -2,11 +2,16 @@
 /*
  * RoomPON: the ZTE FTTR master/slave protocol over IP (stock-derived).
  *
- * Evidence (stock binaries, Hex-Rays; see g1615-stock-slave-review.md):
+ * Evidence (stock binaries, Hex-Rays, live CMCC G1615 V3.0.6P2T2 pcap):
  *  - frame: u32 BE length (type byte + payload) + u8 type + payload
  *    (AV5 /bin/fttr lm_Post_resp 0x186ec, PA_JSON_Sender_to_PlugC 0x1d754;
- *     G1615 /bin/fttr PA_JSON_Sender_to_PlugC 0x17ff0).
- *  - type 1 JSON text, type 0 zlib JSON (incl. NUL), type 2 binary event.
+ *     G1615 /bin/fttr PA_JSON_Sender_to_PlugC 0x1835c).
+ *  - type 1 JSON text, or type 1 + leading 0x00 + zlib JSON (incl. NUL) from
+ *    stock PA_JSON_Sender_to_PlugC(compress=1) + fttr_fill_compressed_json_buf
+ *    (stock lm_Post_resp overwrites buf[0..3] with fd before checking buf[4]==0,
+ *    and PA_JSON_Sender_to_PlugC sends strlen(json)+5 bytes, zero-padding the
+ *    tail after the compressed frame). Legacy type 0 + zlib JSON is also
+ *    accepted. Type 2 is binary event.
  *  - slave -> master binary: MAC[6] + u32 BE event + body
  *    (G1615 notify_roompon_slave_event_buf 0x1885c).
  *  - master -> slave binary: u32 BE event + body + u16 BE sequence
@@ -76,8 +81,11 @@ int rp_event_by_name(const char *name);
 extern const uint8_t rp_binary_cmpt_default[];
 extern const size_t rp_binary_cmpt_default_len;
 
+#define RP_FRAME_F_STOCK_ZLIB	0x01	/* type 1 + 0x00 + zlib (stock wire) */
+
 struct rp_frame {
 	uint8_t type;
+	uint8_t flags;
 	const uint8_t *payload;
 	size_t len;
 };
@@ -85,10 +93,17 @@ struct rp_frame {
 /*
  * Parse one frame from buf. Returns the number of bytes used (>0), 0 when
  * more data is needed, or -1 when the stream is invalid (length 0 or over
- * max_frame).
+ * max_frame). Stock compressed JSON frames (type 1 with leading 0x00 byte)
+ * are normalized to RP_TYPE_ZLIB with RP_FRAME_F_STOCK_ZLIB set.
  */
 int rp_frame_parse(const uint8_t *buf, size_t len, size_t max_frame,
 		   struct rp_frame *out);
+
+/*
+ * Expected trailing NUL pad bytes sent by stock PA_JSON_Sender_to_PlugC when
+ * compressing a plain_len-byte JSON string into a frame_wire_len-byte frame.
+ */
+size_t rp_stock_zlib_pad_len(size_t plain_len, size_t frame_wire_len);
 
 /* Write a frame header (5 bytes) for a payload of plen bytes. */
 void rp_frame_header(uint8_t hdr[5], uint8_t type, size_t plen);

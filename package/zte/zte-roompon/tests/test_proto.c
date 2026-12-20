@@ -43,11 +43,66 @@ static void t_frame(void)
 	CHECK(rp_frame_parse(buf, 4, RP_MAX_FRAME, &f) == 0);
 	CHECK(rp_frame_parse(buf, 11, RP_MAX_FRAME, &f) == 0);
 	CHECK(rp_frame_parse(buf, 12, RP_MAX_FRAME, &f) == 12);
-	CHECK(f.type == 1 && f.len == 7 && !memcmp(f.payload, js, 7));
+	CHECK(f.type == 1 && f.flags == 0 && f.len == 7 && !memcmp(f.payload, js, 7));
 	buf[0] = 0x7f;
 	CHECK(rp_frame_parse(buf, 12, RP_MAX_FRAME, &f) == -1);
 	memset(buf, 0, 5);
 	CHECK(rp_frame_parse(buf, 5, RP_MAX_FRAME, &f) == -1);
+}
+
+static void t_stock_zlib_frame(void)
+{
+	/*
+	 * Stock PA_JSON_Sender_to_PlugC(compress=1) + fttr_fill_compressed_json_buf
+	 * (verified on live CMCC G1615 V3.0.6P2T2 and AV5 V3.0.6P3N3):
+	 *   be32(2 + zlen) | 0x01 | 0x00 | zlib(json + NUL) | NUL pad to strlen(json)+5
+	 */
+	static const char js[] =
+		"{\"rpcMethod\":\"Post\",\"parameter\":{\"CmdType\":"
+		"\"ROOMPON_SLAVE_REPORT_CAP\",\"MAC\":\"a0:55:2e:12:34:56\","
+		"\"SlaveApiCapInStr\":[\"ID_FTTR_WANLEDSTATUS_MASTER_TO_SLAVE\","
+		"\"ID_FTTR_MF_CMDREQ_M_TO_S\",\"ID_FTTR_MF_CMDRESP_S_TO_M\"],"
+		"\"BinaryCmptlist\":[\"ID_FTTR_REPORT_SLAVE_BR0_ADDRESS\","
+		"\"ID_FTTR_MF_CMDREQ_M_TO_S\",\"ID_FTTR_MF_CMDRESP_S_TO_M\"]}}";
+	uint8_t wire[1024], z[512];
+	uLongf zl = sizeof(z);
+	size_t jlen = strlen(js), total = jlen + 5, ol, pad;
+	struct rp_frame f;
+	char *out;
+	int used;
+
+	CHECK(compress2(z, &zl, (const Bytef *)js, jlen + 1, 9) == Z_OK);
+	CHECK(total <= sizeof(wire) && 6 + zl < total);
+	memset(wire, 0, total);
+	rp_frame_header(wire, RP_TYPE_JSON, 1 + zl);
+	wire[5] = 0x00;
+	memcpy(wire + 6, z, zl);
+
+	used = rp_frame_parse(wire, total, RP_MAX_FRAME, &f);
+	CHECK(used == (int)(6 + zl));
+	CHECK(f.type == RP_TYPE_ZLIB && (f.flags & RP_FRAME_F_STOCK_ZLIB));
+	CHECK(f.len == zl && f.payload == wire + 6);
+	out = rp_inflate(f.payload, f.len, RP_MAX_INFLATE, &ol);
+	CHECK(out && ol == jlen && !strcmp(out, js));
+	free(out);
+	pad = rp_stock_zlib_pad_len(ol, (size_t)used);
+	CHECK(pad == total - (size_t)used);
+
+	/* Legacy type 0 + zlib still parses cleanly without the stock flag. */
+	rp_frame_header(wire, RP_TYPE_ZLIB, zl);
+	memcpy(wire + 5, z, zl);
+	used = rp_frame_parse(wire, 5 + zl, RP_MAX_FRAME, &f);
+	CHECK(used == (int)(5 + zl) && f.type == RP_TYPE_ZLIB && f.flags == 0);
+	out = rp_inflate(f.payload, f.len, RP_MAX_INFLATE, &ol);
+	CHECK(out && ol == jlen && !strcmp(out, js));
+	free(out);
+
+	/* Empty type 1 + 0x00 frame fails inflate rather than passing empty JSON. */
+	rp_frame_header(wire, RP_TYPE_JSON, 1);
+	wire[5] = 0x00;
+	used = rp_frame_parse(wire, 6, RP_MAX_FRAME, &f);
+	CHECK(used == 6 && f.type == RP_TYPE_ZLIB && f.len == 0);
+	CHECK(rp_inflate(f.payload, f.len, RP_MAX_INFLATE, &ol) == NULL);
 }
 
 static void t_zlib(void)
@@ -192,6 +247,7 @@ int main(void)
 {
 	t_names();
 	t_frame();
+	t_stock_zlib_frame();
 	t_zlib();
 	t_bomb();
 	t_events();

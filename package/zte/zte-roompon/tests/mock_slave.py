@@ -87,11 +87,18 @@ def connect_master():
     return s
 
 
-def post_json(obj, compress=False):
+def post_json(obj, compress=False, stock_pad=False):
     """One session as the G1615 does it: connect, post, read answer, close."""
     s = connect_master()
     js = json.dumps(obj).encode()
-    if compress:
+    if compress == "stock" or (compress and stock_pad):
+        # Stock PA_JSON_Sender_to_PlugC(compress=1): type 1 + 0x00 + zlib + NUL pad to len(js)+5
+        z = zlib.compress(js + b"\0", 9)
+        pkt = frame(1, b"\0" + z)
+        if len(pkt) < len(js) + 5:
+            pkt += b"\0" * (len(js) + 5 - len(pkt))
+        s.sendall(pkt)
+    elif compress:
         s.sendall(frame(0, zlib.compress(js + b"\0", 9)))
     else:
         s.sendall(frame(1, js))
@@ -196,12 +203,16 @@ def main():
     rc, st, _ = ubus("status")
     check(rc == 0 and st and st["listening"] and st["port"] == 23003, "ubus status, listening")
 
-    # 1. REPORT_CAP, zlib, plain names (G1615 0x14ca0)
+    # 1. REPORT_CAP, stock compressed JSON (type 1 + 0x00 + zlib + trailing NUL pad)
+    #    with colon-lowercase MAC as live CMCC G1615 V3.0.6P2T2 sends it.
     cap = {"rpcMethod": "Post", "parameter": {
-        "CmdType": "ROOMPON_SLAVE_REPORT_CAP", "MAC": SLAVE_MAC,
+        "CmdType": "ROOMPON_SLAVE_REPORT_CAP", "MAC": SLAVE_MAC17,
         "SlaveApiCapInStr": [NAMES[i] for i in sorted(SLAVE_HANDLED)] + ["ID_ZSCP_GET_FSU_INFO"],
         "BinaryCmptlist": [NAMES[i] for i in SLAVE_BINARY]}}
-    t, r = post_json(cap, compress=True)
+    t, r = post_json(cap, compress="stock")
+    # Also verify legacy type 0 + zlib framing stays accepted.
+    t0, r0 = post_json(cap, compress=True)
+    check(t0 == 1 and r0.get("rpcMethod") == "Response", "legacy type 0 zlib CAP accepted")
     p = r.get("parameter", {})
     mc = p.get("MasterCapInStr", [])
     check(t == 1 and r.get("rpcMethod") == "Response" and p.get("Status") == "0",

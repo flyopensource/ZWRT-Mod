@@ -101,9 +101,27 @@ int rp_frame_parse(const uint8_t *buf, size_t len, size_t max_frame,
 	if (len - 4 < flen)
 		return 0;
 	out->type = buf[4];
+	out->flags = 0;
 	out->payload = buf + 5;
 	out->len = flen - 1;
+	/*
+	 * Stock PA_JSON_Sender_to_PlugC(compress=1) sends type 1 followed by a
+	 * 0x00 compressed marker (from fttr_fill_compressed_json_buf) and the
+	 * zlib stream. Valid JSON text never starts with NUL.
+	 */
+	if (out->type == RP_TYPE_JSON && out->len >= 1 && out->payload[0] == 0x00) {
+		out->type = RP_TYPE_ZLIB;
+		out->flags |= RP_FRAME_F_STOCK_ZLIB;
+		out->payload++;
+		out->len--;
+	}
 	return (int)(flen + 4);
+}
+
+size_t rp_stock_zlib_pad_len(size_t plain_len, size_t frame_wire_len)
+{
+	return plain_len + 5 > frame_wire_len ?
+		(plain_len + 5) - frame_wire_len : 0;
 }
 
 void rp_frame_header(uint8_t hdr[5], uint8_t type, size_t plen)

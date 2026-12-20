@@ -156,6 +156,8 @@ struct rp_conn {
 	size_t len, cap;
 	uint8_t *wbuf;
 	size_t wlen, woff;
+	size_t pad_expect;	/* trailing NULs from stock PA_JSON_Sender_to_PlugC */
+	bool pad_active;
 	time_t start;
 };
 
@@ -1011,6 +1013,13 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 
 		s = slave_get(mac);
 		if (s) {
+			/*
+			 * REPORT_CAP sends colon-separated lowercase MAC while
+			 * BR0_ADDRESS sends the 12-char uppercase MAC used in
+			 * MF Parameter.MAC; prefer the BR0_ADDRESS spelling.
+			 */
+			if (mac && *mac)
+				read_mac_str(mac, s->mac_str, sizeof(s->mac_str));
 			touch_slave(s, peer, local);
 			if (br0 && inet_pton(AF_INET, br0, &s->ip) != 1)
 				s->ip = peer;
@@ -1218,6 +1227,10 @@ static void handle_frame(struct rp_frame *f, struct in_addr peer,
 			rp_log(LOG_INFO, "zlib frame failed to inflate");
 			return;
 		}
+		if (c && (f->flags & RP_FRAME_F_STOCK_ZLIB)) {
+			c->pad_expect = rp_stock_zlib_pad_len(tlen, f->len + 6);
+			c->pad_active = false;
+		}
 		handle_json(txt, peer, local, c);
 		free(txt);
 		break;
@@ -1292,6 +1305,40 @@ static void conn_idle_cb(struct uloop_timeout *t)
 	conn_close(container_of(t, struct rp_conn, idle));
 }
 
+static void conn_drain_pad(struct rp_conn *c)
+{
+	size_t n = 0;
+
+	if (!c->pad_expect || !c->len)
+		return;
+	if (!c->pad_active) {
+		/*
+		 * Stock PA_JSON_Sender_to_PlugC(compress=1) sends strlen(json)+5
+		 * bytes despite framing only 4 + 2 + zlen bytes, padding the tail
+		 * with NULs. Wait for four NULs (flen==0 is never valid) so an
+		 * unpadded pipelined frame starting with 00 00 hi lo is not eaten.
+		 */
+		if (c->len < 4 || c->pad_expect < 4)
+			return;
+		if (c->buf[0] || c->buf[1] || c->buf[2] || c->buf[3]) {
+			c->pad_expect = 0;
+			return;
+		}
+		c->pad_active = true;
+	}
+	while (n < c->len && n < c->pad_expect && c->buf[n] == 0)
+		n++;
+	if (n) {
+		memmove(c->buf, c->buf + n, c->len - n);
+		c->len -= n;
+		c->pad_expect -= n;
+	}
+	if (!c->pad_expect || (c->len && c->buf[0] != 0)) {
+		c->pad_expect = 0;
+		c->pad_active = false;
+	}
+}
+
 static void conn_fd_cb(struct uloop_fd *u, unsigned int events)
 {
 	struct rp_conn *c = container_of(u, struct rp_conn, fd);
@@ -1329,13 +1376,19 @@ static void conn_fd_cb(struct uloop_fd *u, unsigned int events)
 			return;
 		}
 		c->len += (size_t)n;
-		while ((used = rp_frame_parse(c->buf, c->len, RP_MAX_FRAME, &f)) != 0) {
+		for (;;) {
+			conn_drain_pad(c);
+			used = rp_frame_parse(c->buf, c->len, RP_MAX_FRAME, &f);
+			if (used == 0)
+				break;
 			if (used < 0) {
 				stat_frames_bad++;
 				rp_log(LOG_INFO, "bad frame length, closing");
 				conn_close(c);
 				return;
 			}
+			c->pad_expect = 0;
+			c->pad_active = false;
 			rp_log_hex("rx", c->buf, (size_t)used);
 			handle_frame(&f, c->peer, c->local, c);
 			memmove(c->buf, c->buf + used, c->len - (size_t)used);

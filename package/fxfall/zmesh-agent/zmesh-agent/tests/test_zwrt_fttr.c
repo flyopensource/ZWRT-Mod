@@ -436,6 +436,17 @@ static void test_t4_l3_scheme_a_handshake_adopt_confirm_and_rollback(const char 
 	assert(fc.state == ZMESH_FTTR_ST_ADOPTED);
 	(void)snprintf(p, sizeof(p), "%s/etc/zte-mesh-net-pending", root);
 	assert(access(p, F_OK) != 0);
+	assert(fc.probe_rx_ctrl_cnt == 0U);
+
+	/* pon leaves br-lan later (unbind / manual): no re-adopt on the old confirm */
+	close(sv[1]);
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/br-lan/brif/pon", root);
+	(void)rmdir(p);
+	assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+	zmesh_fttr_adopt_attach_probe_fd(&fc, sv[0], local_mac);
+	zmesh_fttr_adopt_tick(&fc, &ag, 19000ULL, &reopen);
+	assert(fc.state == ZMESH_FTTR_ST_PROBING_L3);
+	assert(fc.probe_rx_ctrl_cnt == 0U);
 
 	close(sv[1]);
 	zmesh_fttr_adopt_close(&fc);
@@ -739,20 +750,23 @@ static void test_t9_unbind_restore(const char *root)
 	/* Second unbind without a backup is harmless */
 	assert(zmesh_fttr_unbind(&fc) == 0);
 
-	/* Live script: rescue IP + DHCP server, pon out, user_disabled written last */
+	/* Live script: rescue IP + DHCP server, pon out, user_disabled */
 	assert(strstr(sh, "del_list network.@device[$i].ports='pon'") != NULL);
 	assert(strstr(sh, "network.lan.ipaddr='192.168.1.1'") != NULL);
 	assert(strstr(sh, "dhcp.lan.dhcpv4='server'") != NULL);
 	assert(strstr(sh, "ip link set pon nomaster") != NULL);
 	assert(strstr(sh, "/etc/init.d/dropbear reload") != NULL);
+	/* user_disabled before pon leaves br-lan; L2BR N after nomaster */
 	ud = strstr(sh, "zmesh.global.user_disabled='1'");
-	cm = strstr(sh, "uci commit network");
-	assert(ud != NULL && cm != NULL && ud > cm);
+	cm = strstr(sh, "del_list network.@device[$i].ports='pon'");
+	assert(ud != NULL && cm != NULL && ud < cm);
+	cm = strstr(sh, "ip link set pon nomaster");
+	assert(strstr(cm, "echo N >") != NULL);
 	assert(strstr(sh, "zte_mesh.global.user_disabled='1'") != NULL);
 
 	(void)snprintf(p, sizeof(p), "%s/etc/config/zmesh", root);
 	(void)unlink(p);
-	printf("[PASS] T9: FTTR unbind restores backup, clears 2PC sentinel, L2BR=N, user_disabled last verified\n");
+	printf("[PASS] T9: FTTR unbind restores backup, clears 2PC sentinel, L2BR=N, user_disabled before un-bridging verified\n");
 }
 
 int main(void)

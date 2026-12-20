@@ -138,9 +138,10 @@ char zmesh_fttr_sync_l2br(const struct zmesh_fttr_adopt_ctx *fc);
 
 /*
  * Explicit unbind of an adopted FTTR slave: restore /etc/zmesh-adopt-backup,
- * take `pon` out of br-lan, give br-lan back its standalone static address and
- * DHCP server when it was an FTTR DHCP client, set l2br_gpon_untagged N and
- * write user_disabled='1' last so auto adoption does not bind again.
+ * then write user_disabled='1' (so neither the restored backup nor the
+ * resident daemon re-adopts), take `pon` out of br-lan, give br-lan back its
+ * standalone static address and DHCP server when it was an FTTR DHCP client,
+ * and set l2br_gpon_untagged N.
  * Network/dropbear reloads run in the background. Returns number of restored
  * backup files (>= 0).
  */

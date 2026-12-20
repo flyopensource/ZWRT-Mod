@@ -832,6 +832,7 @@ static bool execute_atomic_fttr_adoption(struct zmesh_fttr_adopt_ctx *fc)
 {
 	char pend[256];
 	FILE *fp;
+	int sh_len;
 
 	if (fc->dry_run) {
 		(void)snprintf(fc->last_reason, sizeof(fc->last_reason),
@@ -864,7 +865,7 @@ static bool execute_atomic_fttr_adoption(struct zmesh_fttr_adopt_ctx *fc)
 	 * 3. Switch network.lan to proto=dhcp + fttr_slave=1 (remove static ipaddr)
 	 * 4. Commit UCI, restart dnsmasq FIRST, then reload network, set pon prio=16
 	 */
-	(void)snprintf(g_sh_buf, sizeof(g_sh_buf), "ZC=%d;%s",
+	sh_len = snprintf(g_sh_buf, sizeof(g_sh_buf), "ZC=%d;%s",
 		       zmesh_fttr_cascade_enabled(fc) ? 1 : 0,
 		"uci set dhcp.lan.ignore='1';"
 		"uci set dhcp.lan.dhcpv4='disabled';"
@@ -901,6 +902,8 @@ static bool execute_atomic_fttr_adoption(struct zmesh_fttr_adopt_ctx *fc)
 		"echo 1 > /sys/class/net/br-lan/bridge/stp_state;"
 		"[ -w /sys/class/net/pon/brport/priority ] && echo 16 > /sys/class/net/pon/brport/priority || true"
 	);
+	if (sh_len <= 0 || (size_t)sh_len >= sizeof(g_sh_buf))
+		return false;
 	(void)run_sh_cmd(g_sh_buf);
 	return true;
 }
@@ -1098,6 +1101,21 @@ static __attribute__((noinline)) void ensure_cascade_stp(const struct zmesh_fttr
 }
 
 static const char g_unbind_sh[] =
+	/*
+	 * user_disabled first: the backup files are already restored (so they
+	 * cannot clobber it) and the resident daemon's L2 guard must block
+	 * before pon leaves br-lan, or it would re-adopt at once.
+	 */
+	"if [ -f /etc/config/zmesh ]; then "
+	"  uci -q get zmesh.global >/dev/null || uci set zmesh.global=zmesh;"
+	"  uci -q delete zmesh.global.fttr_slave;"
+	"  uci set zmesh.global.user_disabled='1';"
+	"  uci commit zmesh;"
+	"fi;"
+	"if uci -q get zte_mesh.global >/dev/null; then "
+	"  uci set zte_mesh.global.user_disabled='1';"
+	"  uci commit zte_mesh;"
+	"fi;"
 	/* Was this an FTTR slave? (pon in br-lan, lan.fttr_slave, or a backup existed) */
 	"FT=${ZBK:-0};"
 	"[ \"$(uci -q get network.lan.fttr_slave)\" = 1 ] && FT=1;"
@@ -1132,17 +1150,9 @@ static const char g_unbind_sh[] =
 	"fi;"
 	"uci commit network;"
 	"[ -e /sys/class/net/br-lan/brif/pon ] && ip link set pon nomaster;"
-	/* Written last: the restored zmesh backup must not clobber it */
-	"if [ -f /etc/config/zmesh ]; then "
-	"  uci -q get zmesh.global >/dev/null || uci set zmesh.global=zmesh;"
-	"  uci -q delete zmesh.global.fttr_slave;"
-	"  uci set zmesh.global.user_disabled='1';"
-	"  uci commit zmesh;"
-	"fi;"
-	"if uci -q get zte_mesh.global >/dev/null; then "
-	"  uci set zte_mesh.global.user_disabled='1';"
-	"  uci commit zte_mesh;"
-	"fi;"
+	/* After nomaster: nothing re-asserts Y for an unbridged pon */
+	"P=/sys/module/npu_pon/parameters/l2br_gpon_untagged;"
+	"[ -w \"$P\" ] && echo N > \"$P\";"
 	"( /etc/init.d/dnsmasq reload; /etc/init.d/odhcpd reload;"
 	"  /etc/init.d/network reload; sleep 3;"
 	"  /etc/init.d/dropbear reload; /etc/init.d/firewall reload;"
@@ -1194,9 +1204,11 @@ int zmesh_fttr_unbind(struct zmesh_fttr_adopt_ctx *fc)
 		(void)rmdir(path);
 	} else {
 		/* 3. pon out of br-lan, rescue IP + DHCP server, user_disabled, reloads */
-		(void)snprintf(g_sh_buf, sizeof(g_sh_buf), "ZBK=%d;%s",
-			       restored > 0 ? 1 : 0, g_unbind_sh);
-		(void)run_sh_cmd(g_sh_buf);
+		int n = snprintf(g_sh_buf, sizeof(g_sh_buf), "ZBK=%d;%s",
+				 restored > 0 ? 1 : 0, g_unbind_sh);
+
+		if (n > 0 && (size_t)n < sizeof(g_sh_buf))
+			(void)run_sh_cmd(g_sh_buf);
 	}
 
 	fc->state = ZMESH_FTTR_ST_BLOCKED_L2;
@@ -1240,6 +1252,8 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 		if (ag->controller_pinned && has_valid_bridge_ipv4(fc)) {
 			(void)unlink(pend);
 			fc->state = ZMESH_FTTR_ST_ADOPTED;
+			/* A later un-bridge must earn a fresh Controller reply */
+			fc->probe_rx_ctrl_cnt = 0U;
 			(void)snprintf(fc->last_reason, sizeof(fc->last_reason),
 				       "2pc confirmed: DHCPv4 + Controller pinned");
 			if (fc->verbose)
@@ -1268,6 +1282,7 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 		ensure_cascade_stp(fc);
 		if (!ag->gpon_sn[0])
 			zmesh_fttr_populate_sn(fc, ag);
+		fc->probe_rx_ctrl_cnt = 0U;
 		if (fc->state != ZMESH_FTTR_ST_ADOPTED) {
 			fc->state = ZMESH_FTTR_ST_ADOPTED;
 			(void)snprintf(fc->last_reason, sizeof(fc->last_reason),

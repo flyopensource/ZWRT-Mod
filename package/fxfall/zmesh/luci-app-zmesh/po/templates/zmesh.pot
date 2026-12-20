@@ -1765,3 +1765,9 @@ msgstr ""
 
 msgid "Turned off by hand in /etc/modules.d"
 msgstr ""
+
+msgid "Allow FTTR Cascade"
+msgstr ""
+
+msgid "Off by default (strict 1:N star). When on, a unit whose own FTTR port is active may still join over its PON uplink and keeps its local mini-OLT (daisy chain)"
+msgstr ""

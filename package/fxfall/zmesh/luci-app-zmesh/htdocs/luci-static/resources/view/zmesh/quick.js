@@ -37,6 +37,7 @@ return view.extend({
 
 		var oemDirectChk = E('input', { 'type': 'checkbox', 'checked': cfg.oem_direct_pair !== false ? 'checked' : null });
 		var blindWanChk = E('input', { 'type': 'checkbox', 'checked': cfg.blind_plug_wan !== false ? 'checked' : null });
+		var fttrCascadeChk = E('input', { 'type': 'checkbox', 'checked': cfg.fttr_cascade === true ? 'checked' : null });
 		var disabledHint = E('div', { 'class': 'zmesh-banner zmesh-banner-warn', 'style': cfg.enabled ? 'display:none;' : '' }, [
 			E('span', {}, _('Mesh is currently disabled: saving will stop all Mesh daemon processes (zmeshd), using no resources and leaving native Wi-Fi/WPS untouched. Check “Enable Mesh” and save to start.'))
 		]);
@@ -299,6 +300,7 @@ return view.extend({
 					role: roleSel.value,
 					oem_direct_pair: oemDirectChk.checked,
 					blind_plug_wan: blindWanChk.checked,
+					fttr_cascade: fttrCascadeChk.checked,
 					ssid: ssidInput.value,
 					key: keyInput.value,
 					encryption: encSel.value,
@@ -367,6 +369,13 @@ return view.extend({
 						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
 							blindWanChk,
 							(' ' + _('When joining as an agent, automatically bridge the WAN port into br-lan if the uplink cable is plugged into WAN'))
+						])
+					]),
+					E('div', { 'class': 'zmesh-row' }, [
+						E('label', {}, _('Allow FTTR Cascade')),
+						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
+							fttrCascadeChk,
+							(' ' + _('Off by default (strict 1:N star). When on, a unit whose own FTTR port is active may still join over its PON uplink and keeps its local mini-OLT (daisy chain)'))
 						])
 					])
 				])

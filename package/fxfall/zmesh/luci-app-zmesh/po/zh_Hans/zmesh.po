@@ -1869,3 +1869,9 @@ msgstr "已修改，重启后生效"
 
 msgid "Turned off by hand in /etc/modules.d"
 msgstr "已在 /etc/modules.d 中手动关闭"
+
+msgid "Allow FTTR Cascade"
+msgstr "允许 FTTR 级联"
+
+msgid "Off by default (strict 1:N star). When on, a unit whose own FTTR port is active may still join over its PON uplink and keeps its local mini-OLT (daisy chain)"
+msgstr "默认关闭（严格 1:N 星型组网）；开启后，已启用下行 FTTR 光口的设备也可通过 PON 上行级联接入，并保留本机 mini-OLT（菊花链）"

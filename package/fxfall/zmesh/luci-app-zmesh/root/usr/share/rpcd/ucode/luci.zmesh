@@ -2394,6 +2394,7 @@ const methods = {
 				role: canonical_role(g.role || 'controller'),
 				onboard_state: g.onboard_state || (g.enabled == '1' ? 'standalone' : 'unconfigured'),
 				blind_plug_wan: g.blind_plug_wan != '0',
+				fttr_cascade: g.fttr_cascade == '1',
 				oem_direct_pair: g.oem_direct_pair != '0',
 				wps_gate_1905: g.wps_gate_1905 != '0',
 				ssid: ssid_base,
@@ -2711,6 +2712,8 @@ const methods = {
 			uci.set('zmesh', 'global', 'role', role);
 			if (p.blind_plug_wan != null)
 				uci.set('zmesh', 'global', 'blind_plug_wan', p.blind_plug_wan ? '1' : '0');
+			if (p.fttr_cascade != null)
+				uci.set('zmesh', 'global', 'fttr_cascade', p.fttr_cascade ? '1' : '0');
 			if (p.oem_direct_pair != null)
 				uci.set('zmesh', 'global', 'oem_direct_pair', p.oem_direct_pair ? '1' : '0');
 

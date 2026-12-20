@@ -1,17 +1,20 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # guaranteed_mbps / max_mbps only count with the hardware DBA, where 0 is the
-# stock value. A kept configuration still has the placeholders the old
-# static map ignored (100 and 2400, or 1244 from LuCI): make them 0, once.
+# stock value. A kept configuration may still have old placeholders (100/1244
+# and 2400/1244/2488) and lack dba_mode / drift_control: migrate once via
+# dba_migrated_v2 (units upgraded earlier already have dba_migrated='1').
 
 [ -n "$(uci -q get zte_fttr.global)" ] || exit 0
-[ "$(uci -q get zte_fttr.global.dba_migrated)" = "1" ] && exit 0
+[ "$(uci -q get zte_fttr.global.dba_migrated_v2)" = "1" ] && exit 0
 
 g="$(uci -q get zte_fttr.global.guaranteed_mbps)"
 m="$(uci -q get zte_fttr.global.max_mbps)"
-case "$g" in 100) uci -q set zte_fttr.global.guaranteed_mbps='0' ;; esac
-case "$m" in 2400|1244) uci -q set zte_fttr.global.max_mbps='0' ;; esac
-uci -q set zte_fttr.global.dba_migrated='1'
+case "$g" in 100|1244) uci -q set zte_fttr.global.guaranteed_mbps='0' ;; esac
+case "$m" in 2400|1244|2488) uci -q set zte_fttr.global.max_mbps='0' ;; esac
+[ -n "$(uci -q get zte_fttr.global.dba_mode)" ] || uci -q set zte_fttr.global.dba_mode='hw'
+[ -n "$(uci -q get zte_fttr.global.drift_control)" ] || uci -q set zte_fttr.global.drift_control='1'
+uci -q set zte_fttr.global.dba_migrated_v2='1'
 uci -q commit zte_fttr
 
 exit 0

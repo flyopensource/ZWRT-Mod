@@ -54,6 +54,7 @@ define Package/zte-fttrd/install
 	$(INSTALL_BIN) ./files/zte-fttrd.init $(1)/etc/init.d/zte-fttrd
 	$(INSTALL_BIN) ./files/96_zte-fttr-bridge $(1)/etc/uci-defaults/96_zte-fttr-bridge
 	$(INSTALL_BIN) ./files/97_zte-fttr-dba $(1)/etc/uci-defaults/97_zte-fttr-dba
+	$(INSTALL_BIN) ./files/98_zte-fttr-mgmt $(1)/etc/uci-defaults/98_zte-fttr-mgmt
 endef
 
 $(eval $(call BuildPackage,zte-fttrd))

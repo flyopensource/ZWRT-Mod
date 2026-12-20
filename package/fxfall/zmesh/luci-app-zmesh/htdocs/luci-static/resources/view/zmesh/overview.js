@@ -644,9 +644,42 @@ return view.extend({
 			);
 		};
 
+		var rejoinClick = function() {
+			api.confirmModal(
+				_('Resume Automatic Join'),
+				_('Allow the FTTR master to adopt this device again over fibre? Once adopted it becomes a bridged slave and its standalone router settings (192.168.1.1, DHCP) are replaced.'),
+				_('Confirm Resume'),
+				function() {
+					self.busy = true;
+					return api.rejoin().then(function(r) {
+						self.busy = false;
+						if (r && r.ok === false)
+							return r;
+						ui.addTimeLimitedNotification(null, E('p', {}, _('Automatic join resumed; the device is adopted once the FTTR master is reachable over fibre and OLT authentication has passed.')), 4500, 'notice');
+						self.refresh(container);
+						return r;
+					}).catch(function(err) {
+						self.busy = false;
+						throw err;
+					});
+				}
+			);
+		};
+
 		return E('div', { 'class': 'zmesh-root' }, [
+			(d.fttr_unbound && !d.fttr_slave) ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
+				E('span', {}, _('This device was unbound from the FTTR master; automatic re-adoption over fibre is paused. To allow it again, click “Resume Automatic Join” or switch Mesh from off to on in Quick Setup.')),
+				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, [
+					E('button', {
+						'type': 'button',
+						'class': 'zmesh-btn zmesh-btn-primary',
+						'click': rejoinClick
+					}, _('Resume Automatic Join'))
+				])
+			]) : '',
+
 			(d.fttr_slave && !isAgent) ? E('div', { 'class': 'zmesh-banner' }, [
-				E('span', {}, _('This device is an FTTR slave bridged to the master over fibre. Unbinding restores the standalone router (192.168.1.1) and stops automatic re-adoption.')),
+				E('span', {}, _('This device is an FTTR slave bridged to the master over fibre. Unbinding restores the standalone router (192.168.1.1) and stops automatic re-adoption until Mesh is switched from off to on in Quick Setup or “Resume Automatic Join” is clicked on this device. The WPS button does not lift it.')),
 				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, [
 					E('button', {
 						'type': 'button',

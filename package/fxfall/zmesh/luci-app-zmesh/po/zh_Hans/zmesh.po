@@ -613,8 +613,23 @@ msgstr "作为母路由开启并配对 (120s)"
 msgid "Join Controller as Agent (120s)"
 msgstr "作为子路由接入母路由 (120s)"
 
-msgid "This device is an FTTR slave bridged to the master over fibre. Unbinding restores the standalone router (192.168.1.1) and stops automatic re-adoption."
-msgstr "本机是经光纤桥接到主猫的 FTTR 从猫。解绑后恢复为独立路由（192.168.1.1），并不再自动重新接入。"
+msgid "This device is an FTTR slave bridged to the master over fibre. Unbinding restores the standalone router (192.168.1.1) and stops automatic re-adoption until Mesh is switched from off to on in Quick Setup or “Resume Automatic Join” is clicked on this device. The WPS button does not lift it."
+msgstr "本机是经光纤桥接到主猫的 FTTR 从猫。解绑后恢复为独立路由（192.168.1.1）并停止自动重新接入，直到在本机快速设置里把 Mesh 从关闭改为启用，或在本机点击“恢复自动接入”。按 WPS 键不会解除。"
+
+msgid "This device was unbound from the FTTR master; automatic re-adoption over fibre is paused. To allow it again, click “Resume Automatic Join” or switch Mesh from off to on in Quick Setup."
+msgstr "本机已从 FTTR 主猫解绑，光纤自动重新接入已暂停。如需重新接入，请点击“恢复自动接入”，或在快速设置里把 Mesh 从关闭改为启用。"
+
+msgid "Resume Automatic Join"
+msgstr "恢复自动接入"
+
+msgid "Allow the FTTR master to adopt this device again over fibre? Once adopted it becomes a bridged slave and its standalone router settings (192.168.1.1, DHCP) are replaced."
+msgstr "允许 FTTR 主猫通过光纤重新接入本机？接入后本机成为桥接从猫，独立路由设置（192.168.1.1、DHCP）将被替换。"
+
+msgid "Confirm Resume"
+msgstr "确认恢复"
+
+msgid "Automatic join resumed; the device is adopted once the FTTR master is reachable over fibre and OLT authentication has passed."
+msgstr "已恢复自动接入；光纤连通主猫且 OLT 认证通过后，本机将被自动接入。"
 
 msgid "Unbind & Restore Standalone Router"
 msgstr "解绑恢复独立路由"

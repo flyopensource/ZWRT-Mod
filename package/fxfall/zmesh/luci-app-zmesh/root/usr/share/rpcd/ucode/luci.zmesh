@@ -346,9 +346,11 @@ function mesh_cfg_enabled() {
 
 /*
  * An FTTR unbind (zmesh-agent --fttr-unbind) sets user_disabled=1 so the
- * slave is not re-adopted at once. Re-enabling Mesh or opening a pairing
- * window is the user asking for Mesh again: drop the flag (zmesh and the
- * legacy zte_mesh config) so the unit becomes eligible again.
+ * slave is not re-adopted at once. Only a deliberate action on this unit
+ * lifts it: switching Mesh from off to on in quick setup (save_quick) or the
+ * explicit rejoin method. A quick-setup save with Mesh already on, opening a
+ * pairing window and the WPS button do not. Drop the flag from zmesh and the
+ * legacy zte_mesh config (the agent falls back to zte_mesh).
  */
 function clear_user_disabled() {
 	for (let conf in [ 'zmesh', 'zte_mesh' ]) {
@@ -358,6 +360,24 @@ function clear_user_disabled() {
 		c.delete(conf, 'global', 'user_disabled');
 		c.commit(conf);
 	}
+}
+
+/* user_disabled as zmesh-agent reads it: zmesh first, then zte_mesh */
+function user_disabled_set() {
+	for (let conf in [ 'zmesh', 'zte_mesh' ]) {
+		const c = cursor();
+		if (!c.load(conf))
+			continue;
+		const v = c.get(conf, 'global', 'user_disabled');
+		if (v != null)
+			return (v == '1');
+	}
+	return false;
+}
+
+/* Make the resident zmesh-agent evaluate FTTR adoption now (as 30-zmesh-agent) */
+function kick_zmesh_agent() {
+	system('for p in $(pidof zmesh-agent 2>/dev/null); do kill -USR1 "$p" 2>/dev/null; done');
 }
 
 function call_ctl(args) {
@@ -2270,6 +2290,7 @@ const methods = {
 			return {
 				enabled: cfg_en,
 				fttr_slave: (g.fttr_slave == '1'),
+				fttr_unbound: user_disabled_set(),
 				service_running: st_r.daemon_online,
 				role: topo.local_role || canonical_role(live.role || g.role || 'controller'),
 				role_cfg: canonical_role(g.role || 'controller'),
@@ -2723,6 +2744,8 @@ const methods = {
 			if (!uci.get('zmesh', 'global'))
 				uci.set('zmesh', 'global', 'zmesh');
 
+			/* Only an off->on switch lifts an FTTR unbind (see clear_user_disabled) */
+			const was_en = (uci.get('zmesh', 'global', 'enabled') == '1');
 			uci.set('zmesh', 'global', 'enabled', want_en ? '1' : '0');
 			uci.set('zmesh', 'global', 'arch_mode', arch);
 			uci.set('zmesh', 'global', 'role', role);
@@ -2810,7 +2833,8 @@ const methods = {
 
 			uci.commit('zmesh');
 			if (want_en) {
-				clear_user_disabled();
+				if (!was_en)
+					clear_user_disabled();
 				sync_local_wifi(true);
 			}
 			const running = ensure_zmeshd(want_en, want_en, ssid);
@@ -3185,6 +3209,21 @@ const methods = {
 		}
 	},
 
+	/*
+	 * Lift an FTTR unbind on explicit request (the "rejoin" button on the
+	 * overview). Not gated on Mesh being enabled: an unbound slave has Mesh
+	 * off. zmesh-agent may still yield for other reasons (local controller,
+	 * auto_adopt_fttr=0, an ISP WAN on pon).
+	 */
+	rejoin: {
+		call: function() {
+			const was = user_disabled_set();
+			clear_user_disabled();
+			kick_zmesh_agent();
+			return { ok: true, was_unbound: was };
+		}
+	},
+
 	mesh_action: {
 		args: { payload: {} },
 		call: function(req) {
@@ -3200,7 +3239,6 @@ const methods = {
 			const local_id = get_local_controller_id(g, st_d.ok ? st_d.result : null);
 
 			if (cmd == 'wps_press' || cmd == 'open_pair') {
-				clear_user_disabled();
 				const r = zmesh_call_ready([ 'pair', 'start' ]);
 				if (!r.ok)
 					return { ok: false, error: r.error || 'zmeshd 服务未就绪' };

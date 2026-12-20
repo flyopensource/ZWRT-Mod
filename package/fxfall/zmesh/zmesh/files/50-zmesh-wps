@@ -6,13 +6,6 @@ case "$BUTTON" in
 	wps|WPS|BTN_0|reset_wps) ;;
 	*) exit 0 ;;
 esac
-# Pressing WPS lifts an earlier FTTR unbind (user_disabled=1). Do it before
-# the zmeshd check: an unbound FTTR slave runs no zmeshd (Mesh stays off on
-# it), and this makes it eligible for zmesh-agent's fibre adoption again.
-for c in zmesh zte_mesh; do
-	[ "$(uci -q get $c.global.user_disabled)" = 1 ] || continue
-	uci -q delete $c.global.user_disabled && uci -q commit $c
-done
 [ -x /usr/bin/zmesh-ctl ] && [ -S /var/run/zmesh/zmeshd.sock ] || exit 0
 /usr/bin/zmesh-ctl --sock /var/run/zmesh/zmeshd.sock pair 120 >/dev/null 2>&1 &
 exit 0

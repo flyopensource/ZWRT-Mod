@@ -77,7 +77,7 @@ ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支�
 
 - **零配置入网**（事件驱动）：现在由上游 `zmesh-agent` 的 FTTR 纳管状态机完成：`zte-pond` 收到 ZWRT 主光猫身份后由热插拔通知 `zmesh-agent`，把 `pon` 加入 `br-lan`、开无标签 GPON 硬件转发、关本机 DHCP，并加入 Mesh 同步 Wi-Fi。旧版（zte-meshd）在 G7615AV5 上恢复出厂后零接触入网已实机验证；**zmesh-agent 实现未实机验证**。
 - **从光猫纳管加固**（我们在 zmesh-agent 上的附加改动）：只在 OLT 认证通过（`AUTH_STATUS=1`）后自动入网；OLT 下发的字符串过滤后再用；级联时强制 `br-lan` 开 STP。**未实机验证**。
-- **解绑**：LuCI 或 `zmesh-agent --fttr-unbind` 恢复纳管前的配置、把 `pon` 移出 `br-lan`、恢复独立路由地址和 DHCP，并写 `user_disabled=1` 停止自动重新纳管；之后在这台机器上的 LuCI 快速设置里重新启用 Mesh、按 WPS 键，或在 Mesh 已启用时从 LuCI 打开配对窗口，都会清除该标记，机器重新可被纳管（与旧 zte-meshd 相同）。解绑后的从光猫 Mesh 仍是关闭的，LuCI 的配对按钮会提示先启用 Mesh。**未实机验证**。
+- **解绑**：LuCI 或 `zmesh-agent --fttr-unbind` 恢复纳管前的配置、把 `pon` 移出 `br-lan`、恢复独立路由地址和 DHCP，并写 `user_disabled=1` 停止自动重新纳管。只有在这台机器上的两种明确操作会清除该标记：在 LuCI 快速设置里把 Mesh 从关闭改为启用并保存（Mesh 本来就开着时保存不算），或在 LuCI 总览页解绑后显示的提示里点“恢复自动接入”（确认后清除标记并通知 `zmesh-agent` 立即重新评估）。WPS 键和 LuCI 配对按钮都不会清除。清除后机器只是重新具备被纳管的资格，`zmesh-agent` 的其他条件（OLT 认证、本机不是已配置密码的 Mesh 控制器等）仍然适用。**未实机验证**。
 - **级联中继**默认关（`fttr_cascade=0`，1:N 星型），可在 LuCI 快速设置里打开。
 - **原厂中兴从光猫**：`zte-roompon`（RoomPON 主端，`luci-app-zte-roompon` 页面），原厂从光猫可在 ZWRT 主光猫下注册，主光猫可查看状态、客户端、无线信息并重启 / 升级它。原厂 ACD 厂商查询的应答已从 zte-meshd 移植到 `zmeshd` 的 `zte_oem` 模块。旧版（zte-meshd）下原厂 G1615 的零接触入网、Mesh 同步和状态上报已实测；**zmesh 下未实测**，见[已知风险](#本预发布版的已知风险)。
 
@@ -86,7 +86,7 @@ ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支�
 - **入网门控**：上游的“配对窗口门控”（`wps_gate_1905`，默认开）现在真正生效：`zmeshd` 只给配对窗口打开期间、或已登记的 agent 回 WSC M2。FTTR 主光猫上从 `fttr0` 学到的 agent（光纤从光猫及其下挂设备）自动登记，不需要配对；登记表存在 `/etc/zmesh/enrolled`，升级保留。
 - **Lite 接在普通 LAN 口**（网线回程，不走光纤）时，**需要先在主光猫上打开配对窗口**（LuCI 或 WPS 键）才能入网；这是保留上游门控的结果，与旧版 zte-meshd 的“插网线即入网”不同。
 - **默认角色（Full / Lite）**：Full 默认 Mesh 控制器，Lite 默认零接触 agent；只用有线回程（光纤或网线），默认不开双频合一和级联。由 `CONFIG_ZMESH_EDITION` 或机型叠加层设置，每个版型只执行一次，尊重 `user_disabled`。从旧版 zte-meshd 升级时角色和配置自动迁移。
-- **原厂式 Wi-Fi 接管**：保留用户自己的 AP，只追加 Mesh 选项并记录原值，关闭 Mesh 时还原；第一次启用时把用户原来的 Wi-Fi 名称和密码导入 Mesh 配置，所以启用 Mesh 不改 SSID。只用 uci 打开 Mesh 时也会接管。
+- **原厂式 Wi-Fi 接管**：保留用户自己的 AP，只追加 Mesh 选项并记录原值，关闭 Mesh 时还原；只用 uci 打开 Mesh 时也会接管。把用户原来的 Wi-Fi 名称和密码导入 Mesh 配置（启用 Mesh 不改 SSID）只在以下情况发生：Full 版型首次设置（`91-zmesh-edition`），或从 zte-meshd 迁移时旧配置里没有 Wi-Fi 的已启用控制器（`90-zmesh-migrate`）；这两处写 `import_local_wifi=1`，之后 zmeshd 以控制器角色启动、且 Mesh 配置仍是默认（SSID `ZMesh`、无密码、未配置）时才导入一次。Lite、包默认配置和 LuCI 快速设置都不导入，LuCI 用表单里填的 Wi-Fi。
 - **WOE 开关**：LuCI 高级设置里的 Wi-Fi 硬件转发开关现在真正生效（写入 mt76 模块参数，重启后生效）。
 - 以上附加改动正在拆成 PR 提交上游（见[向上游提交](#向上游提交)）。**全部未实机验证**。
 

@@ -262,6 +262,12 @@ var callMeshAction = rpc.declare({
 	expect: { '': {} }
 });
 
+var callRejoin = rpc.declare({
+	object: 'luci.zmesh',
+	method: 'rejoin',
+	expect: { '': {} }
+});
+
 var callClientAction = rpc.declare({
 	object: 'luci.zmesh',
 	method: 'client_action',
@@ -1438,6 +1444,7 @@ return baseclass.extend({
 	saveNodeOverride: callSaveNodeOverride,
 	saveAdvanced: callSaveAdvanced,
 	meshAction: callMeshAction,
+	rejoin: callRejoin,
 	clientAction: callClientAction,
 	nodeUpgrade: callNodeUpgrade,
 	upgradeStatus: callUpgradeStatus,

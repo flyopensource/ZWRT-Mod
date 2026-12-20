@@ -30,7 +30,8 @@ define Device/star_sg659hz
 	kmod-mt7915e \
 	kmod-mt7916-firmware \
 	wpad-openssl \
-	zte-wlan-caldata
+	zte-wlan-caldata \
+	$(ZTE_WIFI_MESH_PACKAGES)
   # Flash-write/rollback and zwrt-ppu-selftest validation are still pending;
   # submit initramfs-only for now.
   IMAGES :=

@@ -294,6 +294,7 @@
 	gpon-mux-gpios = <&gpio1 14 GPIO_ACTIVE_HIGH>;
 	gpon-los-mux-gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
 	zte,gpon-i2c = <&pon_gpon_i2c>;
+	zte,aux-bob-epon;
 };
 
 &spifc {

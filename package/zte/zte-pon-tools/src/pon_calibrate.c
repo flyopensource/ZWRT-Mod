@@ -1744,6 +1744,30 @@ static void mount_all_calib_sources(struct calib_mount mounts[MAX_CALIB_MOUNTS],
 				mtd_dev, matched_name);
 			continue;
 		}
+		if (!zte_mtd_jffs2_is_clean(matched_name)) {
+			/* Dirty JFFS2 (e.g. OEM usercfg with non-JFFS2 tail): a kernel
+			 * mount floods dmesg with "Magic bitmask not found"; stage the
+			 * calibration files from userspace instead. */
+			char stage_dir[128];
+
+			snprintf(stage_dir, sizeof(stage_dir),
+				 "/tmp/.zte-pon-calib-mnt-%zu", nmnts);
+			if (zte_stage_jffs2_calib(matched_name, stage_dir) > 0) {
+				snprintf(mounts[nmnts].dir, sizeof(mounts[nmnts].dir),
+					 "%s", stage_dir);
+				snprintf(mounts[nmnts].part_idx, sizeof(mounts[nmnts].part_idx),
+					 "%s", pidx);
+				snprintf(mounts[nmnts].part_name, sizeof(mounts[nmnts].part_name),
+					 "%s", matched_name);
+				mounts[nmnts].staged_tmp = true;
+				nmnts++;
+			} else {
+				fprintf(stderr,
+					"zte-pon-calibrate: skipping %s (\"%s\"): dirty JFFS2, no staged calibration files\n",
+					mtd_dev, matched_name);
+			}
+			continue;
+		}
 		char mnt_dir[128], mtd_source[64], blk_dev[64];
 		const char *idx_num = strncmp(pidx, "mtd", 3) == 0 ? (pidx + 3) : pidx;
 		snprintf(mnt_dir, sizeof(mnt_dir), "/tmp/.zte-pon-calib-mnt-%zu", nmnts);
@@ -1869,7 +1893,7 @@ int zte_pon_calibrate_main(int argc, char **argv)
 	int pri_bus = (!zc_root_prefix()[0] && !g_mock_i2c_write) ?
 		      zte_find_pon_i2c_bus() : 0;
 	bool dual_bob_auto = (bus_arg < 0 && gpon_bus >= 0);
-	bool want_aux_gpon = (dual_bob_auto && pon_mode == ZTE_PON_MODE_GPON);
+	bool want_aux_gpon = (dual_bob_auto && zte_mode_uses_aux_bob((int)pon_mode));
 	enum bin_chip_filter bin_filt = !dual_bob_auto ? BIN_CHIP_ANY :
 		(want_aux_gpon ? BIN_CHIP_ONLY_GN25L95 : BIN_CHIP_EXCLUDE_GN25L95);
 
@@ -2015,7 +2039,7 @@ int zte_pon_calibrate_main(int argc, char **argv)
 		 * GN25L95-H95 bin path -- never the UX3326 ini. */
 		if (!g_mock_i2c_write) {
 			if (!find_zx279511_ini_in_mounts(mounts, nmnts, &tgt))
-				(void)find_bin_in_mounts(mounts, nmnts, false,
+				(void)find_bin_in_mounts(mounts, nmnts, want_epon,
 							 bin_filt, &tgt);
 		}
 	} else {

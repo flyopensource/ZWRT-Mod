@@ -9,6 +9,12 @@ DTC_FLAGS := $(filter-out -Wno-graph_child_address,$(DTC_FLAGS))
 KERNEL_LOADADDR := 0x80200000
 KERNEL_ENTRY := 0x80200000
 
+ZTE_WIFI_MESH_PACKAGES := \
+	prplmesh \
+	prplmesh-helper
+
+DEVICE_VARS += ZTE_ONU_HEADER_LAYOUT
+
 define Build/sr1010-firmware
 	$(STAGING_DIR_HOST)/bin/python3 \
 		$(TOPDIR)/target/linux/zte/mkfw/sr1010-mkfw.py \
@@ -91,6 +97,7 @@ define Device/Default
   KERNEL_SUFFIX := .itb
   KERNEL_INITRAMFS_SUFFIX := .itb
   DEVICE_DTS_DIR := $(DTS_DIR)/zte
+  ZTE_ONU_HEADER_LAYOUT :=
   IMAGES :=
 endef
 

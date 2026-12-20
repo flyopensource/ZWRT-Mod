@@ -665,7 +665,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +#endif /* _LINUX_ZTE_WOE_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.h
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,264 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _ZX279133_WIFI_H
 +#define _ZX279133_WIFI_H
@@ -849,6 +849,23 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +int zx279133_np_wltbl_baid_update_locked(struct zx279133_eth *eth, u8 baid,
 +					 u16 wcid, u8 vport, u8 tid,
 +					 bool valid);
++static inline u16 zx279133_reorder_norm_win(u16 win_size)
++{
++	if (!win_size)
++		return 64U;
++	if (win_size <= 8U)
++		return 8U;
++	if (win_size <= 16U)
++		return 16U;
++	if (win_size <= 32U)
++		return 32U;
++	if (win_size <= 64U)
++		return 64U;
++	if (win_size <= 128U)
++		return 128U;
++	return 256U;
++}
++
 +int zx279133_np_reorder_init_locked(struct zx279133_eth *eth, bool enable,
 +				    u32 max_active_baids);
 +int zx279133_np_reorder_ba_cmd_locked(struct zx279133_eth *eth, u8 baid,
@@ -3432,7 +3449,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	struct zx279133_eth *eth;
 +	unsigned long flags;
 +	unsigned int b, cap;
-+	u16 eff_win = win_size ? win_size : 64U;
++	u16 eff_win = zx279133_reorder_norm_win(win_size);
 +	bool need_dual = eff_win >= 256U;
 +	bool need_work = false;
 +	int found = -1;
@@ -9761,18 +9778,18 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +
 +static inline u32 zx279133_reorder_win_code(u16 win_size)
 +{
-+	switch (win_size) {
-+	case 8:
++	switch (zx279133_reorder_norm_win(win_size)) {
++	case 8U:
 +		return 0U;
-+	case 16:
++	case 16U:
 +		return 1U;
-+	case 32:
++	case 32U:
 +		return 2U;
-+	case 64:
++	case 64U:
 +		return 3U;
-+	case 128:
++	case 128U:
 +		return 4U;
-+	case 256:
++	case 256U:
 +		return 5U;
 +	default:
 +		return 3U;

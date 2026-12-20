@@ -27,11 +27,13 @@ define Device/zte_g7615av5
 	wpad-openssl \
 	zte-wlan-caldata \
 	zte-fttrd \
-	zte-meshd \
 	zte-roompon \
 	luci-app-zte-fttr \
-	luci-app-zte-mesh \
-	luci-app-zte-roompon
+	luci-app-zte-roompon \
+	zmesh-agent \
+	zmeshd \
+	zmesh-ctl \
+	luci-app-zmesh
   SUPPORTED_DEVICES := zte,g7615av5 zte,zxhn-g7615av5
 endef
 TARGET_DEVICES += zte_g7615av5

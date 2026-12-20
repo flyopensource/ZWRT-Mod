@@ -30,7 +30,8 @@ define Device/zte_f7615mv3
 	kmod-mt7915e \
 	kmod-mt7916-firmware \
 	wpad-openssl \
-	zte-wlan-caldata
+	zte-wlan-caldata \
+	$(ZTE_WIFI_MESH_PACKAGES)
   SUPPORTED_DEVICES := zte,f7615mv3 zte,zxhn-f7615mv3
   IMAGES :=
   ARTIFACTS :=

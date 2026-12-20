@@ -1,13 +1,16 @@
 From: ZWRT <zwrt@local>
-Subject: [PATCH] net: zte: add standalone ZX279131 PP/SW GE Ethernet driver
+Subject: [PATCH] net: zte: add ZX279131 PP/SW GE Ethernet driver with flow offload
 
 Direct PP/SW Gigabit Ethernet driver for ZX279131 SoCs. Parses optional
-board DT `ports` (reg, label, phy-addr) with 4GE default fallback, and
+board DT `ports` (reg, label, phy-addr) with 4GE default fallback,
 exposes RCU-safe PON RX hook registration with context passthrough.
+Adds TC flower offload support (skip_sw redirect) for exact IPv4 TCP/UDP
+flows using the PP classifier (CLA/OPC) and hardware egress/NH tables.
+
 ---
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279131-eth.c
-@@ -0,0 +1,1695 @@
+@@ -0,0 +1,2706 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279131 PP/SW + 4x internal GE PHY Ethernet driver.
@@ -20,6 +23,7 @@ exposes RCU-safe PON RX hook registration with context passthrough.
 + */
 +
 +#include <linux/clk.h>
++#include <linux/debugfs.h>
 +#include <linux/delay.h>
 +#include <linux/device.h>
 +#include <linux/dma-mapping.h>
@@ -30,6 +34,8 @@ exposes RCU-safe PON RX hook registration with context passthrough.
 +#include <linux/kernel.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
++#include <linux/seq_file.h>
++#include <linux/bitmap.h>
 +#include <linux/netdevice.h>
 +#include <linux/of.h>
 +#include <linux/of_address.h>
@@ -43,7 +49,10 @@ exposes RCU-safe PON RX hook registration with context passthrough.
 +#include <linux/string.h>
 +#include <linux/swab.h>
 +#include <linux/timer.h>
++#include <linux/uaccess.h>
 +#include <linux/workqueue.h>
++#include <net/flow_offload.h>
++#include <net/pkt_cls.h>
 +
 +#define ZX_ETH_PORTS		4
 +#define ZX_ETH_RX_DESC_PER_Q	4096
@@ -59,6 +68,7 @@ exposes RCU-safe PON RX hook registration with context passthrough.
 +#include "zx279131_pon.h"
 +
 +struct zx_eth;
++struct zx_pp_offload;
 +
 +struct zx_eth_pon_rx_hook {
 +	zx279131_pon_rx_fn fn;
@@ -149,6 +159,8 @@ exposes RCU-safe PON RX hook registration with context passthrough.
 +	spinlock_t tx_lock;
 +	spinlock_t bmu_lock;
 +	struct mutex open_lock;
++
++	struct zx_pp_offload *offload;
 +};
 +
 +static inline u32 zx_pp_rd(struct zx_eth *g, u32 off)
@@ -749,11 +761,15 @@ exposes RCU-safe PON RX hook registration with context passthrough.
 +	return 0;
 +}
 +
++static int zx_setup_tc(struct net_device *dev, enum tc_setup_type type,
++		       void *type_data);
++
 +static const struct net_device_ops zx_netdev_ops = {
 +	.ndo_open		= zx_port_open,
 +	.ndo_stop		= zx_port_stop,
 +	.ndo_start_xmit		= zx_start_xmit,
 +	.ndo_set_mac_address	= zx_set_mac_address,
++	.ndo_setup_tc		= zx_setup_tc,
 +};
 +
 +static void zx_phy_poll_work(struct work_struct *work)
@@ -1190,6 +1206,23 @@ exposes RCU-safe PON RX hook registration with context passthrough.
 +	return -ETIMEDOUT;
 +}
 +
++static int zx_pp_cla_read_words(struct zx_eth *g, u32 opc, u32 idx,
++				u32 *data, int nwords)
++{
++	int i, ret;
++
++	ret = zx_pp_cla_wait_ready(g);
++	if (ret)
++		return ret;
++	writel((opc << 21) | idx, g->pp + 0x4334);
++	ret = zx_pp_cla_wait_ready(g);
++	if (ret)
++		return ret;
++	for (i = 0; i < nwords; i++)
++		data[i] = readl(g->pp + 0x433c + 4 * i);
++	return 0;
++}
++
 +static int zx_pp_cla_write_words(struct zx_eth *g, u32 opc, u32 idx,
 +				 const u32 *data, int nwords)
 +{
@@ -1202,8 +1235,9 @@ exposes RCU-safe PON RX hook registration with context passthrough.
 +	ret = zx_pp_cla_wait_ready(g);
 +	if (ret)
 +		return ret;
-+	for (i = 0; i < nwords; i++)
++	for (i = nwords - 1; i >= 1; i--)
 +		writel(data[i], g->pp + 0x433c + 4 * i);
++	writel(data[0], g->pp + 0x433c);
 +	return zx_pp_cla_wait_ready(g);
 +}
 +
@@ -1231,6 +1265,9 @@ exposes RCU-safe PON RX hook registration with context passthrough.
 +	if (ret)
 +		return ret;
 +	writel((w3 & 0xfffff) | (w2 << 22), g->pp + base + 0x14);
++	ret = zx_pp_opc_wait_ready(g, sel);
++	if (ret)
++		return ret;
 +	writel(0, g->pp + base + 0x28);
 +	writel(w6, g->pp + base + 0x24);
 +	writel(w5, g->pp + base + 0x20);
@@ -1254,28 +1291,32 @@ exposes RCU-safe PON RX hook registration with context passthrough.
 +		writel((readl(g->pp + off + 0x464) & 0xffff0000) | hi,
 +		       g->pp + off + 0x464);
 +	}
-+	writel(lo, g->sw + off + 0x140);
-+	writel((readl(g->sw + off + 0x144) & 0xffff0000) | hi,
-+	       g->sw + off + 0x144);
 +}
 +
 +static int zx_pp_program_cla_tables_static(struct zx_eth *g)
 +{
-+	static const u32 payload_a[18] = {
++	static const u32 payload_t0[18] = {
 +		0x00002492, 0x80000000, 0x2100e0c0, 0x00000001,
 +		0x00000000, 0x00000000, 0xf0000000, 0xfffff00f,
 +		0xffffffff, 0x00000fff, 0x00000000, 0x00000000,
 +		0x00000000, 0x00000000, 0x00000000, 0x00000000,
 +		0x00000000, 0x00000000,
 +	};
-+	static const u32 payload_b[18] = {
++	static const u32 payload_t1[18] = {
++		0xdb6db6db, 0x60036db6, 0xe0c0a080, 0x61412100,
++		0xe1c1a181, 0x62422201, 0x00000002, 0xfffffff0,
++		0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
++		0xffffffff, 0xffffffff, 0xffffffff, 0x00000fff,
++		0x00000000, 0x00000000,
++	};
++	static const u32 payload_t2[18] = {
 +		0x0016a492, 0x80000000, 0x2100e0c0, 0x00002001,
 +		0x00000000, 0x00000000, 0xf0000000, 0xfffff00f,
 +		0xffffffff, 0xffffffff, 0x00000fff, 0x00000000,
 +		0x00000000, 0x00000000, 0x00000000, 0x00000000,
 +		0x00000000, 0x00000000,
 +	};
-+	static const u32 payload_c[18] = {
++	static const u32 payload_t3[18] = {
 +		0xdb6db6db, 0x616b6db6, 0xe0c0a080, 0x61412100,
 +		0xe1c1a181, 0x62422201, 0x00002002, 0xfffffff0,
 +		0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
@@ -1283,30 +1324,12 @@ exposes RCU-safe PON RX hook registration with context passthrough.
 +		0x00000fff, 0x00000000,
 +	};
 +	u32 zero18[18] = { 0 };
-+	u32 i, base;
++	u32 tmp[18];
++	u32 i;
 +	int j, ret;
 +
 +	for (i = 0; i < 0x400; i++) {
-+		u32 opc, idx;
-+
-+		if (i <= 0xff) {
-+			opc = 2; idx = i;
-+		} else if (i <= 0x1ff) {
-+			opc = 3; idx = i - 0x100;
-+		} else if (i <= 0x27f) {
-+			opc = 4; idx = i - 0x200;
-+		} else if (i <= 0x2ff) {
-+			opc = 5; idx = i - 0x280;
-+		} else if (i <= 0x33f) {
-+			opc = 20; idx = i - 0x300;
-+		} else if (i <= 0x37f) {
-+			opc = 21; idx = i - 0x340;
-+		} else if (i <= 0x3bf) {
-+			opc = 22; idx = i - 0x380;
-+		} else {
-+			opc = 23; idx = i - 0x3c0;
-+		}
-+		ret = zx_pp_cla_write_words(g, opc, idx, zero18, 18);
++		ret = zx_pp_cla_write_words(g, 2, i, zero18, 18);
 +		if (ret)
 +			return ret;
 +		ret = zx_pp_cla_write_words(g, 29, i, zero18, 1);
@@ -1316,37 +1339,56 @@ exposes RCU-safe PON RX hook registration with context passthrough.
 +		if (ret)
 +			return ret;
 +	}
-+
 +	for (i = 0; i < 0x800; i++) {
 +		ret = zx_pp_cla_write_words(g, 28, i, zero18, 2);
 +		if (ret)
 +			return ret;
 +	}
-+
 +	for (i = 0; i < 0x80; i++) {
 +		ret = zx_pp_cla_write_words(g, 1, i, zero18, 18);
 +		if (ret)
 +			return ret;
 +	}
 +
-+	for (base = 12; base <= 100; base += 8) {
-+		for (j = 0; j < 4; j++) {
-+			ret = zx_pp_cla_write_words(g, 1, base + j,
-+						    payload_a, 18);
-+			if (ret)
-+				return ret;
-+		}
++	for (i = 15; i < 103; i += 8) {
++		u32 base = i - 3;
++
++		ret = zx_pp_cla_write_words(g, 1, base, payload_t0, 18);
++		if (ret)
++			return ret;
++		memcpy(tmp, payload_t0, sizeof(tmp));
++		tmp[17] = 0x800;
++		ret = zx_pp_cla_write_words(g, 1, base + 1, tmp, 18);
++		if (ret)
++			return ret;
++		memcpy(tmp, payload_t1, sizeof(tmp));
++		tmp[17] = 0x400;
++		ret = zx_pp_cla_write_words(g, 1, base + 2, tmp, 18);
++		if (ret)
++			return ret;
++		memcpy(tmp, payload_t1, sizeof(tmp));
++		tmp[17] = 0xc00;
++		ret = zx_pp_cla_write_words(g, 1, base + 3, tmp, 18);
++		if (ret)
++			return ret;
 +	}
-+	ret = zx_pp_cla_write_words(g, 1, 0x58, payload_b, 18);
++
++	ret = zx_pp_cla_write_words(g, 1, 0x58, payload_t2, 18);
 +	if (ret)
 +		return ret;
-+	ret = zx_pp_cla_write_words(g, 1, 0x59, payload_b, 18);
++	memcpy(tmp, payload_t2, sizeof(tmp));
++	tmp[17] = 0x800;
++	ret = zx_pp_cla_write_words(g, 1, 0x59, tmp, 18);
 +	if (ret)
 +		return ret;
-+	ret = zx_pp_cla_write_words(g, 1, 0x62, payload_c, 18);
++	memcpy(tmp, payload_t3, sizeof(tmp));
++	tmp[17] = 0x400;
++	ret = zx_pp_cla_write_words(g, 1, 0x62, tmp, 18);
 +	if (ret)
 +		return ret;
-+	ret = zx_pp_cla_write_words(g, 1, 0x63, payload_c, 18);
++	memcpy(tmp, payload_t3, sizeof(tmp));
++	tmp[17] = 0xc00;
++	ret = zx_pp_cla_write_words(g, 1, 0x63, tmp, 18);
 +	if (ret)
 +		return ret;
 +
@@ -1356,18 +1398,25 @@ exposes RCU-safe PON RX hook registration with context passthrough.
 +			return ret;
 +	}
 +
-+	ret = zx_pp_opc_write_static(g, 0, 3, 0, 0x810000, 0, 0);
-+	if (ret)
-+		return ret;
-+	return zx_pp_opc_write_static(g, 1, 0, 0, 0xf0000000, 0xff, 0);
++	for (j = 0; j < 2; j++) {
++		ret = zx_pp_opc_write_static(g, j, 3, 0, 0, 0, 0);
++		if (ret)
++			return ret;
++		ret = zx_pp_opc_write_static(g, j, 0, 0, 0xf0000000, 0xff, 0);
++		if (ret)
++			return ret;
++	}
++	return 0;
 +}
 +
 +static int zx_pp_offload_static_init(struct zx_eth *g)
 +{
 +	u8 zero_mac[6] = { 0 };
 +	u32 old4048 = readl(g->pp + 0x4048);
++	u32 old4050 = readl(g->pp + 0x4050);
 +	u32 old4088 = readl(g->pp + 0x4088);
-+	u32 w2, w19;
++	u32 old408c = readl(g->pp + 0x408c);
++	u32 old4174 = readl(g->pp + 0x4174);
 +	int i, ret;
 +
 +	for (i = 1; i < 16; i++)
@@ -1377,43 +1426,1000 @@ exposes RCU-safe PON RX hook registration with context passthrough.
 +		writel(0, g->pp + 0xc0 + 4 * i);
 +		writel(0, g->pp + 0x280 + 4 * i);
 +	}
-+	for (i = 0; i < 8; i++) {
-+		writel(0, g->pp + 0x440 + 4 * i);
-+		writel(0, g->pp + 0x460 + 4 * i);
-+	}
 +
 +	writel(0x7fff7fff, g->pp + 0x4488);
 +	writel(0xe0000000, g->pp + 0x4134);
 +	writel(0xe4e4, g->pp + 0x4058);
 +	writel(0, g->pp + 0x40e4);
-+	writel(3, g->pp + 0x4174);
++	writel(0, g->pp + 0x4174);
 +	writel(0, g->pp + 0x4178);
 +	writel(0xf, g->pp + 0x41d8);
-+	writel(0, g->pp + 0x405c);
-+	writel(0x372d, g->pp + 0x408c);
-+	writel(1, g->pp + 0x4094);
-+	writel(0x372c, g->pp + 0x4098);
++	writel(1, g->pp + 0x408c);
 +
 +	ret = zx_pp_program_cla_tables_static(g);
 +	if (ret) {
 +		writel(old4048, g->pp + 0x4048);
++		writel(old4050, g->pp + 0x4050);
 +		writel(old4088, g->pp + 0x4088);
-+		writel(0x372d, g->pp + 0x408c);
-+		writel(3, g->pp + 0x4174);
++		writel(old408c, g->pp + 0x408c);
++		writel(old4174, g->pp + 0x4174);
 +		return ret;
 +	}
-+
-+	/* zx_pp_sync_cla_mode_locked(): default (non-extra-index) mode */
-+	w2 = (old4088 & 0x3f0) ? (old4088 & 0x3f0) : 0x70;
-+	w19 = (old4088 & ~0x3ffu) | w2 | 5;
-+	writel(0, g->pp + 0x405c);
-+	writel(w19, g->pp + 0x4088);
-+	writel(1, g->pp + 0x4094);
-+	writel(3, g->pp + 0x4174);
-+	writel(0x372d, g->pp + 0x408c);
-+	writel(0x372c, g->pp + 0x4098);
-+	writel(0x800, g->sw + 0x230);
 +	return 0;
++}
++
++/* ---- ZX279131 PP hardware flow offload (CLA/OPC) ---- */
++
++#define ZX_PP_OFFLOAD_HASH_BUCKETS	1024
++#define ZX_PP_OFFLOAD_NH_SLOTS		512
++#define ZX_PP_OFFLOAD_EGRESS_SLOTS	8
++#define ZX_PP_OFFLOAD_RX_MAC_SLOTS	8
++
++struct zx_pp_block_priv {
++	struct zx_pp_offload *off;
++	struct net_device *dev;
++	u8 in_port;
++	u8 in_mac[ETH_ALEN];
++	u8 stock_flag;
++};
++
++struct zx_pp_flow {
++	struct hlist_node hnode;
++	struct list_head list;
++	unsigned long cookie;
++	u16 hash;
++	u8 bank;
++	u8 in_port;
++	u8 out_port;
++	u8 ipv6;
++	u8 eth_match;
++	u8 rule;
++	u16 sel_idx;
++	s8 egress_idx;
++	s8 rx_mac1;
++	s8 rx_mac2;
++	u16 nh_idx;
++	u32 ifindex;
++	u64 bytes;
++};
++
++struct zx_pp_egress_ctx {
++	u8 valid;
++	u8 snat_en;
++	u8 pppoe_en;
++	u8 mac[ETH_ALEN];
++	u32 snat_ip;
++	u16 pppoe_session;
++	u32 ref;
++};
++
++struct zx_pp_rx_mac {
++	u8 valid;
++	u8 mac[ETH_ALEN];
++	u32 ref;
++};
++
++struct zx_pp_nh_entry {
++	u8 valid;
++	u32 dst_ip;
++	u8 dst_mac[ETH_ALEN];
++	u32 ref;
++};
++
++struct zx_pp_offload {
++	struct zx_eth *g;
++	struct mutex lock;
++	struct hlist_head buckets[ZX_PP_OFFLOAD_HASH_BUCKETS];
++	struct list_head active_flows;
++	struct list_head block_cb_list;
++	DECLARE_BITMAP(hash_bitmap, ZX_PP_OFFLOAD_HASH_BUCKETS);
++	struct zx_pp_egress_ctx egress[ZX_PP_OFFLOAD_EGRESS_SLOTS];
++	struct zx_pp_rx_mac rx_macs[ZX_PP_OFFLOAD_RX_MAC_SLOTS];
++	struct zx_pp_nh_entry nh[2][ZX_PP_OFFLOAD_NH_SLOTS];
++	u32 saved4048;
++	u32 saved4050;
++	u32 saved4088;
++	u32 saved408c;
++	u32 saved4174;
++	u32 dn_flows;
++	u32 flows_active;
++	u32 plain_sel_ref;
++	bool plain_sel_active;
++	bool enabled;
++	bool hw_cla_active;
++	u64 added;
++	u64 deleted;
++	u64 failed;
++	struct dentry *debugfs_dir;
++};
++
++static int zx_pp_cla_write(struct zx_eth *g, u32 opc, u32 idx,
++			   const u32 *data, int nwords)
++{
++	int i, ret;
++
++	ret = zx_pp_cla_wait_ready(g);
++	if (ret)
++		return ret;
++	writel((opc << 21) | (idx & 0x1fffff), g->pp + 0x4334);
++	ret = zx_pp_cla_wait_ready(g);
++	if (ret)
++		return ret;
++	for (i = nwords - 1; i >= 1; i--)
++		writel(data[i], g->pp + 0x433c + 4 * i);
++	writel(data[0], g->pp + 0x433c);
++	return zx_pp_cla_wait_ready(g);
++}
++
++static void zx_pp_write_onu_mac_pp(struct zx_eth *g, int idx, const u8 *mac)
++{
++	u32 hi = ((u32)mac[0] << 8) | mac[1];
++	u32 lo = ((u32)mac[2] << 24) | ((u32)mac[3] << 16) |
++		 ((u32)mac[4] << 8) | mac[5];
++	u32 off = (u32)idx * 8;
++
++	if (idx <= 7) {
++		writel(lo, g->pp + off + 4);
++		writel((readl(g->pp + off + 8) & 0xffff0000) | hi,
++		       g->pp + off + 8);
++	} else {
++		writel(lo, g->pp + off + 0x460);
++		writel((readl(g->pp + off + 0x464) & 0xffff0000) | hi,
++		       g->pp + off + 0x464);
++	}
++}
++
++static void zx_pp_set_bits(u32 *buf, u32 bit, u32 val, u32 nbits)
++{
++	u32 i;
++
++	for (i = 0; i < nbits; i++) {
++		u32 w = (bit + i) >> 5;
++		u32 m = 1u << ((bit + i) & 31);
++
++		if ((val >> i) & 1)
++			buf[w] |= m;
++		else
++			buf[w] &= ~m;
++	}
++}
++
++static u16 zx_pp_crc16_poly(const u8 *data, int len, u32 poly)
++{
++	u32 crc = 0;
++	int i, b;
++
++	for (i = len - 1; i >= 0; i--) {
++		crc ^= (u32)data[i] << 24;
++		for (b = 0; b < 8; b++) {
++			if (crc & 0x80000000u)
++				crc = (crc << 1) ^ poly;
++			else
++				crc <<= 1;
++		}
++	}
++	return crc & 0xffff;
++}
++
++static int zx_pp_alloc_hash_addr(struct zx_pp_offload *o, const u32 *key,
++				 u16 *out)
++{
++	static const u32 polys[4] = {
++		0x04c11db7, 0x1edc6f41, 0xf4acfb13, 0x32583499
++	};
++	static const u16 bases[8] = {
++		0x000, 0x100, 0x200, 0x280, 0x300, 0x340, 0x380, 0x3c0
++	};
++	static const u8 masks[8] = {
++		0xff, 0xff, 0x7f, 0x7f, 0x3f, 0x3f, 0x3f, 0x3f
++	};
++	u8 buf[0x48 + 4] = {0};
++	u8 bytes[46];
++	u16 cand[4];
++	int i, a;
++
++	memcpy(buf, key, 0x48);
++	/* clear bits 24..26 of qword 7, matching stock key normalization */
++	buf[0x3b] &= ~0x7u;
++
++	for (i = 0; i < 23; i++) {
++		u32 bit = 0x6e + i * 16;
++		u32 v = 0;
++		int b;
++
++		for (b = 0; b < 16; b++) {
++			u32 p = bit + b;
++
++			if ((buf[p >> 3] >> (p & 7)) & 1)
++				v |= 1u << b;
++		}
++		bytes[2 * i] = v & 0xff;
++		bytes[2 * i + 1] = (v >> 8) & 0xff;
++	}
++	for (a = 0; a < 4; a++)
++		cand[a] = zx_pp_crc16_poly(bytes, 46, polys[a]);
++
++	for (a = 0; a < 8; a++) {
++		u16 raw = cand[a & 3];
++		u16 idx = (raw & masks[a]) + bases[a];
++
++		if (!test_and_set_bit(idx, o->hash_bitmap)) {
++			*out = idx;
++			return 0;
++		}
++	}
++	return -ENOSPC;
++}
++
++/*
++ * Stock zx_pp_offload_block_cb() uses two software selector tables for
++ * ordinary (non-VLAN/PPPoE) flows.  All such flows share tag entry 0 and
++ * selector entry 1; the selector entry points at OPC action slots 1..8
++ * and is referenced by the low 10 bits of CLA d[1].
++ */
++static int __maybe_unused zx_pp_plain_sel_get_locked(struct zx_pp_offload *o, u16 *idx)
++{
++	static const u32 action_words[8] = {
++		0x00000000, 0x00800000, 0, 0, 0, 0, 0, 0
++	};
++	int i, ret;
++
++	if (!o->plain_sel_active) {
++		/* tag table entry 0 (opcode 2), shared by all plain flows */
++		ret = zx_pp_opc_write_static(o->g, 0, 2, 0, 0, 0xff, 0);
++		if (ret)
++			return ret;
++		for (i = 0; i < 8; i++) {
++			ret = zx_pp_opc_write_static(o->g, 0, 3, i + 1,
++						     action_words[i], 0, 0);
++			if (ret)
++				return ret;
++		}
++		ret = zx_pp_opc_write_static(o->g, 0, 0, 1,
++					     0xf0008000u, 0xff, 0);
++		if (ret)
++			return ret;
++		o->plain_sel_active = true;
++	}
++	o->plain_sel_ref++;
++	*idx = 1;
++	return 0;
++}
++
++static void __maybe_unused zx_pp_plain_sel_put_locked(struct zx_pp_offload *o)
++{
++	if (!o->plain_sel_ref)
++		return;
++	if (!--o->plain_sel_ref)
++		o->plain_sel_active = false;
++}
++
++static s8 zx_pp_egress_acquire(struct zx_pp_offload *o, const u8 *mac)
++{
++	struct zx_pp_egress_ctx *e;
++	int i;
++
++	for (i = 1; i < ZX_PP_OFFLOAD_EGRESS_SLOTS; i++) {
++		e = &o->egress[i];
++		if (!e->valid)
++			continue;
++		if (e->snat_en || e->pppoe_en)
++			continue;
++		if (!ether_addr_equal(e->mac, mac))
++			continue;
++		e->ref++;
++		return i;
++	}
++	for (i = 1; i < ZX_PP_OFFLOAD_EGRESS_SLOTS; i++) {
++		e = &o->egress[i];
++		if (e->valid)
++			continue;
++		memset(e, 0, sizeof(*e));
++		e->valid = 1;
++		ether_addr_copy(e->mac, mac);
++		e->ref = 1;
++		zx_pp_write_onu_mac_pp(o->g, i, mac);
++		return i;
++	}
++	return -1;
++}
++
++static void zx_pp_egress_release(struct zx_pp_offload *o, int idx)
++{
++	struct zx_pp_egress_ctx *e;
++	u8 zero[ETH_ALEN] = {0};
++
++	if (idx < 1 || idx >= ZX_PP_OFFLOAD_EGRESS_SLOTS)
++		return;
++	e = &o->egress[idx];
++	if (!e->valid)
++		return;
++	if (--e->ref)
++		return;
++	memset(e, 0, sizeof(*e));
++	zx_pp_write_onu_mac_pp(o->g, idx, zero);
++	writel(0, o->g->pp + ((idx + 0xa0) & 0x1ff) * 4);
++	writel(0, o->g->pp + (idx + 0x30) * 4);
++}
++
++static s8 zx_pp_rx_mac_acquire(struct zx_pp_offload *o, const u8 *mac)
++{
++	struct zx_pp_rx_mac *r;
++	int i, free = -1;
++
++	if (is_zero_ether_addr(mac) || (mac[0] & 1))
++		return -1;
++	for (i = 0; i < ZX_PP_OFFLOAD_RX_MAC_SLOTS; i++) {
++		r = &o->rx_macs[i];
++		if (r->valid) {
++			if (ether_addr_equal(r->mac, mac)) {
++				r->ref++;
++				return i;
++			}
++		} else if (free < 0) {
++			free = i;
++		}
++	}
++	if (free < 0)
++		return -1;
++	r = &o->rx_macs[free];
++	memset(r, 0, sizeof(*r));
++	r->valid = 1;
++	ether_addr_copy(r->mac, mac);
++	r->ref = 1;
++	zx_pp_write_onu_mac_pp(o->g, free + 8, mac);
++	return free;
++}
++
++static void zx_pp_rx_mac_release(struct zx_pp_offload *o, int idx)
++{
++	struct zx_pp_rx_mac *r;
++	u8 zero[ETH_ALEN] = {0};
++
++	if (idx < 0 || idx >= ZX_PP_OFFLOAD_RX_MAC_SLOTS)
++		return;
++	r = &o->rx_macs[idx];
++	if (!r->valid)
++		return;
++	if (--r->ref)
++		return;
++	memset(r, 0, sizeof(*r));
++	zx_pp_write_onu_mac_pp(o->g, idx + 8, zero);
++}
++
++static int zx_pp_nh_acquire(struct zx_pp_offload *o, int bank, u32 dst_ip,
++			    const u8 *dst_mac, u16 *out)
++{
++	struct zx_pp_nh_entry *n;
++	u32 mac_hi, mac_lo;
++	int i, free = -1;
++
++	for (i = 0; i < ZX_PP_OFFLOAD_NH_SLOTS; i++) {
++		n = &o->nh[bank][i];
++		if (n->valid) {
++			if (n->dst_ip == dst_ip &&
++			    ether_addr_equal(n->dst_mac, dst_mac)) {
++				n->ref++;
++				*out = i;
++				return 0;
++			}
++		} else if (free < 0) {
++			free = i;
++		}
++	}
++	if (free < 0)
++		return -ENOSPC;
++	n = &o->nh[bank][free];
++	memset(n, 0, sizeof(*n));
++	n->valid = 1;
++	n->dst_ip = dst_ip;
++	ether_addr_copy(n->dst_mac, dst_mac);
++	n->ref = 1;
++	mac_hi = ((u32)dst_mac[2] << 24) | ((u32)dst_mac[3] << 16) |
++		 ((u32)dst_mac[4] << 8) | dst_mac[5];
++	mac_lo = ((u32)dst_mac[0] << 8) | dst_mac[1];
++	if (zx_pp_opc_write_static(o->g, bank, 1, free, dst_ip,
++				   mac_hi, mac_lo)) {
++		memset(n, 0, sizeof(*n));
++		return -EIO;
++	}
++	*out = free;
++	return 0;
++}
++
++static void zx_pp_nh_release(struct zx_pp_offload *o, int bank, u16 idx)
++{
++	struct zx_pp_nh_entry *n;
++
++	if (idx >= ZX_PP_OFFLOAD_NH_SLOTS)
++		return;
++	n = &o->nh[bank][idx];
++	if (!n->valid)
++		return;
++	if (--n->ref)
++		return;
++	memset(n, 0, sizeof(*n));
++}
++
++static void zx_pp_sync_cla_mode_locked(struct zx_pp_offload *o)
++{
++	struct zx_eth *g = o->g;
++	u32 buf[18];
++	int i;
++
++	if (!o->enabled || !o->flows_active) {
++		if (o->hw_cla_active) {
++			memset(buf, 0, sizeof(buf));
++			for (i = 0; i < 16; i++)
++				zx_pp_cla_write(g, 0, i, buf, 18);
++			writel(o->saved4050, g->pp + 0x4050);
++			writel(o->saved4088, g->pp + 0x4088);
++			o->hw_cla_active = false;
++		}
++		writel(0, g->pp + 0x4174);
++		writel(1, g->pp + 0x408c);
++		writel(o->saved4048, g->pp + 0x4048);
++		return;
++	}
++
++	if (!o->hw_cla_active) {
++		u32 u1 = ((o->saved4088 & 0x3f0) ? (o->saved4088 & 0x3f0) : 0x75) | 5;
++		u32 c = 0, d = 0x100, e = 0x20000, f = 0x3000000;
++
++		for (i = 0; i < 16; i++) {
++			memset(buf, 0, sizeof(buf));
++			if (i <= 13) {
++				buf[0] = d | f | c | e;
++				buf[1] = (d + 0x400) | (c + 4) |
++					 (f + 0x4000000) | (e + 0x40000);
++				buf[2] = buf[0] | 0x80808080;
++				buf[3] = buf[1] | 0x80808080;
++				buf[4] = 0x140000;
++				if (!((0x2001UL >> i) & 1)) {
++					buf[4] = 0x1400f0;
++					if (i == 0xb)
++						buf[4] = 0x1400f3;
++					else if (i == 0xc)
++						buf[4] = 0x1400fc;
++				}
++			} else {
++				buf[4] = 0x40000;
++			}
++			if (zx_pp_cla_write(g, 0, i, buf, 18))
++				break;
++			c += 8;
++			d += 0x800;
++			e += 0x80000;
++			f += 0x8000000;
++		}
++		if (i < 0x10)
++			return;
++		writel(0x7fff479e, g->pp + 0x4050);
++		writel(u1, g->pp + 0x4088);
++		writel(1, g->pp + 0x408c);
++		writel(0, g->pp + 0x4174);
++		o->hw_cla_active = true;
++	}
++	if (o->dn_flows)
++		writel((o->saved4048 & 0xffff3ff6u) | 0x33810, g->pp + 0x4048);
++	else
++		writel((o->saved4048 & 0xffff7ff6u) | 0x37810, g->pp + 0x4048);
++}
++
++static struct zx_pp_flow *zx_pp_flow_lookup_locked(struct zx_pp_offload *o,
++						   unsigned long cookie)
++{
++	struct zx_pp_flow *f;
++	u32 b = (cookie * 0x61c8864680b583ebULL) >> 54;
++
++	hlist_for_each_entry(f, &o->buckets[b], hnode) {
++		if (f->cookie == cookie)
++			return f;
++	}
++	return NULL;
++}
++
++static int zx_pp_flow_remove_locked(struct zx_pp_offload *o,
++				    struct zx_pp_flow *f)
++{
++	u32 zero[18] = {0};
++	u32 z1[2] = {0};
++
++	zx_pp_cla_write(o->g, 2, f->hash, zero, 18);
++	zx_pp_cla_write(o->g, 0x1c, f->hash + 1, z1, 2);
++	zx_pp_cla_write(o->g, 0x1d + f->bank, f->hash, zero, 1);
++	if (f->nh_idx < ZX_PP_OFFLOAD_NH_SLOTS)
++		zx_pp_nh_release(o, f->bank, f->nh_idx);
++	zx_pp_egress_release(o, f->egress_idx);
++	zx_pp_rx_mac_release(o, f->rx_mac1);
++	zx_pp_rx_mac_release(o, f->rx_mac2);
++	clear_bit(f->hash, o->hash_bitmap);
++	hlist_del_init(&f->hnode);
++	list_del(&f->list);
++	if (f->bank)
++		o->dn_flows--;
++	o->flows_active--;
++	o->deleted++;
++	kfree(f);
++	zx_pp_sync_cla_mode_locked(o);
++	return 0;
++}
++
++static int zx_pp_flow_replace_locked(struct zx_pp_offload *o,
++				     struct zx_pp_block_priv *priv,
++				     struct flow_cls_offload *cls)
++{
++	struct netlink_ext_ack *extack = cls->common.extack;
++	const struct flow_rule *rule = cls->rule;
++	const struct flow_action *action = &rule->action;
++	const struct flow_action_entry *act;
++	struct flow_match_control ctrl;
++	struct flow_match_basic basic;
++	struct flow_match_ipv4_addrs ip4;
++	struct flow_match_ports ports;
++	struct flow_match_eth_addrs eth;
++	struct zx_pp_flow *exist, *f;
++	struct net_device *out_dev = NULL;
++	u32 d[18] = {0}, hash;
++	u8 dst_mac[ETH_ALEN], src_mac[ETH_ALEN];
++	u8 in_mac[ETH_ALEN];
++	u32 dst_ip, src_ip, ip_proto;
++	u16 sport, dport, hash_idx, nh_idx;
++	int out_port = -1;
++	int i, ret;
++	u32 bucket;
++
++	if (!o->enabled) {
++		NL_SET_ERR_MSG_MOD(extack, "zx279131: PP offload disabled");
++		return -EOPNOTSUPP;
++	}
++	if (priv->in_port >= ZX_ETH_PORTS) {
++		NL_SET_ERR_MSG_MOD(extack, "zx279131: bad input port");
++		return -EOPNOTSUPP;
++	}
++	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ETH_ADDRS)) {
++		NL_SET_ERR_MSG_MOD(extack,
++			"zx279131: need basic/ports/eth dst+src match");
++		return -EOPNOTSUPP;
++	}
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
++		flow_rule_match_control(rule, &ctrl);
++		if (ctrl.mask->flags) {
++			NL_SET_ERR_MSG_MOD(extack,
++				"zx279131: control flags not supported");
++			return -EOPNOTSUPP;
++		}
++	}
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN) ||
++	    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN) ||
++	    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PPPOE) ||
++	    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_NUM_OF_VLANS)) {
++		NL_SET_ERR_MSG_MOD(extack,
++			"zx279131: VLAN/PPPoE match not supported yet");
++		return -EOPNOTSUPP;
++	}
++	flow_rule_match_basic(rule, &basic);
++	if (basic.mask->n_proto != htons(0xffff) || basic.mask->ip_proto != 0xff) {
++		NL_SET_ERR_MSG_MOD(extack,
++			"zx279131: basic n_proto/ip_proto must be exact");
++		return -EOPNOTSUPP;
++	}
++	ip_proto = basic.key->ip_proto;
++	if (ip_proto != IPPROTO_TCP && ip_proto != IPPROTO_UDP) {
++		NL_SET_ERR_MSG_MOD(extack, "zx279131: only TCP/UDP supported");
++		return -EOPNOTSUPP;
++	}
++	if (basic.key->n_proto != htons(ETH_P_IP)) {
++		NL_SET_ERR_MSG_MOD(extack,
++			"zx279131: only IPv4 supported in this build");
++		return -EOPNOTSUPP;
++	}
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV6_ADDRS) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS)) {
++		NL_SET_ERR_MSG_MOD(extack, "zx279131: IPv4 addrs required");
++		return -EOPNOTSUPP;
++	}
++	flow_rule_match_ipv4_addrs(rule, &ip4);
++	if (ip4.mask->src != 0xffffffffu || ip4.mask->dst != 0xffffffffu) {
++		NL_SET_ERR_MSG_MOD(extack,
++			"zx279131: exact IPv4 src/dst required");
++		return -EOPNOTSUPP;
++	}
++	flow_rule_match_ports(rule, &ports);
++	if (ports.mask->src != 0xffff || ports.mask->dst != 0xffff) {
++		NL_SET_ERR_MSG_MOD(extack,
++			"zx279131: exact TCP/UDP src/dst ports required");
++		return -EOPNOTSUPP;
++	}
++	flow_rule_match_eth_addrs(rule, &eth);
++	if (!is_valid_ether_addr(eth.key->dst) ||
++	    !is_valid_ether_addr(eth.key->src) ||
++	    memchr_inv(eth.mask->dst, 0xff, ETH_ALEN) ||
++	    memchr_inv(eth.mask->src, 0xff, ETH_ALEN)) {
++		NL_SET_ERR_MSG_MOD(extack,
++			"zx279131: exact valid eth dst/src match required");
++		return -EOPNOTSUPP;
++	}
++	ether_addr_copy(dst_mac, eth.key->dst);
++	ether_addr_copy(src_mac, eth.key->src);
++	flow_action_for_each(i, act, action) {
++		switch (act->id) {
++		case FLOW_ACTION_REDIRECT:
++			if (out_dev) {
++				NL_SET_ERR_MSG_MOD(extack,
++					"zx279131: multiple redirects unsupported");
++				return -EOPNOTSUPP;
++			}
++			out_dev = act->dev;
++			break;
++		case FLOW_ACTION_CSUM:
++			break;
++		default:
++			NL_SET_ERR_MSG_MOD(extack,
++				"zx279131: only redirect/csum actions supported yet");
++			return -EOPNOTSUPP;
++		}
++	}
++	if (!out_dev) {
++		NL_SET_ERR_MSG_MOD(extack, "zx279131: redirect action required");
++		return -EOPNOTSUPP;
++	}
++	for (i = 0; i < ZX_ETH_PORTS; i++) {
++		if (o->g->ports[i] && o->g->ports[i]->netdev == out_dev) {
++			out_port = i;
++			break;
++		}
++	}
++	if (out_port < 0 && strncmp(out_dev->name, "pon", 3) == 0)
++		out_port = 7;
++	if (out_port < 0) {
++		NL_SET_ERR_MSG_MOD(extack, "zx279131: unsupported redirect target");
++		return -EOPNOTSUPP;
++	}
++
++	mutex_lock(&o->lock);
++	exist = zx_pp_flow_lookup_locked(o, cls->cookie);
++	if (exist) {
++		mutex_unlock(&o->lock);
++		NL_SET_ERR_MSG_MOD(extack, "zx279131: duplicate cookie");
++		return -EEXIST;
++	}
++	f = kzalloc(sizeof(*f), GFP_KERNEL);
++	if (!f) {
++		o->failed++;
++		mutex_unlock(&o->lock);
++		return -ENOMEM;
++	}
++	f->cookie = cls->cookie;
++	f->bank = 0;
++	f->in_port = priv->in_port;
++	f->out_port = out_port;
++	f->ipv6 = 0;
++	f->eth_match = 1;
++	/*
++	 * Stock qdisc path (stock_flag=1): plain IPv4 uses the per-ingress-port
++	 * selector rule = (in_port + 1) * 4 + 2, VLAN count 0.
++	 */
++	f->rule = ((u32)(priv->in_port + 1) << 2) + 2;
++	f->sel_idx = 0;
++	f->egress_idx = -1;
++	f->rx_mac1 = -1;
++	f->rx_mac2 = -1;
++	f->nh_idx = 0xffff;
++
++	dst_ip = ntohl(ip4.key->dst);
++	src_ip = ntohl(ip4.key->src);
++	sport = ntohs(ports.key->src);
++	dport = ntohs(ports.key->dst);
++
++	f->egress_idx = zx_pp_egress_acquire(o, src_mac);
++	if (f->egress_idx < 0) {
++		ret = -ENOSPC;
++		goto err;
++	}
++	if (priv->dev)
++		ether_addr_copy(in_mac, priv->dev->dev_addr);
++	else
++		ether_addr_copy(in_mac, priv->in_mac);
++	f->rx_mac1 = zx_pp_rx_mac_acquire(o, in_mac);
++	if (f->rx_mac1 < 0) {
++		ret = -ENOSPC;
++		goto err;
++	}
++	f->rx_mac2 = zx_pp_rx_mac_acquire(o, dst_mac);
++	if (f->rx_mac2 < 0) {
++		ret = -ENOSPC;
++		goto err;
++	}
++
++	ret = zx_pp_nh_acquire(o, 0, 0, dst_mac, &nh_idx);
++	if (ret)
++		goto err;
++	f->nh_idx = nh_idx;
++
++	d[0] = ((u32)(priv->in_port & 0x1f) << 9) |
++	       ((u32)out_port << 4) | 0x40000084u;
++	d[1] = ((u32)out_port << 31) | 0x38008000u;
++	d[2] = 0x040479e4u | ((u32)out_port >> 1);
++	d[14] = (u32)f->rule << 16;
++	d[15] = ((u32)(f->egress_idx & 0xf) << 27) |
++		((u32)(nh_idx & 0x1ff) << 18);
++	zx_pp_set_bits(d, 0x6e, ip_proto, 8);
++	zx_pp_set_bits(d, 0x7e, dst_ip >> 16, 16);
++	zx_pp_set_bits(d, 0x8e, dst_ip & 0xffff, 16);
++	zx_pp_set_bits(d, 0x9e, src_ip >> 16, 16);
++	zx_pp_set_bits(d, 0xae, src_ip & 0xffff, 16);
++	zx_pp_set_bits(d, 0xbe, dport, 16);
++	zx_pp_set_bits(d, 0xce, sport, 16);
++
++	ret = zx_pp_alloc_hash_addr(o, d, &hash_idx);
++	if (ret)
++		goto err;
++	hash = hash_idx;
++	f->hash = hash_idx;
++	d[16] = (((hash + 1) & 0x7ff) << 20) | 3 | 0x80000000u;
++	d[17] = 1;
++	pr_debug("zx279131 flow in=%d out=%d hash=%u eg=%d nh=%u rule=0x%x d0=%08x d1=%08x d2=%08x d14=%08x d15=%08x d16=%08x\n",
++		priv->in_port, out_port, hash, f->egress_idx, nh_idx, f->rule,
++		d[0], d[1], d[2], d[14], d[15], d[16]);
++
++	{
++		u32 z[2] = {0};
++
++		ret = zx_pp_cla_write(o->g, 0x1c, hash + 1, z, 2);
++		if (!ret)
++			ret = zx_pp_cla_write(o->g, 0x1d, hash, z, 1);
++		if (!ret)
++			ret = zx_pp_cla_write(o->g, 2, hash, d, 18);
++	}
++	if (ret) {
++		clear_bit(hash, o->hash_bitmap);
++		goto err;
++	}
++	bucket = (cls->cookie * 0x61c8864680b583ebULL) >> 54;
++	hlist_add_head(&f->hnode, &o->buckets[bucket]);
++	list_add_tail(&f->list, &o->active_flows);
++	o->flows_active++;
++	if (f->bank)
++		o->dn_flows++;
++	o->added++;
++	f->ifindex = priv->dev ? priv->dev->ifindex : 0;
++	zx_pp_sync_cla_mode_locked(o);
++	mutex_unlock(&o->lock);
++	return 0;
++
++err:
++	zx_pp_rx_mac_release(o, f->rx_mac1);
++	zx_pp_rx_mac_release(o, f->rx_mac2);
++	if (f->nh_idx < ZX_PP_OFFLOAD_NH_SLOTS)
++		zx_pp_nh_release(o, f->bank, f->nh_idx);
++	zx_pp_egress_release(o, f->egress_idx);
++	o->failed++;
++	kfree(f);
++	mutex_unlock(&o->lock);
++	NL_SET_ERR_MSG_MOD(extack, "zx279131: failed to program PP flow");
++	return ret;
++}
++
++static int zx_pp_setup_tc_block_cb(enum tc_setup_type type, void *type_data,
++				   void *cb_priv)
++{
++	struct zx_pp_block_priv *priv = cb_priv;
++	struct zx_pp_offload *o = priv->off;
++	struct flow_cls_offload *cls = type_data;
++	struct zx_pp_flow *f;
++	int ret = 0;
++
++	if (type != TC_SETUP_CLSFLOWER)
++		return -EOPNOTSUPP;
++	if (cls->common.chain_index) {
++		NL_SET_ERR_MSG_MOD(cls->common.extack,
++				   "zx279131: chains unsupported");
++		return -EOPNOTSUPP;
++	}
++	switch (cls->command) {
++	case FLOW_CLS_REPLACE:
++		return zx_pp_flow_replace_locked(o, priv, cls);
++	case FLOW_CLS_DESTROY:
++		mutex_lock(&o->lock);
++		f = zx_pp_flow_lookup_locked(o, cls->cookie);
++		if (f)
++			ret = zx_pp_flow_remove_locked(o, f);
++		mutex_unlock(&o->lock);
++		return ret;
++	case FLOW_CLS_STATS:
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static void zx_pp_block_priv_release(void *cb_priv)
++{
++	kfree(cb_priv);
++}
++
++static int zx_pp_setup_tc_block(struct net_device *dev,
++				struct flow_block_offload *f)
++{
++	struct zx_port_priv *pp = netdev_priv(dev);
++	struct zx_eth *g = pp->g;
++	struct zx_pp_offload *o = g->offload;
++	struct zx_pp_block_priv *priv;
++	struct flow_block_cb *cb;
++	flow_setup_cb_t *setup_cb = zx_pp_setup_tc_block_cb;
++
++	if (!o || f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
++		return -EOPNOTSUPP;
++	f->driver_block_list = &o->block_cb_list;
++	switch (f->command) {
++	case FLOW_BLOCK_BIND:
++		cb = flow_block_cb_lookup(f->block, setup_cb, dev);
++		if (cb) {
++			flow_block_cb_incref(cb);
++			return 0;
++		}
++		priv = kzalloc(sizeof(*priv), GFP_KERNEL);
++		if (!priv)
++			return -ENOMEM;
++		priv->off = o;
++		priv->dev = dev;
++		priv->in_port = pp->port;
++		ether_addr_copy(priv->in_mac, dev->dev_addr);
++		if (netif_is_bridge_port(dev)) {
++			struct net_device *master;
++
++			rcu_read_lock();
++			master = netdev_master_upper_dev_get_rcu(dev);
++			if (master)
++				ether_addr_copy(priv->in_mac, master->dev_addr);
++			rcu_read_unlock();
++		}
++		priv->stock_flag = 1;
++		pr_debug("zx279131 tc port=%u in_mac=%pM stock_flag=%u\n",
++			 priv->in_port, priv->in_mac, priv->stock_flag);
++		cb = flow_block_cb_alloc(setup_cb, dev, priv,
++					 zx_pp_block_priv_release);
++		if (IS_ERR(cb)) {
++			kfree(priv);
++			return PTR_ERR(cb);
++		}
++		flow_block_cb_incref(cb);
++		flow_block_cb_add(cb, f);
++		list_add_tail(&cb->driver_list, &o->block_cb_list);
++		return 0;
++	case FLOW_BLOCK_UNBIND:
++		cb = flow_block_cb_lookup(f->block, setup_cb, dev);
++		if (!cb)
++			return -ENOENT;
++		if (!flow_block_cb_decref(cb)) {
++			flow_block_cb_remove(cb, f);
++			list_del(&cb->driver_list);
++		}
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static int zx_setup_tc(struct net_device *dev, enum tc_setup_type type,
++		       void *type_data)
++{
++	if (type != TC_SETUP_BLOCK)
++		return -EOPNOTSUPP;
++	return zx_pp_setup_tc_block(dev, type_data);
++}
++
++static void zx_pp_offload_flush_all_locked(struct zx_pp_offload *o)
++{
++	struct zx_pp_flow *f, *tmp;
++
++	list_for_each_entry_safe(f, tmp, &o->active_flows, list)
++		zx_pp_flow_remove_locked(o, f);
++}
++
++static int zx_pp_offload_debugfs_show(struct seq_file *m, void *v)
++{
++	struct zx_pp_offload *o = m->private;
++	struct zx_pp_flow *f;
++	int i = 0;
++
++	mutex_lock(&o->lock);
++	seq_printf(m, "enabled=%d hw_cla_active=%d flows=%u dn=%u added=%llu deleted=%llu failed=%llu\n",
++		   o->enabled, o->hw_cla_active, o->flows_active, o->dn_flows,
++		   o->added, o->deleted, o->failed);
++	seq_printf(m, "saved: 4048=%08x 4050=%08x 4088=%08x 408c=%08x 4174=%08x\n",
++		   o->saved4048, o->saved4050, o->saved4088, o->saved408c,
++		   o->saved4174);
++	seq_printf(m, "live: 4048=%08x 404c=%08x 4050=%08x 4088=%08x 408c=%08x 4174=%08x\n",
++		   readl(o->g->pp + 0x4048), readl(o->g->pp + 0x404c),
++		   readl(o->g->pp + 0x4050), readl(o->g->pp + 0x4088),
++		   readl(o->g->pp + 0x408c), readl(o->g->pp + 0x4174));
++	list_for_each_entry(f, &o->active_flows, list) {
++		u32 d[18];
++		int j;
++
++		seq_printf(m, "flow[%d] cookie=%016lx hash=%u in=%u out=%u sel=%u rule=%u nh=%u egress=%d rx1=%d rx2=%d\n",
++			   i++, f->cookie, f->hash, f->in_port, f->out_port,
++			   f->sel_idx, f->rule, f->nh_idx, f->egress_idx,
++			   f->rx_mac1, f->rx_mac2);
++		memset(d, 0, sizeof(d));
++		if (!zx_pp_cla_read_words(o->g, 0x5c, f->hash, d, 18)) {
++			seq_puts(m, "  cla:");
++			for (j = 0; j < 18; j++)
++				seq_printf(m, " %08x", d[j]);
++			seq_putc(m, '\n');
++		} else {
++			seq_puts(m, "  cla: read failed\n");
++		}
++	}
++	mutex_unlock(&o->lock);
++	return 0;
++}
++
++static int zx_pp_offload_debugfs_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, zx_pp_offload_debugfs_show, inode->i_private);
++}
++
++static const struct file_operations zx_pp_offload_debugfs_fops = {
++	.owner = THIS_MODULE,
++	.open = zx_pp_offload_debugfs_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static int zx_pp_offload_init(struct zx_eth *g)
++{
++	struct zx_pp_offload *o;
++
++	o = kzalloc(sizeof(*o), GFP_KERNEL);
++	if (!o)
++		return -ENOMEM;
++	o->g = g;
++	mutex_init(&o->lock);
++	for (int i = 0; i < ZX_PP_OFFLOAD_HASH_BUCKETS; i++)
++		INIT_HLIST_HEAD(&o->buckets[i]);
++	INIT_LIST_HEAD(&o->active_flows);
++	INIT_LIST_HEAD(&o->block_cb_list);
++	bitmap_zero(o->hash_bitmap, ZX_PP_OFFLOAD_HASH_BUCKETS);
++	o->saved4048 = readl(g->pp + 0x4048);
++	o->saved4050 = readl(g->pp + 0x4050);
++	o->saved4088 = readl(g->pp + 0x4088);
++	o->saved408c = readl(g->pp + 0x408c);
++	o->saved4174 = readl(g->pp + 0x4174);
++	o->enabled = true;
++	o->hw_cla_active = false;
++	o->debugfs_dir = debugfs_create_dir("zx279131_pp_offload", NULL);
++	if (IS_ERR(o->debugfs_dir))
++		o->debugfs_dir = NULL;
++	if (o->debugfs_dir)
++		debugfs_create_file("status", 0444, o->debugfs_dir, o,
++				    &zx_pp_offload_debugfs_fops);
++	g->offload = o;
++	dev_info(g->dev, "PP offload context ready (4048=%08x 4050=%08x 4088=%08x 408c=%08x 4174=%08x)\n",
++		 o->saved4048, o->saved4050, o->saved4088, o->saved408c,
++		 o->saved4174);
++	return 0;
++}
++
++static void zx_pp_offload_exit(struct zx_eth *g)
++{
++	struct zx_pp_offload *o = g->offload;
++
++	if (!o)
++		return;
++	debugfs_remove_recursive(o->debugfs_dir);
++	mutex_lock(&o->lock);
++	zx_pp_offload_flush_all_locked(o);
++	o->enabled = false;
++	zx_pp_sync_cla_mode_locked(o);
++	mutex_unlock(&o->lock);
++	g->offload = NULL;
++	kfree(o);
 +}
 +
 +static int zx_eth_probe(struct platform_device *pdev)
@@ -1589,6 +2595,10 @@ exposes RCU-safe PON RX hook registration with context passthrough.
 +		 readl(g->pp + 0x4048), readl(g->pp + 0x408c),
 +		 readl(g->pp + 0x4174));
 +
++	ret = zx_pp_offload_init(g);
++	if (ret)
++		return dev_err_probe(dev, ret, "PP dynamic offload init failed\n");
++
 +	/* Create board-configured GE port netdevs */
 +	for (i = 0; i < ZX_ETH_PORTS; i++) {
 +		struct net_device *ndev;
@@ -1612,6 +2622,8 @@ exposes RCU-safe PON RX hook registration with context passthrough.
 +		priv->speed = -1;
 +		priv->link = 0xff;
 +		ndev->netdev_ops = &zx_netdev_ops;
++		ndev->hw_features |= NETIF_F_HW_TC;
++		ndev->features |= NETIF_F_HW_TC;
 +		eth_zero_addr(mac);
 +		ether_addr_copy(mac, base_mac);
 +		mac[5] = base_mac[5] + i;
@@ -1638,6 +2650,7 @@ exposes RCU-safe PON RX hook registration with context passthrough.
 +			g->ports[i] = NULL;
 +		}
 +	}
++	zx_pp_offload_exit(g);
 +	return ret;
 +}
 +
@@ -1655,6 +2668,7 @@ exposes RCU-safe PON RX hook registration with context passthrough.
 +			g->ports[i] = NULL;
 +		}
 +	}
++	zx_pp_offload_exit(g);
 +	if (g->dummy) {
 +		netif_napi_del(&g->napi);
 +		free_netdev(g->dummy);

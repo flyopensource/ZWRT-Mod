@@ -32,7 +32,8 @@ define Device/cmdc_dcmg150
 	wpad-openssl \
 	zte-wlan-caldata \
 	zte-fttrd \
-	luci-app-zte-fttr
+	luci-app-zte-fttr \
+	$(ZTE_WIFI_MESH_PACKAGES)
   SUPPORTED_DEVICES := cmdc,dcmg150
   # Hold back persistent flash images until on-device sysupgrade + rollback
   # verification is confirmed (initramfs still builds).

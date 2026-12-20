@@ -1,0 +1,45 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# zte-pond event hook (/sbin/hotplug-call zte-pon): NPU bridge offload for
+# a bare pon bridged into br-lan on an FTTR slave.
+#
+# npu_pon.l2br_gpon_untagged is runtime only and resets on every boot:
+# offload only behind an authenticated ZWRT master (OLT equipment ID
+# ZWRT-FTTR*), CPU path behind any other OLT or unauthenticated link.
+# Independent of the mesh daemon in use.
+
+[ -n "$ACTION" ] || exit 0
+
+L2BR=/sys/module/npu_pon/parameters/l2br_gpon_untagged
+[ -e "$L2BR" ] || exit 0
+
+sanitize_tok() {
+	printf '%s' "$1" | LC_ALL=C tr -cd 'A-Za-z0-9._:-'
+}
+
+ACTION="$(sanitize_tok "$ACTION")"
+OLT_EQUIPMENT_ID="$(sanitize_tok "$OLT_EQUIPMENT_ID" | cut -c1-20)"
+AUTH_STATUS="$(sanitize_tok "$AUTH_STATUS")"
+[ -n "$AUTH_STATUS" ] || AUTH_STATUS="0"
+
+case "$ACTION:$AUTH_STATUS:$OLT_EQUIPMENT_ID" in
+	fttr_ready:1:ZWRT-FTTR*)
+		# netifd may add pon to br-lan after O5
+		(
+			i=0
+			while [ "$i" -lt 30 ]; do
+				if [ -e /sys/class/net/br-lan/brif/pon ]; then
+					[ "$(cat "$L2BR")" = "Y" ] || echo Y > "$L2BR"
+					break
+				fi
+				sleep 2
+				i=$((i + 1))
+			done
+		) </dev/null >/dev/null 2>&1 &
+		;;
+	fttr_ready:*)
+		[ "$(cat "$L2BR")" = "N" ] || echo N > "$L2BR"
+		;;
+esac
+
+exit 0

@@ -169,7 +169,7 @@
 			reg = <0x0 0x01000000 0x0 0x80000>,
 			      <0x0 0x01080000 0x0 0x80000>;
 			reg-names = "denali_reg", "nand_data";
-			interrupts = <GIC_SPI 0 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts = <GIC_SPI 35 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&nand_wclk>, <&nand_xclk>, <&nand_ecc_clk>;
 			clock-names = "nand", "nand_x", "ecc";
 			bbt-use-ram;
@@ -224,14 +224,11 @@
 		gpio1: gpio@10d10040 {
 			compatible = "zte,zx279133-gpio";
 			reg = <0x0 0x10d10040 0x0 0x40>;
-			interrupts = <GIC_SPI 35 IRQ_TYPE_LEVEL_HIGH>;
 			gpio-controller;
 			#gpio-cells = <2>;
 			gpio-ranges = <&pinctrl 0 16 9>, <&pinctrl 9 66 4>,
 				      <&pinctrl 13 25 3>;
 			ngpios = <16>;
-			interrupt-controller;
-			#interrupt-cells = <2>;
 		};
 
 		gpio2: gpio@10d10080 {

@@ -9,6 +9,8 @@ firmware hotplug). Without the property nothing changes.
 
 Taken from the Heroicus ZWRT-G100S-17N3 fork (v1.4.4, GPL-2.0-only).
 
+diff --git a/eeprom.c b/eeprom.c
+index 28dbda6..efc0dbf 100644
 --- a/eeprom.c
 +++ b/eeprom.c
 @@ -8,6 +8,7 @@
@@ -56,7 +58,7 @@ Taken from the Heroicus ZWRT-G100S-17N3 fork (v1.4.4, GPL-2.0-only).
  static int mt76_get_of_eeprom_data(struct mt76_dev *dev, void *eep, int len)
  {
  	struct device_node *np = dev->dev->of_node;
-@@ -159,6 +190,10 @@ static int mt76_get_of_eeprom(struct mt7
+@@ -159,6 +190,10 @@ static int mt76_get_of_eeprom(struct mt76_dev *dev, void *eep, int len)
  	if (!np)
  		return -ENOENT;
  

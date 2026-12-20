@@ -77,7 +77,7 @@ static struct rp_cfg {
 	int listen_port;
 	int slave_port;
 	int debug;
-	int mesh_enable;	/* -1 = follow zte_mesh.global.enabled */
+	int mesh_enable;	/* -1 = follow zmesh (or zte_mesh) .global.enabled */
 	bool push_meshcfg;
 	bool push_wanled;
 	bool push_ouisn;
@@ -647,23 +647,35 @@ static int send_event(struct rp_slave *s, uint32_t event, const void *body,
 /* ------------------------------------------------------------------ */
 /* registration pushes (stock FTTR_reg_event_deal_with)                */
 
+/* 1/0 from a UCI option, -1 when the option or its package is absent */
+static int uci_get_bool(struct uci_context *u, const char *opt)
+{
+	char path[64];
+	struct uci_ptr p;
+
+	snprintf(path, sizeof(path), "%s", opt);
+	if (uci_lookup_ptr(u, &p, path, true) || !(p.flags & UCI_LOOKUP_COMPLETE) ||
+	    !p.o || p.o->type != UCI_TYPE_STRING)
+		return -1;
+	return atoi(p.o->v.string) ? 1 : 0;
+}
+
 static int mesh_enabled(void)
 {
 	struct uci_context *u;
-	struct uci_ptr p;
-	char path[] = "zte_mesh.global.enabled";
-	int on = 0;
+	int on;
 
 	if (cfg.mesh_enable >= 0)
 		return cfg.mesh_enable;
 	u = uci_alloc_context();
 	if (!u)
 		return 0;
-	if (!uci_lookup_ptr(u, &p, path, true) && (p.flags & UCI_LOOKUP_COMPLETE) &&
-	    p.o && p.o->type == UCI_TYPE_STRING)
-		on = atoi(p.o->v.string) ? 1 : 0;
+	/* zmesh, then the legacy zte-meshd config kept across sysupgrade */
+	on = uci_get_bool(u, "zmesh.global.enabled");
+	if (on < 0)
+		on = uci_get_bool(u, "zte_mesh.global.enabled");
 	uci_free_context(u);
-	return on;
+	return on > 0;
 }
 
 static void push_registration(struct rp_slave *s)

@@ -18,7 +18,7 @@
 #    (MDIO0 0xb..0xd) + 1x USB 3.0 (dual xHCI) + MT7916 Wi-Fi 6 (dual PCIe HIF,
 #    kmod-mt7915e + zte-wlan-caldata) + XG-PON BOSA on I2C0.
 #  - FTTR downstream mini-OLT: ZX279201 companion + UX3326 BoB on p0-8/p0-9
-#    (i2c-gpio), UX3326 reset via ZX279201 GPIO6; zte-fttrd/zte-meshd expose
+#    (i2c-gpio), UX3326 reset via ZX279201 GPIO6; zte-fttrd/zmeshd expose
 #    fttr0 and the FTTR mesh control plane.
 #
 # Persistent zxboot-ubi scheme (same as STAR SG350H / CMDC HX5-9saLite /
@@ -40,9 +40,8 @@ define Device/cmcc_fxm6000
 	wpad-openssl \
 	zte-wlan-caldata \
 	zte-fttrd \
-	zte-meshd \
 	luci-app-zte-fttr \
-	luci-app-zte-mesh
+	$(ZTE_WIFI_MESH_PACKAGES)
   SUPPORTED_DEVICES := cmcc,fxm6000
   # Hold back persistent flash images until on-device sysupgrade + rollback
   # and zwrt-ppu-selftest verification are reported (initramfs still builds).

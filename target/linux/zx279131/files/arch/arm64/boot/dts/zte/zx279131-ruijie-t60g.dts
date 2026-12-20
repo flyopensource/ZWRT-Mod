@@ -107,12 +107,20 @@
 };
 
 /*
- * Keep NAND disabled while T60G boots from an initramfs FIT image.
- * All 14 stock partitions (256 MiB, 128 KiB erase block) are recorded
- * read-only until Denali NAND write/ECC is verified on real hardware.
+ * Denali raw NAND (Toshiba 256 MiB, 2 KiB pages, 64 B OOB).
+ * Keep the controller read-only for bring-up: this lets Linux probe the
+ * chip, select the stock ECC geometry and expose the stock partition map
+ * without writing to flash.  Offsets and sizes mirror the OEM dmesg map.
  */
+/*
+ * On ZX279131/T60G, GIC SPI 35 is wired to the Denali NAND controller.
+ * Do not let GPIO bank 1 claim the same SPI as a chained interrupt.
+ * The bank remains available as a plain GPIO controller for board pins.
+ */
+
 &nand {
-	status = "disabled";
+	status = "okay";
+	read-only;
 	#address-cells = <1>;
 	#size-cells = <1>;
 
@@ -128,38 +136,38 @@
 		};
 
 		partition@200000 {
-			label = "parameter tags";
-			reg = <0x00200000 0x00400000>;
-			read-only;
-		};
-
-		partition@600000 {
 			label = "kernel0";
-			reg = <0x00600000 0x02000000>;
+			reg = <0x00200000 0x02000000>;
 			read-only;
 		};
 
-		partition@2600000 {
-			label = "middleware";
-			reg = <0x02600000 0x00400000>;
-			read-only;
-		};
-
-		partition@2a00000 {
-			label = "usercfg";
-			reg = <0x02a00000 0x00800000>;
-			read-only;
-		};
-
-		partition@3200000 {
+		partition@2200000 {
 			label = "kernel1";
-			reg = <0x03200000 0x02000000>;
+			reg = <0x02200000 0x02000000>;
 			read-only;
 		};
 
-		partition@5200000 {
+		partition@4200000 {
 			label = "others";
-			reg = <0x05200000 0x00600000>;
+			reg = <0x04200000 0x00600000>;
+			read-only;
+		};
+
+		partition@4800000 {
+			label = "parameter tags";
+			reg = <0x04800000 0x00400000>;
+			read-only;
+		};
+
+		partition@4c00000 {
+			label = "usercfg";
+			reg = <0x04c00000 0x00800000>;
+			read-only;
+		};
+
+		partition@5400000 {
+			label = "middleware";
+			reg = <0x05400000 0x00400000>;
 			read-only;
 		};
 
@@ -176,26 +184,26 @@
 		};
 
 		partition@5e00000 {
-			label = "osgi";
-			reg = <0x05e00000 0x01e00000>;
-			read-only;
-		};
-
-		partition@7c00000 {
-			label = "plugin_data";
-			reg = <0x07c00000 0x06300000>;
-			read-only;
-		};
-
-		partition@df00000 {
-			label = "osgi1";
-			reg = <0x0df00000 0x01e00000>;
-			read-only;
-		};
-
-		partition@fd00000 {
 			label = "phoneapp1";
-			reg = <0x0fd00000 0x00200000>;
+			reg = <0x05e00000 0x00200000>;
+			read-only;
+		};
+
+		partition@6000000 {
+			label = "osgi";
+			reg = <0x06000000 0x01e00000>;
+			read-only;
+		};
+
+		partition@7e00000 {
+			label = "osgi1";
+			reg = <0x07e00000 0x01e00000>;
+			read-only;
+		};
+
+		partition@9c00000 {
+			label = "plugin_data";
+			reg = <0x09c00000 0x06300000>;
 			read-only;
 		};
 

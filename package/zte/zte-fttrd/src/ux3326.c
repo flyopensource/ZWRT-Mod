@@ -450,6 +450,23 @@ const char *ux3326_cal_file_name(const struct ux3326_ctx *b)
 	return slash ? slash + 1 : name;
 }
 
+static void ux3326_cache_cal_tmp(const struct ux3326_ctx *b,
+				 const struct ux3326_cal_desc *d)
+{
+	int cfd = open(d->cache_tmp,
+		       O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+
+	if (cfd < 0)
+		return;
+	if (write(cfd, b->cal_buf, d->size) == (ssize_t)d->size) {
+		close(cfd);
+		(void)rename(d->cache_tmp, d->cache);
+		return;
+	}
+	close(cfd);
+	(void)unlink(d->cache_tmp);
+}
+
 static bool ux3326_try_read_blob(const char *path, struct ux3326_ctx *b, bool cache_tmp,
 				 const struct ux3326_cal_desc *d)
 {
@@ -471,26 +488,124 @@ static bool ux3326_try_read_blob(const char *path, struct ux3326_ctx *b, bool ca
 
 	b->cal_crc32 = stored;
 	b->cal_loaded = true;
-	if (cache_tmp) {
-		int cfd = open(d->cache_tmp,
-			       O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-		if (cfd >= 0) {
-			if (write(cfd, b->cal_buf, d->size) == (ssize_t)d->size) {
-				close(cfd);
-				(void)rename(d->cache_tmp, d->cache);
-			} else {
-				close(cfd);
-				(void)unlink(d->cache_tmp);
-			}
-		}
+	if (cache_tmp)
+		ux3326_cache_cal_tmp(b, d);
+	return true;
+}
+
+static void ux3326_put_le_double(uint8_t *p, double v)
+{
+	memcpy(p, &v, sizeof(v));
+}
+
+/*
+ * Some ZTE boards (CMCC FXM6000, CMDC DCMG150) do not ship a 1344-byte
+ * bob_ux3326.bin blob at all: their factory UX3326 configuration lives in
+ * the parameter-tags JFFS2 as GN28L95_datas_backup/UX3326.ini, which the
+ * OEM S04UX3326 script hands to bobtest.  It holds the 40-byte static
+ * register block as "UX3326[C]__REG__N=HEXVAL" text lines.
+ *
+ * Rebuild the in-memory blob from such a file so the remaining code
+ * (static init programming, CRC reporting, DDM decoding) works as on
+ * boards that do carry the binary blob.  DDM conversion coefficients use
+ * the same generic fallbacks as ux3326_sample_ddm().
+ *
+ * Plain UX3326 only: the offsets and the CRC position below follow the
+ * 1344-byte UX3326 blob layout, not the UX3326S one.
+ */
+static bool ux3326_try_read_ini(const char *path, struct ux3326_ctx *b,
+				bool cache_tmp)
+{
+	FILE *fp;
+	char line[256];
+	uint64_t seen = 0;
+	uint32_t crc;
+
+	if (ux3326_cal_desc_of(b) != &ux3326_cal)
+		return false;
+	fp = fopen(path, "r");
+	if (!fp)
+		return false;
+
+	memset(b->cal_buf, 0, UX3326_CAL_SIZE);
+	while (fgets(line, sizeof(line), fp)) {
+		char *key = line, *p, *eq, *end;
+		unsigned long reg, val;
+
+		while (*key == ' ' || *key == '\t')
+			key++;
+		if (strncmp(key, "UX3326", 6) != 0)
+			continue;
+		p = strstr(key, "__");
+		eq = p ? strchr(p, '=') : NULL;
+		if (!p || !eq || p + 2 >= eq)
+			continue;
+		errno = 0;
+		reg = strtoul(p + 2, &end, 16);
+		if (errno != 0 || end == p + 2 || reg >= 0x28UL ||
+		    (*end != '_' && *end != '=' && !isspace((unsigned char)*end)))
+			continue;
+		errno = 0;
+		val = strtoul(eq + 1, &end, 16);
+		if (errno != 0 || end == eq + 1 || val > 0xffUL ||
+		    (*end != '\0' && !isspace((unsigned char)*end) &&
+		     *end != '#' && *end != ';'))
+			continue;
+		b->cal_buf[reg] = (uint8_t)val;
+		seen |= 1ULL << reg;
 	}
+	fclose(fp);
+
+	/* Require the complete static block; reject truncated/other ini files. */
+	if (seen != ((1ULL << 0x28) - 1ULL))
+		return false;
+
+	ux3326_put_le_double(&b->cal_buf[0x4d8], 1.278);       /* bias_slope */
+	ux3326_put_le_double(&b->cal_buf[0x4e0], 0.0);         /* bias_off */
+	ux3326_put_le_double(&b->cal_buf[0x4e8], 1.906392536); /* temp_slope */
+	ux3326_put_le_double(&b->cal_buf[0x4f0], -28981.266);  /* temp_off */
+	ux3326_put_le_double(&b->cal_buf[0x4f8], 0.917);       /* volt_slope */
+	ux3326_put_le_double(&b->cal_buf[0x500], 168.0);       /* volt_off */
+	ux3326_put_le_double(&b->cal_buf[0x508], 5.591);       /* txp_slope */
+	ux3326_put_le_double(&b->cal_buf[0x510], 0.0);         /* txp_off */
+	b->cal_buf[0x539] = 0; /* no bias/modulation LUT values in ini */
+
+	crc = ux3326_crc32_le(b->cal_buf, 0x53c);
+	b->cal_buf[0x53c] = (uint8_t)(crc & 0xffU);
+	b->cal_buf[0x53d] = (uint8_t)((crc >> 8) & 0xffU);
+	b->cal_buf[0x53e] = (uint8_t)((crc >> 16) & 0xffU);
+	b->cal_buf[0x53f] = (uint8_t)((crc >> 24) & 0xffU);
+	b->cal_crc32 = crc;
+	b->cal_loaded = true;
+	if (cache_tmp)
+		ux3326_cache_cal_tmp(b, &ux3326_cal);
+	fprintf(stderr,
+		"zte-fttrd: ux3326 loaded static init from %s (ini, crc32=0x%08x)\n",
+		path, crc);
 	return true;
 }
 
 static int ux3326_load_cal_file(struct ux3326_ctx *b)
 {
 	static const char * const mtd_parts[] = {
-		"parameter tags", "parameter_tags", "tagparam", "usercfg", NULL
+		"parameter tags", "parameter_tags", "tagparam", "GN25L95_datas", "usercfg", NULL
+	};
+	/* UX3326.ini fallbacks, plain UX3326 only (see ux3326_try_read_ini) */
+	static const char * const local_ini_cands[] = {
+		"/tagparam/UX3326.ini",
+		"/tagparam/GN28L95_datas_backup/UX3326.ini",
+		"/lib/firmware/zte/UX3326.ini",
+		"/etc/zte/UX3326.ini",
+		NULL
+	};
+	static const char * const ini_rel_names[] = {
+		"GN28L95_datas_backup/UX3326.ini",
+		"GN28L95_datas/UX3326.ini",
+		"bob_datas/GN28L95_datas/UX3326.ini",
+		"GN25L95_datas/GN28L95_datas/UX3326.ini",
+		"bob/UX3326.ini",
+		"UX3326.ini",
+		NULL
 	};
 	const struct ux3326_cal_desc *d = ux3326_cal_desc_of(b);
 	const char * const *local_cands = d->local_cands;
@@ -540,11 +655,29 @@ static int ux3326_load_cal_file(struct ux3326_ctx *b)
 					break;
 				}
 			}
+			for (int r = 0; !found && d == &ux3326_cal && ini_rel_names[r]; r++) {
+				char fp[256];
+				snprintf(fp, sizeof(fp), "%s/%s", mnt_dir, ini_rel_names[r]);
+				if (ux3326_try_read_ini(fp, b, true)) {
+					b->cal_name = ini_rel_names[r];
+					snprintf(b->cal_src, sizeof(b->cal_src), "mtdblock%d", idx);
+					found = true;
+				}
+			}
 			(void)umount(mnt_dir);
 		}
 		(void)rmdir(mnt_dir);
 		if (found)
 			return 0;
+	}
+
+	/* Last resort: default UX3326.ini shipped in rootfs (OEM oumifei values) */
+	for (int i = 0; d == &ux3326_cal && local_ini_cands[i]; i++) {
+		if (ux3326_try_read_ini(local_ini_cands[i], b, true)) {
+			b->cal_name = local_ini_cands[i];
+			snprintf(b->cal_src, sizeof(b->cal_src), "file");
+			return 0;
+		}
 	}
 	fprintf(stderr, "zte-fttrd: %s calibration file not found\n", d->tag);
 	return -ENOENT;

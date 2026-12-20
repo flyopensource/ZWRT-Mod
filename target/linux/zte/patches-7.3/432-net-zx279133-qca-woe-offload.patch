@@ -3289,7 +3289,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  obj-$(CONFIG_ZTE_ZX279133_RTL8372N) += zx279133-rtl8372n.o
 --- a/drivers/net/ethernet/zte/zx279133-wifi.h
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.h
-@@ -244,4 +244,40 @@
+@@ -261,4 +261,40 @@
  extern const struct zte_woe_ops zx279133_mtk_woe_ops;
  extern struct platform_driver zx279133_woe_driver;
  

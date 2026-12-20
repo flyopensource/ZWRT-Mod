@@ -36,6 +36,14 @@ return view.extend({
 
 		var errEl = E('div', { 'class': 'alert-message danger', 'style': 'display:none;margin-bottom:10px;' });
 
+		/* Request_Password reply as the slave sent it (text + hex) */
+		var pwRow = (onu.password != null || onu.password_replies != null) ?
+			E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'Request_Password 回复'),
+				E('span', { 'style': 'font-family:var(--zfttr-mono);' }, onu.password_hex != null ?
+					((onu.password || '') + ' (hex ' + onu.password_hex + ')' +
+						(onu.password_replies != null ? '，共 ' + onu.password_replies + ' 次' : '')) :
+					('尚未收到回复' + (onu.password_replies != null ? '（共 ' + onu.password_replies + ' 次）' : ''))) ]) : '';
+
 		ui.showModal('从光猫节点详情 — ' + (onu.alias || onu.sn), [
 			E('div', { 'class': 'zfttr-modal' }, [
 				errEl,
@@ -44,6 +52,7 @@ return view.extend({
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '终端型号 / GEM'), E('span', {}, (onu.model || '-') + ' (GEM: ' + (onu.data_gem || '-') + ')') ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '从光猫光功率'), E('span', {}, [ '收光 (RX): ' + api.fmtDbm(onu.onu_rx_dbm) + ' / 发光 (TX): ' + api.fmtDbm(onu.onu_tx_dbm), api.opticalFixMark(onu) ]) ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '在线时长'), E('span', {}, onu.online ? api.fmtUptime(onu.uptime_s) : '离线') ]),
+					pwRow,
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '房间/位置别名'), aliasInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '加入准入白名单'), wlCheck ])
 				]),

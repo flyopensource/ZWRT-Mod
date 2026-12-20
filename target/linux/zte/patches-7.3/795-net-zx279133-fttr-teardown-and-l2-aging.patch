@@ -1,9 +1,10 @@
 From: ZWRT-Mod <dev@zwrt.local>
-Subject: [PATCH] net: zx279133: harden FTTR teardown disarm and pure-L2/PPPoE FDB keepalive/aging
+Subject: [PATCH] net: zx279133: harden FTTR teardown, L2 FDB aging, and bridged-PON echo filter
 
-Harden ZX279133 FTTR OLT hardware teardown and pure-L2/PPPoE FDB aging
-(preserving strict rtnl_lock -> np->access -> datapath_lock -> fttr_up_lock ->
-np_ind_lock and datapath_lock -> fttr_fdb_lock lock ordering):
+Harden ZX279133 FTTR OLT hardware teardown, pure-L2/PPPoE FDB aging, and
+P2MP GPON bridged-PON broadcast self-echo handling (preserving strict
+rtnl_lock -> np->access -> datapath_lock -> fttr_up_lock -> np_ind_lock
+and datapath_lock -> fttr_fdb_lock lock ordering):
 
 1. Track fttr0 interface running state via atomic bool eth->fttr_ndev_up
    (set in zx279133_companion_fttr_open(), cleared in
@@ -19,6 +20,12 @@ np_ind_lock and datapath_lock -> fttr_fdb_lock lock ordering):
    zx279133_fttr_fdb_l2_sync() on the 30s host age poll to refresh entries
    still present on fttr0 in Linux br-lan FDB and evict stale entries past
    ZX279133_FTTR_FDB_AGE (reclaiming their SDT 0x0c ZCAM rows).
+5. Filter P2MP GPON splitter broadcast/multicast reflections on bridged slave
+   PON interfaces (zx279133_pon_note_tx_bcast / zx279133_pon_rx_is_echo, with
+   unconditional local-MAC echo drop and 100ms SA echo suppression before
+   NPU/br-lan FDB learning), add read-only SA->GEM split-horizon fallback in
+   zx279133_companion_fttr_xmit(), and expose echo_drops / pon_echo_drops in
+   debugfs.
 
 Signed-off-by: ZWRT-Mod <dev@zwrt.local>
 ---
@@ -34,7 +41,159 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  		return;
  
  	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
-@@ -795,7 +796,6 @@
+@@ -595,6 +596,151 @@
+ 		zx279133_fttr_learn_one(eth, sa, 0, gemport);
+ }
+ 
++static inline unsigned int zx279133_pon_echo_base(const u8 *sa)
++{
++	u32 bkt = jhash_2words(get_unaligned_be32(sa),
++			       get_unaligned_be16(sa + 4), 0) &
++		  (ZX279133_PON_ECHO_BUCKETS - 1U);
++
++	return (unsigned int)bkt * ZX279133_PON_ECHO_WAYS;
++}
++
++void zx279133_pon_note_tx_bcast(struct zx279133_eth *eth,
++				const struct net_device *pon_ndev,
++				const struct sk_buff *skb)
++{
++	const u8 *da, *sa;
++	unsigned int base, i, slot;
++	unsigned long now;
++
++	if (!eth || !pon_ndev || !skb || !netif_is_bridge_port(pon_ndev) ||
++	    skb_headlen(skb) < (unsigned int)ETH_HLEN)
++		return;
++
++	da = skb->data;
++	sa = skb->data + ETH_ALEN;
++	if (!is_multicast_ether_addr(da) || !is_valid_ether_addr(sa))
++		return;
++
++	base = zx279133_pon_echo_base(sa);
++	now = jiffies;
++	spin_lock_bh(&eth->pon_echo_lock);
++	for (i = 0; i < ZX279133_PON_ECHO_WAYS; i++) {
++		slot = base + i;
++		if (eth->pon_echo_tbl[slot].valid &&
++		    ether_addr_equal(eth->pon_echo_tbl[slot].addr, sa)) {
++			eth->pon_echo_tbl[slot].ts = now;
++			spin_unlock_bh(&eth->pon_echo_lock);
++			return;
++		}
++	}
++	if (!eth->pon_echo_tbl[base].valid)
++		slot = base;
++	else if (!eth->pon_echo_tbl[base + 1U].valid)
++		slot = base + 1U;
++	else
++		slot = time_before(eth->pon_echo_tbl[base + 1U].ts,
++				   eth->pon_echo_tbl[base].ts) ?
++		       (base + 1U) : base;
++	ether_addr_copy(eth->pon_echo_tbl[slot].addr, sa);
++	eth->pon_echo_tbl[slot].ts = now;
++	eth->pon_echo_tbl[slot].valid = true;
++	spin_unlock_bh(&eth->pon_echo_lock);
++}
++
++bool zx279133_pon_rx_is_echo(struct zx279133_eth *eth,
++			     struct net_device *pon_ndev,
++			     const struct sk_buff *skb)
++{
++	const u8 *da, *sa;
++	unsigned int base, i;
++	unsigned long now, win;
++	bool hit = false;
++
++	if (!eth || !pon_ndev || !skb || !netif_is_bridge_port(pon_ndev) ||
++	    skb_headlen(skb) < (unsigned int)ETH_HLEN)
++		return false;
++
++	da = skb->data;
++	sa = skb->data + ETH_ALEN;
++	if (!is_valid_ether_addr(sa))
++		return false;
++
++	rcu_read_lock();
++	hit = zx279133_fttr_is_local_mac_rcu(eth, pon_ndev, sa);
++	rcu_read_unlock();
++	if (unlikely(hit)) {
++		atomic64_inc(&eth->pon_echo_drops);
++		return true;
++	}
++
++	if (!is_multicast_ether_addr(da))
++		return false;
++
++	base = zx279133_pon_echo_base(sa);
++	now = jiffies;
++	win = max_t(unsigned long, msecs_to_jiffies(100), 2UL);
++	spin_lock_bh(&eth->pon_echo_lock);
++	for (i = 0; i < ZX279133_PON_ECHO_WAYS; i++) {
++		unsigned int slot = base + i;
++
++		if (eth->pon_echo_tbl[slot].valid &&
++		    ether_addr_equal(eth->pon_echo_tbl[slot].addr, sa) &&
++		    !time_after(now, eth->pon_echo_tbl[slot].ts + win)) {
++			hit = true;
++			break;
++		}
++	}
++	spin_unlock_bh(&eth->pon_echo_lock);
++	if (unlikely(hit)) {
++		atomic64_inc(&eth->pon_echo_drops);
++		return true;
++	}
++	return false;
++}
++
++static u16 zx279133_fttr_lookup_sa_gem(struct zx279133_eth *eth,
++				       struct net_device *fndev,
++				       const u8 *sa, u16 vid)
++{
++	struct zx279133_fttr_fdb_entry *e;
++	unsigned long now = jiffies;
++	u16 gem = 0;
++	u32 h;
++
++	if (!eth || !sa || !is_valid_ether_addr(sa) ||
++	    READ_ONCE(eth->fttr_stopping))
++		return 0;
++
++	rcu_read_lock();
++	if (zx279133_fttr_is_local_mac_rcu(eth, fndev, sa)) {
++		rcu_read_unlock();
++		return 0;
++	}
++	h = zx279133_fttr_fdb_hash(sa, vid);
++	hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
++		if (e->vid == vid && ether_addr_equal(e->addr, sa) &&
++		    !time_after(now, READ_ONCE(e->updated) +
++				ZX279133_FTTR_FDB_AGE)) {
++			gem = READ_ONCE(e->gemport);
++			break;
++		}
++	}
++	if (!gem && vid != 0) {
++		h = zx279133_fttr_fdb_hash(sa, 0);
++		hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
++			if (e->vid == 0 && ether_addr_equal(e->addr, sa) &&
++			    !time_after(now, READ_ONCE(e->updated) +
++					ZX279133_FTTR_FDB_AGE)) {
++				gem = READ_ONCE(e->gemport);
++				break;
++			}
++		}
++	}
++	rcu_read_unlock();
++	return (gem >= 0x0100U && gem < 0x0ffdU) ? gem : 0;
++}
++
+ u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid)
+ {
+ 	struct zx279133_fttr_fdb_entry *e;
+@@ -795,7 +941,6 @@
  	return ret;
  }
  
@@ -42,7 +201,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  static bool zx279133_fttr_is_fttr_dev(const struct net_device *dev,
  				      const struct net_device *fndev)
  {
-@@ -815,6 +815,104 @@
+@@ -815,6 +960,104 @@
  	return false;
  }
  
@@ -147,7 +306,18 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  /*
   * Atomic/BH-safe eviction invoked when the Linux bridge learns a MAC on any
   * non-fttr0 port (wired LAN, Wi-Fi, USB eth, etc.). Prevents a 300s roaming
-@@ -1171,8 +1269,12 @@
+@@ -1087,6 +1330,10 @@
+ 		      VLAN_VID_MASK;
+ 
+ 	in_gem = zx279133_fttr_skb_take_ingress(skb, ndev);
++	if (!in_gem && skb_headlen(skb) >= (unsigned int)ETH_HLEN &&
++	    is_valid_ether_addr(skb->data + ETH_ALEN))
++		in_gem = zx279133_fttr_lookup_sa_gem(eth, ndev,
++						     skb->data + ETH_ALEN, vid);
+ 	if (unlikely(READ_ONCE(eth->fttr_client_isolate))) {
+ 		const u8 *sa = skb->data + ETH_ALEN;
+ 
+@@ -1171,8 +1418,12 @@
  
  	if (!netif_running(eth->ndev))
  		return -ENETDOWN;
@@ -160,7 +330,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  	return 0;
  }
  
-@@ -1181,6 +1283,9 @@
+@@ -1181,6 +1432,9 @@
  	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
  	unsigned int queue, slot;
  
@@ -170,7 +340,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  	netif_tx_disable(ndev);
  	spin_lock_bh(&eth->tx_lock);
  	for (queue = 0; queue < ZX279133_CPU_TX_QUEUES; queue++) {
-@@ -1277,6 +1382,7 @@
+@@ -1277,6 +1531,7 @@
  	}
  	zx279133_miniolt_update_carrier(eth);
  	if (en != prev) {
@@ -178,6 +348,35 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  		zx279133_qos_companion_pace(eth);
  		/* Move routed lan1 flows onto, or off, the shared Q0. */
  		if (eth->zx201_tagging && eth->companion_fttr)
+@@ -1635,7 +1890,7 @@
+ 	rcu_read_unlock();
+ 
+ 	seq_printf(s,
+-		   "enabled=%u zfp_fttr=%u uni=%u sdt=0x0c(sel=%u) in_pc=%u tx_pc=%u..%u learned=%u zcam=%u hairpin=%u isolate=%u onu_mask=0x%08x up_hw=%u/%u gem_tail=%u rx_no_gem=%llu fdb_max=%u fdb_full=%llu zcam_fail=%llu hp=%u l2hp_hooked=%u l2hp_armed=%u hp_isolate=%u omci_sp=%u\n",
++		   "enabled=%u zfp_fttr=%u uni=%u sdt=0x0c(sel=%u) in_pc=%u tx_pc=%u..%u learned=%u zcam=%u hairpin=%u isolate=%u onu_mask=0x%08x up_hw=%u/%u gem_tail=%u rx_no_gem=%llu fdb_max=%u fdb_full=%llu zcam_fail=%llu hp=%u l2hp_hooked=%u l2hp_armed=%u hp_isolate=%u omci_sp=%u echo_drops=%llu\n",
+ 		   READ_ONCE(eth->fttr_enabled) ? 1U : 0U,
+ 		   READ_ONCE(eth->zfp_fttr_active) ? 1U : 0U,
+ 		   ZX279133_ZX201_FTTR_UNI_PORT, eth->miniolt_hash_table_id,
+@@ -1656,7 +1911,8 @@
+ 		   zx279133_fttr_l2hp_hooked(eth) ? 1U : 0U,
+ 		   READ_ONCE(eth->fttr_l2hp_armed) ? 1U : 0U,
+ 		   READ_ONCE(eth->fttr_hp_isolate) ? 1U : 0U,
+-		   READ_ONCE(eth->fttr_omci_sp) ? 1U : 0U);
++		   READ_ONCE(eth->fttr_omci_sp) ? 1U : 0U,
++		   (unsigned long long)atomic64_read(&eth->pon_echo_drops));
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(zx279133_fttr_debugfs);
+@@ -1745,6 +2001,9 @@
+ 	atomic64_set(&eth->fttr_isolate_tx_drops, 0);
+ 	atomic64_set(&eth->fttr_isolate_rx_drops, 0);
+ 	atomic64_set(&eth->fttr_rx_no_gem, 0);
++	BUILD_BUG_ON(ARRAY_SIZE(eth->pon_echo_tbl) != ZX279133_PON_ECHO_SLOTS);
++	spin_lock_init(&eth->pon_echo_lock);
++	atomic64_set(&eth->pon_echo_drops, 0);
+ 
+ 	return devm_add_action_or_reset(eth->dev, zx279133_fttr_cleanup, eth);
+ }
 --- a/drivers/net/ethernet/zte/zx279133-host.c
 +++ b/drivers/net/ethernet/zte/zx279133-host.c
 @@ -1052,6 +1052,12 @@
@@ -202,9 +401,42 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  		if (!manager->l2_fdb_cache)
  			continue;
  
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -2054,6 +2054,11 @@
+ 						rx_fixup(skb);
+ 						len = skb->len;
+ 					}
++					if (rx_ndev && netif_running(rx_ndev) &&
++					    unlikely(zx279133_pon_rx_is_echo(eth, rx_ndev, skb))) {
++						dev_kfree_skb_any(skb);
++						goto release_desc;
++					}
+ 				} else {
+ 					rx_ndev = eth->ndev;
+ 				}
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -609,6 +609,7 @@
+ 				pon_ctrl = (pon_ctrl & ~0x00070000U) |
+ 					   ((u32)qid << 16);
+ 		}
++		zx279133_pon_note_tx_bcast(eth, ndev, skb);
+ 	}
+ 
+ 	dma = dma_map_single(eth->dev, skb->data, skb->len, DMA_TO_DEVICE);
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -8973,7 +8973,8 @@
+@@ -2225,6 +2225,8 @@
+ 	}
+ 	seq_printf(s, "punt foreign=%llu\n",
+ 		   (u64)atomic64_read(&eth->l2br_punt_foreign));
++	seq_printf(s, "pon_echo_drops=%llu\n",
++		   (unsigned long long)atomic64_read(&eth->pon_echo_drops));
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return 0;
+ }
+@@ -8973,7 +8975,8 @@
  	 * Client isolation no longer needs the CPU: with zfp-fttr-hp loaded the
  	 * PPU drops every 56 -> 56 frame and the rest stays in hardware.
  	 */
@@ -241,11 +473,34 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  	bool fttr_hairpin_en;
  	bool fttr_client_isolate;
  	bool fttr_up_hw;
-@@ -2239,6 +2240,7 @@
+@@ -1782,6 +1783,13 @@
+ #ifdef CONFIG_DEBUG_FS
+ 	struct dentry *wifi_debugfs;
+ #endif
++	spinlock_t pon_echo_lock;
++	struct {
++		u8 addr[ETH_ALEN];
++		bool valid;
++		unsigned long ts;
++	} pon_echo_tbl[64];
++	atomic64_t pon_echo_drops;
+ 	int irqs[ZX279133_NUM_IRQS];
+ };
+ 
+@@ -2239,6 +2247,16 @@
  }
  u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid);
  void zx279133_fttr_touch_mac(struct zx279133_eth *eth, const u8 *mac);
 +void zx279133_fttr_fdb_l2_sync(struct zx279133_eth *eth);
++#define ZX279133_PON_ECHO_BUCKETS	32U
++#define ZX279133_PON_ECHO_WAYS		2U
++#define ZX279133_PON_ECHO_SLOTS		(ZX279133_PON_ECHO_BUCKETS * ZX279133_PON_ECHO_WAYS)
++void zx279133_pon_note_tx_bcast(struct zx279133_eth *eth,
++				const struct net_device *pon_ndev,
++				const struct sk_buff *skb);
++bool zx279133_pon_rx_is_echo(struct zx279133_eth *eth,
++			     struct net_device *pon_ndev,
++			     const struct sk_buff *skb);
  u16 zx279133_fttr_rx_no_gem(struct zx279133_eth *eth, const u8 *sa, u16 vid);
  int zx279133_fttr_up_hw_sync(struct zx279133_eth *eth);
  int zx279133_fttr_mc_gem_sync(struct zx279133_eth *eth);

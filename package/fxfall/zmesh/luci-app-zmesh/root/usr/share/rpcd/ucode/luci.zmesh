@@ -2163,6 +2163,7 @@ const methods = {
 
 			return {
 				enabled: cfg_en,
+				fttr_slave: (g.fttr_slave == '1'),
 				service_running: st_r.daemon_online,
 				role: topo.local_role || canonical_role(live.role || g.role || 'controller'),
 				role_cfg: canonical_role(g.role || 'controller'),
@@ -3136,6 +3137,16 @@ const methods = {
 					if (!r.ok)
 						return { ok: false, error: r.error || '远端节点解绑失败' };
 					return { ok: true, result: r.result };
+				}
+				/* FTTR slave adopted by zmesh-agent: undo the adoption first
+				 * (backup restore, pon out of br-lan, rescue IP, user_disabled) */
+				const nu = cursor();
+				nu.load('network');
+				if ((g.fttr_slave == '1' || nu.get('network', 'lan', 'fttr_slave') == '1' ||
+				     access('/sys/class/net/br-lan/brif/pon')) && access('/usr/sbin/zmesh-agent')) {
+					system('/usr/sbin/zmesh-agent --fttr-unbind >/dev/null 2>&1');
+					uci.unload('zmesh');
+					uci.load('zmesh');
 				}
 				if (!uci.get('zmesh', 'global'))
 					uci.set('zmesh', 'global', 'zmesh');

@@ -605,6 +605,9 @@ msgstr ""
 msgid "Join Controller as Agent (120s)"
 msgstr ""
 
+msgid "This device is an FTTR slave bridged to the master over fibre. Unbinding restores the standalone router (192.168.1.1) and stops automatic re-adoption."
+msgstr ""
+
 msgid "Unbind & Restore Standalone Router"
 msgstr ""
 

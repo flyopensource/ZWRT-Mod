@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# zte-pond event hook (/sbin/hotplug-call zte-pon): make zmesh-agent evaluate
+# FTTR slave adoption right away instead of on its next 3 s poll. zmesh-agent
+# re-reads everything itself (zte-pond STATUS, /tmp/zte-pon-fttr.state), so
+# nothing from the event environment is passed on.
+
+case "$ACTION" in
+	fttr_ready|fttr_down) ;;
+	*) exit 0 ;;
+esac
+
+for pid in $(pidof zmesh-agent 2>/dev/null); do
+	kill -USR1 "$pid" 2>/dev/null
+done
+
+exit 0

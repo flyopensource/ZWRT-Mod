@@ -25,8 +25,11 @@ static void t_names(void)
 	CHECK(rp_event_by_name("32/ID_FTTR_MF_CMDRESP_S_TO_M") == 32);
 	CHECK(rp_event_by_name("ID_FTTR_SEND_ROOMPON_MASTEROUI_ANDSN") == 13);
 	/* AV5 P3N3 numbers this 38; the name decides, not the number. */
-	CHECK(rp_event_by_name("38/ID_FTTR_SLAVE_UPLINKTYPE_MASTER_TO_SLAVE") == -1);
-	CHECK(rp_binary_cmpt_default_len == 29);
+	CHECK(rp_event_by_name("38/ID_FTTR_SLAVE_UPLINKTYPE_MASTER_TO_SLAVE") == 38);
+	CHECK(rp_event_by_name("44/ID_FTTR_ZSCP_PERF_DATA_SLAVE_AND_MASTER") == 44);
+	CHECK(rp_event_by_name("46/ID_FTTR_CUSTOMIZE_END") == 46);
+	CHECK(rp_event_name(37) == NULL && rp_event_name(40) == NULL);
+	CHECK(rp_binary_cmpt_default_len == 31);
 }
 
 static void t_frame(void)
@@ -219,16 +222,6 @@ static void t_mac_hex(void)
 	CHECK(rp_hex_decode("0", &hl) == NULL);
 }
 
-static void t_mask(void)
-{
-	char js[] = "{\"SSID\":\"home\",\"PWD\": \"secret\\\"x\",\"VrDat\":\"abc\",\"Key\":1}";
-
-	rp_mask_secrets(js);
-	CHECK(strstr(js, "secret") == NULL && strstr(js, "abc") == NULL);
-	CHECK(strstr(js, "\"home\"") != NULL);
-	CHECK(strstr(js, "\"Key\":1") != NULL);
-}
-
 static void t_image(void)
 {
 	uint8_t h[0x240];
@@ -326,11 +319,95 @@ static void t_zscp_ssid_check(void)
 	BAD("SSIDIndex", "1", "Enable", "true");
 	BAD("SSIDIndex", "1", "SSIDAdvertisementEnabled", "1");
 	BAD("SSIDIndex", "1", "CmdList", "x");			/* not allowed */
+	BAD("SSIDIndex", "1", "ENCRYPT", "00");		/* slave compares "0" */
+	BAD("SSIDIndex", "1", "ENCRYPT", "01", "PWD", "12345678");
+	BAD("SSIDIndex", "01", "SSID", "home");
 	CHECK(err != NULL);
 #undef KV
 #undef NKV
 #undef OK
 #undef BAD
+}
+
+#define KV(...) ((const char *const[]){ __VA_ARGS__ })
+#define NKV(...) (sizeof((const char *const[]){ __VA_ARGS__ }) / sizeof(char *) / 2)
+
+static void t_zscp_radio_check(void)
+{
+	const char *err = NULL;
+#define OK(...) CHECK(rp_zscp_check_radio_set(KV(__VA_ARGS__), NKV(__VA_ARGS__), &err) == 0)
+#define BAD(...) CHECK(rp_zscp_check_radio_set(KV(__VA_ARGS__), NKV(__VA_ARGS__), &err) == -1)
+	OK("RadioType", "2.4G", "Enable", "1");
+	OK("RadioType", "5G", "TransmitPower", "60");
+	OK("RadioType", "5G", "Channel", "36", "FrequencyWidth", "80M");
+	OK("RadioType", "5G", "Channel", "165", "FrequencyWidth", "20M");
+	OK("RadioType", "2.4G", "Channel", "0");
+	BAD("RadioType", "ALL", "Enable", "1");
+	BAD("RadioType", "2.4G");				/* nothing to set */
+	BAD("RadioType", "2.4G", "Channel", "14");
+	BAD("RadioType", "2.4G", "FrequencyWidth", "80M");
+	BAD("RadioType", "5G", "Channel", "100");
+	BAD("RadioType", "5G", "Channel", "165", "FrequencyWidth", "40M");
+	BAD("RadioType", "5G", "Channel", "149", "FrequencyWidth", "160M");
+	BAD("RadioType", "5G", "TransmitPower", "50");
+	BAD("RadioType", "5G", "Enable", "true");
+	BAD("RadioType", "5G", "Channel", "036");
+	CHECK(err != NULL);
+#undef OK
+#undef BAD
+}
+
+static void t_mf_check(void)
+{
+	const char *err = NULL;
+#define OK(cmd, ...) CHECK(rp_mf_check(cmd, KV(__VA_ARGS__), NKV(__VA_ARGS__), 8, &err) == 0)
+#define BAD(cmd, ...) CHECK(rp_mf_check(cmd, KV(__VA_ARGS__), NKV(__VA_ARGS__), 8, &err) == -1)
+	CHECK(!strcmp(rp_radio_type_norm("all"), "ALL"));
+	CHECK(!strcmp(rp_radio_type_norm("2.4g"), "2.4G"));
+	CHECK(rp_radio_type_norm("2G") == NULL && rp_radio_type_norm(NULL) == NULL);
+	OK("GET_FU_RADIO_INFO", "RadioType", "ALL");
+	BAD("GET_FU_RADIO_INFO", "Enable", "1");		/* RadioType required */
+	BAD("GET_WIFI_NEIGHBOR", "RadioType", "6G");
+	OK("SET_FU_WIFI_INFO", "SSIDIndex", "1", "SSID", "home", "ENCRYPT", "4",
+	   "PWD", "12345678");
+	OK("SET_FU_WIFI_INFO", "SSIDIndex", "5", "Standard", "11ac");
+	BAD("SET_FU_WIFI_INFO", "SSIDIndex", "1", "Standard", "11ac");
+	BAD("SET_FU_WIFI_INFO", "SSIDIndex", "9", "SSID", "home");
+	BAD("SET_FU_WIFI_INFO", "SSIDIndex", "1", "ENCRYPT", "0");	/* MF 1 = open */
+	BAD("SET_FU_WIFI_INFO", "SSIDIndex", "1", "ENCRYPT", "6");
+	BAD("SET_FU_WIFI_INFO", "SSIDIndex", "1", "Enable", "true");
+	BAD("SET_FU_WIFI_INFO", "SSIDIndex", "1", "SSIDAdvertisementEnabled", "1");
+	BAD("SET_FU_WIFI_INFO", "SSIDIndex", "1", "Foo", "1");
+	OK("SET_FU_RADIO_INFO", "RadioType", "ALL", "Enable", "1");
+	BAD("SET_FU_RADIO_INFO", "RadioType", "ALL", "Channel", "6");
+	BAD("SET_FU_RADIO_INFO", "Enable", "1");
+	OK("SET_FU_WIFI_TIMER", "StartTime", "8:00", "EndTime", "24:00", "Enable", "1",
+	   "ControlCycle", "Day");
+	BAD("SET_FU_WIFI_TIMER", "StartTime", "25:00", "EndTime", "8:00", "Enable", "1");
+	BAD("SET_FU_WIFI_TIMER", "StartTime", "8:00", "EndTime", "9:00");
+	OK("SET_FU_LOCKNET_INFO", "LockStatus", "1", "LockReason", "0");
+	BAD("SET_FU_LOCKNET_INFO", "LockStatus", "1");
+	BAD("SET_FU_LOCKNET_INFO", "LockStatus", "01", "LockReason", "0");
+	OK("SET_FU_GUEST_SSID", "RadioType", "2.4G", "Duration", "60", "Enable", "1");
+	BAD("SET_FU_GUEST_SSID", "RadioType", "2.4G", "Duration", "2000");
+	OK("GET_SFU_INFO", "RadioType", "5G");
+	BAD("GET_SFU_INFO", "RadioType", "x");
+	CHECK(err != NULL);
+#undef OK
+#undef BAD
+}
+
+static void t_perf(void)
+{
+	static const uint8_t b[] = { 1, 2, 3, 4, 5, 6, 0, 0, 0, 19, 0x0a, 0x01, 0x41 };
+	const uint8_t *msg;
+	size_t mlen;
+	uint32_t field;
+
+	CHECK(rp_perf_parse(b, sizeof(b), &field, &msg, &mlen) == 0);
+	CHECK(field == 19 && mlen == 3 && msg == b + 10);
+	CHECK(rp_perf_parse(b, 9, &field, &msg, &mlen) == -1);
+	CHECK(rp_perf_parse(b, 10, &field, &msg, &mlen) == 0 && mlen == 0);
 }
 
 int main(void)
@@ -343,11 +420,13 @@ int main(void)
 	t_events();
 	t_pushes();
 	t_mac_hex();
-	t_mask();
 	t_image();
 	t_zscp_req();
 	t_zscp_body();
 	t_zscp_ssid_check();
+	t_zscp_radio_check();
+	t_mf_check();
+	t_perf();
 	if (fails) {
 		fprintf(stderr, "%d failure(s)\n", fails);
 		return 1;

@@ -909,7 +909,8 @@ const methods = {
 				return { ok: false, error: 'LOID 预设无效' };
 			if (!valid_loid_str(loid, 24))
 				return { ok: false, error: 'LOID 最长 24 个字符，只能使用可打印 ASCII 字符' };
-			if (!valid_loid_str(pw, 12))
+			/* Not checked when it is being cleared (a bad stored one must not block saving) */
+			if (!p.clear_loid_password && !valid_loid_str(pw, 12))
 				return { ok: false, error: 'LOID 密码最长 12 个字符，只能使用可打印 ASCII 字符' };
 			if (profile == 'custom' && (mode == 'loid' || mode == 'loid_pw') && !length(loid))
 				return { ok: false, error: '自定义预设需要填写 LOID' };

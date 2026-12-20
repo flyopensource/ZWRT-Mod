@@ -122,11 +122,12 @@ set_env() {
 	"$ZT_HELPER" env-check "$new" --names | grep -v ' ' | sort -u > "$ZT_WORK/env_$tag.got"
 	[ -s "$ZT_WORK/env_$tag.keep" ] && cmp -s "$ZT_WORK/env_$tag.want" "$ZT_WORK/env_$tag.got" ||
 		zt_die "$tag: the edited copy does not have exactly the expected variable names; flash untouched"
-	# every other variable keeps its value (compared here, never printed)
+	# every other variable keeps its value (a change is shown with both values)
 	while IFS= read -r k; do
 		a=$("$ZT_HELPER" env-get "$cur" "$k" 2>/dev/null)
 		b=$("$ZT_HELPER" env-get "$new" "$k" 2>/dev/null)
-		[ "$a" = "$b" ] || zt_die "$tag: the edited copy changed variable $k; flash untouched"
+		[ "$a" = "$b" ] ||
+			zt_die "$tag: the edited copy changed variable $k from '$a' to '$b'; flash untouched"
 	done < "$ZT_WORK/env_$tag.keep"
 	while IFS= read -r line; do
 		k=${line%% *}

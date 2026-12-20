@@ -102,23 +102,10 @@ return view.extend({
 			['itu_256', '只用 ITU ONU-G (ME 256)']
 		], cfg.loid_me || 'auto'));
 		var loidIn = E('input', { 'class': 'zfttr-input', 'maxlength': '24', 'value': cfg.loid || '', 'placeholder': '最长 24 个字符' });
-		/* Stored password prefilled; the button reveals it, like LuCI's own password fields */
-		var lpwIn = E('input', { 'class': 'zfttr-input', 'type': 'password', 'maxlength': '12', 'autocomplete': 'off',
+		/* Stored password shown as it is (plain text field) */
+		var lpwIn = E('input', { 'class': 'zfttr-input', 'type': 'text', 'maxlength': '12', 'autocomplete': 'off',
 			'value': cfg.loid_password || '',
 			'placeholder': cfg.loid_password_set ? '留空则保持已保存的密码' : '未设置，最长 12 个字符' });
-		var lpwBox = E('div', { 'style': 'display:flex;align-items:center;gap:6px;' }, [
-			lpwIn,
-			E('button', {
-				'type': 'button',
-				'class': 'cbi-button cbi-button-neutral',
-				'title': '显示/隐藏密码',
-				'aria-label': '显示/隐藏密码',
-				'click': function(ev) {
-					lpwIn.type = (lpwIn.type === 'password') ? 'text' : 'password';
-					ev.preventDefault();
-				}
-			}, '∗')
-		]);
 		var lpwClr = E('input', { 'type': 'checkbox' });
 		var ldInput = E('input', { 'type': 'checkbox', 'checked': cfg.loid_dup_check ? 'checked' : null });
 		var lrIn = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '5', 'max': '600', 'value': String(cfg.loid_retry_sec || 30) });
@@ -403,8 +390,11 @@ return view.extend({
 				E('div', { 'class': 'zfttr-form' }, [
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '认证模式'), laSel ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'LOID 预设'), lpSel ]),
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'LOID（自定义预设时使用）'), loidIn ]),
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'LOID 密码（自定义预设时使用）'), lpwBox ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'LOID（自定义预设时使用）'),
+						cfg.loid_valid === false ? E('div', {}, [ loidIn,
+							E('div', { 'style': 'font-size:12.5px;color:var(--zfttr-muted);' },
+								'已保存的 LOID 不合法（最长 24 个可打印 ASCII 字符），保存前请改正') ]) : loidIn ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'LOID 密码（自定义预设时使用）'), lpwIn ]),
 					E('div', { 'class': 'zfttr-row' }, [
 						E('label', {}, '清除已保存的密码'),
 						E('label', { 'style': 'display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--zfttr-muted);' }, [ lpwClr, ' 保存时删除已保存的 LOID 密码' ])

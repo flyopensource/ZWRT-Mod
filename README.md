@@ -15,7 +15,7 @@ ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支�
 | 中兴 G100P / G100S-17N3（512 MiB 闪存） | Full / Lite | 同上 | [ZWRT-G100P-17N3](https://github.com/vhu231/ZWRT-G100P-17N3) | [`v2026.12.21-86eb748cca-g100p`](https://github.com/vhu231/ZWRT-Mod/releases/tag/v2026.12.21-86eb748cca-g100p)（正式版：Full 已在 G100P 上实机验收；Lite 和 G100S 未实机验证） |
 | 中兴 F7005MV3（移动版 `vid=5`，无 Wi-Fi） | Full | 普通光猫 / 路由（无 Wi-Fi，不装 Mesh） | [ZWRT-F7005MV3](https://github.com/vhu231/ZWRT-F7005MV3) | [`v2026.12.18-116744a71e`](https://github.com/vhu231/ZWRT-Mod/releases/tag/v2026.12.18-116744a71e)（基于较旧的上游 `ba90ad2c4f`）；**本预发布版已包含 F7005MV3**（新上游与本轮改动），未在运营商 OLT 下实机验收前不覆盖机型仓库的固件 |
 
-- **Full 与 Lite** 的区别在机型仓库的首次开机默认设置：Full 打开 FTTR 口的迷你 OLT，并默认作为 Mesh 控制器；Lite 默认作为有线回程的 Mesh agent，插光纤或网线自动入网。软件包上 Lite 只是 ZWRT 默认软件集加少量工具，不含存储、共享、VPN 等应用。
+- **Full 与 Lite** 的区别在机型仓库的首次开机默认设置：Full 打开 FTTR 口的迷你 OLT，并默认作为 Mesh 控制器；Lite 默认作为有线回程的 Mesh agent，插光纤自动入网；接普通 LAN 口（网线回程）时，从本预发布版起需要先在主光猫上打开配对窗口（见下文 Mesh 一节）。软件包上 Lite 只是 ZWRT 默认软件集加少量工具，不含存储、共享、VPN 等应用。
 - G7615AV5 的发布固件不含 `cpufreq` / `luci-app-cpufreq`；各版本实际包含的软件包以 Release 附带的 `.manifest` 为准。
 - 本仓库 Releases 只放固件。G7615AV5 和 F7005MV3 的机型仓库 Release 另附刷机工具（BootWeb / bootweb 救砖镜像、过渡 initramfs、开 Telnet 工具）；G100P 机型仓库的最新 Release 只有固件，zttl 套件见下文。
 
@@ -77,7 +77,7 @@ ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支�
 
 - **零配置入网**（事件驱动）：现在由上游 `zmesh-agent` 的 FTTR 纳管状态机完成：`zte-pond` 收到 ZWRT 主光猫身份后由热插拔通知 `zmesh-agent`，把 `pon` 加入 `br-lan`、开无标签 GPON 硬件转发、关本机 DHCP，并加入 Mesh 同步 Wi-Fi。旧版（zte-meshd）在 G7615AV5 上恢复出厂后零接触入网已实机验证；**zmesh-agent 实现未实机验证**。
 - **从光猫纳管加固**（我们在 zmesh-agent 上的附加改动）：只在 OLT 认证通过（`AUTH_STATUS=1`）后自动入网；OLT 下发的字符串过滤后再用；级联时强制 `br-lan` 开 STP。**未实机验证**。
-- **解绑**：LuCI 或 `zmesh-agent --fttr-unbind` 恢复纳管前的配置、把 `pon` 移出 `br-lan`、恢复独立路由地址和 DHCP，并写 `user_disabled=1` 停止自动重新纳管；之后在这台机器上重新启用 Mesh 或打开配对窗口（LuCI 或 WPS 键）会清除该标记，机器重新可被纳管（与旧 zte-meshd 相同）。**未实机验证**。
+- **解绑**：LuCI 或 `zmesh-agent --fttr-unbind` 恢复纳管前的配置、把 `pon` 移出 `br-lan`、恢复独立路由地址和 DHCP，并写 `user_disabled=1` 停止自动重新纳管；之后在这台机器上的 LuCI 快速设置里重新启用 Mesh、按 WPS 键，或在 Mesh 已启用时从 LuCI 打开配对窗口，都会清除该标记，机器重新可被纳管（与旧 zte-meshd 相同）。解绑后的从光猫 Mesh 仍是关闭的，LuCI 的配对按钮会提示先启用 Mesh。**未实机验证**。
 - **级联中继**默认关（`fttr_cascade=0`，1:N 星型），可在 LuCI 快速设置里打开。
 - **原厂中兴从光猫**：`zte-roompon`（RoomPON 主端，`luci-app-zte-roompon` 页面），原厂从光猫可在 ZWRT 主光猫下注册，主光猫可查看状态、客户端、无线信息并重启 / 升级它。原厂 ACD 厂商查询的应答已从 zte-meshd 移植到 `zmeshd` 的 `zte_oem` 模块。旧版（zte-meshd）下原厂 G1615 的零接触入网、Mesh 同步和状态上报已实测；**zmesh 下未实测**，见[已知风险](#本预发布版的已知风险)。
 

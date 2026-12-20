@@ -1,0 +1,90 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: preserve FTTR UNI 56 in_port in zfp-x2g5-in and fix Connac3 WOE/reload band hints
+
+Three targeted fixes for ZX279133 FTTR and G100P Connac3 WOE datapaths:
+
+1. drivers/net/ethernet/zte/zx279133-np.c (zx279133_zfp_x2g5_in_fttr_prog):
+   CALL 2643 strips the 0x0702/0x0703 FTTR header and leaves
+   r3 = (0x0702 << 16) | gemport with r3[31:26] = 0. Storing r3 directly to
+   meta[0x1858] overwrote the in_port field read by zfp-fttr-hp (isolation
+   and slave-to-slave reflection guard) and zfp-fttr-gem-tail. Copy
+   in_port = 56 from r14[5:0] into r3[31:26] via ZFP_COPY_INSN (clr=0,
+   preserving r3[15:0] GEM port) with a 1-cycle RAW guard before ST_META.
+
+2. drivers/net/ethernet/zte/zx279133-woe.c (zte_woe_133_program_mt7916_fmt):
+   Match stock G100P np.ko woe_rx_setup by setting BIT(1)
+   (rxdring_rdp_minus1_en=1) in ZX133_WOE_RING_STEP_CFG (0x4d8c) when
+   w->rx_connac3 is true; keep 0x00000000U on non-Connac3 boards (AV5).
+
+3. drivers/net/ethernet/zte/zx279133-wifi.c (zx279133_wifi_classify_netdev):
+   Guard strstr(n, "phy1") || strstr(n, "phy2") with !strstr(n, ".0-") so
+   single-wiphy multi-radio band-0 interfaces after mt7996e reload (such as
+   phy1.0-ap0 / phy2.0-ap0) classify as band 0 (even vport 16) immediately
+   instead of transiently binding band 1 (odd vport 17).
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index 313163e..091b68c 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -8385,16 +8385,18 @@ static const u64 zx279133_ppu_comp_d20_core_prog[ZX279133_PPU_COMP_D20_CORE_WORD
+ #define ZFP_RSS2_EXIT_B_PC		(ZFP_RSS2_PC + 167U)
+ 
+ static const u64 zx279133_zfp_x2g5_in_fttr_prog[ZFP_X2G5_IN_WORDS] = {
+-	/* 11124..11129: strip 0x0702/0x0703, punt 0x0701->2189. The vendor strip
+-	 * at PC 2762 already left [in-port][GEM port] in meta[0x1858] and the GEM
+-	 * port in SPR[16], so the store at 11128 rewrites what is there.
++	/* 11124..11131: strip 0x0702/0x0703, punt 0x0701->2189. CALL 2643
++	 * leaves r3 = (0x0702 << 16) | gemport (r3[31:26] = 0), so restore
++	 * in-port 56 from r14[5:0] into r3[31:26] before writing meta[0x1858]
++	 * for zfp-fttr-hp / zfp-fttr-gem-tail.
+ 	 */
+ 	0x0110000004db31e0ULL, 0x011000000529b1a0ULL,
+ 	ZX279133_PPU_BR_INSN(2189U, ZFP_X2G5_IN_PC + 3U, 0x2820U),
+ 	ZFP_CBR_INSN(591U, 14U, 0U, 6U, ZX279133_ZX201_FTTR_UNI_PORT, 1U),
+-	0x040000180000059bULL, /* ST_META [0x1858] <- r3 */
+-	ZX279133_PPU_JMP_INSN(591U, ZFP_X2G5_IN_PC + 5U),
+-	0x0000000000000000ULL, 0x0000000000000000ULL,
++	ZFP_COPY_INSN(3U, 26U, 14U, 0U, 6U),
++	0x0000000000000000ULL, /* 1-cycle RAW guard */
++	0x040000180000059bULL, /* ST_META [0x1858] <- r3 ([56][..][gemport]) */
++	ZX279133_PPU_JMP_INSN(591U, ZFP_X2G5_IN_PC + 7U),
+ 	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
+ 	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
+ };
+diff --git a/drivers/net/ethernet/zte/zx279133-wifi.c b/drivers/net/ethernet/zte/zx279133-wifi.c
+index c5943db..f659276 100644
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -596,9 +596,13 @@ static bool zx279133_wifi_classify_netdev(const struct net_device *dev,
+ 		/*
+ 		 * Distinguish 5GHz/6GHz secondary band on mac80211/mt76 across
+ 		 * multi-phy (phy1-ap*, wlan1*), single-wiphy multi-radio
+-		 * (phy0.1-ap*, dev_port & 1), and multi-BSS (wlan1-1) naming.
++		 * (phy0.1-ap*, phy2.1-ap*, dev_port & 1), and multi-BSS
++		 * (wlan1-1) naming. Guard phy1/phy2 against single-wiphy
++		 * multi-radio band-0 names after reload (e.g. phy1.0-ap0,
++		 * phy2.0-ap0) so band 0 stays on even vport 16.
+ 		 */
+-		if (strstr(n, "phy1") || strstr(n, "phy2") ||
++		if ((!strstr(n, ".0-") &&
++		     (strstr(n, "phy1") || strstr(n, "phy2"))) ||
+ 		    strstr(n, ".1-") || strstr(n, ".2-") ||
+ 		    !strncmp(n, "wlan1", 5) || !strncmp(n, "wlan2", 5) ||
+ 		    (dev->dev_port & 1U))
+diff --git a/drivers/net/ethernet/zte/zx279133-woe.c b/drivers/net/ethernet/zte/zx279133-woe.c
+index 9b84a2d..d7ee6eb 100644
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -689,7 +689,9 @@ static void zte_woe_133_program_mt7916_fmt(struct zte_woe_dev *w)
+ 	writel(0x00000000U, w->base + ZX133_WOE_TXD_LOC_RSVD1);
+ 	writel(0x00000801U, w->base + ZX133_WOE_SDP0_LOC_DMAD);
+ 	writel(0x00002801U, w->base + ZX133_WOE_SDP1_LOC_DMAD);
+-	writel(0x00000000U, w->base + ZX133_WOE_RING_STEP_CFG);
++	/* Stock G100P np.ko woe_rx_setup: rxdring_rdp_minus1_en=1 on Connac3 */
++	writel(w->rx_connac3 ? BIT(1) : 0x00000000U,
++	       w->base + ZX133_WOE_RING_STEP_CFG);
+ 
+ 	/*
+ 	 * OEM f7005mv3/np.ko woeExtModeQueueInit + woeOtherSetting:

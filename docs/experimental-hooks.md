@@ -131,6 +131,8 @@
 | `npu.mcast_cpu_copy` | 750 | 默认 1（用户决定"开着去验收"），自研但默认开启 |
 | `nf_flow_table.tun_fastpath`、`fnoffload.tunnel_sw_members`、firewall4 `flow_offloading_tunnels` | 760 / 761 / fw4 007 | 默认开启；隧道网卡作为 flowtable 纯软件成员，不是硬件路径 |
 | mt76 `zte_napi_threaded` | mt76 201 | 默认 0；RX NAPI 线程化的性能选项，不是硬件路径 |
+| `npu.woe_tcf_mode` | 793 | 默认 `-1`（按 DT `zte,woe-tcf-queue-mode` 决定：G100P 启用原厂 TCF 队列模式，AV5 保持 EXT 模式）；`0`/`1` 供台架强制切换 A/B 对比，不是未验证口子 |
+| `npu_pon.l2br_gpon_untagged_auto` | 770 | 默认 `Y`（原厂同款无标签 GPON L2 桥自动发现开关，另有旧用户态强制开关 `npu_pon.l2br_gpon_untagged` 默认 `N`、补丁 `737`/`770`），供排障关闭回退，不是留口子 |
 
 另外，下面这些自研功能经用户决定**默认开启**，不在本文范围，说明见 [README](../README.md)：
 
@@ -154,7 +156,7 @@
 
 - **做什么**：主猫 mini-OLT 的上行带宽默认交给 ZX201 自带的硬件 SR-DBA 按需分配（工作守恒：空闲从猫的带宽借给忙的从猫）。启动流程照原厂 G7615AV5 `xpondrv` 的 `Sub_DbaManagerEnable`：寄存器只按读改写改需要的字段，清 T-CONT 动态表，执行 `BwMapInitToHW`，最后启动引擎。T-CONT 表由 `zx201_dba.c` 按原厂参数生成：OMCC 固定 44 B/map；数据 T-CONT fixed 100000 B/s、assured 200000 B/s、max 1230 Mb/s（1.244G 上行）或 2460 Mb/s（2.488G 上行）。发现和测距窗口改走 SN 内存，不再停 DBA 引擎。
 - **原厂**：照原厂。原厂 AV5 主猫就是用硬件 DBA；以前的静态平分（每帧按台数均分、空闲带宽不能借用）是自研的过渡做法。
-- **设置**：`guaranteed_mbps` / `max_mbps` 只在 `hw` 模式下生效，对每台从猫都一样（全局）；`0` 表示原厂值（保证约 1.6 Mb/s，最大 1230 / 2460 Mb/s）。旧版本留下的占位值（`guaranteed_mbps 100`、`max_mbps 2400` / `1244`）由 `97_zte-fttr-dba` 在升级后改成 `0`，只改一次（标记 `dba_migrated=1`）。`hw` 模式下 `t3_ranged` 上限是 117。
+- **设置**：`guaranteed_mbps` / `max_mbps` 只在 `hw` 模式下生效，对每台从猫都一样（全局）；`0` 表示原厂值（保证约 1.6 Mb/s，最大 1230 / 2460 Mb/s）。旧版本留下的占位值（`guaranteed_mbps 100`、`max_mbps 2400` / `1244`）由 `97_zte-fttr-dba` 在升级后改成 `0`，只改一次（标记 `dba_migrated_v2=1`）。`hw` 模式下 `t3_ranged` 上限是 117。
 - **自动回退**：出现下面任一情况就退回 `static`（以前的静态平分，代码没改）：`bwmap_not_ready`、`start_guard`（连续 2 次启动没走完）、`start_failed`、`no_grants`、`no_grants_provisional`（暂定，见下）、`sn_window_stuck`、`table_write_timeout`、`engine_stalled`。单台从猫掉线或拔纤不会触发回退。回退后，下次重启服务时再试 `hw`（`no_grants_provisional` 在运行中就可能重新启用 `hw`，见下）；`start_guard` 例外：启动守护文件 `/etc/zte_fttr.hw_dba.arming` 在重启后仍在，要先保存一次 FTTR 设置（或 `/etc/init.d/zte-fttrd reload`）清掉它，下次启动才再试 `hw`。当前状态看 `ubus call zte.fttr status` 的 `dba_mode`、`dba_mode_active`、`dba_fallback_reason` 和 `dba` 表，LuCI 的 FTTR 配置页也会显示"当前生效 / 回退原因"。
 - **`no_grants` 的判定**：
   - 两台以上已建立的从猫在 3 s 内一起静默：马上回退，从猫不掉线。这次回退是**暂定**的（`no_grants_provisional`）：引擎停发授权不能拖成长时间断流，所以照样马上回退；但从猫也可能是一起断电（同一个插排、停电时只有主猫接了 UPS、mesh 节点同一时间定时重启）或主猫光纤被拔，所以要确认，见下一条。不参与判定的从猫（见本节最后一条：没计到 burst、又不是每轮都问 OMCI 的，比如还在 LOID 认证或被拒的 2.488G 从猫）静默不算证据，但它在这几台最后一次出声之后超过 3 s（`FTTR_DBA_WD_SPREAD_SEC`）还被听到，就说明引擎在发授权，不回退（日志 `a slave not judged was heard … after them`）。只晚 3 s 以内的，可能是和它们一起静默的（OMCI 按收到的时刻记，burst 按轮询的时刻记），等它也静默满 4 s 再判，最多晚一两轮。

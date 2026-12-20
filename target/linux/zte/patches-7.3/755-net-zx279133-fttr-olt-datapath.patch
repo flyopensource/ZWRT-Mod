@@ -247,7 +247,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
 +/*
 + * G24 FTTR priority queue Q5 (DSCP >= CS5 / PCP >= 5): 0 = off, 1 = CPU
-+ * frames (default), 2 = also hardware flows with an explicit priority >= 5.
++ * frames, 2 = also hardware flows with an explicit priority >= 5 (default).
 + */
 +static ssize_t fttr_prio_show(struct device *dev,
 +			      struct device_attribute *attr, char *buf)

@@ -45,10 +45,11 @@ define Build/Compile
 endef
 
 define Package/zte-roompon/install
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/config $(1)/etc/init.d
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/config $(1)/etc/init.d $(1)/etc/uci-defaults
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zte-roompond $(1)/usr/sbin/zte-roompond
 	$(INSTALL_CONF) ./files/zte_roompon.config $(1)/etc/config/zte_roompon
 	$(INSTALL_BIN) ./files/zte-roompon.init $(1)/etc/init.d/zte-roompon
+	$(INSTALL_BIN) ./files/95_zte-roompon-wan $(1)/etc/uci-defaults/95_zte-roompon-wan
 endef
 
 $(eval $(call BuildPackage,zte-roompon))

@@ -2451,18 +2451,71 @@ static bool has_default_route(json_object *ifc)
 	return false;
 }
 
+/* Auto WAN candidates: real uplink protos only (no wireguard, openvpn,
+ * other tunnels), not lan, loopback or fttr*. */
+static bool wan_candidate(json_object *ifc, const char **name)
+{
+	static const char *const protos[] = { "dhcp", "dhcpv6", "pppoe", "static" };
+	const char *p = jstr(ifc, "proto");
+	size_t i;
+
+	*name = jstr(ifc, "interface");
+	if (!*name || !p || !strcmp(*name, "lan") || !strcmp(*name, "loopback") ||
+	    !strncmp(*name, "fttr", 4))
+		return false;
+	for (i = 0; i < sizeof(protos) / sizeof(protos[0]); i++)
+		if (!strcmp(p, protos[i]))
+			return true;
+	return false;
+}
+
+/*
+ * Auto mode on a network.interface dump: up on the first candidate that is
+ * up with a default route; down when the interface picked before is still
+ * a candidate but lost that; else unknown (no candidate ever seen).
+ */
+static char wan_last[32];
+
+static int wan_pick(json_object *dump, char *ifname, size_t len)
+{
+	json_object *arr, *ifc;
+	const char *name;
+	bool last_seen = false;
+	size_t i, n;
+
+	ifname[0] = '\0';
+	if (!json_object_object_get_ex(dump, "interface", &arr) ||
+	    !json_object_is_type(arr, json_type_array))
+		return -1;
+	n = json_object_array_length(arr);
+	for (i = 0; i < n; i++) {
+		ifc = json_object_array_get_idx(arr, i);
+		if (!wan_candidate(ifc, &name))
+			continue;
+		if (jtrue(ifc, "up") && has_default_route(ifc)) {
+			snprintf(wan_last, sizeof(wan_last), "%s", name);
+			snprintf(ifname, len, "%s", name);
+			return 1;
+		}
+		if (wan_last[0] && !strcmp(name, wan_last))
+			last_seen = true;
+	}
+	if (!last_seen)
+		return -1;
+	snprintf(ifname, len, "%s", wan_last);
+	return 0;
+}
+
 /*
  * WAN state for the slaves' WAN LED: the configured wan_interface, or
- * (empty / "auto") the first interface that is up with a default route,
- * not lan, loopback or fttr*; none such: down. 1 up, 0 down, -1 unknown
- * (netifd or the configured interface not there).
+ * (empty / "auto") wan_pick. 1 up, 0 down, -1 unknown (netifd or the
+ * configured interface not there, no auto candidate).
  */
 static int wan_detect(char *ifname, size_t len)
 {
-	json_object *dump, *arr, *ifc;
+	json_object *dump, *ifc;
 	char obj[64];
-	size_t i, n;
-	int state = -1;
+	int state;
 
 	ifname[0] = '\0';
 	if (cfg.wan_interface[0] && strcmp(cfg.wan_interface, "auto")) {
@@ -2478,25 +2531,7 @@ static int wan_detect(char *ifname, size_t len)
 	dump = ubus_get("network.interface", "dump");
 	if (!dump)
 		return -1;
-	if (json_object_object_get_ex(dump, "interface", &arr) &&
-	    json_object_is_type(arr, json_type_array)) {
-		state = 0;
-		n = json_object_array_length(arr);
-		for (i = 0; i < n; i++) {
-			const char *name;
-
-			ifc = json_object_array_get_idx(arr, i);
-			name = jstr(ifc, "interface");
-			if (!name || !strcmp(name, "lan") || !strcmp(name, "loopback") ||
-			    !strncmp(name, "fttr", 4))
-				continue;
-			if (jtrue(ifc, "up") && has_default_route(ifc)) {
-				snprintf(ifname, len, "%s", name);
-				state = 1;
-				break;
-			}
-		}
-	}
+	state = wan_pick(dump, ifname, len);
 	json_object_put(dump);
 	return state;
 }
@@ -3732,13 +3767,15 @@ static void load_config(void)
 {
 	/*
 	 * Stock master: all ids of its table that exist, by name
-	 * (fttr_get_current_cap_list). Here: those zte-roompond handles,
-	 * 44 for ZSCP performance data, and the end marker; 38..43 and 45
-	 * (uplink type, restart, net lock, RSSI, PON distance) are not sent.
+	 * (fttr_get_current_cap_list). Here: those zte-roompond handles and
+	 * the end marker; 38..43 and 45 (uplink type, restart, net lock,
+	 * RSSI, PON distance) are not sent. 44 (ZSCP performance data) is
+	 * handled but not sent by default (request body inferred, never run
+	 * on a slave): add it with list master_cap (zte_roompon.config).
 	 */
 	static const uint8_t def_cap[] = {
 		0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
-		19, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35, 36, 44, 46,
+		19, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35, 36, 46,
 	};
 	struct uci_context *u = uci_alloc_context();
 	struct uci_package *pkg = NULL;

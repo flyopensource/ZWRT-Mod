@@ -3229,14 +3229,44 @@ const methods = {
 		call: function(req) {
 			const p = (type(req.args?.payload) == 'object') ? req.args.payload : {};
 			const cmd = '' + (p.cmd ?? '');
-			if (!mesh_cfg_enabled())
-				return { ok: false, error: 'Mesh 总开关未启用，请先在「快速设置」勾选“启用 Mesh”' };
-
 			const uci = cursor();
 			uci.load('zmesh');
 			const g = uci.get_all('zmesh', 'global') || {};
 			const st_d = call_ctl([ 'dashboard' ]);
 			const local_id = get_local_controller_id(g, st_d.ok ? st_d.result : null);
+			const unbind_target = (cmd == 'leave_cluster' || cmd == 'unbind') ?
+				lc(trim('' + (p.node_id || p.target || p.al_mac || ''))) : '';
+			const local_unbind = (cmd == 'leave_cluster' || cmd == 'unbind') &&
+				(!length(unbind_target) || unbind_target == local_id);
+
+			/* FTTR slave adopted by zmesh-agent: undo the adoption (backup
+			 * restore, pon out of br-lan, rescue IP, user_disabled). The
+			 * adoption leaves zmesh.global.enabled=0, so this must work with
+			 * Mesh off, and zmeshd is only started again if Mesh is on after
+			 * the restore.
+			 */
+			if (local_unbind && access('/usr/sbin/zmesh-agent')) {
+				const nu = cursor();
+				nu.load('network');
+				if (g.fttr_slave == '1' || nu.get('network', 'lan', 'fttr_slave') == '1' ||
+				    access('/sys/class/net/br-lan/brif/pon')) {
+					system('/usr/sbin/zmesh-agent --fttr-unbind >/dev/null 2>&1');
+					uci.unload('zmesh');
+					uci.load('zmesh');
+					if (!uci.get('zmesh', 'global'))
+						uci.set('zmesh', 'global', 'zmesh');
+					uci.set('zmesh', 'global', 'role', 'controller');
+					uci.set('zmesh', 'global', 'onboard_state', 'standalone');
+					uci.delete('zmesh', 'global', 'controller_id');
+					uci.commit('zmesh');
+					if (uci.get('zmesh', 'global', 'enabled') == '1')
+						ensure_zmeshd(true, false, null);
+					return { ok: true, role: 'controller', onboard_state: 'standalone' };
+				}
+			}
+
+			if (!mesh_cfg_enabled())
+				return { ok: false, error: 'Mesh 总开关未启用，请先在「快速设置」勾选“启用 Mesh”' };
 
 			if (cmd == 'wps_press' || cmd == 'open_pair') {
 				const r = zmesh_call_ready([ 'pair', 'start' ]);
@@ -3282,8 +3312,8 @@ const methods = {
 			}
 
 			if (cmd == 'leave_cluster' || cmd == 'unbind') {
-				const target = lc(trim('' + (p.node_id || p.target || p.al_mac || '')));
-				if (length(target) > 0 && target != local_id) {
+				const target = unbind_target;
+				if (!local_unbind) {
 					if (!valid_mac(target))
 						return { ok: false, error: '目标节点 MAC 无效' };
 					const r = zmesh_call_ready([ 'node-action', target, 'unbind' ]);
@@ -3291,16 +3321,9 @@ const methods = {
 						return { ok: false, error: r.error || '远端节点解绑失败' };
 					return { ok: true, result: r.result };
 				}
-				/* FTTR slave adopted by zmesh-agent: undo the adoption first
-				 * (backup restore, pon out of br-lan, rescue IP, user_disabled) */
-				const nu = cursor();
-				nu.load('network');
-				if ((g.fttr_slave == '1' || nu.get('network', 'lan', 'fttr_slave') == '1' ||
-				     access('/sys/class/net/br-lan/brif/pon')) && access('/usr/sbin/zmesh-agent')) {
-					system('/usr/sbin/zmesh-agent --fttr-unbind >/dev/null 2>&1');
-					uci.unload('zmesh');
-					uci.load('zmesh');
-				}
+				/* Not an adopted FTTR slave (handled above): back to a
+				 * standalone controller
+				 */
 				if (!uci.get('zmesh', 'global'))
 					uci.set('zmesh', 'global', 'zmesh');
 				uci.set('zmesh', 'global', 'role', 'controller');

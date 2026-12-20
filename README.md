@@ -77,7 +77,7 @@ ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支�
 
 - **零配置入网**（事件驱动）：现在由上游 `zmesh-agent` 的 FTTR 纳管状态机完成：`zte-pond` 收到 ZWRT 主光猫身份后由热插拔通知 `zmesh-agent`，把 `pon` 加入 `br-lan`、开无标签 GPON 硬件转发、关本机 DHCP，并加入 Mesh 同步 Wi-Fi。旧版（zte-meshd）在 G7615AV5 上恢复出厂后零接触入网已实机验证；**zmesh-agent 实现未实机验证**。
 - **从光猫纳管加固**（我们在 zmesh-agent 上的附加改动）：只在 OLT 认证通过（`AUTH_STATUS=1`）后自动入网；OLT 下发的字符串过滤后再用；级联时强制 `br-lan` 开 STP。**未实机验证**。
-- **解绑**：LuCI 或 `zmesh-agent --fttr-unbind` 恢复纳管前的配置、把 `pon` 移出 `br-lan`、恢复独立路由地址和 DHCP，并写 `user_disabled=1` 停止自动重新纳管。只有在这台机器上的两种明确操作会清除该标记：在 LuCI 快速设置里把 Mesh 从关闭改为启用并保存（Mesh 本来就开着时保存不算），或在 LuCI 总览页解绑后显示的提示里点“恢复自动接入”（确认后清除标记并通知 `zmesh-agent` 立即重新评估）。WPS 键和 LuCI 配对按钮都不会清除。清除后机器只是重新具备被纳管的资格，`zmesh-agent` 的其他条件（OLT 认证、本机不是已配置密码的 Mesh 控制器等）仍然适用。**未实机验证**。
+- **解绑**：LuCI 或 `zmesh-agent --fttr-unbind` 恢复纳管前的配置、把 `pon` 移出 `br-lan`、恢复独立路由地址和 DHCP，并写 `user_disabled=1` 停止自动重新纳管。纳管会把从光猫的 `zmesh.global.enabled` 写成 0，所以 LuCI 本机解绑不要求先启用 Mesh；解绑后只有恢复出的配置里 Mesh 是启用的，才会重新启动 `zmeshd`。只有在这台机器上的两种明确操作会清除该标记：在 LuCI 快速设置里把 Mesh 从关闭改为启用并保存（Mesh 本来就开着时保存不算），或在 LuCI 总览页解绑后显示的提示里点“恢复自动接入”（确认后清除标记并通知 `zmesh-agent` 立即重新评估）。WPS 键和 LuCI 配对按钮都不会清除。清除后机器只是重新具备被纳管的资格，`zmesh-agent` 的其他条件（OLT 认证、本机不是已配置密码的 Mesh 控制器等）仍然适用。**未实机验证**。
 - **级联中继**默认关（`fttr_cascade=0`，1:N 星型），可在 LuCI 快速设置里打开。
 - **原厂中兴从光猫**：`zte-roompon`（RoomPON 主端，`luci-app-zte-roompon` 页面），原厂从光猫可在 ZWRT 主光猫下注册，主光猫可查看状态、客户端、无线信息并重启 / 升级它。原厂 ACD 厂商查询的应答已从 zte-meshd 移植到 `zmeshd` 的 `zte_oem` 模块。旧版（zte-meshd）下原厂 G1615 的零接触入网、Mesh 同步和状态上报已实测；**zmesh 下未实测**，见[已知风险](#本预发布版的已知风险)。
 

@@ -9,6 +9,7 @@ PROG=/usr/sbin/zmeshd
 RUN_DIR=/var/run/zmesh
 CONF_JSON=/var/run/zmesh/zmeshd.json
 SOCK_PATH=/var/run/zmesh/zmeshd.sock
+ENROLL_FILE=/etc/zmesh/enrolled
 
 json_escape() {
 	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
@@ -42,9 +43,37 @@ append_acl_mac() {
 	procd_append_param command --acl-mac "$1"
 }
 
+append_trusted_port() {
+	procd_append_param command --trusted-port "$1"
+}
+
+print_node_mac() {
+	local mac
+	config_get mac "$1" "$2"
+	[ -z "$mac" ] || echo "$mac"
+}
+
+# First start with the WSC gate: agents already known to the configuration
+# (node overrides, zte_mesh enrollments kept over an upgrade) stay enrolled.
+# Subshell: zte_mesh has a 'global' section too, keep it out of our state.
+seed_enroll_file() {
+	[ -e "$ENROLL_FILE" ] && return 0
+	mkdir -p "${ENROLL_FILE%/*}"
+	(
+		config_load zmesh
+		config_foreach print_node_mac node al_mac
+		if [ -f /etc/config/zte_mesh ]; then
+			config_load zte_mesh
+			config_foreach print_node_mac enrolled mac
+		fi
+		true
+	) > "$ENROLL_FILE.tmp" && mv "$ENROLL_FILE.tmp" "$ENROLL_FILE"
+}
+
 start_service() {
 	local enabled fttr_slave role bridge ssid psk enc udp_port mod_dir profile_dir hook_dir ubus_user ubus_pass
-	local hidden wifi5_compat beacon_interval acl_mode
+	local hidden wifi5_compat beacon_interval acl_mode wps_gate fttr_auto_enroll
+	seed_enroll_file
 	config_load zmesh
 	config_get_bool enabled global enabled 1
 	[ "$enabled" -eq 1 ] || return 0
@@ -68,6 +97,8 @@ start_service() {
 	config_get_bool wifi5_compat global wifi5_compat 0
 	config_get beacon_interval global beacon_interval '100'
 	config_get acl_mode global acl_mode 'disabled'
+	config_get_bool wps_gate global wps_gate_1905 1
+	config_get_bool fttr_auto_enroll global fttr_auto_enroll 1
 	generate_json_config
 	if [ "$role" != "agent" ]; then
 		if [ -n "$psk" ] || [ "$ssid" != "ZMesh" ]; then
@@ -98,6 +129,12 @@ start_service() {
 	procd_append_param command --beacon-interval "$beacon_interval"
 	procd_append_param command --acl-mode "$acl_mode"
 	config_list_foreach global acl_mac append_acl_mac
+	procd_append_param command --enroll-file "$ENROLL_FILE"
+	[ "$wps_gate" -eq 1 ] && procd_append_param command --wps-gate
+	config_list_foreach global trusted_port append_trusted_port
+	# FTTR master: slaves on the fibre passed ONU registration
+	[ "$fttr_auto_enroll" -eq 1 ] && [ "$(uci -q get zte_fttr.global.enabled)" = "1" ] &&
+		procd_append_param command --trusted-port fttr0
 	procd_set_param respawn 3600 5 5
 	procd_set_param file /etc/config/zmesh
 	procd_set_param stdout 1
@@ -106,5 +143,5 @@ start_service() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger "zmesh"
+	procd_add_reload_trigger "zmesh" "zte_fttr"
 }

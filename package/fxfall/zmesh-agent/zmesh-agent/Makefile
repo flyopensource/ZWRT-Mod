@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zmesh-agent
 PKG_VERSION:=1.2.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=GPL-2.0-only
 PKG_FILE_DEPENDS:=$(CURDIR)/include $(CURDIR)/src $(CURDIR)/files
 PKG_CONFIG_DEPENDS:= \
@@ -103,9 +103,10 @@ define Build/Compile
 endef
 
 define Package/zmesh-agent/install
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/hotplug.d/zte-pon
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zmesh-agent $(1)/usr/sbin/zmesh-agent
 	$(INSTALL_BIN) ./files/zmesh-agent.init $(1)/etc/init.d/zmesh-agent
+	$(INSTALL_DATA) ./files/30-zmesh-agent $(1)/etc/hotplug.d/zte-pon/30-zmesh-agent
 endef
 
 $(eval $(call BuildPackage,zmesh-agent))

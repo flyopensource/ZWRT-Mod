@@ -35,6 +35,7 @@
 /* Off-stack I/O buffers for -Wframe-larger-than=1536 safety */
 static char g_pond_resp[4096];
 static char g_copy_buf[4096];
+static char g_sh_buf[2048];
 static uint8_t g_cmdu_buf[512];
 
 const char *zmesh_fttr_state_name(zmesh_fttr_state_t st)
@@ -186,6 +187,43 @@ static bool read_uci_option(const struct zmesh_fttr_adopt_ctx *fc,
 	}
 	fclose(fp);
 	return false;
+}
+
+/*
+ * Mesh policy option: /etc/config/zmesh first, legacy /etc/config/zte_mesh
+ * only when zmesh does not carry the option at all.
+ */
+static bool read_mesh_option(const struct zmesh_fttr_adopt_ctx *fc,
+			     const char *opt_name, char *val_out, size_t val_sz)
+{
+	if (read_uci_option(fc, "/etc/config/zmesh", opt_name, val_out, val_sz))
+		return true;
+	return read_uci_option(fc, "/etc/config/zte_mesh", opt_name, val_out, val_sz);
+}
+
+void zmesh_fttr_sanitize_token(char *s)
+{
+	size_t i, n = 0U;
+
+	if (!s)
+		return;
+	for (i = 0U; s[i]; ++i) {
+		unsigned char c = (unsigned char)s[i];
+
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		    (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+		    c == ':' || c == '-')
+			s[n++] = (char)c;
+	}
+	s[n] = '\0';
+}
+
+bool zmesh_fttr_cascade_enabled(const struct zmesh_fttr_adopt_ctx *fc)
+{
+	char val[16];
+
+	return fc && read_mesh_option(fc, "fttr_cascade", val, sizeof(val)) &&
+	       strcmp(val, "1") == 0;
 }
 
 static bool extract_json_str(const char *json, const char *key, char *out, size_t cap)
@@ -399,8 +437,12 @@ bool zmesh_fttr_should_yield(const struct zmesh_fttr_adopt_ctx *fc,
 		return true;
 	}
 
-	/* 2. Active FTTR Master OLT (zte-fttrd laser_on or online_count > 0) */
-	if (check_fttrd_master_active(fc)) {
+	/*
+	 * 2. Active FTTR Master OLT (zte-fttrd laser_on or online_count > 0).
+	 * Default is a 1:N star: a Master never adopts upstream. With
+	 * fttr_cascade='1' it may (daisy chain, br-lan STP forced on).
+	 */
+	if (!zmesh_fttr_cascade_enabled(fc) && check_fttrd_master_active(fc)) {
 		if (reason_out && reason_sz > 0U)
 			(void)snprintf(reason_out, reason_sz, "local zte-fttrd active Master");
 		return true;
@@ -419,8 +461,13 @@ bool zmesh_fttr_check_l1(const struct zmesh_fttr_adopt_ctx *fc,
 	if (!fc)
 		return false;
 
-	/* Query 1: STATUS\n -> olt_vendor_id, olt_equipment_id & local ONU sn */
+	info.auth_status = -1;
+	info.auth_ok = false;
+
+	/* Query 1: STATUS\n -> olt_vendor_id, olt_equipment_id, auth state & local ONU sn */
 	if (query_pond_sock(fc->pond_sock_path, "STATUS\n", g_pond_resp, sizeof(g_pond_resp))) {
+		unsigned long auth = 0UL;
+
 		info.pond_reachable = true;
 		(void)extract_json_str(g_pond_resp, "olt_vendor_id",
 				       info.olt_vendor, sizeof(info.olt_vendor));
@@ -428,7 +475,22 @@ bool zmesh_fttr_check_l1(const struct zmesh_fttr_adopt_ctx *fc,
 				       info.olt_equipment_id, sizeof(info.olt_equipment_id));
 		(void)extract_json_str(g_pond_resp, "sn",
 				       info.onu_sn, sizeof(info.onu_sn));
+		/* Prefix check on the raw OLT string, then keep only safe bytes */
 		info.is_zwrt_fttr = (strncmp(info.olt_equipment_id, "ZWRT-FTTR", 9U) == 0);
+		zmesh_fttr_sanitize_token(info.olt_vendor);
+		zmesh_fttr_sanitize_token(info.olt_equipment_id);
+		zmesh_fttr_sanitize_token(info.onu_sn);
+		/*
+		 * OLT authentication (LOID/password, OMCI ME 131 state): same rule as
+		 * zte-pond's AUTH_STATUS for the zte-pon hotplug event: 1 = passed,
+		 * null/absent = the OLT never ran it; any other value blocks adoption.
+		 */
+		if (extract_json_uint(g_pond_resp, "authentication_status", &auth)) {
+			info.auth_status = (auth > 255UL) ? 255 : (int)auth;
+			info.auth_ok = (auth == 1UL);
+		} else {
+			info.auth_ok = true;
+		}
 	}
 
 	/* Query 2: DATAPATH\n -> service_ready == true (implies O5 in omci_flow.c:1985) */
@@ -447,7 +509,7 @@ bool zmesh_fttr_check_l1(const struct zmesh_fttr_adopt_ctx *fc,
 
 	if (out)
 		*out = info;
-	return info.pond_reachable && info.is_zwrt_fttr && info.service_ready;
+	return info.pond_reachable && info.is_zwrt_fttr && info.auth_ok && info.service_ready;
 }
 
 static bool has_active_isp_pon_wan(const struct zmesh_fttr_adopt_ctx *fc)
@@ -485,19 +547,19 @@ bool zmesh_fttr_check_l2(const struct zmesh_fttr_adopt_ctx *fc,
 	if (zmesh_fttr_should_yield(fc, reason_out, reason_sz))
 		return false;
 
-	if (read_uci_option(fc, "/etc/config/zte_mesh", "auto_adopt_fttr", val, sizeof(val)) &&
+	if (read_mesh_option(fc, "auto_adopt_fttr", val, sizeof(val)) &&
 	    strcmp(val, "0") == 0) {
 		if (reason_out && reason_sz > 0U)
 			(void)snprintf(reason_out, reason_sz, "auto_adopt_fttr=0");
 		return false;
 	}
-	if (read_uci_option(fc, "/etc/config/zte_mesh", "user_disabled", val, sizeof(val)) &&
+	if (read_mesh_option(fc, "user_disabled", val, sizeof(val)) &&
 	    strcmp(val, "1") == 0) {
 		if (reason_out && reason_sz > 0U)
 			(void)snprintf(reason_out, reason_sz, "user_disabled=1");
 		return false;
 	}
-	if (read_uci_option(fc, "/etc/config/zte_mesh", "auto_adopt_state", val, sizeof(val)) &&
+	if (read_mesh_option(fc, "auto_adopt_state", val, sizeof(val)) &&
 	    strcmp(val, "disabled") == 0) {
 		if (reason_out && reason_sz > 0U)
 			(void)snprintf(reason_out, reason_sz, "auto_adopt_state=disabled");
@@ -802,7 +864,8 @@ static bool execute_atomic_fttr_adoption(struct zmesh_fttr_adopt_ctx *fc)
 	 * 3. Switch network.lan to proto=dhcp + fttr_slave=1 (remove static ipaddr)
 	 * 4. Commit UCI, restart dnsmasq FIRST, then reload network, set pon prio=16
 	 */
-	(void)run_sh_cmd(
+	(void)snprintf(g_sh_buf, sizeof(g_sh_buf), "ZC=%d;%s",
+		       zmesh_fttr_cascade_enabled(fc) ? 1 : 0,
 		"uci set dhcp.lan.ignore='1';"
 		"uci set dhcp.lan.dhcpv4='disabled';"
 		"uci set dhcp.lan.dhcpv6='disabled';"
@@ -822,6 +885,7 @@ static bool execute_atomic_fttr_adoption(struct zmesh_fttr_adopt_ctx *fc)
 		"  if [ \"$n\" = \"br-lan\" ]; then "
 		"    uci -q get network.@device[$i].ports | grep -qw pon || "
 		"      uci add_list network.@device[$i].ports='pon'; "
+		"    [ \"$ZC\" = 1 ] && uci set network.@device[$i].stp='1'; "
 		"    break; "
 		"  fi; "
 		"done;"
@@ -833,8 +897,11 @@ static bool execute_atomic_fttr_adoption(struct zmesh_fttr_adopt_ctx *fc)
 		"/etc/init.d/dnsmasq restart;"
 		"/etc/init.d/network reload;"
 		"sleep 1;"
+		"[ \"$ZC\" = 1 ] && [ -w /sys/class/net/br-lan/bridge/stp_state ] && "
+		"echo 1 > /sys/class/net/br-lan/bridge/stp_state;"
 		"[ -w /sys/class/net/pon/brport/priority ] && echo 16 > /sys/class/net/pon/brport/priority || true"
 	);
+	(void)run_sh_cmd(g_sh_buf);
 	return true;
 }
 
@@ -939,6 +1006,206 @@ void zmesh_fttr_populate_sn(const struct zmesh_fttr_adopt_ctx *fc,
 		(void)snprintf(ag->gpon_sn, sizeof(ag->gpon_sn), "%.23s", info.onu_sn);
 }
 
+#define ZMESH_PON_FTTR_STATE  "/tmp/zte-pon-fttr.state"
+#define ZMESH_L2BR_PARAM      "/sys/module/npu_pon/parameters/l2br_gpon_untagged"
+
+/* Write a one-char sysfs flag only when it differs; false if the node is absent */
+static bool write_flag_file(const char *path, char want)
+{
+	char cur[8], out[2];
+	FILE *fp;
+
+	if (access(path, F_OK) != 0)
+		return false;
+	if (read_line_file(path, cur, sizeof(cur)) && cur[0] == want)
+		return true;
+	fp = fopen(path, "w");
+	if (!fp)
+		return false;
+	out[0] = want;
+	out[1] = '\n';
+	(void)fwrite(out, 1U, 2U, fp);
+	return fclose(fp) == 0;
+}
+
+/*
+ * Parse the KEY=VALUE state file zte-pond rewrites on every zte-pon hotplug
+ * event, so a daemon that started after the event still sees it.
+ */
+static __attribute__((noinline)) bool read_pon_fttr_state(const struct zmesh_fttr_adopt_ctx *fc,
+				char *action, size_t action_sz,
+				char *olt, size_t olt_sz,
+				bool *auth_ok)
+{
+	char path[256], line[96];
+	FILE *fp;
+
+	action[0] = '\0';
+	olt[0] = '\0';
+	*auth_ok = false;
+	mk_path(fc, path, sizeof(path), ZMESH_PON_FTTR_STATE);
+	fp = fopen(path, "r");
+	if (!fp)
+		return false;
+	while (fgets(line, sizeof(line), fp)) {
+		size_t n = strlen(line);
+
+		while (n > 0U && (line[n - 1U] == '\n' || line[n - 1U] == '\r'))
+			line[--n] = '\0';
+		if (strncmp(line, "ACTION=", 7U) == 0)
+			(void)snprintf(action, action_sz, "%.23s", line + 7);
+		else if (strncmp(line, "OLT_EQUIPMENT_ID=", 17U) == 0)
+			(void)snprintf(olt, olt_sz, "%.31s", line + 17);
+		else if (strncmp(line, "AUTH_STATUS=", 12U) == 0)
+			*auth_ok = (strcmp(line + 12, "1") == 0);
+	}
+	fclose(fp);
+	zmesh_fttr_sanitize_token(action);
+	zmesh_fttr_sanitize_token(olt);
+	return action[0] != '\0';
+}
+
+__attribute__((noinline))
+char zmesh_fttr_sync_l2br(const struct zmesh_fttr_adopt_ctx *fc)
+{
+	char action[24], olt[32], path[256];
+	bool auth_ok = false;
+	char want;
+
+	if (!fc || !zmesh_fttr_is_pon_bridged(fc))
+		return 0;
+	if (!read_pon_fttr_state(fc, action, sizeof(action), olt, sizeof(olt), &auth_ok))
+		return 0;
+	if (strcmp(action, "fttr_ready") == 0 && auth_ok &&
+	    strncmp(olt, "ZWRT-FTTR", 9U) == 0)
+		want = 'Y';
+	else
+		want = 'N';
+	mk_path(fc, path, sizeof(path), ZMESH_L2BR_PARAM);
+	return write_flag_file(path, want) ? want : 0;
+}
+
+/* fttr_cascade: keep STP running on the bridge that now carries pon + fttr0 */
+static __attribute__((noinline)) void ensure_cascade_stp(const struct zmesh_fttr_adopt_ctx *fc)
+{
+	char path[256];
+
+	if (!zmesh_fttr_cascade_enabled(fc))
+		return;
+	(void)snprintf(path, sizeof(path), "%.95s/sys/class/net/%.15s/bridge/stp_state",
+		       fc->root_prefix, fc->bridge);
+	(void)write_flag_file(path, '1');
+}
+
+static const char g_unbind_sh[] =
+	/* Was this an FTTR slave? (pon in br-lan, lan.fttr_slave, or a backup existed) */
+	"FT=${ZBK:-0};"
+	"[ \"$(uci -q get network.lan.fttr_slave)\" = 1 ] && FT=1;"
+	"[ -e /sys/class/net/br-lan/brif/pon ] && FT=1;"
+	"for i in 0 1 2 3 4 5 6 7; do "
+	"  n=$(uci -q get network.@device[$i].name) || break; "
+	"  if [ \"$n\" = br-lan ]; then "
+	"    if uci -q get network.@device[$i].ports | grep -qw pon; then "
+	"      uci -q del_list network.@device[$i].ports='pon'; FT=1; "
+	"    fi; "
+	"    break; "
+	"  fi; "
+	"done;"
+	"uci -q delete network.lan.fttr_slave;"
+	"if [ \"$FT\" = 1 ] && [ \"$(uci -q get network.lan.proto)\" = dhcp ]; then "
+	/* Rescue address: the standalone router default, DHCP server back on */
+	"  uci set network.lan.proto='static';"
+	"  uci set network.lan.ipaddr='192.168.1.1';"
+	"  uci set network.lan.netmask='255.255.255.0';"
+	"  uci -q delete network.lan.hostname;"
+	"  uci -q delete network.lan.reqopts;"
+	"  uci -q get network.wan >/dev/null && uci -q delete network.wan.auto;"
+	"  uci -q get network.wan6 >/dev/null && uci -q delete network.wan6.auto;"
+	"  if uci -q get dhcp.lan >/dev/null; then "
+	"    uci -q delete dhcp.lan.ignore;"
+	"    uci set dhcp.lan.dhcpv4='server';"
+	"    uci set dhcp.lan.dhcpv6='server';"
+	"    uci set dhcp.lan.ra='server';"
+	"    uci -q delete dhcp.lan.ndp;"
+	"    uci commit dhcp;"
+	"  fi;"
+	"fi;"
+	"uci commit network;"
+	"[ -e /sys/class/net/br-lan/brif/pon ] && ip link set pon nomaster;"
+	/* Written last: the restored zmesh backup must not clobber it */
+	"if [ -f /etc/config/zmesh ]; then "
+	"  uci -q get zmesh.global >/dev/null || uci set zmesh.global=zmesh;"
+	"  uci -q delete zmesh.global.fttr_slave;"
+	"  uci set zmesh.global.user_disabled='1';"
+	"  uci commit zmesh;"
+	"fi;"
+	"if uci -q get zte_mesh.global >/dev/null; then "
+	"  uci set zte_mesh.global.user_disabled='1';"
+	"  uci commit zte_mesh;"
+	"fi;"
+	"( /etc/init.d/dnsmasq reload; /etc/init.d/odhcpd reload;"
+	"  /etc/init.d/network reload; sleep 3;"
+	"  /etc/init.d/dropbear reload; /etc/init.d/firewall reload;"
+	"  /sbin/wifi reload ) </dev/null >/dev/null 2>&1 &";
+
+const char *zmesh_fttr_unbind_script(void)
+{
+	return g_unbind_sh;
+}
+
+int zmesh_fttr_unbind(struct zmesh_fttr_adopt_ctx *fc)
+{
+	static const char *const files[] = {
+		"network", "dhcp", "firewall", "wireless", "zmesh", "zte_mesh"
+	};
+	char bak[160], dst[160], path[256];
+	int restored = 0;
+	size_t i;
+
+	if (!fc)
+		return 0;
+	zmesh_fttr_adopt_close(fc);
+
+	/* Stop a pending dead-man rollback from undoing the unbind later */
+	mk_path(fc, path, sizeof(path), "/etc/zte-mesh-net-pending");
+	(void)unlink(path);
+
+	/* 1. Pre-adoption configs back, backup consumed */
+	for (i = 0U; i < sizeof(files) / sizeof(files[0]); ++i) {
+		(void)snprintf(bak, sizeof(bak), "%.95s/etc/zmesh-adopt-backup/%s",
+			       fc->root_prefix, files[i]);
+		(void)snprintf(dst, sizeof(dst), "%.95s/etc/config/%s",
+			       fc->root_prefix, files[i]);
+		if (access(bak, F_OK) != 0)
+			continue;
+		if (copy_cfg_file(bak, dst))
+			restored++;
+		(void)unlink(bak);
+	}
+
+	/* 2. Bare pon back on the CPU path */
+	mk_path(fc, path, sizeof(path), ZMESH_L2BR_PARAM);
+	(void)write_flag_file(path, 'N');
+
+	if (fc->root_prefix[0] != '\0') {
+		/* Sandbox: only the brif marker stands in for the live bridge */
+		(void)snprintf(path, sizeof(path), "%.95s/sys/class/net/%.15s/brif/%.15s",
+			       fc->root_prefix, fc->bridge, fc->pon_ifname);
+		(void)rmdir(path);
+	} else {
+		/* 3. pon out of br-lan, rescue IP + DHCP server, user_disabled, reloads */
+		(void)snprintf(g_sh_buf, sizeof(g_sh_buf), "ZBK=%d;%s",
+			       restored > 0 ? 1 : 0, g_unbind_sh);
+		(void)run_sh_cmd(g_sh_buf);
+	}
+
+	fc->state = ZMESH_FTTR_ST_BLOCKED_L2;
+	fc->probe_rx_ctrl_cnt = 0U;
+	(void)snprintf(fc->last_reason, sizeof(fc->last_reason),
+		       "unbound by user (restored %d files)", restored);
+	return restored;
+}
+
 void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 			   struct zmesh_agent_ctx *ag,
 			   uint64_t now_ms,
@@ -967,6 +1234,9 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 				fprintf(stderr, "zmesh-agent[fttr]: %s\n", fc->last_reason);
 			return;
 		}
+		/* netifd may only now have put pon into br-lan (after the hook gave up) */
+		(void)zmesh_fttr_sync_l2br(fc);
+		ensure_cascade_stp(fc);
 		if (ag->controller_pinned && has_valid_bridge_ipv4(fc)) {
 			(void)unlink(pend);
 			fc->state = ZMESH_FTTR_ST_ADOPTED;
@@ -994,6 +1264,8 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 	/* If `pon` is already bridged into br-lan, mark adopted and keep GPON SN synced */
 	if (zmesh_fttr_is_pon_bridged(fc)) {
 		zmesh_fttr_adopt_close(fc);
+		(void)zmesh_fttr_sync_l2br(fc);
+		ensure_cascade_stp(fc);
 		if (!ag->gpon_sn[0])
 			zmesh_fttr_populate_sn(fc, ag);
 		if (fc->state != ZMESH_FTTR_ST_ADOPTED) {
@@ -1012,9 +1284,10 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 		zmesh_fttr_adopt_close(fc);
 		fc->state = ZMESH_FTTR_ST_IDLE;
 		(void)snprintf(fc->last_reason, sizeof(fc->last_reason),
-			       "L1 wait: pond=%d fttr=%d ready=%d carrier=%d eq=%s",
+			       "L1 wait: pond=%d fttr=%d auth=%d ready=%d carrier=%d eq=%.31s",
 			       fc->last_l1.pond_reachable ? 1 : 0,
 			       fc->last_l1.is_zwrt_fttr ? 1 : 0,
+			       fc->last_l1.auth_status,
 			       fc->last_l1.service_ready ? 1 : 0,
 			       fc->last_l1.pon_carrier ? 1 : 0,
 			       fc->last_l1.olt_equipment_id);

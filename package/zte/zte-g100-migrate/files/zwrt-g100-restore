@@ -13,8 +13,8 @@
 # backup had a bad block) plus restore.manifest and env_stock.bin.
 #
 # Checks before anything is written: RAM root, layout, no UBI attached, the
-# same unit as the backup (hashes of "parameter tags", the U-Boot body and the
-# env ethaddr; values are never shown), every current bad block is a 0xFF
+# same unit as the backup (hashes of "parameter tags" and the U-Boot body, the
+# env ethaddr compared and shown as values), every current bad block is a 0xFF
 # placeholder in the backup.
 # Writes, in this order:
 #   1. slices 1..29 (ubi area), each PEB to its own physical place (bad blocks
@@ -107,7 +107,7 @@ else
 	rm -f "$ZT_WORK/kernel.itb"
 fi
 
-zt_log "checking that the backup belongs to this unit (hashes only)"
+zt_log "checking that the backup belongs to this unit"
 PT=$(zt_mtd "parameter tags") || zt_die "no parameter tags partition"
 UB=$(zt_mtd u-boot) || zt_die "no u-boot partition"
 [ "$("$ZT_HELPER" read "mtd$PT" 0 0x400000 --padbad --sha256)" = "$(mval id_param_tags_sha256)" ] ||
@@ -115,8 +115,16 @@ UB=$(zt_mtd u-boot) || zt_die "no u-boot partition"
 [ "$("$ZT_HELPER" read "mtd$UB" 0 0x300000 --padbad --sha256)" = "$(mval id_uboot_body_sha256)" ] ||
 	zt_die "the U-Boot body differs from the backup: this backup is from another unit (or the read failed)"
 if "$ZT_HELPER" env-check "mtd$ZT_ENV" 0 >/dev/null 2>&1; then
-	e=$(zt_env ethaddr | sha256sum | cut -d' ' -f1)
-	[ "$e" = "$(mval id_ethaddr_sha256)" ] || zt_die "env ethaddr differs from the backup's: another unit"
+	e=$(zt_env ethaddr)
+	b=$(mval id_ethaddr)
+	if [ -n "$b" ]; then
+		[ "$e" = "$b" ] || zt_die "env ethaddr '$e' differs from the backup's '$b': another unit"
+	else
+		# restore.manifest from an older kit: only the hash of the value
+		[ "$(printf '%s\n' "$e" | sha256sum | cut -d' ' -f1)" = "$(mval id_ethaddr_sha256)" ] ||
+			zt_die "env ethaddr '$e' differs from the backup's (older manifest, sha256 $(mval id_ethaddr_sha256)): another unit"
+	fi
+	zt_log "env ethaddr $e matches the backup"
 elif [ "$STATE" = resume ]; then
 	zt_warn "the env on flash has a bad CRC: ethaddr not compared (parameter tags and U-Boot body match)"
 else

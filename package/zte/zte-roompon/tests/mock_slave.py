@@ -528,8 +528,9 @@ def main():
 
     # 8. alarms: MF event 30 to history; ZSCP event 12 raise and clear
     send_event(30, json.dumps({"sn": "ZTEGFAKE0001", "alarmid": "1"}).encode())
+    # stock shape: zscp_alarm_json_create_wifi_name_conflict = {SSID_NAME, BSSID}
     raise_ = {"eventName": "FSU_WIFI_NAME_CONFLICT", "eventType": "ALARM", "timeInterval": "0",
-              "parameters": {"SSID_NAME": "mock-1", "SSID_NAME_CONFLICT": "near"},
+              "parameters": {"SSID_NAME": "mock-1", "BSSID": "AA:BB:CC:00:00:01"},
               "sn": "ZTEGFAKE0001"}
     send_event(12, cjson_print(raise_))
     time.sleep(0.5)
@@ -543,6 +544,60 @@ def main():
     rc, info, _ = ubus("info", {"mac": SLAVE_MAC17})
     check(info.get("alarms_active") == [] and len(info.get("alarms", [])) == 3,
           "_CLEAR clears the active alarm, history keeps it")
+
+    # 8b. instances: name + BSSID (WiFi) or name + reason (PON)
+    def wifi(bssid, ssid="mock-1", clear=False, name="FSU_WIFI_NAME_CONFLICT"):
+        return dict(raise_, eventName=name + ("_CLEAR" if clear else ""),
+                    parameters={"SSID_NAME": ssid, "BSSID": bssid})
+
+    def active():
+        time.sleep(0.5)
+        return ubus("info", {"mac": SLAVE_MAC17})[1].get("alarms_active", [])
+
+    send_event(12, cjson_print(wifi("AA:BB:CC:00:00:01")))
+    send_event(12, cjson_print(wifi("AA:BB:CC:00:00:02")))
+    act = active()
+    check(len(act) == 2, "two BSSIDs of one alarm name are two active instances")
+    send_event(12, cjson_print(wifi("AA:BB:CC:00:00:02", ssid="mock-2")))
+    act = active()
+    check(len(act) == 2 and any(a["parameters"]["SSID_NAME"] == "mock-2" for a in act),
+          "re-raise of one instance replaces it, no duplicate")
+    send_event(12, cjson_print(wifi("aa:bb:cc:00:00:01", ssid="renamed", clear=True)))
+    act = active()
+    check(len(act) == 1 and act[0]["parameters"]["BSSID"] == "AA:BB:CC:00:00:02",
+          "_CLEAR clears only the matching BSSID (case-insensitive, new SSID name)")
+    check(slave_entry(SLAVE_MAC17).get("alarms_active") == 1, "list shows 1 active after one clear")
+    send_event(12, cjson_print(wifi("AA:BB:CC:00:00:09", clear=True)))
+    check(len(active()) == 1, "_CLEAR for an unknown BSSID leaves the others active")
+    send_event(12, cjson_print(wifi("AA:BB:CC:00:00:01", name="FSU_WIFI_BSSID_CONFLICT")))
+    check(len(active()) == 2, "BSSID_CONFLICT with same BSSID is a separate alarm")
+    send_event(12, cjson_print(dict(raise_, eventName="FSU_WIFI_NAME_CONFLICT_CLEAR",
+                                    parameters={})))
+    act = active()
+    check(len(act) == 1 and act[0]["eventName"] == "FSU_WIFI_BSSID_CONFLICT",
+          "_CLEAR without BSSID clears every instance of that name only")
+    send_event(12, cjson_print(wifi("AA:BB:CC:00:00:01", clear=True,
+                                    name="FSU_WIFI_BSSID_CONFLICT")))
+    check(active() == [], "BSSID_CONFLICT_CLEAR clears it")
+
+    def pon(reason, power, clear=False):
+        return {"eventName": "FSU_UPLINK_PON_EXCEPTION" + ("_CLEAR" if clear else ""),
+                "eventType": "ALARM", "timeInterval": "0", "sn": "ZTEGFAKE0001",
+                "parameters": {"reason": reason, "power": power, "threshold": "-27.00--8.00"}}
+
+    send_event(12, cjson_print(pon("TRANSMIT_OPTICAL_POWER", "9.10")))
+    send_event(12, cjson_print(pon("RECEIVE_OPTICAL_POWER", "-29.50")))
+    check(len(active()) == 2, "PON TX and RX exceptions are two instances")
+    send_event(12, cjson_print(pon("RECEIVE_OPTICAL_POWER", "-20.00", clear=True)))
+    act = active()
+    check(len(act) == 1 and act[0]["parameters"]["reason"] == "TRANSMIT_OPTICAL_POWER",
+          "PON _CLEAR with other power clears only its reason")
+    send_event(12, cjson_print(pon("TRANSMIT_OPTICAL_POWER", "2.00", clear=True)))
+    check(active() == [], "PON TX _CLEAR clears the last one")
+    send_event(12, cjson_print({"eventName": "STA_WLAN_DEV_REFUSED", "eventType": "EVENT",
+                                "timeInterval": "0", "parameters": {"reason": "MaxLimit"},
+                                "DeviceId_MAC": "A1A2A3A4A5A6", "sn": "ZTEGFAKE0001"}))
+    check(active() == [], "EVENT type goes to history only")
 
     # 9. perf: event 44 request (BE32 field), answer kept per field
     rc, out, evs = call(srv, "perf", SLAVE_MAC17, {"field": 19})

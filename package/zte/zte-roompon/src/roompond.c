@@ -1763,31 +1763,81 @@ static json_object *parse_body_json(const uint8_t *b, size_t len)
  * (FSU_UPLINK_PON_EXCEPTION, FSU_WIFI_NAME_CONFLICT, FSU_WIFI_BSSID_CONFLICT,
  * STA_WLAN_DEV_REFUSED, FSU_TEMP_ABNORMAL...); "<name>_CLEAR" clears
  * <name>. ALARMs are kept as active until cleared; all go to the history.
+ *
+ * Active alarms are keyed by name + instance field. Stock builds the raise
+ * and its _CLEAR from the same record, so the field is the same in both:
+ * cspd sends FSU_UPLINK_PON_EXCEPTION[_CLEAR] with parameters.reason
+ * TRANSMIT_OPTICAL_POWER or RECEIVE_OPTICAL_POWER (two instances), mqttd
+ * zscp_deal_wifi_{name,bssid}_conflict(rec, raise) fills BSSID from the
+ * same record for raise and clear. SSID_NAME is not used: a name conflict
+ * is fixed by renaming. Other names have one instance. A _CLEAR without
+ * the field clears every instance of the name.
  */
+static const char *zscp_alarm_inst(const char *name, json_object *o)
+{
+	json_object *p;
+	const char *f = NULL, *v;
+
+	if (strstr(name, "PON_EXCEPTION"))
+		f = "reason";
+	else if (strstr(name, "_WIFI_NAME_CONFLICT") ||
+		 strstr(name, "_WIFI_BSSID_CONFLICT"))
+		f = "BSSID";
+	if (!f || !json_object_object_get_ex(o, "parameters", &p))
+		return "";
+	v = jstr(p, f);
+	return v ? v : "";
+}
+
 static void zscp_alarm(struct rp_slave *s, json_object *o)
 {
 	const char *name = jstr(o, "eventName"), *type = jstr(o, "eventType");
+	const char *inst;
 	size_t nl;
-	char base[96];
+	char base[96], key[160], del[RP_MAX_ALARMS][160];
+	int nd = 0, i;
 
 	if (!name || !*name)
 		return;
 	nl = strlen(name);
 	if (nl > 6 && !strcmp(name + nl - 6, "_CLEAR")) {
 		snprintf(base, sizeof(base), "%.*s", (int)(nl - 6), name);
-		if (json_object_object_get_ex(s->alarms_active, base, NULL)) {
-			json_object_object_del(s->alarms_active, base);
-			rp_log(LOG_NOTICE, "slave %s alarm %s cleared", s->mac_str, base);
+		inst = zscp_alarm_inst(base, o);
+		json_object_object_foreach(s->alarms_active, k, v) {
+			const char *vn = jstr(v, "eventName"), *vi;
+
+			if (nd >= RP_MAX_ALARMS || !vn || strcmp(vn, base))
+				continue;
+			vi = zscp_alarm_inst(base, v);
+			if (*inst && *vi && strcasecmp(inst, vi))
+				continue;
+			snprintf(del[nd++], sizeof(del[0]), "%s", k);
 		}
+		for (i = 0; i < nd; i++) {
+			json_object_object_del(s->alarms_active, del[i]);
+			rp_log(LOG_NOTICE, "slave %s alarm %s cleared", s->mac_str, del[i]);
+		}
+		if (!nd)
+			rp_log(LOG_INFO, "slave %s alarm %s [%s] clear: not active",
+			       s->mac_str, base, inst);
 		return;
 	}
 	if (type && strcmp(type, "ALARM"))
 		return;
-	if (!json_object_object_get_ex(s->alarms_active, name, NULL) &&
+	inst = zscp_alarm_inst(name, o);
+	if (*inst) {
+		snprintf(key, sizeof(key), "%s|%s", name, inst);
+		for (char *c = key + strlen(name) + 1; *c; c++)
+			if (*c >= 'a' && *c <= 'z')
+				*c -= 'a' - 'A';
+	} else {
+		snprintf(key, sizeof(key), "%s", name);
+	}
+	if (!json_object_object_get_ex(s->alarms_active, key, NULL) &&
 	    json_object_object_length(s->alarms_active) >= RP_MAX_ALARMS)
 		return;
-	rp_log(LOG_NOTICE, "slave %s alarm %s raised", s->mac_str, name);
-	json_object_object_add(s->alarms_active, name, json_object_get(o));
+	rp_log(LOG_NOTICE, "slave %s alarm %s raised", s->mac_str, key);
+	json_object_object_add(s->alarms_active, key, json_object_get(o));
 }
 
 /* ZSCP performance data answer (event 44): kept per field id, raw. */

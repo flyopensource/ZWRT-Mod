@@ -21,8 +21,33 @@ var callList = rpc.declare({ object: 'zte.roompon', method: 'list', expect: { sl
 var callInfo = rpc.declare({ object: 'zte.roompon', method: 'info', params: [ 'mac' ], expect: { '': {} } });
 var callFttr = rpc.declare({ object: 'zte.fttr', method: 'status', expect: { '': {} } });
 
+/*
+ * Calls that wait for the slave: MF (mf_timeout, 6 s) and then the ZSCP
+ * fallback (zscp_timeout, 10 s) take ~16 s plus the slave's queue, close
+ * to LuCI's default 20 s rpc timeout. Give them 30 s (the ubus.call wait
+ * of the LuCI ubus endpoint) and never batch them with the quick calls:
+ * a batch uses the timeout of its first request.
+ */
+var SLAVE_RPC_TIMEOUT = 30;
+
+function slaveCall(method, params) {
+	var fn = rpc.declare({ object: 'zte.roompon', method: method, params: params,
+		expect: { '': {} }, nobatch: true });
+	return function() {
+		/* rpc.js reads L.env.rpctimeout when the request is built */
+		var old = L.env.rpctimeout;
+		L.env.rpctimeout = Math.max(+old || 20, SLAVE_RPC_TIMEOUT);
+		try {
+			return fn.apply(this, arguments);
+		}
+		finally {
+			L.env.rpctimeout = old;
+		}
+	};
+}
+
 function query(method) {
-	return rpc.declare({ object: 'zte.roompon', method: method, params: [ 'mac' ], expect: { '': {} } });
+	return slaveCall(method, [ 'mac' ]);
 }
 
 var callSfuInfo = query('sfu_info');
@@ -33,20 +58,13 @@ var callLanInfo = query('lan_info');
 var callWifi = query('wifi');
 var callResync = query('resync');
 var callForget = query('forget');
-var callRadio = rpc.declare({ object: 'zte.roompon', method: 'radio',
-	params: [ 'mac', 'radio' ], expect: { '': {} } });
-var callNeighbor = rpc.declare({ object: 'zte.roompon', method: 'neighbor',
-	params: [ 'mac', 'radio' ], expect: { '': {} } });
-var callPerf = rpc.declare({ object: 'zte.roompon', method: 'perf',
-	params: [ 'mac', 'field' ], expect: { '': {} } });
-var callReboot = rpc.declare({ object: 'zte.roompon', method: 'reboot',
-	params: [ 'mac', 'confirm' ], expect: { '': {} } });
-var callSetRadio = rpc.declare({ object: 'zte.roompon', method: 'set_radio',
-	params: [ 'mac', 'params', 'confirm' ], expect: { '': {} } });
-var callUpgrade = rpc.declare({ object: 'zte.roompon', method: 'upgrade',
-	params: [ 'mac', 'path', 'autoreboot', 'confirm' ], expect: { '': {} } });
-var callWanled = rpc.declare({ object: 'zte.roompon', method: 'wanled',
-	params: [ 'mac', 'state' ], expect: { '': {} } });
+var callRadio = slaveCall('radio', [ 'mac', 'radio' ]);
+var callNeighbor = slaveCall('neighbor', [ 'mac', 'radio' ]);
+var callPerf = slaveCall('perf', [ 'mac', 'field' ]);
+var callReboot = slaveCall('reboot', [ 'mac', 'confirm' ]);
+var callSetRadio = slaveCall('set_radio', [ 'mac', 'params', 'confirm' ]);
+var callUpgrade = slaveCall('upgrade', [ 'mac', 'path', 'autoreboot', 'confirm' ]);
+var callWanled = slaveCall('wanled', [ 'mac', 'state' ]);
 
 /* SET_FU_RADIO_INFO FrequencyWidth values (G1615 mf_mqtt handler 0x24120) */
 var WIDTHS = [ '20M', '40M', 'Auto20M40M', '80M', 'Auto20M40M80M', '160M', 'Auto20M40M80M160M' ];
@@ -146,10 +164,19 @@ return view.extend({
 		else if (res && res.ok === false)
 			parts.push(E('p', {}, '从光猫未应答：' + (res.error || '未知错误') +
 				(res.maybe_done ? '（指令可能已执行）' : '')));
+		if (res && res.partial)
+			parts.push(E('p', {}, '注意：MF 只返回了部分终端列表。'));
+		if (res && res.mf_partial)
+			parts.push(E('p', {}, '注意：MF 只返回了部分终端列表（' +
+				(Array.isArray(res.mf_partial_list) ? res.mf_partial_list.length + ' 个' : '数量未知') +
+				'），已改用 ZSCP 查询。'));
 		if (res && res.response)
 			parts.push(preJson(res.response));
 		else if (!res || res.ok !== false)
 			parts.push(preJson(res));
+		if (res && res.mf_partial_list)
+			parts.push(E('details', {}, [ E('summary', {}, 'MF 返回的部分终端列表'),
+				preJson(res.mf_partial_list) ]));
 		if (res && res.mf)
 			parts.push(E('details', {}, [ E('summary', {}, 'MF 的应答'), preJson(res.mf) ]));
 		return parts;

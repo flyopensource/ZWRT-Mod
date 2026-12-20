@@ -1,0 +1,41 @@
+// Loads roompon.js with stubbed LuCI classes; checks slaveCall and resultBody.
+// Run: node package/zte/zte-roompon/tests/roompon_js_test.js package/zte/luci-app-zte-roompon/htdocs/luci-static/resources/view/zte-fttr/roompon.js
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+let fails = 0;
+const check = (c, w) => { console.log((c ? 'PASS ' : 'FAIL ') + w); if (!c) fails++; };
+const seen = [];
+const L = { env: {} };
+const rpc = { declare(o) { return function(...a) { seen.push({ method: o.method, nobatch: o.nobatch, tmo: (L.env.rpctimeout ?? 20), args: a }); return Promise.resolve({}); }; } };
+const E = (tag, attr, kids) => ({ tag, attr, kids });
+const view = { extend: o => o };
+const ui = { hideModal() {} };
+const mod = new Function('view', 'dom', 'form', 'poll', 'rpc', 'ui', 'L', 'E', '_', src)(view, {}, {}, {}, rpc, ui, L, E, s => s);
+// The declared calls live in module scope; reach them through the view's code paths
+// by calling resultBody, and through a re-eval that exposes the vars.
+new Function('view', 'dom', 'form', 'poll', 'rpc', 'ui', 'L', 'E', '_',
+	src.replace(/return view\.extend\(/, 'globalThis.__x = { callClients, callStatus, callRadio, callUpgrade }; return view.extend('))(view, {}, {}, {}, rpc, ui, L, E, s => s);
+const exp = globalThis.__x;
+seen.length = 0;
+exp.callStatus();
+exp.callClients('aa:bb:cc:dd:ee:ff');
+exp.callRadio('aa:bb:cc:dd:ee:ff', 'ALL');
+check(seen[0].tmo === 20 && !seen[0].nobatch, 'status keeps the default 20 s, batched');
+check(seen[1].method === 'clients' && seen[1].tmo === 30 && seen[1].nobatch === true &&
+	seen[1].args[0] === 'aa:bb:cc:dd:ee:ff', 'clients: 30 s, nobatch, args passed');
+check(seen[2].method === 'radio' && seen[2].tmo === 30 && seen[2].args[1] === 'ALL', 'radio: 30 s');
+check(L.env.rpctimeout === undefined, 'L.env.rpctimeout restored after the call');
+L.env.rpctimeout = 60;
+exp.callUpgrade('m', '/tmp/x', true, 'upgrade');
+check(seen[3].tmo === 60 && L.env.rpctimeout === 60, 'a larger configured timeout is kept');
+const flat = o => JSON.stringify(o);
+const body = flat(mod.resultBody({ ok: true, via: 'zscp', cmd: 'GET_EX_STA_INFO', mf_partial: true,
+	mf_partial_list: [{ MAC: 'A1' }], mf: { error: 'x' }, response: { result: {} } }));
+check(body.includes('MF 只返回了部分终端列表（1 个）') && body.includes('MF 返回的部分终端列表') &&
+	body.includes('MAC') && body.includes('A1'), 'resultBody shows mf_partial and the MF partial list');
+const body2 = flat(mod.resultBody({ ok: false, via: 'mf', partial: true, error: 'e', response: {} }));
+check(body2.includes('MF 只返回了部分终端列表。'), 'resultBody shows partial (no fallback)');
+const body3 = flat(mod.resultBody({ ok: true, via: 'mf', response: {} }));
+check(!body3.includes('部分终端列表'), 'no partial note on a full answer');
+console.log(fails + ' failure(s)');
+process.exit(fails ? 1 : 0);

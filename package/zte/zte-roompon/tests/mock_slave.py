@@ -515,6 +515,8 @@ def main():
     check(rc == 0 and out.get("ok") and out.get("via") == "zscp" and
           out.get("mf", {}).get("error") == "timeout" and out.get("cmd") == "GET_EX_STA_INFO",
           "MF timeout falls back to ZSCP, reply via zscp with the MF attempt")
+    check("mf_partial" not in out and "mf_partial_list" not in out,
+          "MF timeout: no mf_partial")
 
     # 7. MF error Status: fallback, and the GET_STA_INFO partial list kept under "mf"
     mf_answers["GET_STA_INFO"] = lambda P: {"Result": "0", "return_Parameter": {
@@ -525,6 +527,25 @@ def main():
     check(rc == 0 and out.get("via") == "zscp" and out.get("ok") and mfr.get("status") == -1 and
           mfr.get("response", {}).get("return_Parameter", {}).get("STAInfoList"),
           "MF Status -1 falls back; MF partial list in reply.mf")
+    check(out.get("mf_partial") is True and
+          out.get("mf_partial_list") == [{"MAC": "A1A2A3A4A5A6"}] and "partial" not in out,
+          "MF partial + ZSCP: mf_partial true and mf_partial_list in the reply: %s" %
+          {k: out.get(k) for k in ("mf_partial", "mf_partial_list", "partial")})
+    # 7b. MF partial and the ZSCP fallback fails too: still flagged, list kept
+    mf_answers["GET_STA_INFO"] = lambda P: {"Result": "0", "return_Parameter": {
+        "Status": "-1", "CmdType": "GET_STA_INFO", "SequenceId": P.get("SequenceId"),
+        "STAInfoList": [{"MAC": "A1A2A3A4A5A6"}, {"MAC": "A1A2A3A4A5A7"}]}}
+    zm.fail_next = True
+    rc, out, evs = call(srv, "clients", SLAVE_MAC17, n=2)
+    check([e[1] for e in evs] == [31, 17] and not out.get("ok") and out.get("via") == "zscp" and
+          out.get("mf_partial") is True and len(out.get("mf_partial_list") or []) == 2,
+          "MF partial, ZSCP fails: ok false, mf_partial and the MF list kept: %s" %
+          {k: out.get(k) for k in ("ok", "via", "mf_partial", "mf_partial_list")})
+    # 7c. MF error without a list: fallback, no mf_partial
+    mf_answers["GET_STA_INFO"] = mf_error
+    rc, out, evs = call(srv, "clients", SLAVE_MAC17, n=2)
+    check(rc == 0 and out.get("ok") and out.get("via") == "zscp" and "mf_partial" not in out,
+          "MF Status -3 without a list: ZSCP answers, no mf_partial")
 
     # 8. alarms: MF event 30 to history; ZSCP event 12 raise and clear
     send_event(30, json.dumps({"sn": "ZTEGFAKE0001", "alarmid": "1"}).encode())
@@ -890,6 +911,12 @@ def zscp_tests(restart_with):
     rc, out, _ = ubus("neighbor", {"mac": Z2_MAC17})
     check(rc != 0 and "one band" in (out or {}).get("error", "") and len(s2.events) == n0,
           "force_channel zscp: neighbor ALL refused with the ZSCP reason")
+    check(st.get("mf_timeout") == 5 and st.get("zscp_timeout") == 8,
+          "status shows mf_timeout 5 / zscp_timeout 8 as configured")
+    restart_with("\toption mf_timeout '1'\n")
+    rc, st, _ = ubus("status")
+    check(st.get("mf_timeout") == 6, "mf_timeout out of range falls back to 6 s: %s" %
+          st.get("mf_timeout"))
 
 
 def stall_test():

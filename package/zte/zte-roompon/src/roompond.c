@@ -214,6 +214,7 @@ struct rp_mf {
 	char zcmd[48];		/* ZSCP fallback CmdType, "" = none */
 	json_object *zkv;	/* ZSCP fields (object of strings) */
 	json_object *mf_try;	/* the failed MF attempt, once it fell back */
+	bool mf_partial;	/* that MF attempt answered a partial STA list */
 };
 
 static LIST_HEAD(slaves);
@@ -941,7 +942,7 @@ static bool zscp_status(json_object *root, const char **result, const char **sta
 }
 
 /* GET_STA_INFO answers its list even when Status is not 0 (audit #9). */
-static bool sta_list_present(json_object *root)
+static json_object *sta_list_get(json_object *root)
 {
 	static const char *const inner[] = { "return_Parameter", "result" };
 	json_object *v, *l;
@@ -951,8 +952,13 @@ static bool sta_list_present(json_object *root)
 		if (json_object_object_get_ex(root, inner[i], &v) &&
 		    json_object_is_type(v, json_type_object) &&
 		    json_object_object_get_ex(v, "STAInfoList", &l))
-			return true;
-	return false;
+			return l;
+	return NULL;
+}
+
+static bool sta_list_present(json_object *root)
+{
+	return sta_list_get(root) != NULL;
 }
 
 /*
@@ -1011,6 +1017,15 @@ static void req_reply(struct rp_mf *m, json_object *resp, const char *err, bool 
 		blobmsg_add_u8(&bb, "partial", 1);
 	if (m->maybe_done && err && !resp)
 		blobmsg_add_u8(&bb, "maybe_done", 1);
+	/* MF gave part of the STA list, then ZSCP was asked (own design). */
+	if (m->mf_partial) {
+		json_object *mr, *l;
+
+		blobmsg_add_u8(&bb, "mf_partial", 1);
+		if (m->mf_try && json_object_object_get_ex(m->mf_try, "response", &mr) &&
+		    (l = sta_list_get(mr)))
+			blobmsg_add_json_element(&bb, "mf_partial_list", l);
+	}
 	if (resp)
 		blobmsg_add_json_element(&bb, "response", resp);
 	if (m->mf_try)
@@ -1088,9 +1103,17 @@ static void req_finish(struct rp_mf *m, json_object *resp, const char *err)
 				  sta_list_present(resp);
 		}
 	}
-	/* A partial GET_STA_INFO list stays in the reply under "mf". */
+	/*
+	 * A partial GET_STA_INFO list stays in the reply under "mf" and as
+	 * "mf_partial_list", flagged "mf_partial", when ZSCP is asked too
+	 * (set first: req_fallback may already answer and free m).
+	 */
+	if (partial)
+		m->mf_partial = true;
 	if (!ok && req_fallback(s, m, resp, err, result, status))
 		return;
+	if (partial)
+		m->mf_partial = false;
 	req_reply(m, resp, ok ? NULL : err, ok, result, status, partial);
 	req_free(m);
 }
@@ -2695,6 +2718,8 @@ static int u_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_u8(&bb, "allow_mf_set", cfg.allow_mf_set);
 	blobmsg_add_u8(&bb, "allow_reset", cfg.allow_reset);
 	blobmsg_add_u32(&bb, "offline_timeout", (uint32_t)cfg.offline_timeout);
+	blobmsg_add_u32(&bb, "mf_timeout", (uint32_t)cfg.mf_timeout);
+	blobmsg_add_u32(&bb, "zscp_timeout", (uint32_t)cfg.zscp_timeout);
 	blobmsg_add_string(&bb, "force_channel", force_name(cfg.force_channel));
 	blobmsg_add_u8(&bb, "upgrade_serving", upg.lfd.fd >= 0);
 	return ubus_send_reply(ctx, req, bb.head);
@@ -3780,9 +3805,10 @@ static void load_config(void)
 	cfg.poll_interval = uint_opt(sec, "poll_interval", 60);
 	if (cfg.poll_interval < 0)
 		cfg.poll_interval = 0;
-	cfg.mf_timeout = uint_opt(sec, "mf_timeout", 10);
+	/* 6 s: MF then the ZSCP fallback stay well inside LuCI's 30 s rpc wait */
+	cfg.mf_timeout = uint_opt(sec, "mf_timeout", 6);
 	if (cfg.mf_timeout < 2 || cfg.mf_timeout > 120)
-		cfg.mf_timeout = 10;
+		cfg.mf_timeout = 6;
 	/* debug only: "mf" or "zscp" pins the calls both channels can take */
 	v = uopt(sec, "force_channel", "off");
 	cfg.force_channel = !strcmp(v, "mf") ? FORCE_MF :

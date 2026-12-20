@@ -39,8 +39,8 @@ return view.extend({
 		/* Request_Password reply as the slave sent it (text + hex) */
 		var pwRow = (onu.password != null || onu.password_replies != null) ?
 			E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'Request_Password 回复'),
-				E('span', { 'style': 'font-family:var(--zfttr-mono);' }, onu.password_hex != null ?
-					((onu.password || '') + ' (hex ' + onu.password_hex + ')' +
+				E('span', { 'style': 'font-family:var(--zfttr-mono);' }, (onu.password != null || onu.password_hex != null) ?
+					((onu.password || '') + (onu.password_hex != null ? ' (hex ' + onu.password_hex + ')' : '') +
 						(onu.password_replies != null ? '，共 ' + onu.password_replies + ' 次' : '')) :
 					('尚未收到回复' + (onu.password_replies != null ? '（共 ' + onu.password_replies + ' 次）' : ''))) ]) : '';
 

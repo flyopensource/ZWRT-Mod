@@ -620,7 +620,7 @@ return view.extend({
 		o.placeholder = '自动';
 
 		o = s.option(form.Value, 'wan_interface', 'WAN 接口',
-			'用于同步从光猫的 WAN 灯。auto：取第一个已连接且有默认路由的接口（不含 lan、loopback、fttr*）。');
+			'用于同步从光猫的 WAN 灯。auto：取第一个已连接且有默认路由的接口（不含 lan、loopback、fttr*）；有上行接口但都没有默认路由时按断开处理。');
 		o.placeholder = 'auto';
 
 		o = s.option(form.ListValue, 'mesh_enable', '下发的 Mesh 开关');

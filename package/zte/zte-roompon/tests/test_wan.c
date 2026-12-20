@@ -53,12 +53,19 @@ static void t_wan(void)
 		   "{\"interface\":\"gre\",\"proto\":\"gre\",\"up\":true," DR4 "},"
 		   "{\"interface\":\"noproto\",\"up\":true," DR4 "}]}",
 		   ifn) == -1 && !ifn[0]);
-	/* candidates without a default route: unknown while none was picked */
+	/* candidates without a default route: down on the first, none picked */
 	CHECK(pick("{\"interface\":["
 		   "{\"interface\":\"iptv\",\"proto\":\"dhcp\",\"up\":true,\"route\":[]},"
 		   "{\"interface\":\"guest\",\"proto\":\"static\",\"up\":true}]}",
-		   ifn) == -1 && !ifn[0]);
+		   ifn) == 0 && !strcmp(ifn, "iptv"));
 	CHECK(!wan_last[0]);
+	/* nothing picked yet (daemon restarted while the WAN is down) */
+	CHECK(pick("{\"interface\":[{\"interface\":\"wan\",\"proto\":\"dhcp\",\"up\":false}]}",
+		   ifn) == 0 && !strcmp(ifn, "wan"));
+	CHECK(!wan_last[0]);
+	/* no candidate at all: unknown */
+	CHECK(pick("{\"interface\":[{\"interface\":\"lan\",\"proto\":\"static\",\"up\":true}]}",
+		   ifn) == -1 && !ifn[0]);
 	/* pppoe up with a default route, after a VPN with one: up on it */
 	CHECK(pick("{\"interface\":["
 		   "{\"interface\":\"wg0\",\"proto\":\"wireguard\",\"up\":true," DR4 "},"
@@ -67,10 +74,11 @@ static void t_wan(void)
 	/* default route with a non-zero mask does not count */
 	wan_last[0] = '\0';
 	CHECK(pick("{\"interface\":[{\"interface\":\"wan\",\"proto\":\"dhcp\",\"up\":true,"
-		   "\"route\":[{\"target\":\"0.0.0.0\",\"mask\":8}]}]}", ifn) == -1);
+		   "\"route\":[{\"target\":\"0.0.0.0\",\"mask\":8}]}]}", ifn) == 0 &&
+	      !strcmp(ifn, "wan"));
 	/* default route but not up: not picked */
 	CHECK(pick("{\"interface\":[{\"interface\":\"wan\",\"proto\":\"dhcp\",\"up\":false,"
-		   DR4 "}]}", ifn) == -1);
+		   DR4 "}]}", ifn) == 0 && !strcmp(ifn, "wan"));
 	/* dhcpv6 with ::/0 */
 	CHECK(pick("{\"interface\":[{\"interface\":\"wan6\",\"proto\":\"dhcpv6\",\"up\":true,"
 		   DR6 "}]}", ifn) == 1 && !strcmp(ifn, "wan6"));
@@ -82,9 +90,11 @@ static void t_wan(void)
 		   "{\"interface\":\"wan6\",\"proto\":\"dhcpv6\",\"up\":true},"
 		   "{\"interface\":\"uplink\",\"proto\":\"static\",\"up\":false}]}",
 		   ifn) == 0 && !strcmp(ifn, "uplink"));
-	/* ... gone from the dump (or now a VPN proto): unknown */
+	/* ... gone from the dump: down on another candidate; no candidate left
+	 * (now a VPN proto): unknown */
 	CHECK(pick("{\"interface\":[{\"interface\":\"wan6\",\"proto\":\"dhcpv6\",\"up\":false}]}",
-		   ifn) == -1 && !ifn[0]);
+		   ifn) == 0 && !strcmp(ifn, "wan6"));
+	CHECK(!strcmp(wan_last, "uplink"));
 	CHECK(pick("{\"interface\":[{\"interface\":\"uplink\",\"proto\":\"wireguard\","
 		   "\"up\":false}]}", ifn) == -1 && !ifn[0]);
 	/* back up */

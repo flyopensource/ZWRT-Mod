@@ -1847,7 +1847,7 @@ static void zscp_alarm(struct rp_slave *s, json_object *o)
 			rp_log(LOG_NOTICE, "slave %s alarm %s cleared", s->mac_str, del[i]);
 		}
 		if (!nd)
-			rp_log(LOG_INFO, "slave %s alarm %s [%s] clear: not active",
+			rp_log(LOG_DEBUG, "slave %s alarm %s [%s] clear: not active",
 			       s->mac_str, base, inst);
 		return;
 	}
@@ -2550,15 +2550,16 @@ static bool wan_candidate(json_object *ifc, const char **name)
 
 /*
  * Auto mode on a network.interface dump: up on the first candidate that is
- * up with a default route; down when the interface picked before is still
- * a candidate but lost that; else unknown (no candidate ever seen).
+ * up with a default route; else down when there is a candidate (on the one
+ * picked before if still a candidate, else on the first); unknown only with
+ * no candidate at all (no uplink interface).
  */
 static char wan_last[32];
 
 static int wan_pick(json_object *dump, char *ifname, size_t len)
 {
 	json_object *arr, *ifc;
-	const char *name;
+	const char *name, *first_cand = NULL;
 	bool last_seen = false;
 	size_t i, n;
 
@@ -2576,12 +2577,14 @@ static int wan_pick(json_object *dump, char *ifname, size_t len)
 			snprintf(ifname, len, "%s", name);
 			return 1;
 		}
+		if (!first_cand)
+			first_cand = name;
 		if (wan_last[0] && !strcmp(name, wan_last))
 			last_seen = true;
 	}
-	if (!last_seen)
+	if (!first_cand)
 		return -1;
-	snprintf(ifname, len, "%s", wan_last);
+	snprintf(ifname, len, "%s", last_seen ? wan_last : first_cand);
 	return 0;
 }
 
@@ -3577,6 +3580,10 @@ static int u_upgrade(struct ubus_context *ctx, struct ubus_object *obj,
 			return mgmt_refuse(ctx, req, s, method,
 					   "an upgrade is still waiting for its result (force overrides)",
 					   UBUS_STATUS_UNKNOWN_ERROR);
+	/* Before upg_start: a failure here leaves a waiting upgrade's server up. */
+	local = s->local;
+	if (!local.s_addr && local_ipv4(cfg.listen_device, &local))
+		return UBUS_STATUS_UNKNOWN_ERROR;
 	slave_model(s, model, sizeof(model));
 	ret = upg_start(blobmsg_get_string(tb[A_PATH]), s->ip, model);
 	if (ret == -EINVAL)
@@ -3596,11 +3603,6 @@ static int u_upgrade(struct ubus_context *ctx, struct ubus_object *obj,
 			slave_notify(o, "slave.report", o->upgrade);
 		}
 		req_free(m);
-	}
-	local = s->local;
-	if (!local.s_addr && local_ipv4(cfg.listen_device, &local)) {
-		upg_stop();
-		return UBUS_STATUS_UNKNOWN_ERROR;
 	}
 	/* Stock slave takes http or ftp with a host:port (fttr_get_slave_json_ipv4). */
 	snprintf(url, sizeof(url), "http://%s:%d/fw/%s.bin",
@@ -3905,6 +3907,7 @@ static void load_config(void)
 	for (i = 0; i < cfg.n_extra; i++)
 		free(cfg.extra[i].body);
 	memset(&cfg, 0, sizeof(cfg));
+	wan_last[0] = '\0';	/* auto WAN pick starts over on a new config */
 	if (u && !uci_load(u, cfg_path, &pkg)) {
 		uci_foreach_element(&pkg->sections, e) {
 			struct uci_section *x = uci_to_section(e);

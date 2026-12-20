@@ -1190,12 +1190,22 @@ def wan_cap_tests(restart_with, srv):
           "WAN auto: lan/loopback/fttr0 only -> unknown, no event 5: %s %s" % (wan(), led(n0)))
 
     n0 = len(srv.events)
-    netifd(lan, ifc("wg0", "wireguard", True, "0.0.0.0"), ifc("vpn0", "openvpn", True, "::"),
-           ifc("iptv", "dhcp", True), ifc("guest", "static", True))
+    netifd(lan, ifc("wg0", "wireguard", True, "0.0.0.0"), ifc("vpn0", "openvpn", True, "::"))
     restart_with("")
     time.sleep(1)
     check(wan() == ("unknown", None) and not led(n0),
-          "WAN auto: VPN protos and candidates without a default route -> unknown, no event 5")
+          "WAN auto: VPN protos only -> unknown, no event 5: %s %s" % (wan(), led(n0)))
+
+    # restart while the uplinks have no default route: down at once, LED off
+    n0 = len(srv.events)
+    netifd(lan, ifc("wg0", "wireguard", True, "0.0.0.0"), ifc("iptv", "dhcp", True),
+           ifc("guest", "static", True))
+    restart_with("")
+    time.sleep(1)
+    w = wan()
+    check(w == ("down", "iptv") and led(n0) == [b"\0\0\0\0"],
+          "WAN auto: restart, candidates without a default route -> down on the first, "
+          "LED off pushed: %s %s" % (w, led(n0)))
 
     n0 = len(srv.events)
     netifd(lan, ifc("wg0", "wireguard", True, "0.0.0.0"), ifc("wan", "pppoe", True, "0.0.0.0"))

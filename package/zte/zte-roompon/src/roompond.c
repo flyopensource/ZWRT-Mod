@@ -241,13 +241,14 @@ static unsigned long stat_frames_in, stat_frames_bad, stat_out_ok, stat_out_fail
 /* upgrade server (own design) */
 static struct {
 	struct uloop_fd lfd;
+	int img;		/* the image as checked by upg_start, -1 = none */
 	char path[256];
 	char token[33];
 	struct in_addr allow;
 	time_t expires;
 	off_t size;
 	pid_t kids[2];		/* image streams at once (own design) */
-} upg = { .lfd = { .fd = -1 } };
+} upg = { .lfd = { .fd = -1 }, .img = -1 };
 
 static void rp_log(int prio, const char *fmt, ...)
 	__attribute__((format(printf, 2, 3)));
@@ -2476,6 +2477,10 @@ static void upg_stop(void)
 		close(upg.lfd.fd);
 		upg.lfd.fd = -1;
 	}
+	if (upg.img >= 0) {
+		close(upg.img);
+		upg.img = -1;
+	}
 	upg.path[0] = '\0';
 }
 
@@ -2484,7 +2489,7 @@ static void upg_serve(int fd, struct in_addr peer)
 	char req[1024], hdr[256], want[64];
 	ssize_t n;
 	size_t got = 0;
-	int img = -1;
+	off_t pos = 0;
 	struct timeval tv = { .tv_sec = 5 };
 
 	/*
@@ -2508,8 +2513,8 @@ static void upg_serve(int fd, struct in_addr peer)
 		goto deny;
 	if (strncmp(req, want, strlen(want)) || time(NULL) > upg.expires)
 		goto deny;
-	img = open(upg.path, O_RDONLY | O_CLOEXEC);
-	if (img < 0)
+	/* The file upg_start checked, not whatever the path names now. */
+	if (upg.img < 0)
 		goto deny;
 	n = snprintf(hdr, sizeof(hdr),
 		     "HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n"
@@ -2519,10 +2524,12 @@ static void upg_serve(int fd, struct in_addr peer)
 		goto out;
 	for (;;) {
 		char buf[16384];
-		ssize_t r = read(img, buf, sizeof(buf)), w, o = 0;
+		/* pread: two streams share the file offset of upg.img */
+		ssize_t r = pread(upg.img, buf, sizeof(buf), pos), w, o = 0;
 
 		if (r <= 0)
 			break;
+		pos += r;
 		while (o < r) {
 			w = send(fd, buf + o, (size_t)(r - o), MSG_NOSIGNAL);
 			if (w <= 0)
@@ -2536,8 +2543,6 @@ deny:
 	if (send(fd, hdr, (size_t)n, MSG_NOSIGNAL) < 0)
 		goto out;
 out:
-	if (img >= 0)
-		close(img);
 	close(fd);
 }
 
@@ -2658,24 +2663,33 @@ static int upg_start(const char *path, struct in_addr allow, const char *model)
 	struct stat st;
 	uint8_t hdr[0x240];
 	unsigned char rnd[16];
-	int fd, one = 1, i;
+	int fd, img, one = 1, i;
 	FILE *f;
 
-	if (stat(path, &st) || !S_ISREG(st.st_mode))
+	/*
+	 * Keep the descriptor that was checked and serve from it: a path
+	 * opened again later may name another file by then. Only a regular
+	 * file owned by root (LuCI uploads as root), never through a link.
+	 */
+	img = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (img < 0)
 		return -ENOENT;
-	fd = open(path, O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
+	if (fstat(img, &st) || !S_ISREG(st.st_mode) || st.st_uid != 0) {
+		close(img);
 		return -ENOENT;
-	i = (int)read(fd, hdr, sizeof(hdr));
-	close(fd);
-	if (i != (int)sizeof(hdr) || rp_check_stock_image(hdr, sizeof(hdr), model))
+	}
+	i = (int)pread(img, hdr, sizeof(hdr), 0);
+	if (i != (int)sizeof(hdr) || rp_check_stock_image(hdr, sizeof(hdr), model)) {
+		close(img);
 		return -EINVAL;
+	}
 
 	upg_stop();
 	f = fopen("/dev/urandom", "r");
 	if (!f || fread(rnd, 1, sizeof(rnd), f) != sizeof(rnd)) {
 		if (f)
 			fclose(f);
+		close(img);
 		return -EIO;
 	}
 	fclose(f);
@@ -2683,8 +2697,10 @@ static int upg_start(const char *path, struct in_addr allow, const char *model)
 		snprintf(upg.token + i * 2, 3, "%02x", rnd[i]);
 
 	fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-	if (fd < 0)
+	if (fd < 0) {
+		close(img);
 		return -EIO;
+	}
 	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 	if (cfg.listen_device[0])
 		setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, cfg.listen_device,
@@ -2694,9 +2710,11 @@ static int upg_start(const char *path, struct in_addr allow, const char *model)
 	sa.sin_port = htons((uint16_t)cfg.upgrade_port);
 	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) || listen(fd, 4)) {
 		close(fd);
+		close(img);
 		return -EADDRINUSE;
 	}
 	set_nonblock(fd);
+	upg.img = img;
 	upg.lfd.fd = fd;
 	upg.lfd.cb = upg_accept_cb;
 	uloop_fd_add(&upg.lfd, ULOOP_READ);

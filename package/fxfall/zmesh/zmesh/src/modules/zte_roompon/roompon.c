@@ -297,7 +297,7 @@ static struct {
 	char path[256];
 	char token[33];
 	struct in_addr allow;
-	time_t expires;
+	time_t expires;		/* monotonic s */
 	off_t size;
 	pid_t kids[2];		/* image streams at once (own design) */
 } upg = { .lfd = { .fd = -1 }, .img = -1 };
@@ -2742,7 +2742,7 @@ static void upg_serve(int fd, struct in_addr peer)
 	snprintf(want, sizeof(want), "GET /fw/%s.bin ", upg.token);
 	if (upg.allow.s_addr && peer.s_addr != upg.allow.s_addr)
 		goto deny;
-	if (strncmp(req, want, strlen(want)) || time(NULL) > upg.expires)
+	if (strncmp(req, want, strlen(want)) || mono() > upg.expires)
 		goto deny;
 	/* The file upg_start checked, not whatever the path names now. */
 	if (upg.img < 0)
@@ -2834,7 +2834,7 @@ static void upg_accept_cb(struct rp_fd *u, unsigned int events)
 	fd = accept4(u->fd, (struct sockaddr *)&sa, &sl, SOCK_CLOEXEC);
 	if (fd < 0)
 		return;
-	if (time(NULL) > upg.expires) {
+	if (mono() > upg.expires) {
 		close(fd);
 		upg_stop();
 		return;
@@ -2980,7 +2980,7 @@ static int upg_start(const char *path, struct in_addr allow, const char *model)
 	snprintf(upg.path, sizeof(upg.path), "%s", path);
 	upg.allow = allow;
 	upg.size = st.st_size;
-	upg.expires = time(NULL) + 1800;
+	upg.expires = mono() + 1800;
 	return 0;
 }
 

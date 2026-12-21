@@ -2320,7 +2320,7 @@ const methods = {
 				ssid: ssid_base,
 				ssid_5g: g.ssid_5g || (ssid_base + sfx),
 				ssid_5gh: g.ssid_5gh || '',
-				smart_connect: g.smart_connect != '0',
+				smart_connect: g.smart_connect == '1',
 				essid_suffix: sfx,
 				mlo_enable: g.mlo_enable != '0',
 				wifi5_compat: g.wifi5_compat == '1',
@@ -2444,7 +2444,7 @@ const methods = {
 				key_5gh: (g.key_5gh != null) ? ('' + g.key_5gh) : ((g.key_5g != null) ? ('' + g.key_5g) : key_val),
 				encryption_5gh: g.encryption_5gh || g.encryption_5g || enc_base,
 				hidden: g.hidden == '1',
-				smart_connect: g.smart_connect != '0',
+				smart_connect: g.smart_connect == '1',
 				essid_suffix: sfx,
 				mlo_enable: g.mlo_enable != '0',
 				wifi5_compat: g.wifi5_compat == '1',
@@ -2646,7 +2646,7 @@ const methods = {
 			const want_en = !!p.enabled;
 			const arch = (p.arch_mode in VALID_ARCH_MODES) ? p.arch_mode : 'zmesh_hybrid';
 			const role = canonical_role(p.role || 'controller');
-			const sc = (p.smart_connect != null) ? !!p.smart_connect : true;
+			const sc = (p.smart_connect != null) ? !!p.smart_connect : false;
 			const sfx = (p.essid_suffix != null && length(trim('' + p.essid_suffix)) > 0)
 				? trim('' + p.essid_suffix) : '-5G';
 

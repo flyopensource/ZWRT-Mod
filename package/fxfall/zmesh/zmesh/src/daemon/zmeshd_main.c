@@ -19,6 +19,7 @@
 #include "zmeshd_roam.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -4122,6 +4123,22 @@ static void rpc_handle_reload(struct zmeshd_state *st, char *resp, size_t resp_s
 		       loaded_mods, loaded_profs);
 }
 
+/* WPA key as hostapd takes it: 8..63 characters or 64 hex digits */
+static bool wpa_key_ok(const char *k)
+{
+	size_t n = strlen(k), i;
+
+	if (n >= 8U && n <= 63U)
+		return true;
+	if (n != 64U)
+		return false;
+	for (i = 0U; i < n; ++i) {
+		if (!isxdigit((unsigned char)k[i]))
+			return false;
+	}
+	return true;
+}
+
 ZMESH_NOINLINE
 static void rpc_handle_sync(struct zmeshd_state *st, const char *req, char *resp, size_t resp_sz)
 {
@@ -4129,6 +4146,16 @@ static void rpc_handle_sync(struct zmeshd_state *st, const char *req, char *resp
 	struct zmesh_mod_host_api host;
 	struct zmesh_action_ir sync_act;
 	size_t i, sent = 0U;
+
+	/* A key hostapd refuses would leave the agents' APs down or open */
+	if (json_get_str(req, "passphrase", psk, sizeof(psk)) && psk[0] && !wpa_key_ok(psk)) {
+		zmesh_wipe_secret(psk, sizeof(psk));
+		(void)snprintf(resp, resp_sz,
+			       "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,"
+			       "\"message\":\"passphrase must be 8..63 characters or 64 hex digits\"}}\n");
+		return;
+	}
+	psk[0] = '\0';
 
 	if (json_get_str(req, "ssid", ssid, sizeof(ssid)) && ssid[0])
 		(void)snprintf(st->intent.ssid, sizeof(st->intent.ssid), "%s", ssid);

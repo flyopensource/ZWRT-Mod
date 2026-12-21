@@ -2838,6 +2838,16 @@ const methods = {
 					if (enc_5gh != 'none' && (want_en || length(key_5gh) > 0) && (length(key_5gh) < 8 || length(key_5gh) > 63))
 						return { ok: false, error: '5G-High 高频段 Wi-Fi 密码长度需为 8..63 个字符' };
 				}
+			} else {
+				/*
+				 * Unified: the 5G values are stored all the same and take
+				 * effect once unification is off; a short key there would
+				 * leave that band open (or Mesh stopped), so not stored
+				 */
+				if (enc_5g != 'none' && length(key_5g) > 0 && (length(key_5g) < 8 || length(key_5g) > 63))
+					return { ok: false, error: '5G Wi-Fi 密码长度需为 8..63 个字符' };
+				if (length(ssid_5gh) > 0 && enc_5gh != 'none' && length(key_5gh) > 0 && (length(key_5gh) < 8 || length(key_5gh) > 63))
+					return { ok: false, error: '5G-High 高频段 Wi-Fi 密码长度需为 8..63 个字符' };
 			}
 
 			const guest_en = !!p.guest_enabled;

@@ -272,5 +272,48 @@ uci commit zmesh
 [ "$(stat -c %a "$CLI_SIG")" = "600" ] && ok "cli signature file 600" ||
 	bad "cli signature mode $(stat -c %a "$CLI_SIG")"
 
+# 10. Keys hostapd would refuse: Mesh does not start / reload with them
+logger() { echo "logger: $*" >> "$T/logger.log"; }
+for k in 12345678 0123456789012345678901234567890123456789012345678901234567890ab \
+	 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef; do
+	wifi_key_ok "$k" || bad "wifi_key_ok refused '$k'"
+done
+for k in 1234567 0123456789012345678901234567890123456789012345678901234567890abcd \
+	 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg; do
+	wifi_key_ok "$k" && bad "wifi_key_ok took '$k'"
+done
+ok "wifi_key_ok: 8..63 characters or 64 hex digits"
+fresh_config
+uci set zmesh.global.ssid='Home-Net'
+uci set zmesh.global.passphrase='pass-2g-1234'
+uci set zmesh.global.smart_connect='0'
+uci commit zmesh
+check_wifi_keys && ok "valid profile passes" || bad "valid profile refused"
+uci set zmesh.global.key_5g='short'
+uci commit zmesh
+check_wifi_keys && bad "short key_5g passed" || ok "short key_5g refused"
+grep -q '5G Wi-Fi key' "$T/logger.log" && ok "refusal logged" || bad "no log line"
+uci set zmesh.global.smart_connect='1'
+uci commit zmesh
+check_wifi_keys && ok "unified: key_5g not used, not checked" || bad "unified refused on key_5g"
+uci set zmesh.global.smart_connect='0'
+uci set zmesh.global.key_5g='pass-5g-5678'
+uci set zmesh.global.ssid_5gh='Home-Net-6'
+uci set zmesh.global.key_5gh='abc'
+uci commit zmesh
+check_wifi_keys && bad "short key_5gh passed" || ok "short key_5gh refused"
+uci -q delete zmesh.global.ssid_5gh
+uci commit zmesh
+check_wifi_keys && ok "key_5gh without ssid_5gh not used" || bad "stale key_5gh refused"
+uci set zmesh.global.passphrase='abc'
+uci set zmesh.global.encryption='none'
+uci commit zmesh
+check_wifi_keys && ok "encryption none: key not checked" || bad "open profile refused"
+uci set zmesh.global.passphrase=''
+uci set zmesh.global.encryption='sae-mixed'
+uci -q delete zmesh.global.key_5g
+uci commit zmesh
+check_wifi_keys && ok "blank key (untouched profile) left alone" || bad "blank key refused"
+
 [ "$fail" -eq 0 ] && echo "test_band_creds: all passed" || echo "test_band_creds: $fail failure(s)"
 exit "$fail"

@@ -179,12 +179,36 @@ static void test_wsc_marks(void)
 	printf("[PASS] WSC marks: per-band agents, one-TLV agents\n");
 }
 
+/* A sync RPC never sets a key hostapd would refuse */
+static void test_sync_rpc_key_check(void)
+{
+	struct zmeshd_state *st = new_state("Home", "pass-2g-1234");
+	char resp[512];
+
+	write_conf("{\"smart_connect\": true}");
+	rpc_handle_sync(st, "{\"ssid\":\"Other\",\"passphrase\":\"short\"}", resp, sizeof(resp));
+	assert(strstr(resp, "\"error\"") && strstr(resp, "-32602"));
+	assert(strcmp(st->intent.ssid, "Home") == 0);
+	assert(strcmp(st->intent.passphrase, "pass-2g-1234") == 0);
+	rpc_handle_sync(st, "{\"passphrase\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg\"}",
+			resp, sizeof(resp));
+	assert(strstr(resp, "\"error\""));
+	rpc_handle_sync(st, "{\"passphrase\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF\"}",
+			resp, sizeof(resp));
+	assert(strstr(resp, "\"ok\":true"));
+	assert(strlen(st->intent.passphrase) == 64U);
+	assert(wpa_key_ok("12345678") && !wpa_key_ok("1234567") && !wpa_key_ok(""));
+	zmeshd_state_free(st);
+	printf("[PASS] sync RPC: short or malformed keys refused\n");
+}
+
 int main(void)
 {
 	(void)snprintf(g_conf, sizeof(g_conf), "/tmp/zmesh-band-rules.%d.json", (int)getpid());
 	test_conf_rule();
 	test_sync_rpc_reresolves();
 	test_wsc_marks();
+	test_sync_rpc_key_check();
 	(void)unlink(g_conf);
 	printf("test_band_rules: all passed\n");
 	return 0;

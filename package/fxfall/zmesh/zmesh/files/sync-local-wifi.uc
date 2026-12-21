@@ -517,9 +517,23 @@ function set_list_if_diff(sec, opt, arr) {
 	}
 }
 
+/* WPA key as hostapd takes it: 8..63 characters or 64 hex digits */
+function key_ok(k) {
+	const n = length(k);
+	return (n >= 8 && n <= 63) || (n == 64 && match(k, /^[0-9a-fA-F]+$/) != null);
+}
+
+/*
+ * null: a key is set but hostapd would refuse it; the caller leaves that AP
+ * as it is rather than open it (zmeshd.init does not start Mesh then).
+ */
 function normalize_sec(req_enc, req_key, band) {
 	let e = trim('' + (req_enc || 'sae-mixed'));
 	let k = trim('' + (req_key || ''));
+	if (e != 'none' && length(k) > 0 && !key_ok(k)) {
+		warn(`sync-local-wifi: ${band} key is not 8..63 characters or 64 hex digits, AP left as it is\n`);
+		return null;
+	}
 	if (e == 'none' || length(k) < 8)
 		return { enc: 'none', key: '' };
 	if (!(e in [ 'sae-mixed', 'sae', 'psk2', 'psk-mixed', 'psk2+ccmp' ]))
@@ -621,6 +635,10 @@ uci.foreach('wireless', 'wifi-iface', (s) => {
 	push(all_ifaces, s);
 });
 
+/* Guest / IoT: no key = open by choice; a key hostapd refuses drops the AP */
+const guest_cfg = guest_en ? normalize_sec(length(guest_key) ? 'psk2' : 'none', guest_key, 'guest') : null;
+const iot_cfg = iot_en ? normalize_sec(length(iot_key) ? 'psk2' : 'none', iot_key, 'iot') : null;
+
 const keep_guest = {};
 const keep_iot = {};
 
@@ -662,11 +680,11 @@ for (let r in radios) {
 			primary = s;
 	}
 
+	let t_ssid = ssid;
+	let t_enc = enc_raw;
+	let t_key = key;
+	let sec_cfg = null;
 	if (primary) {
-		const psec = primary['.name'];
-		let t_ssid = ssid;
-		let t_enc = enc_raw;
-		let t_key = key;
 		if (!smart_connect && band != '2g') {
 			const bc = (band == '5g') ? band5 : band_hi;
 			t_ssid = bc.ssid;
@@ -676,8 +694,13 @@ for (let r in radios) {
 		const ov_ssid = local_ov ? trim('' + (local_ov.ssid_override || '')) : '';
 		if (length(ov_ssid) > 0)
 			t_ssid = ov_ssid;
-		const sec_cfg = normalize_sec(t_enc, t_key, band);
+		sec_cfg = normalize_sec(t_enc, t_key, band);
+		if (!sec_cfg)
+			primary = null;
+	}
 
+	if (primary) {
+		const psec = primary['.name'];
 		set_if_diff(psec, 'ssid', t_ssid);
 		set_if_diff(psec, 'encryption', sec_cfg.enc);
 		if (sec_cfg.enc == 'none')
@@ -720,14 +743,14 @@ for (let r in radios) {
 		}
 	}
 
-	if (guest_en && (band == '2g' || band == '5g')) {
+	if (guest_en && guest_cfg && (band == '2g' || band == '5g')) {
 		const gsec = `zmesh_guest_${dev}`;
 		keep_guest[gsec] = true;
 		if (!uci.get('wireless', gsec)) {
 			uci.set('wireless', gsec, 'wifi-iface');
 			changed = true;
 		}
-		const gcfg = normalize_sec(length(guest_key) >= 8 ? 'psk2' : 'none', guest_key, band);
+		const gcfg = guest_cfg;
 		set_if_diff(gsec, 'device', dev);
 		set_if_diff(gsec, 'network', 'lan');
 		set_if_diff(gsec, 'mode', 'ap');
@@ -741,14 +764,14 @@ for (let r in radios) {
 		set_if_diff(gsec, 'disabled', '0');
 	}
 
-	if (iot_en && band == '2g') {
+	if (iot_en && iot_cfg && band == '2g') {
 		const isec = `zmesh_iot_${dev}`;
 		keep_iot[isec] = true;
 		if (!uci.get('wireless', isec)) {
 			uci.set('wireless', isec, 'wifi-iface');
 			changed = true;
 		}
-		const icfg = normalize_sec(length(iot_key) >= 8 ? 'psk2' : 'none', iot_key, band);
+		const icfg = iot_cfg;
 		set_if_diff(isec, 'device', dev);
 		set_if_diff(isec, 'network', 'lan');
 		set_if_diff(isec, 'mode', 'ap');

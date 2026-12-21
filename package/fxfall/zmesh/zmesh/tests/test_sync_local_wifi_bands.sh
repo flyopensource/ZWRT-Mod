@@ -115,6 +115,40 @@ o="$T/out.E"
 check E "5G ssid" "$(opt "$o" default_radio1 ssid)" Home
 check E "6G ssid" "$(opt "$o" default_radio3 ssid)" Home
 
+# No enabled AP may be open
+check_no_open() {
+	n="$(awk '
+		$1 == "config" { if (ap && dis != "1" && (enc == "" || enc == "none")) bad++; ap = ($2 == "wifi-iface"); dis = ""; enc = "" }
+		$1 == "option" && $2 == "disabled" { dis = $3; gsub(/\047/, "", dis) }
+		$1 == "option" && $2 == "encryption" { enc = $3; gsub(/\047/, "", enc) }
+		END { if (ap && dis != "1" && (enc == "" || enc == "none")) bad++; print bad + 0 }' "$2")"
+	check "$1" "open enabled APs" "$n" 0
+}
+
+# F: short 5G key (set through plain uci): the 5G APs stay as they are, not open
+run_case F ssid=Home passphrase=pass-2g-1234 key_5g=short
+o="$T/out.F"
+check F "2G ssid" "$(opt "$o" default_radio0 ssid)" Home
+check F "5G ssid kept" "$(opt "$o" default_radio1 ssid)" User-radio1
+check F "5G key kept" "$(opt "$o" default_radio1 key)" userkey99
+check F "5G encryption kept" "$(opt "$o" default_radio1 encryption)" psk2
+check_no_open F "$o"
+
+# G: 64 hex digits are a valid key; 64 other characters are not
+run_case G ssid=Home passphrase=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+o="$T/out.G"
+check G "2G key" "$(opt "$o" default_radio0 key)" 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+run_case G2 ssid=Home passphrase=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg
+o="$T/out.G2"
+check G2 "2G ssid kept" "$(opt "$o" default_radio0 ssid)" User-radio0
+check_no_open G2 "$o"
+
+# H: guest with a short key: no guest AP rather than an open one
+run_case H ssid=Home passphrase=pass-2g-1234 guest_enabled=1 guest_ssid=Guest guest_key=abc
+o="$T/out.H"
+check H "guest AP" "$(grep -c "zmesh_guest_" "$o" || true)" 0
+check_no_open H "$o"
+
 if [ "$fails" -ne 0 ]; then
 	echo "$fails check(s) FAILED"
 	exit 1

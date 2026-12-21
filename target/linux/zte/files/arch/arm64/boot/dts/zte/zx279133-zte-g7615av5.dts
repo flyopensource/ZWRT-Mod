@@ -237,6 +237,32 @@
 };
 
 /*
+ * CPU OPPs as in the stock G7615AV5 DTB (V3.0.6P2N8..P3N4 opp_table0):
+ * 500..1000 MHz are normal points, 1100/1200/1300 MHz are turbo-mode
+ * (only usable after "echo 1 > /sys/devices/system/cpu/cpufreq/boost";
+ * stock rcS sets boost=1 and wifi_script.sh then sets 1200 MHz), and
+ * there is no 1400 MHz point. Voltages, latencies and the PWM
+ * voltage-table already match stock. The 688.128 MHz point stays as the
+ * real clk688m rate (stock: 688000000). Stock's opp-suspend on 500 MHz is
+ * left out: device_shutdown() would switch the CPU to it on every reboot.
+ */
+&cpu_opp_table {
+	/delete-node/ opp-1400000000;
+
+	opp-1100000000 {
+		turbo-mode;
+	};
+
+	opp-1200000000 {
+		turbo-mode;
+	};
+
+	opp-1300000000 {
+		turbo-mode;
+	};
+};
+
+/*
  * OEM S45BSP_power_and_driver_cap (vid=104):
  *  - 0x10e2006c = 0x228a2890: PON TX burst-enable (p2-2) pad drive/bias
  *  - 0x10e2007c = 0x228924a2: GPIO_i2c (p3-5 SDA / p3-6 SCL) pad drive/bias

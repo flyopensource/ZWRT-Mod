@@ -58,6 +58,17 @@ setup - 15; run; expect "mf_timeout 15 (user value) unchanged" - 15
 setup - 2; run; expect "mf_timeout 2 (user value) unchanged" - 2
 
 setup auto 10; run; expect "both migrated in one run" - 6
+[ "$(get cfg_rev)" = 2 ] && echo "ok    cfg_rev 2 set" ||
+	{ echo "FAIL  cfg_rev '$(get cfg_rev)' (want 2)"; fails=$((fails + 1)); }
+# after the migration, a user's own 10 stays (uci-defaults rerun on sysupgrade)
+PATH="$T/bin:$PATH" uci set zte_roompon.global.mf_timeout=10
+PATH="$T/bin:$PATH" uci commit zte_roompon
+run; expect "cfg_rev 2: user mf_timeout 10 kept" - 10
+setup - 10
+PATH="$T/bin:$PATH" uci set zte_roompon.global.cfg_rev=junk
+PATH="$T/bin:$PATH" uci commit zte_roompon
+run; expect "cfg_rev not a number: migrated" - 6
+setup auto 10; run; expect "re-setup for the second-run check" - 6
 cp "$T/etc/zte_roompon" "$T/before"
 run
 if cmp -s "$T/before" "$T/etc/zte_roompon"; then

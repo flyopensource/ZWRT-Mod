@@ -4,17 +4,24 @@
 #  - wan_interface: the slaves' WAN LED no longer follows a WAN interface
 #    (it is on while the slave is registered), drop the option.
 #  - mf_timeout '10' was the old default; 6 s keeps MF plus the ZSCP
-#    fallback inside LuCI's rpc wait. Any other value stays.
+#    fallback inside LuCI's rpc wait. Any other value stays. Done once
+#    (cfg_rev 2): uci-defaults run again after every sysupgrade that keeps
+#    the config, and a later '10' is the user's own choice.
 
 changed=
+
+uci -q get zte_roompon.global >/dev/null || exit 0
 
 if uci -q get zte_roompon.global.wan_interface >/dev/null; then
 	uci -q delete zte_roompon.global.wan_interface
 	changed=1
 fi
 
-if [ "$(uci -q get zte_roompon.global.mf_timeout)" = "10" ]; then
-	uci -q set zte_roompon.global.mf_timeout='6'
+rev=$(uci -q get zte_roompon.global.cfg_rev)
+if ! [ "${rev:-0}" -ge 2 ] 2>/dev/null; then
+	[ "$(uci -q get zte_roompon.global.mf_timeout)" = "10" ] &&
+		uci -q set zte_roompon.global.mf_timeout='6'
+	uci -q set zte_roompon.global.cfg_rev='2'
 	changed=1
 fi
 

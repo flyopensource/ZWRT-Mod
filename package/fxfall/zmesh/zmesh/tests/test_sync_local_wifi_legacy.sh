@@ -105,7 +105,8 @@ check A "2G saved encryption" "$(opt "$o" default_radio0 zmesh_orig_encryption)"
 check A "2G saved key" "$(opt "$o" default_radio0 zmesh_orig_key)" __unset__
 check_no_open A "$o"
 
-# A2: the same unit later turned controller with Mesh off: user Wi-Fi back
+# A2: the same unit later turned controller with Mesh off: user Wi-Fi back,
+# but the open pre-mesh AP stays off
 ZM_ENABLED=0
 run_case A2 controller "$o" -- --restore --no-reload
 unset ZM_ENABLED
@@ -113,7 +114,9 @@ o="$T/out.A2"
 check A2 "2G ssid" "$(opt "$o" default_radio0 ssid)" ZWRT-2G
 check A2 "2G encryption" "$(opt "$o" default_radio0 encryption)" none
 check A2 "2G key" "$(opt "$o" default_radio0 key)" "<unset>"
+check A2 "2G disabled (open pre-mesh AP stays off)" "$(opt "$o" default_radio0 disabled)" 1
 check A2 "2G markers" "$(grep -c zmesh_orig_ "$o" || true)" 0
+check_no_open A2 "$o"
 
 # B: secured user APs (G100P slave shape): mesh names win over the defaults
 { radio radio0 2g; user_ap radio0 ZWRT-2G psk2 userkey99; radio radio1 5g; user_ap radio1 ZWRT-5G psk2 userkey99
@@ -123,6 +126,7 @@ o="$T/out.B"
 check B "2G ssid" "$(opt "$o" default_radio0 ssid)" Mesh-Test
 check B "5G ssid" "$(opt "$o" default_radio1 ssid)" Mesh-Test_5G
 check B "5G saved key" "$(opt "$o" default_radio1 zmesh_orig_key)" userkey99
+check B "secured AP no saved disabled" "$(opt "$o" default_radio1 zmesh_orig_disabled)" "<unset>"
 check_no_open B "$o"
 
 # C: no managed AP on a radio: an open suspended AP stays off, a secured one wakes
@@ -130,7 +134,7 @@ check_no_open B "$o"
 run_case C agent "$T/wl.C" -- --legacy-cleanup --no-reload
 o="$T/out.C"
 check C "open 2G disabled" "$(opt "$o" default_radio0 disabled)" 1
-check C "open 2G saved disabled" "$(opt "$o" default_radio0 zmesh_orig_disabled)" 0
+check C "open 2G suspended marker" "$(opt "$o" default_radio0 zmesh_suspended)" "<unset>"
 check C "secured 5G disabled" "$(opt "$o" default_radio1 disabled)" 0
 check C "secured 5G ssid" "$(opt "$o" default_radio1 ssid)" Own-5G
 check_no_open C "$o"

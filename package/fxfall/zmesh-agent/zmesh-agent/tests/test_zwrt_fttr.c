@@ -782,7 +782,7 @@ static void test_t9_unbind_restore(const char *root)
 }
 
 /*
- * (D) ISP-WAN guard: only a routed WAN on pon / pon.<vid> blocks. The FTTR
+ * (D) ISP-WAN guard: only a routed WAN on pon.<vid> blocks. The FTTR
  * management VLAN of a ZWRT master (zte-pon-mgmt pon_mgmt on pon.<vid>,
  * defaultroute 0, tagged zte_pon_mgmt) and bridged VLANs never do.
  */
@@ -861,6 +861,12 @@ static void test_t10_isp_wan_guard_mgmt_vlan(const char *root)
 	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
 	(void)rmdir(p);
 	write_text(net, "config interface 'iptv'\n\toption device 'pon.46'\n\toption proto 'dhcp'\n");
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+
+	/* A wan on bare pon (what an adoption bridges) does not block */
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/pon/carrier", root);
+	write_text(p, "1\n");
+	write_text(net, "config interface 'wan'\n\toption device 'pon'\n\toption proto 'dhcp'\n");
 	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
 
 	/* PPPoE WAN on a PON VLAN: the pppoe-<iface> netdev carries the state */

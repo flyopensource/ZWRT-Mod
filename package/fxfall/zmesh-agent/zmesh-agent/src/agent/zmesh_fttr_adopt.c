@@ -515,7 +515,7 @@ bool zmesh_fttr_check_l1(const struct zmesh_fttr_adopt_ctx *fc,
 /*
  * L3 PON WAN interfaces in /etc/config/network, by the rule zte-core
  * (wan_ports.c has_active_l3_pon_wan) and 14-zte-pon-wan-guard use: proto
- * pppoe/dhcp/static on pon or pon.<vid>, not switched off, defaultroute not
+ * pppoe/dhcp/static on pon.<vid>, not switched off, defaultroute not
  * 0, name not lan*, iptv*, tr069*, voip* or *mgmt*. The FTTR management VLAN
  * a ZWRT master provisions (zte-pon-mgmt: pon_mgmt on pon.<vid>, option
  * zte_pon_mgmt '1', defaultroute 0) is never one, nor is any device a
@@ -562,13 +562,15 @@ static void uci_unquote(char *s)
 	}
 }
 
-/* Same names as zte-core is_pon_l3_dev_name(): pon, pon.<digits>[.<digits>] */
+/*
+ * pon.<digits>[.<digits>] as in zte-core is_pon_l3_dev_name(). Bare pon is
+ * left out as before: it is what an adoption bridges, and a wan on it comes
+ * back up (auto restored) after an unbind.
+ */
 static bool is_pon_l3_dev(const char *dev)
 {
 	const char *p;
 
-	if (strcmp(dev, "pon") == 0)
-		return true;
 	if (strncmp(dev, "pon.", 4U) != 0 || !isdigit((unsigned char)dev[4]))
 		return false;
 	for (p = dev + 4; *p; p++) {

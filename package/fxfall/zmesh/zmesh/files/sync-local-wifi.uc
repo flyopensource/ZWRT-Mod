@@ -99,9 +99,10 @@ function restore_wireless(with_markers) {
  * bring up the unit's pre-mesh Wi-Fi (often the open firmware default) until
  * the controller's config arrives over WSC, or for good when it never
  * arrives. Instead move the mesh SSID/security of each radio onto its
- * suspended user AP (user values saved as zmesh_orig_* for a later restore).
- * A suspended AP with no managed AP on its radio stays off while it is open;
- * zmesh-agent enables it when it applies the controller's config.
+ * suspended user AP (user values saved as zmesh_orig_* for a later restore;
+ * an open one is restored switched off). A suspended AP with no managed AP
+ * on its radio stays off while it is open; zmesh-agent enables it when it
+ * applies the controller's config.
  */
 const CARRY_OPTS = [ 'ssid', 'encryption', 'key', 'hidden', 'ieee80211r',
 		     'mobility_domain', 'ft_over_ds', 'ieee80211k', 'bss_transition' ];
@@ -128,10 +129,8 @@ function carry_legacy_wifi() {
 		const m = mesh_ap[s.device];
 		if (!m) {
 			if ((s.encryption || 'none') == 'none') {
-				/* Stays off; --restore gives the user's enabled AP back */
+				/* Stays off, also after a later --restore */
 				uci.delete('wireless', sn, 'zmesh_suspended');
-				if (s.zmesh_orig_disabled == null)
-					uci.set('wireless', sn, 'zmesh_orig_disabled', '0');
 				uci.set('wireless', sn, 'disabled', '1');
 				dirty = true;
 			}
@@ -151,6 +150,9 @@ function carry_legacy_wifi() {
 		}
 		if (m.ieee80211r == '1')
 			uci.set('wireless', sn, 'ft_psk_generate_local', '1');
+		/* An open pre-mesh AP is not woken again by a later --restore */
+		if ((s.encryption || 'none') == 'none' && s.zmesh_orig_disabled == null)
+			uci.set('wireless', sn, 'zmesh_orig_disabled', '1');
 		/* Taken over by the mesh now: restore_wireless(false) leaves it alone */
 		uci.delete('wireless', sn, 'zmesh_suspended');
 		uci.set('wireless', sn, 'disabled', '0');

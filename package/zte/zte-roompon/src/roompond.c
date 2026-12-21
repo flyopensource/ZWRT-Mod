@@ -736,6 +736,14 @@ static void out_start(struct rp_out *o)
 	}
 	set_nonblock(fd);
 	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	/* Slaves sit on the listener's bridge: send nowhere else (own design). */
+	if (cfg.listen_device[0] &&
+	    setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, cfg.listen_device,
+		       (socklen_t)strlen(cfg.listen_device) + 1)) {
+		close(fd);
+		out_done(o, false);
+		return;
+	}
 	memset(&sa, 0, sizeof(sa));
 	sa.sin_family = AF_INET;
 	sa.sin_port = htons((uint16_t)cfg.slave_port);

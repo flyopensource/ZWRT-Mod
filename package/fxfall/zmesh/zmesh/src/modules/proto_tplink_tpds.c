@@ -544,6 +544,17 @@ static bool tp_cap_known(const uint8_t mac[6], uint64_t now_ms)
 	return false;
 }
 
+static void tp_cap_forget(const uint8_t mac[6])
+{
+	size_t i;
+
+	if (!mac || zmesh_mac_is_zero(mac))
+		return;
+	for (i = 0U; i < ZMESH_MAX_NODES; ++i)
+		if (g_tp_caps[i].used && memcmp(g_tp_caps[i].mac, mac, 6U) == 0)
+			memset(&g_tp_caps[i], 0, sizeof(g_tp_caps[i]));
+}
+
 static struct zmesh_node_ir *tp_sync_node_ir(const struct zmesh_mod_host_api *host,
 					     const struct tp_peer_ctx *peer)
 {
@@ -3842,6 +3853,16 @@ static int tp_process_tlvs(const struct zmesh_mod_host_api *host,
 	if (tp_sub68_is_self(sub68, sub68_len, orig_al, src_mac)) {
 		tp_cap_mark(orig_al, now_ms);
 		tp_cap_mark(src_mac, now_ms);
+	} else if (!was_decrypted && sub68 && sub68_len >= 12U &&
+		   tp_rd_be16(sub68 + 4U) >= 6U &&
+		   memcmp(sub68 + 6U, host->local_al_mac, 6U) == 0) {
+		/*
+		 * A plain frame whose 0x68 names this CAP: the former CAP
+		 * announcer now acts as our RE (e.g. a TP-Link unit switched
+		 * from CAP to RE). Adopt it now, not after the TTL.
+		 */
+		tp_cap_forget(orig_al);
+		tp_cap_forget(src_mac);
 	}
 	if (tp_cap_known(orig_al, now_ms) || tp_cap_known(src_mac, now_ms)) {
 		struct tp_wsc_sess *ws = tp_wsc_find_by_src(src_mac, now_ms);

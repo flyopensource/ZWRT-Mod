@@ -983,6 +983,45 @@ static void test_tplink_cap_announce_not_adopted(void)
 					       ZMESH_1905_BAND_5G, NULL) == ZMESH_OK);
 	assert(tp_feed(&ctx, &ctrl_h, re2, srch, slen) == 1);
 
+	/*
+	 * 8. the shape seen from an older agent-role zmeshd: sub 0x59 + 0x58 in
+	 *    one vendor CMDU, then the node row still labelled tplink_tpds.
+	 *    Swallowed, no adoption, its Search still goes to the registrar.
+	 */
+	zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_VENDOR_SPECIFIC, 16U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	memset(body, 0, sizeof(body));
+	body[0] = 0x59U; body[1] = 0x00U; body[2] = 0x0AU;
+	assert(zmesh_cmdu_put_vendor_tlv(&w, tp_oui, body, 13U) == ZMESH_OK);
+	memset(body, 0xA5, sizeof(body));
+	body[0] = 0x58U; body[1] = 0x00U; body[2] = 0x0DU;
+	assert(zmesh_cmdu_put_vendor_tlv(&w, tp_oui, body, 16U) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &blen) == ZMESH_OK);
+	assert(zmesh_1905_build_autocfg_search(srch, sizeof(srch), &slen, 17U, slave2,
+					       ZMESH_1905_BAND_5G, NULL) == ZMESH_OK);
+	g_tp_tplink_adds = 0;
+	assert(tp_feed(&ctx, &ctrl_h, slave2, buf, blen) == 1);
+	zmeshd_ir_dispatch_tick(&ctx, &ctrl_h, &g_tp_nodes[3], 1U);
+	assert(g_tp_tplink_adds == 0);
+	assert(tp_feed(&ctx, &ctrl_h, slave2, srch, slen) == 0);
+
+	/*
+	 * 9. if that unit later acts as an RE of this CAP (plain frame, 0x68 =
+	 *    this CAP), it is adopted at once, not after the TTL
+	 */
+	zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_TOPO_DISCOVERY, 18U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AL_MAC, slave2, 6U) == ZMESH_OK);
+	memset(body, 0, sizeof(body));
+	body[0] = 0x68U; body[1] = 0x00U; body[2] = 0x06U;
+	memcpy(body + 3U, ctrl, 6U);
+	assert(zmesh_cmdu_put_vendor_tlv(&w, tp_oui, body, 9U) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &blen) == ZMESH_OK);
+	g_tp_tplink_adds = 0;
+	(void)tp_feed(&ctx, &ctrl_h, slave2, buf, blen);
+	assert(g_tp_tplink_adds > 0);
+	assert(tp_feed(&ctx, &ctrl_h, slave2, srch, slen) == 1);
+
 	free(enr);
 	zmeshd_ir_destroy(&ctx);
 	printf("[PASS] TP-Link TPDS: zmeshd CAP announce not adopted as RE, agent role silent\n");

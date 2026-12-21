@@ -1538,13 +1538,22 @@ static int send_kernel_cfg(const char *dev_path, const struct zte_pon_config *kc
 	int ret = 0;
 
 	if (fd < 0) {
+		int err = errno;
+
 		fprintf(stderr, "zte-ponctl: open %s failed: %s\n",
-			dev_path, strerror(errno));
+			dev_path, strerror(err));
+		syslog(LOG_ERR, "PON config (mode=%s sn='%.19s') not applied: open %s failed: %s",
+		       zte_mode_to_str(kcfg->pon_mode), kcfg->sn, dev_path, strerror(err));
 		return 1;
 	}
 	if (ioctl(fd, ZTE_PON_IOC_SET_CONFIG, kcfg) < 0) {
+		int err = errno;
+
 		fprintf(stderr, "zte-ponctl: ZTE_PON_IOC_SET_CONFIG failed: %s\n",
-			strerror(errno));
+			strerror(err));
+		syslog(LOG_ERR,
+		       "PON config (mode=%s sn='%.19s') rejected by the driver (%s); the driver keeps its previous settings",
+		       zte_mode_to_str(kcfg->pon_mode), kcfg->sn, strerror(err));
 		ret = 1;
 	}
 	close(fd);
@@ -1574,7 +1583,6 @@ static int cmd_apply(const char *dev_path, const char *pon_cfg_path,
 	bool mac_changed = false;
 	int rc;
 
-	openlog("zte-ponctl", LOG_PID, LOG_DAEMON);
 	(void)zte_load_factory_info(&fac, false);
 	(void)zte_load_uci_cfg(pon_cfg_path, "/etc/config/zte-pon", &fac, &ucfg);
 
@@ -1639,10 +1647,6 @@ static int cmd_apply(const char *dev_path, const char *pon_cfg_path,
 	rc = send_kernel_cfg(dev_path, &kcfg);
 	if (rc == 0)
 		notify_pond_reload(sock_path);
-	else
-		syslog(LOG_ERR,
-		       "PON config (mode=%s sn='%s') rejected by the driver; the driver keeps its previous settings",
-		       zte_mode_to_str(kcfg.pon_mode), kcfg.sn);
 
 	zte_secure_zero(&kcfg, sizeof(kcfg));
 	zte_secure_zero(&fac, sizeof(fac));
@@ -3271,6 +3275,9 @@ int main(int argc, char **argv)
 	bool boot_flag = false;
 	bool raw_flag = false;
 	int i, pos = 0;
+
+	/* Tag for the syslog lines of any command (send_kernel_cfg, apply) */
+	openlog("zte-ponctl", LOG_PID, LOG_DAEMON);
 
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-j") || !strcmp(argv[i], "--json")) {

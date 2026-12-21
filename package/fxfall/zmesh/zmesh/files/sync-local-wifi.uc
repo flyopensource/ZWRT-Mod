@@ -13,7 +13,8 @@
  *   (no flag)         take over (controller), or restore when Mesh is off
  *   --force           also sync an untouched default profile
  *   --restore         put the saved user values back, drop zmesh_* sections
- *   --legacy-cleanup  only drop sections left by the old zte-meshd
+ *   --legacy-cleanup  only drop sections left by the old zte-meshd (agent:
+ *                     its mesh Wi-Fi moves onto the suspended user APs)
  *   --no-reload       commit without reloading Wi-Fi (uci-defaults)
  */
 import { cursor } from 'uci';
@@ -91,10 +92,81 @@ function restore_wireless(with_markers) {
 	return dirty;
 }
 
+/*
+ * --legacy-cleanup on an agent / FTTR slave. zte-meshd broadcast the mesh
+ * Wi-Fi from its own zmesh_ap_<radio> sections and kept the user's AP
+ * suspended. Dropping the managed AP and waking the user AP as it is would
+ * bring up the unit's pre-mesh Wi-Fi (often the open firmware default) until
+ * the controller's config arrives over WSC, or for good when it never
+ * arrives. Instead move the mesh SSID/security of each radio onto its
+ * suspended user AP (user values saved as zmesh_orig_* for a later restore).
+ * A suspended AP with no managed AP on its radio stays off while it is open;
+ * zmesh-agent enables it when it applies the controller's config.
+ */
+const CARRY_OPTS = [ 'ssid', 'encryption', 'key', 'hidden', 'ieee80211r',
+		     'mobility_domain', 'ft_over_ds', 'ieee80211k', 'bss_transition' ];
+
+function carry_legacy_wifi() {
+	if (!uci.load('wireless'))
+		return;
+	const ifaces = [];
+	uci.foreach('wireless', 'wifi-iface', (s) => { push(ifaces, s); });
+	const lan_ap = (s) => (s.mode || 'ap') == 'ap' && !s.mld &&
+		(!s.network || s.network == 'lan');
+	const mesh_ap = {};
+	for (let s in ifaces) {
+		const sn = s['.name'] || '';
+		if (s.zmesh_managed == '1' && lan_ap(s) && s.device && !mesh_ap[s.device] &&
+		    index(sn, 'zmesh_guest_') != 0 && index(sn, 'zmesh_iot_') != 0)
+			mesh_ap[s.device] = s;
+	}
+	let dirty = false;
+	for (let s in ifaces) {
+		const sn = s['.name'];
+		if (s.zmesh_suspended != '1' || own_section(s) || !lan_ap(s))
+			continue;
+		const m = mesh_ap[s.device];
+		if (!m) {
+			if ((s.encryption || 'none') == 'none') {
+				/* Stays off; --restore gives the user's enabled AP back */
+				uci.delete('wireless', sn, 'zmesh_suspended');
+				if (s.zmesh_orig_disabled == null)
+					uci.set('wireless', sn, 'zmesh_orig_disabled', '0');
+				uci.set('wireless', sn, 'disabled', '1');
+				dirty = true;
+			}
+			continue;
+		}
+		for (let o in CARRY_OPTS) {
+			const v = m[o];
+			const cur = s[o];
+			if ((v == null && cur == null) || (v != null && cur != null && '' + v === '' + cur))
+				continue;
+			if (s[`zmesh_orig_${o}`] == null)
+				uci.set('wireless', sn, `zmesh_orig_${o}`, (cur == null) ? ZMESH_UNSET : cur);
+			if (v == null)
+				uci.delete('wireless', sn, o);
+			else
+				uci.set('wireless', sn, o, v);
+		}
+		if (m.ieee80211r == '1')
+			uci.set('wireless', sn, 'ft_psk_generate_local', '1');
+		/* Taken over by the mesh now: restore_wireless(false) leaves it alone */
+		uci.delete('wireless', sn, 'zmesh_suspended');
+		uci.set('wireless', sn, 'disabled', '0');
+		mesh_ap[s.device] = null;
+		dirty = true;
+	}
+	if (dirty)
+		uci.commit('wireless');
+}
+
 /* Wi-Fi of an agent / FTTR slave belongs to zmesh-agent: never touch it here */
 const agent_owned = (g.role == 'agent' || g.role == 'slave' || g.fttr_slave == '1');
 
 if (legacy_only) {
+	if (agent_owned)
+		carry_legacy_wifi();
 	restore_wireless(false);
 	exit(0);
 }

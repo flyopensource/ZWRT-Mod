@@ -102,8 +102,9 @@ uci commit zmesh
 
 # Wireless left by zte-meshd (same zmesh_orig_* markers as sync-local-wifi).
 # Controller or Mesh off: put the user's values back; zmeshd takes them over
-# again on start. Agent / FTTR slave: drop only the managed sections, the
-# saved values stay for a later restore.
+# again on start. Agent / FTTR slave: the mesh SSID/key of the managed
+# sections move onto the user's suspended APs (their own values saved for a
+# later restore), so the first boot never brings up the open firmware default.
 if [ -x /usr/libexec/zmesh/sync-local-wifi ]; then
 	if [ "$(uci -q get zmesh.global.role)" = "agent" ] ||
 	   [ "$(uci -q get zmesh.global.fttr_slave)" = "1" ]; then

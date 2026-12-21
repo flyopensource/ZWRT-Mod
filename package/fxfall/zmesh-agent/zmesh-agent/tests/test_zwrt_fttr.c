@@ -454,8 +454,13 @@ static void test_t2b_per_band_m2(const char *root)
 	free(wl);
 	assert(!file_contains(p, "ZWRT-2G") && !file_contains(p, "ZWRT-5G"));
 
-	/* One transaction: one pending marker, none after the confirm */
-	assert(count_pending(work) == 1U);
+	/*
+	 * One transaction (wsc_completed == 1 above), confirmed at once: an M2
+	 * has no 2PC commit from the controller, so no pending marker is left
+	 * for the deadman. A second confirm is harmless.
+	 */
+	assert(!ag.pending_2pc_armed);
+	assert(count_pending(work) == 0U);
 	assert(zmesh_agent_confirm_2pc(&ag, ag.pending_tx_id, log_buf, sizeof(log_buf)) == ZMESH_OK);
 	assert(count_pending(work) == 0U);
 	assert(file_contains(p, "option ssid 'Home-5G'") && file_contains(p, "option ssid 'Home-2G'"));

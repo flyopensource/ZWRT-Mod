@@ -130,6 +130,10 @@ test: bins plugins
 		$(COMMON_SRCS) src/modules/proto_zte_oem.c tests/test_zte_oem_acd.c \
 		-o $(BUILD_DIR)/tests/test_zte_oem_acd
 	$(BUILD_DIR)/tests/test_zte_oem_acd
+	$(CC) $(CFLAGS) $(SAN_FLAGS) \
+		$(COMMON_SRCS) tests/test_tpds_bands.c \
+		-o $(BUILD_DIR)/tests/test_tpds_bands
+	$(BUILD_DIR)/tests/test_tpds_bands
 ifeq ($(UNAME_S),Linux)
 	$(CC) $(CFLAGS) $(SAN_FLAGS) $(BUILTIN_FLAGS) \
 		$(COMMON_SRCS) $(TRANS_SRCS) $(BUILTIN_SRCS) \

@@ -466,6 +466,32 @@ int main(void)
 						(uint8_t *)ntf_json, sizeof(ntf_json) - 1U, &pt_len) == 0);
 		ntf_json[pt_len] = '\0';
 		assert(strstr(ntf_json, "\"ssid\":\"ZMesh-Updated-6E\"") != NULL);
+		/* WIRELESS1 carries 5G's own SSID/key once 5G has them */
+		assert(strstr(ntf_json, "\"WIRELESS1\":{\"ssid\":\"ZMesh-Updated-6E\"") != NULL);
+		snprintf(hapi.ssid_5g, sizeof(hapi.ssid_5g), "ZMesh-Updated-5G");
+		snprintf(hapi.passphrase_5g, sizeof(hapi.passphrase_5g), "MeshPass5G#2026");
+		hapi.akm_mask_5g = ZMESH_AKM_PSK2;
+		memset(&act, 0, sizeof(act));
+		act.kind = ZMESH_ACT_WIRELESS_SYNC;
+		assert(zmeshd_ir_exec_action(&ir, &hapi, nd, &act) == ZMESH_OK);
+		dn = recv(cm_udp_sv[1], dgram, sizeof(dgram), 0);
+		assert(dn > 12 && get_be32(dgram) == 0x0DU);
+		assert(zmesh_ecb256_open_padded(sim.sk, dgram + 12U, (size_t)dn - 12U,
+						(uint8_t *)ntf_json, sizeof(ntf_json) - 1U, &pt_len) == 0);
+		ntf_json[pt_len] = '\0';
+		assert(strstr(ntf_json, "\"WIRELESS0\":{\"ssid\":\"ZMesh-Updated-6E\","
+					"\"wpa_psk\":\"MeshPass#2026\"") != NULL);
+		assert(strstr(ntf_json, "\"WIRELESS1\":{\"ssid\":\"ZMesh-Updated-5G\","
+					"\"wpa_psk\":\"MeshPass5G#2026\"") != NULL);
+		{
+			uint8_t r;
+			for (r = 0U; r < nd->radio_count && r < ZMESH_MAX_RADIOS; ++r)
+				assert(strcmp(nd->radios[r].ssid, nd->radios[r].band >= 1U ?
+					      "ZMesh-Updated-5G" : "ZMesh-Updated-6E") == 0);
+		}
+		hapi.ssid_5g[0] = '\0';
+		hapi.passphrase_5g[0] = '\0';
+		hapi.akm_mask_5g = 0U;
 
 		/* 4b. RAST 802.11v Roam Steering */
 		memset(&act, 0, sizeof(act));

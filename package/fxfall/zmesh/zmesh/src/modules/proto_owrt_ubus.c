@@ -760,8 +760,11 @@ static bool owrt_entry_matches_band(const struct owrt_peer *p,
 				    uint8_t band,
 				    const struct zmesh_nr_entry_ir *e)
 {
-	const char *want_ssid = (band < 2U && p->nr_vap_ssid[band][0]) ?
-				p->nr_vap_ssid[band] : (host ? host->ssid : "");
+	const char *band_ssid = "";
+	const char *want_ssid;
+
+	zmesh_host_band_cred(host, band, &band_ssid, NULL, NULL);
+	want_ssid = (band < 2U && p->nr_vap_ssid[band][0]) ? p->nr_vap_ssid[band] : band_ssid;
 	if (!e || !e->nr_hex26[0] || !e->ssid[0])
 		return false;
 	if (band < 2U && !zmesh_mac_is_zero(p->nr_vap_bssid[band]) &&
@@ -1058,19 +1061,24 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 	case OWRT_STEP_UCI_SET_2G:
 	case OWRT_STEP_UCI_SET_5G: {
 		const char *sec = (step == OWRT_STEP_UCI_SET_2G) ? p->uci_sec_2g : p->uci_sec_5g;
-		const char *enc = akm_to_uci_encryption(host->akm_mask, host->passphrase);
+		const char *b_ssid, *b_key, *enc;
+		uint8_t b_akm;
 		char esec[64], essid[80], ekey[160], ft_ext[240] = "";
+
+		zmesh_host_band_cred(host, (step == OWRT_STEP_UCI_SET_2G) ? 0U : 1U,
+				     &b_ssid, &b_key, &b_akm);
+		enc = akm_to_uci_encryption(b_akm, b_key);
 		zmesh_json_escape(esec, sizeof(esec), sec);
-		zmesh_json_escape(essid, sizeof(essid), host->ssid);
-		zmesh_json_escape(ekey, sizeof(ekey), host->passphrase);
+		zmesh_json_escape(essid, sizeof(essid), b_ssid);
+		zmesh_json_escape(ekey, sizeof(ekey), b_key);
 		if (p->ft_state_known) {
 			bool can_ft = p->ft_enabled && strcmp(enc, "none") != 0 &&
-				      strlen(host->passphrase) >= 8U;
+				      strlen(b_key) >= 8U;
 			bool is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0);
 			uint16_t mdid = p->ft_mdid ? p->ft_mdid : 0x5A4DU;
 			if (can_ft && is_sae) {
 				char kh[33];
-				if (zmesh_derive_ft_kh_key(host->passphrase, mdid, host->ssid, kh)) {
+				if (zmesh_derive_ft_kh_key(b_key, mdid, b_ssid, kh)) {
 					(void)snprintf(ft_ext, sizeof(ft_ext),
 						       ",\"ieee80211r\":\"1\",\"mobility_domain\":\"%04x\","
 						       "\"ft_over_ds\":\"0\",\"ft_psk_generate_local\":\"0\","
@@ -1101,10 +1109,17 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 	case OWRT_STEP_UCI_DEL_FT_2G:
 	case OWRT_STEP_UCI_DEL_FT_5G: {
 		const char *sec = (step == OWRT_STEP_UCI_DEL_FT_2G) ? p->uci_sec_2g : p->uci_sec_5g;
-		const char *enc = akm_to_uci_encryption(host->akm_mask, host->passphrase);
-		bool keep_psk_gen = p->ft_enabled && strcmp(enc, "none") != 0 &&
-				    strcmp(enc, "sae") != 0 && strcmp(enc, "sae-mixed") != 0;
+		const char *b_key;
+		uint8_t b_akm;
+		const char *enc;
+		bool keep_psk_gen;
 		char esec[64];
+
+		zmesh_host_band_cred(host, (step == OWRT_STEP_UCI_DEL_FT_2G) ? 0U : 1U,
+				     NULL, &b_key, &b_akm);
+		enc = akm_to_uci_encryption(b_akm, b_key);
+		keep_psk_gen = p->ft_enabled && strcmp(enc, "none") != 0 &&
+			       strcmp(enc, "sae") != 0 && strcmp(enc, "sae-mixed") != 0;
 		zmesh_json_escape(esec, sizeof(esec), sec);
 		blen = snprintf(body, sizeof(body),
 				"{\"jsonrpc\":\"2.0\",\"id\":%u,\"method\":\"call\","
@@ -2383,7 +2398,10 @@ static void handle_rpc_response(struct owrt_peer *p,
 			bool need_sync = false;
 			size_t ri;
 			for (ri = 0U; ri < nd->radio_count && ri < ZMESH_MAX_RADIOS; ++ri) {
-				if (strcmp(nd->radios[ri].ssid, host->ssid) != 0) {
+				const char *want = "";
+
+				zmesh_host_band_cred(host, nd->radios[ri].band, &want, NULL, NULL);
+				if (strcmp(nd->radios[ri].ssid, want) != 0) {
 					need_sync = true;
 					break;
 				}
@@ -2441,7 +2459,10 @@ static void handle_rpc_response(struct owrt_peer *p,
 			bool all_match = (host->ssid[0] != '\0' && nd->radio_count > 0U);
 			size_t ri;
 			for (ri = 0U; ri < nd->radio_count && ri < ZMESH_MAX_RADIOS; ++ri) {
-				if (strcmp(nd->radios[ri].ssid, host->ssid) != 0) {
+				const char *want = "";
+
+				zmesh_host_band_cred(host, nd->radios[ri].band, &want, NULL, NULL);
+				if (strcmp(nd->radios[ri].ssid, want) != 0) {
 					all_match = false;
 					break;
 				}

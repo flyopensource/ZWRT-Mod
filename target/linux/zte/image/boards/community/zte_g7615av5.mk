@@ -27,9 +27,7 @@ define Device/zte_g7615av5
 	wpad-openssl \
 	zte-wlan-caldata \
 	zte-fttrd \
-	zte-roompon \
 	luci-app-zte-fttr \
-	luci-app-zte-roompon \
 	zmesh-agent \
 	zmeshd \
 	zmesh-ctl \

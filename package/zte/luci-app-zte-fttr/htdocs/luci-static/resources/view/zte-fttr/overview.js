@@ -44,7 +44,7 @@ return view.extend({
 						(onu.password_replies != null ? '，共 ' + onu.password_replies + ' 次' : '')) :
 					('尚未收到回复' + (onu.password_replies != null ? '（共 ' + onu.password_replies + ' 次）' : '')) ]) ]) : '';
 
-		ui.showModal('从光猫节点详情 — ' + (onu.display_name || onu.alias || onu.sn), [
+		ui.showModal([ '从光猫节点详情 — ' + String(onu.display_name || onu.alias || onu.sn || '-') ], [
 			E('div', { 'class': 'zfttr-modal' }, [
 				errEl,
 				E('div', { 'class': 'zfttr-form' }, [

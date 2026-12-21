@@ -239,12 +239,19 @@
 /*
  * CPU OPPs as in the stock G7615AV5 DTB (V3.0.6P2N8..P3N4 opp_table0):
  * 500..1000 MHz are normal points, 1100/1200/1300 MHz are turbo-mode
- * (only usable after "echo 1 > /sys/devices/system/cpu/cpufreq/boost";
- * stock rcS sets boost=1 and wifi_script.sh then sets 1200 MHz), and
+ * (only usable after "echo 1 > /sys/devices/system/cpu/cpufreq/boost"), and
  * there is no 1400 MHz point. Voltages, latencies and the PWM
  * voltage-table already match stock. The 688.128 MHz point stays as the
  * real clk688m rate (stock: 688000000). Stock's opp-suspend on 500 MHz is
  * left out: device_shutdown() would switch the CPU to it on every reboot.
+ *
+ * Boost stays off on purpose. Stock rcS sets boost=1, but its governor is
+ * userspace, so the CPU keeps the bootloader frequency. Stock writes
+ * 1200 MHz only in three cases: region code 466 (rcS), while its speed test
+ * runs (zxspdtest, which then restores the old frequency), and in
+ * wifi_script.sh, a Wi-Fi benchmark setup that also kills dnsmasq and ubusd.
+ * Nothing in stock selects 1300 MHz, but with boost on any governor without
+ * a lower scaling_max_freq could.
  */
 &cpu_opp_table {
 	/delete-node/ opp-1400000000;

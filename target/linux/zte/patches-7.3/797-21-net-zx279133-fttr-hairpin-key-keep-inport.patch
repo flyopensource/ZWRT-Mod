@@ -1,0 +1,61 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: fttr: keep the in-port when the hairpin filter packs its key
+
+zfp-fttr-hp (PC 11392..11403) packs (ingress GEM << 6) | in-port in r2 and
+compares it with r57[27:10]. 794 moved the key to r2[27:10] and copies the
+GEM to r2[27:16] first, which overwrites r2[27:26], the low two bits of the
+in-port at r2[31:26], before the in-port is copied. With GEM bits [11:10]
+clear, port 56 (0b111000) survives. For a GEM of 0x400 or more it reads as
+57..59: the same-GEM filter and the client isolation drop then never match,
+and a frame goes back out of the GEM it came in on.
+
+zte-fttrd hands out GEMs from 0x100 up for at most 16 slaves, so this does
+not happen today; the driver accepts any GEM up to 0xffc.
+
+Pack the key in r2[31:14], in-port first, so that neither copy touches a
+field that is still needed.
+
+Checked in a model of the two copies for all GEMs 0x100..0xffc; not run on
+a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -8653,14 +8653,18 @@ static void zx279133_fttr_hp_build(u64 prog[ZFP_FTTR_HP_WORDS], bool isolate,
+ {
+ 	prog[0] = ZFP_LD_META_1858_R2_INSN;
+ 	prog[1] = 0x0000000000000000ULL; /* load-use guard */
+-	prog[2] = ZFP_COPY_INSN(2U, 16U, 2U, 0U, 12U); /* r2[27:16] <- in-gem */
++	/*
++	 * Build (in-GEM << 6) | in-port in r2[31:14]. In-port first: the GEM
++	 * copy lands on r2[31:26].
++	 */
++	prog[2] = ZFP_COPY_INSN(2U, 14U, 2U, 26U, 6U); /* r2[19:14] <- in-port */
+ 	prog[3] = 0x0000000000000000ULL; /* RAW guard */
+-	prog[4] = ZFP_COPY_INSN(2U, 10U, 2U, 26U, 6U); /* r2[15:10] <- in-port */
++	prog[4] = ZFP_COPY_INSN(2U, 20U, 2U, 0U, 12U); /* r2[31:20] <- in-gem */
+ 	prog[5] = 0x0000000000000000ULL; /* RAW guard */
+ 	prog[6] = isolate ?
+-		  ZFP_CBR_INSN(ZFP_PPU_DISCARD_PC, 2U, 10U, 6U,
++		  ZFP_CBR_INSN(ZFP_PPU_DISCARD_PC, 2U, 14U, 6U,
+ 			       ZX279133_ZX201_FTTR_UNI_PORT, 0U) :
+-		  ZFP_CBR_REG_INSN(ZFP_PPU_DISCARD_PC, 2U, 10U, 57U, 10U,
++		  ZFP_CBR_REG_INSN(ZFP_PPU_DISCARD_PC, 2U, 14U, 57U, 10U,
+ 				   18U, 0U);
+ 	prog[7] = ZFP_FTTR_TX_HIT_ST_INSN;
+ 	/*
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -45,8 +45,9 @@
+  *      zfp-rss RX hash exits at PC 8891/8903 while armed), 2026-12-19 lane
+  *      plan: 11336..11351 reserve (746 took none), 11352..11383 mcast,
+  *      11384..11447 fttr-olt-hw (zfp-fttr-l2hp @ 11384..11391, zfp-fttr-hp
+- *      @ 11392..11403: UNI 56 hairpin, client isolation, FTTR priority
+- *      queue), 11448..11575 tunnel-hw (zfp-6in4 @ 11448..11563, experimental,
++ *      @ 11392..11403, zfp-fttr-hp-miss @ 11404..11411: UNI 56 hairpin,
++ *      client isolation, FTTR priority queue),
++ *      11448..11575 tunnel-hw (zfp-6in4 @ 11448..11563, experimental,
+  *      default off), 11576..11607 wired-wan-hw (zfp-l2b-ut-ovf @ 11576..11579),
+  *      11608..11671 av5-wifi-mesh (D-21 isolated, zfp-l2b-wifi-iso @
+  *      11608..11627, experimental, default off), 11672..11799 reserve,

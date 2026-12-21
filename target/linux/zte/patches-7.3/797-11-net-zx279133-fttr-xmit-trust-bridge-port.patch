@@ -1,0 +1,181 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: fttr: ignore a planted fttr0 SA when the bridge has it elsewhere
+
+zx279133_companion_fttr_xmit() treats a frame without an fttr0 ingress
+mark as ONU traffic when its source MAC is in fttr_fdb_ht
+(zx279133_fttr_lookup_sa_gem(), and zx279133_fttr_fdb_has_mac() under
+fttr_client_isolate). fttr_fdb_ht is learned from the source MACs the ONUs
+send, so a slave can plant the MAC of a LAN or Wi-Fi host there. Under
+client isolation every frame of that host to the slaves was then dropped,
+and without isolation its broadcasts skipped the planting slave. The
+switchdev eviction only runs when the Linux bridge moves its own entry; a
+static bridge entry, or a host whose bridge entry did not move, kept the
+planted entry for up to 300 s, refreshed by the planting slave.
+
+Only the ingress mark is proof. For a source taken from fttr_fdb_ht, ask
+the Linux bridge above fttr0 where it has the MAC, with the RCU
+ndo_fill_forward_path lookup zx279133_fttr_fdb_l2_sync() already uses (no
+RTNL, br_fdb_find_port() cannot run in ndo_start_xmit). On a port that is
+not fttr0 (or a VLAN on it) the frame is not ONU traffic: evict the
+planted entry and send the frame normally. No bridge entry, or one on
+fttr0, keeps the old verdict, so an ONU frame that lost its mark is still
+caught.
+
+A spoof that also moved the bridge entry to fttr0 is the generic L2
+case: it heals when the victim's next frame passes the bridge.
+
+Compile check only; not run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-fttr.c
++++ b/drivers/net/ethernet/zte/zx279133-fttr.c
+@@ -966,20 +966,25 @@ static bool zx279133_fttr_is_fttr_dev(const struct net_device *dev,
+ 	return false;
+ }
+ 
+-static bool zx279133_fttr_br_has_mac_rcu(struct net_device *fndev,
+-					 const u8 *mac, u16 vid)
++/*
++ * The bridge port the Linux bridge above fttr0 has mac on (RCU, no RTNL:
++ * the same ndo_fill_forward_path lookup the flowtable uses), or NULL when
++ * fttr0 is not bridged or the bridge has no entry for it.
++ */
++static struct net_device *zx279133_fttr_br_port_rcu(struct net_device *fndev,
++						    const u8 *mac, u16 vid)
+ {
+-	struct net_device *br_dev, *port_dev;
++	struct net_device *br_dev;
+ 	struct net_device_path_ctx ctx = {};
+ 	struct net_device_path path = {};
+ 
+ 	if (!fndev || !is_valid_ether_addr(mac))
+-		return false;
++		return NULL;
+ 	br_dev = netdev_master_upper_dev_get_rcu(fndev);
+ 	if (!br_dev || !netif_is_bridge_master(br_dev) ||
+ 	    !br_dev->netdev_ops || !br_dev->netdev_ops->ndo_fill_forward_path ||
+ 	    ether_addr_equal(mac, br_dev->dev_addr))
+-		return false;
++		return NULL;
+ 
+ 	ctx.dev = br_dev;
+ 	ether_addr_copy(ctx.daddr, mac);
+@@ -987,15 +992,23 @@ static bool zx279133_fttr_br_has_mac_rcu(struct net_device *fndev,
+ 		u16 br_proto = 0;
+ 
+ 		if (br_vlan_get_proto(br_dev, &br_proto))
+-			return false;
++			return NULL;
+ 		ctx.num_vlans = 1;
+ 		ctx.vlan[0].id = vid;
+ 		ctx.vlan[0].proto = htons(br_proto);
+ 	}
+ 	if (br_dev->netdev_ops->ndo_fill_forward_path(&ctx, &path) < 0 ||
+ 	    !ctx.dev || ctx.dev == br_dev)
+-		return false;
+-	port_dev = dev_get_by_index_rcu(dev_net(br_dev), ctx.dev->ifindex);
++		return NULL;
++	return dev_get_by_index_rcu(dev_net(br_dev), ctx.dev->ifindex);
++}
++
++static bool zx279133_fttr_br_has_mac_rcu(struct net_device *fndev,
++					 const u8 *mac, u16 vid)
++{
++	struct net_device *port_dev;
++
++	port_dev = zx279133_fttr_br_port_rcu(fndev, mac, vid);
+ 	return port_dev && zx279133_fttr_is_fttr_dev(port_dev, fndev);
+ }
+ 
+@@ -1062,11 +1075,10 @@ void zx279133_fttr_fdb_l2_sync(struct zx279133_eth *eth)
+ 		schedule_work(&eth->fttr_zcam_work);
+ }
+ 
+-#if IS_ENABLED(CONFIG_NET_SWITCHDEV)
+-
+ /*
+  * Atomic/BH-safe eviction invoked when the Linux bridge learns a MAC on any
+- * non-fttr0 port (wired LAN, Wi-Fi, USB eth, etc.). Prevents a 300s roaming
++ * non-fttr0 port (wired LAN, Wi-Fi, USB eth, etc.), and from fttr0 xmit when
++ * the bridge already has the source on such a port. Prevents a 300s roaming
+  * blackhole and stops an isolated slave ONU from poisoning fttr_fdb_ht with
+  * a LAN/Wi-Fi peer MAC to DoS traffic under fttr_client_isolate=1.
+  */
+@@ -1116,6 +1128,33 @@ static void zx279133_fttr_evict_mac_async(struct zx279133_eth *eth,
+ 		schedule_work(&eth->fttr_zcam_work);
+ }
+ 
++/*
++ * fttr_fdb_ht is learned from the source MACs the ONUs send, so a slave can
++ * plant the MAC of a LAN or Wi-Fi host there. When the Linux bridge has that
++ * source on a port other than fttr0 (it relearns from every CPU-path frame,
++ * and a static entry never moves), a frame fttr0 is asked to send did not
++ * come from an ONU: drop the planted entry and do not treat the frame as ONU
++ * traffic. No bridge entry, or one on fttr0, leaves the fttr0 verdict as it
++ * was (an ONU frame that lost its ingress mark is still caught).
++ */
++static bool zx279133_fttr_sa_on_other_port(struct zx279133_eth *eth,
++					   struct net_device *fndev,
++					   const u8 *sa, u16 vid)
++{
++	struct net_device *port_dev;
++	bool other;
++
++	rcu_read_lock();
++	port_dev = zx279133_fttr_br_port_rcu(fndev, sa, vid);
++	other = port_dev && !zx279133_fttr_is_fttr_dev(port_dev, fndev);
++	rcu_read_unlock();
++	if (other)
++		zx279133_fttr_evict_mac_async(eth, sa, vid);
++	return other;
++}
++
++#if IS_ENABLED(CONFIG_NET_SWITCHDEV)
++
+ static int zx279133_fttr_switchdev_event(struct notifier_block *nb,
+ 					 unsigned long event, void *ptr)
+ {
+@@ -1324,6 +1363,7 @@ static netdev_tx_t zx279133_companion_fttr_xmit(struct sk_buff *skb,
+ {
+ 	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
+ 	u16 vid = 0, dst_gem, in_gem;
++	bool sa_learned = false;
+ 
+ 	if (!READ_ONCE(eth->fttr_enabled) || !netif_running(eth->ndev) ||
+ 	    skb->len < ETH_HLEN) {
+@@ -1340,9 +1380,24 @@ static netdev_tx_t zx279133_companion_fttr_xmit(struct sk_buff *skb,
+ 
+ 	in_gem = zx279133_fttr_skb_take_ingress(skb, ndev);
+ 	if (!in_gem && skb_headlen(skb) >= (unsigned int)ETH_HLEN &&
+-	    is_valid_ether_addr(skb->data + ETH_ALEN))
++	    is_valid_ether_addr(skb->data + ETH_ALEN)) {
+ 		in_gem = zx279133_fttr_lookup_sa_gem(eth, ndev,
+ 						     skb->data + ETH_ALEN, vid);
++		sa_learned = in_gem != 0;
++	}
++	if (unlikely(READ_ONCE(eth->fttr_client_isolate))) {
++		const u8 *sa = skb->data + ETH_ALEN;
++
++		if (!in_gem && is_valid_ether_addr(sa))
++			sa_learned = zx279133_fttr_fdb_has_mac(eth, sa, vid);
++	}
++	/* Only the ingress mark is proof; a learned SA may be a planted one. */
++	if (unlikely(sa_learned) &&
++	    zx279133_fttr_sa_on_other_port(eth, ndev, skb->data + ETH_ALEN,
++					   vid)) {
++		sa_learned = false;
++		in_gem = 0;
++	}
+ 	if (unlikely(READ_ONCE(eth->fttr_client_isolate))) {
+ 		const u8 *sa = skb->data + ETH_ALEN;
+ 
+@@ -1351,7 +1406,7 @@ static netdev_tx_t zx279133_companion_fttr_xmit(struct sk_buff *skb,
+ 		 * same-GEM reflection, broadcast, multicast, and unknown UC.
+ 		 */
+ 		if (unlikely(!is_valid_ether_addr(sa) || in_gem ||
+-			     zx279133_fttr_fdb_has_mac(eth, sa, vid))) {
++			     sa_learned)) {
+ 			atomic64_inc(&eth->fttr_isolate_tx_drops);
+ 			dev_core_stats_tx_dropped_inc(ndev);
+ 			dev_kfree_skb_any(skb);

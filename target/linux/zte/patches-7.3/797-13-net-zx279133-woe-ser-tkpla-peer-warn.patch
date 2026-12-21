@@ -1,0 +1,35 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: woe: report a SER TX reset while the other port runs
+
+woe_ser_reset_tx() skips the TKPLA RDP resync when another WOE port is
+enabled, but the TX_PTR_CLR_RDY write further down still zeroes the shared
+TKPLA_WRP, so tokens the other port frees between the drain and that
+write are lost. Every caller stops the other port first (mt7996 pairs,
+mt7915 all bands, exit after enable 0). Report a caller that breaks this
+once with dev_warn_once() (not WARN: panic_on_warn).
+
+Compile check only; not run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -3226,6 +3226,18 @@ int woe_ser_reset_tx(u32 woe_id)
+ 				writel(w->tkpla_rdp, w->base + ZX133_WOE_TKPLA_RDP);
+ 			}
+ 			spin_unlock_irqrestore(&w->tkpla_lock, tflags);
++		} else {
++			/*
++			 * Every SER caller stops the other port first (mt7996
++			 * pairs, mt7915 all bands, exit after enable 0). The
++			 * TX_PTR_CLR_RDY below still zeroes the shared
++			 * TKPLA_WRP, so tokens the other port frees between the
++			 * drain above and that write are lost. Report a caller
++			 * that breaks the order (no WARN: panic_on_warn).
++			 */
++			dev_warn_once(w->dev,
++				      "woe%u SER TX reset while woe%u is enabled: shared TKPLA ring is reset under it\n",
++				      woe_id, j);
+ 		}
+ 	}
+ 

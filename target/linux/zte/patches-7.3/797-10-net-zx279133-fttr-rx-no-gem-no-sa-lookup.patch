@@ -1,0 +1,48 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: fttr: do not pick the ingress GEM from a frame's source MAC
+
+A frame the PPU stripped can reach the CPU without a usable GEM port in
+its metadata. zx279133_fttr_rx_no_gem() then looked the source MAC up in
+fttr_fdb_ht and used that GEM as the ingress GEM. The source MAC is what
+the sending ONU wrote, so a slave could name a host behind another slave
+and steer the split horizon: the frame would be kept from that slave and
+hairpinned back towards the sender.
+
+Mark such a frame as coming from an unknown ONU (NO_GEM) instead. fttr0
+never sends a NO_GEM frame back out, and zx279133_fttr_learn_rx() does not
+learn it; LAN, Wi-Fi and the CPU still get it. The cost is that these
+frames are no longer hairpinned to the other slaves; fttr rx_no_gem in
+debugfs counts how often that happens.
+
+Compile check only; not run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-fttr.c
++++ b/drivers/net/ethernet/zte/zx279133-fttr.c
+@@ -809,19 +809,16 @@ void zx279133_fttr_touch_mac(struct zx279133_eth *eth, const u8 *mac)
+ }
+ 
+ /*
+- * A frame the PPU stripped reached the CPU without a usable GEM port. Fall
+- * back to where its source was last learned; failing that, mark it so that it
+- * is never sent back out of fttr0, where it could reach the ONU it came from.
++ * A frame the PPU stripped reached the CPU without a usable GEM port. Its
++ * source MAC is whatever the sending ONU wrote, so it must not pick the
++ * ingress GEM: a slave could name another slave's host and steer the split
++ * horizon. Mark it as coming from an unknown ONU instead, so that it is
++ * never sent back out of fttr0 (it still reaches LAN, Wi-Fi and the CPU).
+  */
+ u16 zx279133_fttr_rx_no_gem(struct zx279133_eth *eth, const u8 *sa, u16 vid)
+ {
+-	u16 gem = ZX279133_ZX201_FTTR_BC_GEM;
+-
+ 	atomic64_inc(&eth->fttr_rx_no_gem);
+-	if (is_valid_ether_addr(sa))
+-		gem = zx279133_fttr_lookup_gem(eth, sa, vid);
+-	return (gem >= 0x0100U && gem < ZX279133_ZX201_FTTR_MC_GEM) ?
+-	       gem : ZX279133_ZX201_FTTR_NO_GEM;
++	return ZX279133_ZX201_FTTR_NO_GEM;
+ }
+ 
+ static bool zx279133_fttr_fdb_has_mac_rcu(struct zx279133_eth *eth,

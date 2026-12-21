@@ -34,6 +34,7 @@ print(sprintf('%J\n', {
 	user_disabled: g.user_disabled,
 	unbound_role: g.unbound_role,
 	controller_id: g.controller_id,
+	agent_kicked: length(filter(global.calls, (x) => index(x, 'kill -USR1') >= 0)) > 0,
 	agent_started: length(filter(global.calls, (x) => index(x, '/etc/init.d/zmesh-agent start') >= 0)) > 0,
 	wifi_default_names: length(filter(global.calls, (x) => index(x, '/usr/libexec/zmesh/wifi-default-names') >= 0)) > 0,
 	zmeshd_restarted: length(filter(global.calls, (x) => index(x, '/etc/init.d/zmeshd restart') >= 0)) > 0,

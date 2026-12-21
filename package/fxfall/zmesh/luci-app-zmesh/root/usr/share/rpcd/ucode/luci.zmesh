@@ -347,10 +347,11 @@ function mesh_cfg_enabled() {
 
 /*
  * An FTTR unbind (zmesh-agent --fttr-unbind) sets user_disabled=1 so the
- * slave is not re-adopted at once. Only a deliberate action on this unit
- * lifts it: switching Mesh from off to on in quick setup (save_quick) or the
- * explicit rejoin method. A quick-setup save with Mesh already on, opening a
- * pairing window and the WPS button do not.
+ * slave is not re-adopted at once; so does switching Mesh off on an agent
+ * (save_quick). Only a deliberate action on this unit lifts it: switching
+ * Mesh from off to on in quick setup (save_quick) or the explicit rejoin
+ * method. A quick-setup save with Mesh already on, opening a pairing window
+ * and the WPS button do not.
  */
 function is_fttr_slave_local(uci_z) {
 	const cdir = getenv('ZMESH_UCI_CONFDIR');
@@ -3263,6 +3264,15 @@ const methods = {
 			uci.set('zmesh', 'global', 'enabled', want_en ? '1' : '0');
 			if (!was_en && want_en)
 				clear_user_disabled(uci);
+			/*
+			 * Mesh switched off on an agent: enabled=0 role=agent alone is
+			 * an agent waiting for its controller, which zmesh-agent does
+			 * not yield on, so record that the user switched it off.
+			 * Switching Mesh on again or rejoin lifts it.
+			 */
+			const agent_off = was_en && !want_en && role == 'agent';
+			if (agent_off)
+				uci.set('zmesh', 'global', 'user_disabled', '1');
 			uci.set('zmesh', 'global', 'arch_mode', arch);
 			uci.set('zmesh', 'global', 'role', role);
 			if (p.blind_plug_wan != null)
@@ -3364,6 +3374,8 @@ const methods = {
 			if (rejoin) {
 				/* zmeshd.init stopped it while this unit was a controller */
 				system('/etc/init.d/zmesh-agent start >/dev/null 2>&1');
+				kick_zmesh_agent();
+			} else if (agent_off) {
 				kick_zmesh_agent();
 			}
 			return { ok: true, enabled: want_en, service_running: running, role: role };

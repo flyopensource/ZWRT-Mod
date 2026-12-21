@@ -77,7 +77,17 @@
 #define RP_MAX_PUSHES		16
 /* Caps against a peer that floods or never reads (own design) */
 #define RP_MAX_STA		256	/* STA_INFO entries per slave */
+#define RP_MAX_STA_EV		(2 * RP_MAX_STA)	/* station changes not bridged yet */
 #define RP_MAX_OUTQ		64	/* queued sends per slave */
+/*
+ * What is kept of a report, as json_weight() counts it. 23003 has no
+ * authentication and a frame inflates to 256 KB, of which json-c makes many
+ * times that (own design). The stock reports are far below.
+ */
+#define RP_KEEP_REPORT		(32U * 1024U)	/* BR0_ADDRESS, capability lists */
+#define RP_KEEP_STA		(6U * 1024U)
+#define RP_KEEP_ALARM		(8U * 1024U)
+#define RP_KEEP_ANSWER		(64U * 1024U)	/* device info, upgrade answer */
 #define RP_MAX_WBUF		65536	/* unsent answer bytes per connection */
 /*
  * Sends to slaves under way at once (one per slave, at most this many in
@@ -209,6 +219,8 @@ struct rp_slave {
 	json_object *cap_bin;
 	json_object *br0;
 	json_object *sta;	/* station MAC -> last report */
+	json_object *sta_ev;	/* station MAC -> joined (true) or left, for the node */
+	bool sta_lost;		/* the station list is void: drop its clients */
 	json_object *sfu_info;	/* FSUList of MF GET_SFU_INFO or ZSCP GET_FSU_INFO */
 	json_object *alarms;	/* history: event 30 and 12 bodies, newest last */
 	json_object *alarms_active; /* ZSCP alarm name -> raised entry */
@@ -294,7 +306,7 @@ static struct {
 	char path[256];
 	char token[33];
 	struct in_addr allow;
-	time_t expires;
+	time_t expires;		/* monotonic s */
 	off_t size;
 	pid_t kids[2];		/* image streams at once (own design) */
 } upg = { .lfd = { .fd = -1 }, .img = -1 };
@@ -378,6 +390,44 @@ static void jset(json_object **slot, json_object *val)
 	if (*slot)
 		json_object_put(*slot);
 	*slot = val;
+}
+
+/*
+ * Roughly the memory a parsed value takes, counted up to max (an empty
+ * array is two bytes of text and some 350 in json-c).
+ */
+static size_t json_weight(json_object *o, size_t max)
+{
+	size_t w = 80, i, n;
+
+	switch (json_object_get_type(o)) {
+	case json_type_string:
+		return w + (size_t)json_object_get_string_len(o);
+	case json_type_array:
+		w += 320;
+		n = json_object_array_length(o);
+		for (i = 0; i < n && w <= max; i++)
+			w += 8 + json_weight(json_object_array_get_idx(o, i), max - w);
+		return w;
+	case json_type_object:
+		w += 800;
+		json_object_object_foreach(o, k, v) {
+			w += 64 + strlen(k);
+			if (w > max)
+				break;
+			w += json_weight(v, max - w);
+			if (w > max)
+				break;
+		}
+		return w;
+	default:
+		return w;
+	}
+}
+
+static bool json_fits(json_object *o, size_t max)
+{
+	return json_weight(o, max) <= max;
 }
 
 static bool cap_has(json_object *arr, unsigned int id)
@@ -551,6 +601,8 @@ static struct rp_slave *slave_get(const char *mac_str)
 	read_mac_str(mac_str, s->mac_str, sizeof(s->mac_str));
 	INIT_LIST_HEAD(&s->outq);
 	s->sta = json_object_new_object();
+	s->sta_ev = json_object_new_object();
+	s->sta_lost = true;	/* the node may have clients of an earlier run */
 	s->alarms = json_object_new_array();
 	s->alarms_active = json_object_new_object();
 	s->uplink_pon = json_object_new_object();
@@ -1011,12 +1063,11 @@ static void slave_store_sfu(struct rp_slave *s, json_object *res)
 	if (json_object_object_get_ex(res, "FSUList", &v)) {
 		if (json_object_is_type(v, json_type_array) && json_object_array_length(v))
 			v = json_object_array_get_idx(v, 0);
-		if (json_object_is_type(v, json_type_object)) {
-			jset(&s->sfu_info, json_object_get(v));
-			return;
-		}
+		if (json_object_is_type(v, json_type_object))
+			res = v;
 	}
-	jset(&s->sfu_info, json_object_get(res));
+	if (json_fits(res, RP_KEEP_ANSWER))
+		jset(&s->sfu_info, json_object_get(res));
 }
 
 static const char *ch_name(int ch)
@@ -1382,7 +1433,8 @@ static void upgrade_record(struct rp_slave *s, const char *state, const char *se
 		    json_object_is_type(v, json_type_object) && jstr(v, "Message"))
 			json_object_object_add(u, "message",
 					       json_object_new_string(jstr(v, "Message")));
-		json_object_object_add(u, "response", json_object_get(resp));
+		if (json_fits(resp, RP_KEEP_ANSWER))
+			json_object_object_add(u, "response", json_object_get(resp));
 	}
 	if (err)
 		json_object_object_add(u, "error", json_object_new_string(err));
@@ -1836,6 +1888,19 @@ static json_object *build_cap_reply(void)
 	return root;
 }
 
+/*
+ * A station joined or left the slave, for its zmesh node at the next tick.
+ * Joins are reported once: repeating them claims the station back for the
+ * slave, and zmeshd deauthenticates it from the AP it moved to.
+ */
+static void sta_note(struct rp_slave *s, const char *key, bool joined)
+{
+	if (!json_object_object_get_ex(s->sta_ev, key, NULL) &&
+	    json_object_object_length(s->sta_ev) >= RP_MAX_STA_EV)
+		return;
+	json_object_object_add(s->sta_ev, key, json_object_new_boolean(joined));
+}
+
 static void handle_json(const char *js, struct in_addr peer, struct in_addr local,
 			struct rp_conn *c)
 {
@@ -1863,6 +1928,13 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 	mac = jstr(p, "MAC");
 	rp_log_json("rx", mac, js);
 	if (!cmd || (method && strcmp(method, "Post"))) {
+		json_object_put(root);
+		return;
+	}
+	if (!json_fits(p, RP_KEEP_REPORT)) {
+		stat_frames_bad++;
+		rp_log(LOG_INFO, "oversized %.40s from %s ignored", cmd,
+		       inet_ntop(AF_INET, &peer, ipbuf, sizeof(ipbuf)));
 		json_object_put(root);
 		return;
 	}
@@ -2010,7 +2082,12 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 			touch_slave(s, peer, local);
 			rp_mac_fmt17(sm, key);
 			if (off && !strcmp(off, "true")) {
+				if (json_object_object_get_ex(s->sta, key, NULL))
+					sta_note(s, key, false);
 				json_object_object_del(s->sta, key);
+			} else if (!json_fits(p, RP_KEEP_STA)) {
+				rp_log(LOG_INFO, "oversized station report from %s ignored",
+				       s->mac_str);
 			} else if (!json_object_object_get_ex(s->sta, key, NULL) &&
 				   json_object_object_length(s->sta) >= RP_MAX_STA) {
 				rp_log(LOG_INFO, "station table of %s full, ignoring %s",
@@ -2024,6 +2101,7 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 				json_object_object_add(e, "time",
 						       json_object_new_int64((int64_t)time(NULL)));
 				json_object_object_add(s->sta, key, e);
+				sta_note(s, key, true);
 			}
 		}
 		/* Stock answer: {"Status":"0"} only (AV5 0x1a1c0). */
@@ -2182,8 +2260,9 @@ static void zscp_alarm(struct rp_slave *s, json_object *o)
 	} else {
 		snprintf(key, sizeof(key), "%s", name);
 	}
-	if (!json_object_object_get_ex(s->alarms_active, key, NULL) &&
-	    json_object_object_length(s->alarms_active) >= RP_MAX_ALARMS)
+	if (!json_fits(o, RP_KEEP_ALARM) ||
+	    (!json_object_object_get_ex(s->alarms_active, key, NULL) &&
+	     json_object_object_length(s->alarms_active) >= RP_MAX_ALARMS))
 		return;
 	rp_log(LOG_NOTICE, "slave %s alarm %s raised", s->mac_str, key);
 	json_object_object_add(s->alarms_active, key, json_object_get(o));
@@ -2381,7 +2460,10 @@ static void handle_binary(const uint8_t *p, size_t len, struct in_addr peer,
 			json_object_object_add(o, "event", json_object_new_int((int)ev.event));
 			json_object_object_add(o, "time", json_object_new_int64((int64_t)time(NULL)));
 			slave_notify(s, "slave.alarm", o);
-			json_object_array_add(s->alarms, o);
+			if (json_fits(o, RP_KEEP_ALARM))
+				json_object_array_add(s->alarms, o);
+			else
+				json_object_put(o);
 			while (json_object_array_length(s->alarms) > RP_MAX_ALARMS)
 				json_object_array_del_idx(s->alarms, 0, 1);
 		}
@@ -2722,7 +2804,7 @@ static void upg_serve(int fd, struct in_addr peer)
 	snprintf(want, sizeof(want), "GET /fw/%s.bin ", upg.token);
 	if (upg.allow.s_addr && peer.s_addr != upg.allow.s_addr)
 		goto deny;
-	if (strncmp(req, want, strlen(want)) || time(NULL) > upg.expires)
+	if (strncmp(req, want, strlen(want)) || mono() > upg.expires)
 		goto deny;
 	/* The file upg_start checked, not whatever the path names now. */
 	if (upg.img < 0)
@@ -2817,7 +2899,7 @@ static void upg_accept_cb(struct rp_fd *u, unsigned int events)
 	fd = accept4(u->fd, (struct sockaddr *)&sa, &sl, SOCK_CLOEXEC);
 	if (fd < 0)
 		return;
-	if (time(NULL) > upg.expires) {
+	if (mono() > upg.expires) {
 		close(fd);
 		upg_stop();
 		return;
@@ -2970,7 +3052,7 @@ static int upg_start(const char *path, struct in_addr allow, const char *model)
 	snprintf(upg.path, sizeof(upg.path), "%s", path);
 	upg.allow = allow;
 	upg.size = st.st_size;
-	upg.expires = time(NULL) + 1800;
+	upg.expires = mono() + 1800;
 	return 0;
 }
 
@@ -4099,6 +4181,7 @@ static void slave_free(struct rp_slave *s)
 	jset(&s->br0, NULL);
 	jset(&s->pending_br0, NULL);
 	jset(&s->sta, NULL);
+	jset(&s->sta_ev, NULL);
 	jset(&s->sfu_info, NULL);
 	jset(&s->alarms, NULL);
 	jset(&s->alarms_active, NULL);
@@ -4459,7 +4542,7 @@ static bool node_ours(const struct zmesh_node_ir *nd)
  */
 static struct zmesh_node_ir *node_of(const struct zmesh_mod_host_api *host,
 				     struct rp_slave *s, struct zmesh_node_ir *nodes,
-				     size_t n, bool add)
+				     size_t n, bool add, bool *created)
 {
 	char ip[INET_ADDRSTRLEN];
 	struct zmesh_node_ir *nd;
@@ -4489,6 +4572,8 @@ static struct zmesh_node_ir *node_of(const struct zmesh_mod_host_api *host,
 	    !host->pairing_open)
 		return NULL;
 	nd = host->find_or_add_node(host->host_ctx, s->mac, "zte_oem");
+	if (created)
+		*created = nd != NULL;
 	return node_ours(nd) ? nd : NULL;
 }
 
@@ -4536,43 +4621,65 @@ static void node_annotate(const struct zmesh_mod_host_api *host, struct rp_slave
 }
 
 /*
- * Stations the slave reported (STA_INFO: MAC, Interface, PowerLevel,
- * up/downLinkNegotiationRate), as clients of its node. No band, IP or
+ * A station the slave reported (STA_INFO: MAC, Interface, PowerLevel,
+ * up/downLinkNegotiationRate), as a client of its node. No band, IP or
  * host name in that report.
  */
-static void node_clients(const struct zmesh_mod_host_api *host, struct rp_slave *s,
-			 const uint8_t al[6])
+static void node_client(const struct zmesh_mod_host_api *host, const uint8_t al[6],
+			const char *key, json_object *e)
 {
 	struct zmesh_client_ir cli;
+	const char *v;
+	int n;
 
-	if (!host->report_client || !s->sta)
+	memset(&cli, 0, sizeof(cli));
+	if (!host->report_client || rp_mac_parse(key, cli.mac))
 		return;
-	json_object_object_foreach(s->sta, k, e) {
-		const char *v;
-		uint8_t m[6];
-		int n;
-
-		if (rp_mac_parse(k, m))
-			continue;
-		memset(&cli, 0, sizeof(cli));
-		memcpy(cli.mac, m, 6);
-		v = jstr(e, "Interface");
-		if (v && (!strncasecmp(v, "eth", 3) || !strncasecmp(v, "lan", 3))) {
-			snprintf(cli.conn_type, sizeof(cli.conn_type), "wired");
-			snprintf(cli.band, sizeof(cli.band), "LAN");
-			cli.source_bit = ZMESH_CLI_SRC_OEM_WIRED;
-		} else {
-			snprintf(cli.conn_type, sizeof(cli.conn_type), "wifi");
-			cli.source_bit = ZMESH_CLI_SRC_OEM_WIFI;
-			if ((v = jstr(e, "PowerLevel")) && (n = atoi(v)) <= -10 && n >= -100)
-				cli.signal_dbm = (int8_t)n;
-		}
-		if ((v = jstr(e, "upLinkNegotiationRate")) && (n = atoi(v)) > 0 && n < 65536)
-			cli.rx_mbps = (uint16_t)n;
-		if ((v = jstr(e, "downLinkNegotiationRate")) && (n = atoi(v)) > 0 && n < 65536)
-			cli.tx_mbps = (uint16_t)n;
-		host->report_client(host->host_ctx, al, &cli);
+	v = jstr(e, "Interface");
+	if (v && (!strncasecmp(v, "eth", 3) || !strncasecmp(v, "lan", 3))) {
+		snprintf(cli.conn_type, sizeof(cli.conn_type), "wired");
+		snprintf(cli.band, sizeof(cli.band), "LAN");
+		cli.source_bit = ZMESH_CLI_SRC_OEM_WIRED;
+	} else {
+		snprintf(cli.conn_type, sizeof(cli.conn_type), "wifi");
+		cli.source_bit = ZMESH_CLI_SRC_OEM_WIFI;
+		if ((v = jstr(e, "PowerLevel")) && (n = atoi(v)) <= -10 && n >= -100)
+			cli.signal_dbm = (int8_t)n;
 	}
+	if ((v = jstr(e, "upLinkNegotiationRate")) && (n = atoi(v)) > 0 && n < 65536)
+		cli.rx_mbps = (uint16_t)n;
+	if ((v = jstr(e, "downLinkNegotiationRate")) && (n = atoi(v)) > 0 && n < 65536)
+		cli.tx_mbps = (uint16_t)n;
+	host->report_client(host->host_ctx, al, &cli);
+}
+
+/* What changed since the last tick, or every station for a new node (all). */
+static void node_clients(const struct zmesh_mod_host_api *host, struct rp_slave *s,
+			 const uint8_t al[6], bool all)
+{
+	const uint8_t oem = ZMESH_CLI_SRC_OEM_WIFI | ZMESH_CLI_SRC_OEM_WIRED;
+
+	if (s->sta_lost && host->prune_node_clients)
+		host->prune_node_clients(host->host_ctx, al, oem, UINT64_MAX);
+	s->sta_lost = false;
+	if (all) {
+		json_object_object_foreach(s->sta, k, e)
+			node_client(host, al, k, e);
+	} else {
+		json_object_object_foreach(s->sta_ev, k, joined) {
+			json_object *e;
+			uint8_t m[6];
+
+			if (!json_object_get_boolean(joined)) {
+				if (host->drop_client && !rp_mac_parse(k, m))
+					host->drop_client(host->host_ctx, al, m, oem);
+			} else if (json_object_object_get_ex(s->sta, k, &e)) {
+				node_client(host, al, k, e);
+			}
+		}
+	}
+	if (json_object_object_length(s->sta_ev))
+		jset(&s->sta_ev, json_object_new_object());
 }
 
 static void rp_nodes_sync(const struct zmesh_mod_host_api *host,
@@ -4582,16 +4689,27 @@ static void rp_nodes_sync(const struct zmesh_mod_host_api *host,
 
 	list_for_each_entry(s, &slaves, list) {
 		struct zmesh_node_ir *nd;
+		bool created = false, moved;
 
 		s->has_node = false;
 		if (!s->registered)
 			continue;
+		/*
+		 * The slave says when a station leaves; one that is gone cannot,
+		 * and after a restart its list starts empty.
+		 */
+		if ((!s->online || slave_silent(s)) && json_object_object_length(s->sta)) {
+			jset(&s->sta, json_object_new_object());
+			jset(&s->sta_ev, json_object_new_object());
+			s->sta_lost = true;
+		}
 		/* looked up anew each time: unbinding moves the table */
-		nd = node_of(host, s, nodes, n, true);
+		nd = node_of(host, s, nodes, n, true, &created);
 		if (!nd)
 			continue;
+		moved = created || memcmp(s->node_al, nd->al_mac, 6);
 		node_annotate(host, s, nd);
-		node_clients(host, s, nd->al_mac);
+		node_clients(host, s, nd->al_mac, moved);
 	}
 }
 

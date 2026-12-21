@@ -1133,7 +1133,7 @@ function openClientActionModal(client, currentNode, allNodes, onDone, onCancel) 
 				return;
 			}
 			ui.hideModal();
-			ui.addTimeLimitedNotification(null, E('p', {}, okMsg), 3000, 'notice');
+			ui.addTimeLimitedNotification(null, E('p', {}, [ String(okMsg) ]), 3000, 'notice');
 			if (typeof onDone === 'function')
 				onDone();
 		}).catch(function(err) {
@@ -1233,7 +1233,9 @@ function openClientActionModal(client, currentNode, allNodes, onDone, onCancel) 
 			})
 		}, _('Save Remark'));
 
-		ui.showModal((_('Client Connection & Roaming Control —') + ' ') + (c.alias || c.hostname || c.mac || ''), [
+		/* As an array: ui.showModal() takes a string title as HTML, and names
+		 * come from DHCP, 1905 or RoomPON peers. */
+		ui.showModal([ (_('Client Connection & Roaming Control —') + ' ') + (c.alias || c.hostname || c.mac || '') ], [
 			E('div', { 'class': 'zmesh-modal' }, [
 				errEl,
 				E('div', { 'class': 'zmesh-sub', 'style': 'margin-bottom:10px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;' }, [

@@ -53,6 +53,7 @@ generate_json_config() {
 		config_get enc_5g global encryption_5g ''
 		config_get ssid_6g global ssid_5gh ''
 		ssid_6g=$(trim_ws "$ssid_6g")
+		psk_6g='' enc_6g=''
 		if [ -n "$ssid_6g" ]; then
 			config_get psk_6g global key_5gh ''
 			config_get enc_6g global encryption_5gh ''

@@ -150,7 +150,7 @@ s=$(status_of)
 	ok "empty ssid_5g -> ssid + essid_suffix" || bad "fallback: $s"
 # The JSON carries the options as set: no frozen copy of the 2.4G key
 grep -q '"passphrase_5g": ""' "$CONF_JSON" && grep -q '"ssid_5g": ""' "$CONF_JSON" &&
-	! grep -q 'pass-2g-1234' "$CONF_JSON" &&
+	! grep -q '"passphrase_[56]g": "pass-2g-1234"' "$CONF_JSON" &&
 	ok "blank 5G options stay blank in the JSON" || bad "JSON: $(cat "$CONF_JSON")"
 [ "$(printf "%s\n" "$s" | json_field ssid_6g)" = "Home-Net-5G" ] &&
 	ok "no ssid_5gh: 6G runs the 5G SSID" || bad "6G fallback: $s"

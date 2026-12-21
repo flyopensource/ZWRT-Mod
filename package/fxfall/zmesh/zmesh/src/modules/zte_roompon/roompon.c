@@ -2733,9 +2733,12 @@ static void upg_serve(int fd, struct in_addr peer)
 		     (long long)upg.size);
 	if (send(fd, hdr, (size_t)n, MSG_NOSIGNAL) != n)
 		goto out;
-	for (;;) {
+	/* Not past the announced length, should the file have grown since. */
+	while (pos < upg.size) {
+		size_t len = upg.size - pos < (off_t)sizeof(buf) ?
+			     (size_t)(upg.size - pos) : sizeof(buf);
 		/* pread: two streams share the file offset of upg.img */
-		ssize_t r = pread(upg.img, buf, sizeof(buf), pos), w, o = 0;
+		ssize_t r = pread(upg.img, buf, len, pos), w, o = 0;
 
 		if (r <= 0)
 			break;
@@ -2941,9 +2944,16 @@ static int upg_start(const char *path, struct in_addr allow, const char *model)
 		return -EIO;
 	}
 	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-	if (cfg.listen_device[0])
-		setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, cfg.listen_device,
-			   (socklen_t)strlen(cfg.listen_device) + 1);
+	/* Not bound to the LAN bridge it would listen on the WAN side too. */
+	if (cfg.listen_device[0] &&
+	    setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, cfg.listen_device,
+		       (socklen_t)strlen(cfg.listen_device) + 1)) {
+		rp_log(LOG_ERR, "upgrade server: bind to %s: %s", cfg.listen_device,
+		       strerror(errno));
+		close(fd);
+		close(img);
+		return -EIO;
+	}
 	memset(&sa, 0, sizeof(sa));
 	sa.sin_family = AF_INET;
 	sa.sin_port = htons((uint16_t)cfg.upgrade_port);

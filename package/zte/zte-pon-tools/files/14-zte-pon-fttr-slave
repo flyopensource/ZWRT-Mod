@@ -1,0 +1,48 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Kept config of a unit that is already an adopted ZWRT FTTR slave: earlier
+# firmware reported the FTTR LOID to any OLT calling itself ZWRT-FTTR, now
+# pon.main.fttr_slave decides. zmesh-agent sets it when it adopts a unit; do
+# the same here for one adopted before the option existed. A value that is
+# set, also '0', is left alone.
+
+[ -n "$(uci -q get pon.main)" ] || exit 0
+[ -z "$(uci -q get pon.main.fttr_slave)" ] || exit 0
+
+# Is the bare pon netdev a port of the LAN bridge?
+pon_bridged() {
+	local pon br i=0 name
+	pon="$(uci -q get pon.main.device)"
+	br="$(uci -q get network.lan.device)"
+	while name="$(uci -q get "network.@device[$i].name")" ||
+	      uci -q get "network.@device[$i]" >/dev/null; do
+		if [ "$name" = "${br:-br-lan}" ]; then
+			case " $(uci -q get "network.@device[$i].ports") " in
+			*" ${pon:-pon} "*) return 0 ;;
+			esac
+		fi
+		i=$((i + 1))
+	done
+	return 1
+}
+
+adopted() {
+	local c
+	# Mark left by zmesh-agent
+	for c in network.lan zmesh.global zte_mesh.global; do
+		[ "$(uci -q get "$c.fttr_slave")" = "1" ] && return 0
+	done
+	# zte-meshd left no mark: an agent bound to a controller, over the fibre
+	for c in zmesh zte_mesh; do
+		[ "$(uci -q get "$c.global.role")" = "agent" ] &&
+			[ "$(uci -q get "$c.global.onboard_state")" = "bound" ] &&
+			pon_bridged && return 0
+	done
+	return 1
+}
+
+adopted || exit 0
+uci -q set pon.main.fttr_slave='1'
+uci -q commit pon
+
+exit 0

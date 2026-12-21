@@ -114,6 +114,8 @@ typedef enum {
 #define ZMESH_EXT_CAP_MULTI_SSID_VLAN   (1U << 5)
 #define ZMESH_EXT_CAP_UDP_FALLBACK      (1U << 6)
 #define ZMESH_EXT_CAP_CONTROLLER_READY  (1U << 7)
+/* Agent takes one WSC TLV per band in an M2 and applies them as one change */
+#define ZMESH_EXT_CAP_WSC_PER_BAND      (1U << 8)
 
 typedef enum {
 	ZMESH_2PC_PREPARE  = 1,

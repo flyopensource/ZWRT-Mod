@@ -458,6 +458,44 @@ zmesh_err_t zmesh_ext_parse_intent(const uint8_t *payload, size_t len,
 	if (plen > 0U)
 		memcpy(out->passphrase, payload + off, plen);
 	out->passphrase[plen] = '\0';
+	off += plen;
+
+	/*
+	 * Optional per-band tail: count, count x {rf_bit akm slen ssid plen psk}.
+	 * A malformed tail leaves the all-band values alone.
+	 */
+	if (off < len) {
+		size_t cnt = payload[off++], k;
+
+		for (k = 0U; k < cnt; ++k) {
+			uint8_t bit, akm;
+			size_t cs, cp, idx;
+
+			if (off + 3U > len)
+				break;
+			bit = payload[off];
+			akm = payload[off + 1U];
+			cs = payload[off + 2U];
+			off += 3U;
+			if (cs > 32U || off + cs + 1U > len)
+				break;
+			idx = (bit == ZMESH_RF_5G) ? 1U : ((bit == ZMESH_RF_6G) ? 2U : 0U);
+			cp = payload[off + cs];
+			if (cp > 64U || off + cs + 1U + cp > len)
+				break;
+			if (idx != 0U && cs > 0U) {
+				struct zmesh_band_cred *c = &out->per_band[idx];
+
+				memcpy(c->ssid, payload + off, cs);
+				c->ssid[cs] = '\0';
+				memcpy(c->passphrase, payload + off + cs + 1U, cp);
+				c->passphrase[cp] = '\0';
+				c->akm_mask = akm;
+				out->per_band_mask |= bit;
+			}
+			off += cs + 1U + cp;
+		}
+	}
 	return ZMESH_OK;
 }
 
@@ -1539,6 +1577,8 @@ zmesh_err_t zmesh_wsc_build_m2_cmdu(struct zmesh_wsc_session *sess,
 		    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_PUBLIC_KEY, sess->dh_pub, ZMESH_MODP1536_LEN) ||
 		    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_AUTH_TYPE_FLAGS, 0x0063U) ||
 		    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_ENCR_TYPE_FLAGS, 0x0009U) ||
+		    (intent->band_mask != 0U &&
+		     !wsc_put_u8(m2, m2_cap, &m2_off, WSC_ATTR_RF_BANDS, intent->band_mask)) ||
 		    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_ENCR_SETTINGS,
 				  enc, (uint16_t)(16U + enc_len)))
 			return ZMESH_ERR_NOSPC;

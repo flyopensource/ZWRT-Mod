@@ -289,6 +289,209 @@ static void test_t2_zwrt_backend_probe_apply_rollback(const char *root)
 	printf("[PASS] T2: ZWRT OpenWrt 25.12 backend probe/apply/idempotent/rollback/2PC/brforward verified\n");
 }
 
+static size_t count_pending(const char *work)
+{
+	char cmd[256], out[32] = "";
+	FILE *fp;
+
+	(void)snprintf(cmd, sizeof(cmd), "ls %s 2>/dev/null | grep -c '^zwrt-tx-pending\\.'", work);
+	fp = popen(cmd, "r");
+	assert(fp != NULL);
+	if (!fgets(out, sizeof(out), fp))
+		out[0] = '\0';
+	(void)pclose(fp);
+	return (size_t)strtoul(out, NULL, 10);
+}
+
+/* WSC TLV of a single-TLV M2 CMDU */
+static const struct zmesh_tlv_span *m2_wsc(const uint8_t *cmdu, size_t len,
+					   struct zmesh_tlv_index *tlvs)
+{
+	struct zmesh_cmdu_hdr hdr;
+
+	assert(zmesh_cmdu_parse(cmdu, len, &hdr, tlvs) == ZMESH_OK);
+	return zmesh_tlv_find(tlvs, ZMESH_TLV_WSC);
+}
+
+/*
+ * R1: dual-band agent, one M1 (RF Bands 0x03) -> M2 with one WSC TLV per
+ * band from a controller with dual-band unification off. Both bands must
+ * keep their own SSID/key through one commit and one 2PC transaction.
+ */
+static void test_t2b_per_band_m2(const char *root)
+{
+	static struct zmesh_agent_ctx ag;
+	static struct zmesh_wsc_session reg;
+	static uint8_t tx[1536], reply[1536], m2a[1536], m2b[1536], both[1536];
+	struct zmesh_intent_ir i2, i5;
+	struct zmesh_cmdu_hdr hdr;
+	struct zmesh_tlv_index tlvs, ta, tb;
+	const struct zmesh_tlv_span *wsc, *wa, *wb;
+	struct zmesh_cmdu_writer w;
+	struct zmesh_ext_caps_msg caps;
+	const uint8_t *cp;
+	uint8_t ctrl[6] = { 0x02, 0x5A, 0x4D, 0x00, 0x00, 0x01 };
+	char p[256], work[256], log_buf[160], *wl;
+	size_t tx_len = 0U, rep_len = 0U, la = 0U, lb = 0U, lboth = 0U, cplen = 0U;
+	FILE *fp;
+	long sz;
+
+	(void)snprintf(p, sizeof(p), "%s/etc/config/wireless", root);
+	write_text(p,
+		"config wifi-device 'radio0'\n"
+		"\toption band '2g'\n"
+		"\toption channel '1'\n"
+		"\toption htmode 'HE40'\n"
+		"\n"
+		"config wifi-iface 'default_radio0'\n"
+		"\toption device 'radio0'\n"
+		"\toption network 'lan'\n"
+		"\toption mode 'ap'\n"
+		"\toption ssid 'ZWRT-2G'\n"
+		"\toption encryption 'none'\n"
+		"\n"
+		"config wifi-device 'radio1'\n"
+		"\toption band '5g'\n"
+		"\toption channel '36'\n"
+		"\toption htmode 'HE160'\n"
+		"\n"
+		"config wifi-iface 'default_radio1'\n"
+		"\toption device 'radio1'\n"
+		"\toption network 'lan'\n"
+		"\toption mode 'ap'\n"
+		"\toption ssid 'ZWRT-5G'\n"
+		"\toption encryption 'none'\n");
+	(void)snprintf(work, sizeof(work), "%s/work-perband", root);
+	mkdir_p(work);
+	zmesh_zwrt_set_root_prefix(root);
+	zmesh_zwrt_set_work_dir(work);
+	zmesh_zwrt_set_options(false, 60U, "br-lan");
+	zmesh_agent_init(&ag, "br-lan", work);
+	zmesh_agent_register_builtins(&ag);
+	assert(zmesh_agent_select_backend(&ag, "zwrt") == ZMESH_OK);
+	assert(zmesh_agent_refresh_telemetry(&ag) == ZMESH_OK);
+
+	/* Controller answers the search; the agent's M1 says it takes per-band M2 */
+	assert(zmesh_1905_build_autocfg_resp(tx, sizeof(tx), &tx_len, 10U,
+					     ZMESH_1905_BAND_5G, NULL) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(&ag, ctrl, tx, tx_len, reply, sizeof(reply),
+				       &rep_len) == ZMESH_OK);
+	assert(zmesh_cmdu_parse(reply, rep_len, &hdr, &tlvs) == ZMESH_OK);
+	assert(hdr.msg_type == ZMESH_CMDU_AP_AUTOCFG_WSC);
+	cp = zmesh_ext_find_sub(&tlvs, ZMESH_EXT_SUB_CAPS, NULL, &cplen);
+	assert(cp && zmesh_ext_parse_caps(cp, cplen, &caps) == ZMESH_OK);
+	assert((caps.caps_bitmap & ZMESH_EXT_CAP_WSC_PER_BAND) != 0U);
+	wsc = zmesh_tlv_find(&tlvs, ZMESH_TLV_WSC);
+	assert(wsc && zmesh_wsc_parse_m1_tlv(wsc->val, wsc->len, &reg) == ZMESH_OK);
+
+	memset(&i2, 0, sizeof(i2));
+	(void)snprintf(i2.ssid, sizeof(i2.ssid), "Home-2G");
+	(void)snprintf(i2.passphrase, sizeof(i2.passphrase), "pass-2g-1234");
+	i2.akm_mask = ZMESH_AKM_PSK2_SAE;
+	i2.band_mask = 0x01U;
+	memset(&i5, 0, sizeof(i5));
+	(void)snprintf(i5.ssid, sizeof(i5.ssid), "Home-5G");
+	(void)snprintf(i5.passphrase, sizeof(i5.passphrase), "pass-5g-5678");
+	i5.akm_mask = ZMESH_AKM_SAE;
+	i5.band_mask = 0x02U;
+	assert(zmesh_wsc_build_m2_cmdu(&reg, ctrl, &i2, 11U, NULL, m2a, sizeof(m2a), &la) == ZMESH_OK);
+	assert(zmesh_wsc_build_m2_cmdu(&reg, ctrl, &i5, 11U, NULL, m2b, sizeof(m2b), &lb) == ZMESH_OK);
+	wa = m2_wsc(m2a, la, &ta);
+	wb = m2_wsc(m2b, lb, &tb);
+	assert(wa && wb);
+	zmesh_cmdu_init(&w, both, sizeof(both), ZMESH_CMDU_AP_AUTOCFG_WSC, 11U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AP_RADIO_ID, ctrl, 6U) == ZMESH_OK);
+	assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_WSC, wa->val, wa->len) == ZMESH_OK);
+	assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_WSC, wb->val, wb->len) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &lboth) == ZMESH_OK);
+	assert(lboth <= 1500U);
+
+	assert(zmesh_agent_handle_cmdu(&ag, ctrl, both, lboth, reply, sizeof(reply),
+				       &rep_len) == ZMESH_OK);
+	assert(ag.wsc_completed == 1U);
+	assert(ag.current_intent.per_band_mask == 0x02U);
+	assert(strcmp(ag.current_intent.ssid, "Home-2G") == 0);
+	assert(strcmp(ag.current_intent.per_band[1].ssid, "Home-5G") == 0);
+
+	/* radio0 keeps the 2.4G values, radio1 the 5G ones */
+	fp = fopen(p, "rb");
+	assert(fp != NULL);
+	assert(fseek(fp, 0, SEEK_END) == 0);
+	sz = ftell(fp);
+	rewind(fp);
+	wl = calloc(1U, (size_t)sz + 1U);
+	assert(wl && fread(wl, 1U, (size_t)sz, fp) == (size_t)sz);
+	fclose(fp);
+	{
+		char *r1 = strstr(wl, "config wifi-iface 'default_radio1'");
+		assert(r1 != NULL);
+		*r1 = '\0';
+		assert(strstr(wl, "option ssid 'Home-2G'") && strstr(wl, "option key 'pass-2g-1234'"));
+		assert(strstr(wl, "option encryption 'sae-mixed'") && !strstr(wl, "Home-5G"));
+		*r1 = 'c';
+		assert(strstr(r1, "option ssid 'Home-5G'") && strstr(r1, "option key 'pass-5g-5678'"));
+		assert(strstr(r1, "option encryption 'sae'") && !strstr(r1, "Home-2G"));
+	}
+	free(wl);
+	assert(!file_contains(p, "ZWRT-2G") && !file_contains(p, "ZWRT-5G"));
+
+	/* One transaction: one pending marker, none after the confirm */
+	assert(count_pending(work) == 1U);
+	assert(zmesh_agent_confirm_2pc(&ag, ag.pending_tx_id, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(count_pending(work) == 0U);
+	assert(file_contains(p, "option ssid 'Home-5G'") && file_contains(p, "option ssid 'Home-2G'"));
+
+	/* Same M2 content again: idempotent, no new transaction */
+	assert(zmesh_agent_apply_intent(&ag, &ag.current_intent, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(strstr(log_buf, "idempotent skip") != NULL);
+	assert(count_pending(work) == 0U);
+
+	/* A legacy single-TLV M2 (RF Bands 0x03) still sets every band */
+	assert(zmesh_1905_build_autocfg_resp(tx, sizeof(tx), &tx_len, 12U,
+					     ZMESH_1905_BAND_5G, NULL) == ZMESH_OK);
+	ag.wsc_inflight_until_ms = 0ULL;
+	assert(zmesh_agent_handle_cmdu(&ag, ctrl, tx, tx_len, reply, sizeof(reply),
+				       &rep_len) == ZMESH_OK);
+	wsc = m2_wsc(reply, rep_len, &tlvs);
+	assert(wsc && zmesh_wsc_parse_m1_tlv(wsc->val, wsc->len, &reg) == ZMESH_OK);
+	i2.band_mask = 0x03U;
+	assert(zmesh_wsc_build_m2_cmdu(&reg, ctrl, &i2, 13U, NULL, m2a, sizeof(m2a), &la) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(&ag, ctrl, m2a, la, reply, sizeof(reply),
+				       &rep_len) == ZMESH_OK);
+	assert(ag.current_intent.per_band_mask == 0U);
+	assert(!file_contains(p, "Home-5G"));
+	assert(zmesh_agent_confirm_2pc(&ag, ag.pending_tx_id, log_buf, sizeof(log_buf)) == ZMESH_OK);
+
+	/* ZMesh-Ext intent: per-band tail parsed, older body still accepted */
+	{
+		static const uint8_t body[] = {
+			0, 0, 0, 9, 0x03, 6, 36, 0x06,
+			7, 'H', 'o', 'm', 'e', '-', '2', 'G',
+			12, 'p', 'a', 's', 's', '-', '2', 'g', '-', '1', '2', '3', '4',
+			1,
+			0x02, 0x02, 7, 'H', 'o', 'm', 'e', '-', '5', 'G',
+			12, 'p', 'a', 's', 's', '-', '5', 'g', '-', '5', '6', '7', '8'
+		};
+		struct zmesh_intent_ir ei;
+
+		assert(zmesh_ext_parse_intent(body, sizeof(body), &ei) == ZMESH_OK);
+		assert(strcmp(ei.ssid, "Home-2G") == 0 && ei.per_band_mask == 0x02U);
+		assert(strcmp(ei.per_band[1].ssid, "Home-5G") == 0);
+		assert(strcmp(ei.per_band[1].passphrase, "pass-5g-5678") == 0);
+		assert(ei.per_band[1].akm_mask == ZMESH_AKM_SAE);
+		assert(zmesh_ext_parse_intent(body, 29U, &ei) == ZMESH_OK);
+		assert(ei.per_band_mask == 0U);
+		/* Truncated tail: 2.4G values kept, no per-band entry */
+		assert(zmesh_ext_parse_intent(body, sizeof(body) - 3U, &ei) == ZMESH_OK);
+		assert(strcmp(ei.ssid, "Home-2G") == 0 && ei.per_band_mask == 0U);
+	}
+	zmesh_wsc_session_clear(&reg);
+	(void)snprintf(p, sizeof(p), "%s/work", root);
+	zmesh_zwrt_set_work_dir(p);
+	printf("[PASS] T2b: per-band WSC M2 (2.4G/5G names kept apart, one 2PC tx), legacy M2, ext tail\n");
+}
+
 static void test_t3_l1_isp_pon_rejection_and_l2_guards(const char *root)
 {
 	static struct zmesh_fttr_adopt_ctx fc;
@@ -789,6 +992,9 @@ int main(void)
 
 	test_t1_ieee1905_standard_tlvs_and_wsc();
 	test_t2_zwrt_backend_probe_apply_rollback(root);
+#ifndef ZMESH_NO_WSC
+	test_t2b_per_band_m2(root);
+#endif
 	test_t3_l1_isp_pon_rejection_and_l2_guards(root);
 	test_t4_l3_scheme_a_handshake_adopt_confirm_and_rollback(root);
 	test_t5_l1_auth_gate_and_sanitize(root);

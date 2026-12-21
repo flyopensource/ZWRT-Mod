@@ -1083,15 +1083,16 @@ const methods = {
 		}
 	},
 
+	/* --redact: the page is there to be shared, the LOID password is not */
 	capture_omci: {
 		call: function() {
-			return run_read_cmd(`${PONCTL} omci-dump`);
+			return run_read_cmd(`${PONCTL} omci-dump --redact`);
 		}
 	},
 
 	capture_omci_json: {
 		call: function() {
-			return run_read_cmd(`${PONCTL} omci-dump --json`);
+			return run_read_cmd(`${PONCTL} omci-dump --json --redact`);
 		}
 	},
 

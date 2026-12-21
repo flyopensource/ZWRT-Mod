@@ -144,8 +144,8 @@ bool zmesh_fttr_cascade_enabled(const struct zmesh_fttr_adopt_ctx *fc);
  * Explicit unbind of an adopted FTTR slave (shell, exposed for unit tests):
  * restore /etc/zmesh-adopt-backup, take <pon> out of <bridge>, give the LAN
  * its standalone static address and DHCP server back when it was an FTTR
- * DHCP client (WAN auto restored), user_disabled='1', l2br_gpon_untagged N
- * after nomaster; reloads run in the background.
+ * DHCP client (WAN auto restored), pon.main.fttr_slave as before the adoption,
+ * user_disabled='1', l2br_gpon_untagged N after nomaster; reloads run in the background.
  */
 bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
 			      char *buf, size_t cap);

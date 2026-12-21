@@ -536,6 +536,11 @@ return view.extend({
 		o.datatype = 'maxlength(12)';
 		o.rmempty = true;
 
+		o = s.taboption('auth', form.Flag, 'fttr_slave', _('FTTR Slave (Report FTTR LOID)'),
+			_('Report the FTTR LOID instead of the LOID above to a ZWRT FTTR master, needed when it checks the LOID. Joining the FTTR network turns this on, unbinding restores it.'));
+		o.default = '0';
+		o.rmempty = false;
+
 		o = s.taboption('auth', form.Value, 'registration_id', _('Registration ID / PLOAM Password'),
 			_('XG-PON/XGS-PON Registration ID (up to 36 ASCII or 72 hex chars) or GPON 10-byte PLOAM password.'));
 		o.password = true;

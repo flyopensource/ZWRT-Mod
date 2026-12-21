@@ -16,13 +16,14 @@ recover_pending_net_adopt() {
 	[ -f "$PENDING_SENTINEL" ] || return 0
 	logger -t zmesh-agent -p daemon.warn "Found interrupted FTTR net adoption sentinel at boot; rolling back"
 	if [ -d "$BACKUP_DIR" ]; then
-		for f in network dhcp firewall wireless zmesh zte_mesh; do
+		for f in network dhcp firewall wireless zmesh zte_mesh pon; do
 			[ -f "$BACKUP_DIR/$f" ] && cp -f "$BACKUP_DIR/$f" "/etc/config/$f"
 		done
 	fi
 	rm -f "$PENDING_SENTINEL"
 	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
 	/etc/init.d/network reload >/dev/null 2>&1 || true
+	/usr/bin/zte-pondctl reload >/dev/null 2>&1 || true
 }
 
 start_service() {

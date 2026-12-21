@@ -339,16 +339,99 @@ function rand_hex(n) {
 	return hex;
 }
 
-/* A user AP that can carry the Mesh fronthaul on radio @dev */
-function user_ap_ok(s, dev) {
+/* WPA key as hostapd takes it: 8..63 characters or 64 hex digits */
+function key_ok(k) {
+	const n = length(k);
+	return (n >= 8 && n <= 63) || (n == 64 && match(k, /^[0-9a-fA-F]+$/) != null);
+}
+
+/*
+ * Keyed modes the Mesh profile carries to the agents without weakening them:
+ * the strings zmeshd parse_encryption_akm() maps exactly (psk2[+cipher] and
+ * psk-mixed -> WPA2-PSK, sae -> SAE, sae-mixed -> SAE/WPA2). Anything else
+ * falls to its SAE/WPA2-mixed default (sae+ccmp, psk3: an SAE-only AP would
+ * reach the agents as mixed) or has no form in WSC M2 at all (OWE,
+ * enterprise wpa/wpa2/wpa3*, sae-compat, WEP, ...).
+ */
+function sec_keyed(e) {
+	return (e in [ 'psk2', 'psk-mixed', 'sae', 'sae-mixed' ]) || index(e, 'psk2+') == 0;
+}
+
+/*
+ * Security for an AP from a requested encryption/key. Never weaker than what
+ * was asked: null when it cannot be applied as asked (a mode the profile
+ * cannot carry, a key hostapd would refuse); the caller then leaves that AP
+ * as it is instead of opening or downgrading it. On 6 GHz a PSK or mixed
+ * mode becomes SAE (6 GHz allows no WPA2-PSK); 'none' stays an explicit open AP.
+ */
+function normalize_sec(req_enc, req_key, band) {
+	const e = trim('' + (req_enc ?? 'none'));
+	const k = trim('' + (req_key ?? ''));
+	if (e == 'none')
+		return { enc: 'none', key: '' };
+	if (!sec_keyed(e) || !key_ok(k))
+		return null;
+	if (band == '6g' && e != 'sae')
+		return { enc: 'sae', key: k };
+	return { enc: e, key: k };
+}
+
+/* Radios of a wifi-iface: one name, or a list for an MLO interface */
+function iface_devs(s) {
+	const d = s.device;
+	if (type(d) == 'array')
+		return d;
+	return d ? [ '' + d ] : [];
+}
+
+function is_mlo(s) {
+	return s.mlo == '1' || s.mld != null || length(iface_devs(s)) > 1;
+}
+
+/* A switched-on user AP on the LAN (own, zmesh_* and isolated APs excluded) */
+function user_lan_ap(s) {
 	const sn = s['.name'] || '';
-	if (s.device != dev || own_section(s) || index(sn, 'zmesh_') == 0 || s.mld)
+	if (own_section(s) || index(sn, 'zmesh_') == 0)
 		return false;
 	if ((s.mode || 'ap') != 'ap' || s.disabled == '1' || s.isolate == '1')
 		return false;
 	if (s.network && s.network != 'lan')
 		return false;
-	return length('' + (s.ssid || '')) > 0;
+	return length('' + (s.ssid ?? '')) > 0;
+}
+
+function radio_on(dev) {
+	return uci.get('wireless', dev, 'disabled') != '1';
+}
+
+/*
+ * The AP a controller takes over on radio @dev: the user's own single-radio
+ * LAN AP, default_<dev> first. None on a radio the user switched off, or
+ * without a switched-on AP (a router used wired-only keeps its Wi-Fi as it
+ * is). An MLO AP is never taken over: its links share one SSID and key, and
+ * rewriting it per band would split or drop it.
+ */
+function primary_ap(dev, ifaces) {
+	let primary = null;
+	if (!radio_on(dev))
+		return null;
+	for (let s in ifaces) {
+		if (is_mlo(s) || iface_devs(s)[0] != dev || !user_lan_ap(s))
+			continue;
+		if (!primary || s['.name'] == `default_${dev}`)
+			primary = s;
+	}
+	return primary;
+}
+
+/* A switched-on MLO LAN AP with a link on radio @dev */
+function mlo_ap(dev, ifaces) {
+	if (!radio_on(dev))
+		return null;
+	for (let s in ifaces)
+		if (is_mlo(s) && (dev in iface_devs(s)) && user_lan_ap(s))
+			return s;
+	return null;
 }
 
 /*
@@ -357,45 +440,73 @@ function user_ap_ok(s, dev) {
  * (default SSID, no key). Those scripts set import_local_wifi=1; then import
  * the user's own APs into the profile as they are (2.4G -> ssid/passphrase,
  * 5G -> *_5g, second 5G/6G -> *_5gh) so that enabling Mesh changes no SSID
- * and the agents get the same Wi-Fi as this unit. Not done on the bare
- * package default (enabled controller): the profile stays untouched there,
- * so zmesh-agent keeps adopting the unit. Returns false while no usable AP
- * exists (retried on the next start).
+ * and no security, and the agents get the same Wi-Fi as this unit. Not done
+ * on the bare package default (enabled controller): the profile stays
+ * untouched there, so zmesh-agent keeps adopting the unit.
+ *
+ * All or nothing: every radio the takeover would manage must be imported
+ * exactly (same SSID, security and key, one hidden setting), else nothing is
+ * imported and the profile stays untouched, so the takeover leaves the local
+ * Wi-Fi alone (a security the profile cannot carry, such as OWE or
+ * enterprise, is never downgraded). A radio served only by an MLO AP is
+ * imported from it; the MLO AP itself is never rewritten. Returns false
+ * while nothing can be imported (retried on the next start).
  */
 function bootstrap_profile(radios) {
+	const ifaces = [];
+	uci.foreach('wireless', 'wifi-iface', (s) => { push(ifaces, s); });
 	const imp = {};
+	let hidden = null;
 	for (let r in radios) {
-		if (imp[r.band])
+		const src = primary_ap(r.name, ifaces) || mlo_ap(r.name, ifaces);
+		if (!src)
 			continue;
-		uci.foreach('wireless', 'wifi-iface', (s) => {
-			if (!imp[r.band] && user_ap_ok(s, r.name))
-				imp[r.band] = s;
-		});
+		const enc = '' + (src.encryption || 'none');
+		const key = (enc == 'none') ? '' : '' + (src.key ?? '');
+		const sec = normalize_sec(enc, key, r.band);
+		if (!sec || sec.key != key ||
+		    (sec.enc != enc && !(r.band == '6g' && sec.enc == 'sae'))) {
+			warn(`sync-local-wifi: ${r.band} Wi-Fi '${src['.name']}' (${enc}) cannot be carried by the Mesh profile as it is; local Wi-Fi not imported, left as it is\n`);
+			return false;
+		}
+		const h = (src.hidden == '1') ? '1' : '0';
+		if (hidden != null && h != hidden) {
+			warn('sync-local-wifi: hidden differs between bands; local Wi-Fi not imported, left as it is\n');
+			return false;
+		}
+		hidden = h;
+		if (!imp[r.band])
+			imp[r.band] = { ssid: '' + src.ssid, enc, key };
 	}
 	const prim = imp['2g'] || imp['5g'] || imp['5gh'] || imp['6g'];
 	if (!prim)
 		return false;
-	const enc_of = (s) => '' + (s.encryption || (length('' + (s.key || '')) ? 'psk2' : 'none'));
 	const set = (o, v) => uci.set('zmesh', 'global', o, '' + v);
 	set('ssid', prim.ssid);
-	set('passphrase', prim.key || '');
+	set('passphrase', prim.key);
 	uci.delete('zmesh', 'global', 'key');
-	set('encryption', enc_of(prim));
-	set('hidden', (prim.hidden == '1') ? '1' : '0');
-	const b5 = imp['5g'];
-	if (b5) {
-		set('ssid_5g', b5.ssid);
-		set('key_5g', b5.key || '');
-		set('encryption_5g', enc_of(b5));
-		if (b5 != prim && (b5.ssid != prim.ssid || (b5.key || '') != (prim.key || '')))
-			set('smart_connect', '0');
-	}
+	set('encryption', prim.enc);
+	set('hidden', hidden);
+	const b5 = imp['5g'] || prim;
+	set('ssid_5g', b5.ssid);
+	set('key_5g', b5.key);
+	set('encryption_5g', b5.enc);
+	/* They would win over key_5g / key_5gh */
+	uci.delete('zmesh', 'global', 'passphrase_5g');
+	uci.delete('zmesh', 'global', 'passphrase_5gh');
 	const b5h = imp['5gh'] || imp['6g'];
-	if (b5h && b5h != b5) {
+	if (b5h) {
 		set('ssid_5gh', b5h.ssid);
-		set('key_5gh', b5h.key || '');
-		set('encryption_5gh', enc_of(b5h));
+		set('key_5gh', b5h.key);
+		set('encryption_5gh', b5h.enc);
 	}
+	let differ = false;
+	for (let b in [ b5, b5h ])
+		if (b && (b.ssid != prim.ssid || b.key != prim.key || b.enc != prim.enc))
+			differ = true;
+	/* Per-band names and keys stay apart */
+	if (differ)
+		set('smart_connect', '0');
 	if (length('' + (g.mesh_token || '')) < 16)
 		set('mesh_token', rand_hex(16));
 	if (length('' + (g.mesh_key || '')) < 8)
@@ -497,6 +608,20 @@ function del_if_set(sec, opt) {
 	}
 }
 
+/* Put back the user's value saved before our first change, if any */
+function restore_opt(sec, opt) {
+	const k = `zmesh_orig_${opt}`;
+	const v = uci.get('wireless', sec, k);
+	if (v == null)
+		return;
+	if (v == ZMESH_UNSET)
+		uci.delete('wireless', sec, opt);
+	else
+		uci.set('wireless', sec, opt, v);
+	uci.delete('wireless', sec, k);
+	changed = true;
+}
+
 function list_eq(a, b) {
 	const aa = (type(a) == 'array') ? a : (a ? [ a ] : []);
 	const bb = (type(b) == 'array') ? b : (b ? [ b ] : []);
@@ -516,32 +641,6 @@ function set_list_if_diff(sec, opt, arr) {
 		uci.set('wireless', sec, opt, arr);
 		changed = true;
 	}
-}
-
-/* WPA key as hostapd takes it: 8..63 characters or 64 hex digits */
-function key_ok(k) {
-	const n = length(k);
-	return (n >= 8 && n <= 63) || (n == 64 && match(k, /^[0-9a-fA-F]+$/) != null);
-}
-
-/*
- * null: a key is set but hostapd would refuse it; the caller leaves that AP
- * as it is rather than open it (zmeshd.init does not start Mesh then).
- */
-function normalize_sec(req_enc, req_key, band) {
-	let e = trim('' + (req_enc || 'sae-mixed'));
-	let k = trim('' + (req_key || ''));
-	if (e != 'none' && length(k) > 0 && !key_ok(k)) {
-		warn(`sync-local-wifi: ${band} key is not 8..63 characters or 64 hex digits, AP left as it is\n`);
-		return null;
-	}
-	if (e == 'none' || length(k) < 8)
-		return { enc: 'none', key: '' };
-	if (!(e in [ 'sae-mixed', 'sae', 'psk2', 'psk-mixed', 'psk2+ccmp' ]))
-		e = 'sae-mixed';
-	if (band == '6g' && e != 'sae')
-		e = 'sae';
-	return { enc: e, key: k };
 }
 
 /*
@@ -636,9 +735,50 @@ uci.foreach('wireless', 'wifi-iface', (s) => {
 	push(all_ifaces, s);
 });
 
-/* Guest / IoT: no key = open by choice; a key hostapd refuses drops the AP */
-const guest_cfg = guest_en ? normalize_sec(length(guest_key) ? 'psk2' : 'none', guest_key, 'guest') : null;
-const iot_cfg = iot_en ? normalize_sec(length(iot_key) ? 'psk2' : 'none', iot_key, 'iot') : null;
+/* Profile values and roaming options onto the user's AP @psec */
+function take_over(psec, t_ssid, sec_cfg) {
+	set_if_diff(psec, 'ssid', t_ssid);
+	set_if_diff(psec, 'encryption', sec_cfg.enc);
+	if (sec_cfg.enc == 'none')
+		del_if_set(psec, 'key');
+	else
+		set_if_diff(psec, 'key', sec_cfg.key);
+	set_if_diff(psec, 'hidden', hidden);
+	set_if_diff(psec, 'ieee80211k', r11k);
+	set_if_diff(psec, 'bss_transition', r11v);
+	set_if_diff(psec, 'wnm_sleep_mode', r11v);
+
+	if (r11r && sec_cfg.enc != 'none' && length(sec_cfg.key) >= 8) {
+		const is_sae = (sec_cfg.enc == 'sae' || sec_cfg.enc == 'sae-mixed');
+		set_if_diff(psec, 'ieee80211r', '1');
+		set_if_diff(psec, 'mobility_domain', mdom);
+		set_if_diff(psec, 'ft_over_ds', '0');
+		if (is_sae) {
+			const kh_key = derive_ft_kh_key(sec_cfg.key, mdom, t_ssid);
+			set_if_diff(psec, 'ft_psk_generate_local', '0');
+			set_list_if_diff(psec, 'r0kh', [ `ff:ff:ff:ff:ff:ff,*,${kh_key}` ]);
+			set_list_if_diff(psec, 'r1kh', [ `00:00:00:00:00:00,00:00:00:00:00:00,${kh_key}` ]);
+		} else {
+			set_if_diff(psec, 'ft_psk_generate_local', '1');
+			del_if_set(psec, 'r0kh');
+			del_if_set(psec, 'r1kh');
+		}
+	} else {
+		set_if_diff(psec, 'ieee80211r', '0');
+		del_if_set(psec, 'ft_psk_generate_local');
+		del_if_set(psec, 'r0kh');
+		del_if_set(psec, 'r1kh');
+	}
+
+	if ((acl_mode == 'allow' || acl_mode == 'deny') && length(acl_list) > 0) {
+		set_if_diff(psec, 'macfilter', acl_mode);
+		set_list_if_diff(psec, 'maclist', acl_list);
+	} else {
+		/* Mesh ACL off: the user's own MAC filter stays (back if we set ours) */
+		restore_opt(psec, 'macfilter');
+		restore_opt(psec, 'maclist');
+	}
+}
 
 const keep_guest = {};
 const keep_iot = {};
@@ -666,26 +806,14 @@ for (let r in radios) {
 			set_if_diff(dev, 'disabled', dis == '1' ? '1' : '0');
 	}
 
-	/* Find primary LAN AP wifi-iface for this radio */
-	let primary = null;
-	for (let s in all_ifaces) {
-		if (s.device != dev || s.mode != 'ap')
-			continue;
-		const sn = s['.name'] || '';
-		if (index(sn, 'zmesh_guest_') == 0 || index(sn, 'zmesh_iot_') == 0 ||
-		    index(sn, 'zmesh_extra_') == 0 || index(sn, 'zmesh_bh_') == 0)
-			continue;
-		if (s.network && s.network != 'lan')
-			continue;
-		if (!primary || sn == `default_${dev}`)
-			primary = s;
-	}
+	/* The user's own LAN AP on this radio (none: radio left as it is) */
+	const primary = primary_ap(dev, all_ifaces);
 
-	let t_ssid = ssid;
-	let t_enc = enc_raw;
-	let t_key = key;
-	let sec_cfg = null;
 	if (primary) {
+		const psec = primary['.name'];
+		let t_ssid = ssid;
+		let t_enc = enc_raw;
+		let t_key = key;
 		if (!smart_connect && band != '2g') {
 			const bc = (band == '5g') ? band5 : band_hi;
 			t_ssid = bc.ssid;
@@ -695,63 +823,22 @@ for (let r in radios) {
 		const ov_ssid = local_ov ? trim('' + (local_ov.ssid_override || '')) : '';
 		if (length(ov_ssid) > 0)
 			t_ssid = ov_ssid;
-		sec_cfg = normalize_sec(t_enc, t_key, band);
+		const sec_cfg = normalize_sec(t_enc, t_key, band);
 		if (!sec_cfg)
-			primary = null;
-	}
-
-	if (primary) {
-		const psec = primary['.name'];
-		set_if_diff(psec, 'ssid', t_ssid);
-		set_if_diff(psec, 'encryption', sec_cfg.enc);
-		if (sec_cfg.enc == 'none')
-			del_if_set(psec, 'key');
+			warn(`sync-local-wifi: ${band} profile security '${t_enc}' or its key cannot be applied as asked; '${psec}' left as it is\n`);
 		else
-			set_if_diff(psec, 'key', sec_cfg.key);
-		set_if_diff(psec, 'hidden', hidden);
-		set_if_diff(psec, 'ieee80211k', r11k);
-		set_if_diff(psec, 'bss_transition', r11v);
-		set_if_diff(psec, 'wnm_sleep_mode', r11v);
-
-		if (r11r && sec_cfg.enc != 'none' && length(sec_cfg.key) >= 8) {
-			const is_sae = (sec_cfg.enc == 'sae' || sec_cfg.enc == 'sae-mixed');
-			set_if_diff(psec, 'ieee80211r', '1');
-			set_if_diff(psec, 'mobility_domain', mdom);
-			set_if_diff(psec, 'ft_over_ds', '0');
-			if (is_sae) {
-				const kh_key = derive_ft_kh_key(sec_cfg.key, mdom, t_ssid);
-				set_if_diff(psec, 'ft_psk_generate_local', '0');
-				set_list_if_diff(psec, 'r0kh', [ `ff:ff:ff:ff:ff:ff,*,${kh_key}` ]);
-				set_list_if_diff(psec, 'r1kh', [ `00:00:00:00:00:00,00:00:00:00:00:00,${kh_key}` ]);
-			} else {
-				set_if_diff(psec, 'ft_psk_generate_local', '1');
-				del_if_set(psec, 'r0kh');
-				del_if_set(psec, 'r1kh');
-			}
-		} else {
-			set_if_diff(psec, 'ieee80211r', '0');
-			del_if_set(psec, 'ft_psk_generate_local');
-			del_if_set(psec, 'r0kh');
-			del_if_set(psec, 'r1kh');
-		}
-
-		if ((acl_mode == 'allow' || acl_mode == 'deny') && length(acl_list) > 0) {
-			set_if_diff(psec, 'macfilter', acl_mode);
-			set_list_if_diff(psec, 'maclist', acl_list);
-		} else {
-			del_if_set(psec, 'macfilter');
-			del_if_set(psec, 'maclist');
-		}
+			take_over(psec, t_ssid, sec_cfg);
 	}
 
-	if (guest_en && guest_cfg && (band == '2g' || band == '5g')) {
+	/* Guest / IoT: no key = open by choice; a key hostapd refuses drops the AP */
+	const gcfg = guest_en ? normalize_sec(length(guest_key) ? 'psk2' : 'none', guest_key, band) : null;
+	if (gcfg && (band == '2g' || band == '5g')) {
 		const gsec = `zmesh_guest_${dev}`;
 		keep_guest[gsec] = true;
 		if (!uci.get('wireless', gsec)) {
 			uci.set('wireless', gsec, 'wifi-iface');
 			changed = true;
 		}
-		const gcfg = guest_cfg;
 		set_if_diff(gsec, 'device', dev);
 		set_if_diff(gsec, 'network', 'lan');
 		set_if_diff(gsec, 'mode', 'ap');
@@ -765,14 +852,14 @@ for (let r in radios) {
 		set_if_diff(gsec, 'disabled', '0');
 	}
 
-	if (iot_en && iot_cfg && band == '2g') {
+	const icfg = iot_en ? normalize_sec(length(iot_key) ? 'psk2' : 'none', iot_key, band) : null;
+	if (icfg && band == '2g') {
 		const isec = `zmesh_iot_${dev}`;
 		keep_iot[isec] = true;
 		if (!uci.get('wireless', isec)) {
 			uci.set('wireless', isec, 'wifi-iface');
 			changed = true;
 		}
-		const icfg = iot_cfg;
 		set_if_diff(isec, 'device', dev);
 		set_if_diff(isec, 'network', 'lan');
 		set_if_diff(isec, 'mode', 'ap');

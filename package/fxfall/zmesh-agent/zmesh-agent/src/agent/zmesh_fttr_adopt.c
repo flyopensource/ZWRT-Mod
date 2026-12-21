@@ -462,6 +462,15 @@ bool zmesh_fttr_should_yield(const struct zmesh_fttr_adopt_ctx *fc,
 			(void)snprintf(reason_out, reason_sz, "local zte_mesh role=controller");
 		return true;
 	}
+	/* Wired controller (keeps its own Wi-Fi, may have no Wi-Fi profile) */
+	if (read_uci_option(fc, "/etc/config/zmesh", "enabled", en, sizeof(en)) &&
+	    strcmp(en, "1") == 0 &&
+	    read_uci_option(fc, "/etc/config/zmesh", "role", role, sizeof(role)) &&
+	    strcmp(role, "master") == 0) {
+		if (reason_out && reason_sz > 0U)
+			(void)snprintf(reason_out, reason_sz, "local zmesh role=master");
+		return true;
+	}
 	if (read_uci_option(fc, "/etc/config/zmesh", "enabled", en, sizeof(en)) &&
 	    strcmp(en, "1") == 0 &&
 	    read_uci_option(fc, "/etc/config/zmesh", "role", role, sizeof(role)) &&

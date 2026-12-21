@@ -133,6 +133,7 @@ zmesh-ctl roam AA:BB:CC:11:22:33 68:DB:54:AA:11:25
   - `lite`：零配置子节点，zmeshd 关闭、role=agent，由常驻的 zmesh-agent 自动入网。
   - 版型来源：`zmesh.global.edition`（固件 overlay 可在编号小于 91 的 uci-defaults 里设置），否则取编译选项 `CONFIG_ZMESH_EDITION`；都为空时保持包默认值。
   - 每个版型只执行一次（`edition_applied`），尊重 `user_disabled`，不会改动已入网的子节点。
+  - `full` 不会打开用户关掉的 Mesh（升级前 `enabled=0` 原样保留）；只有未入网的 Lite 默认值（`role=agent`、`onboard_state=unconfigured`、无 `fttr_slave`）才改成控制器。
 - 控制器接管本机 Wi-Fi 时，用户 AP 上被修改的选项先保存为 `zmesh_orig_<opt>`；关闭 Mesh（或 role=master）时执行 `sync-local-wifi --restore` 原样还原。
 - 频段合一（`smart_connect`）关闭时，各频段的 SSID/密码/加密按同一规则取值，控制器本机（`sync-local-wifi`）和下发给子节点的（zmeshd）一致：
   - 2.4G：`ssid`、`passphrase`、`encryption`。
@@ -152,6 +153,12 @@ zmesh-ctl roam AA:BB:CC:11:22:33 68:DB:54:AA:11:25
   - 本机射频的 11k/FT 照常维护。
   - 要配置子节点请用 `controller`。
 - 由 `91-zmesh-edition`（full）或 `90-zmesh-migrate` 经 uci 开启、仍是默认配置（SSID `ZMesh`、无密码）的控制器带 `import_local_wifi=1`，首次启动会把用户现有 AP 的 SSID/密码导入配置，开启 Mesh 不改 SSID。包默认配置不导入，zmesh-agent 照常自动入网。
+- 接管和导入都不降低安全性、不动 Wi-Fi 7 MLO、不动关掉的 Wi-Fi：
+  - 只接管开着的射频上开着的用户 LAN AP（单射频）；射频或 AP 关掉的（纯有线使用）原样不动。MLO AP 从不改写。
+  - 导入要么全部原样导入，要么不导入：每个要接管的射频的 SSID、加密方式、密码都必须能被 Mesh 配置原样带给子节点（open、`psk2`/`psk2+<cipher>`、`psk-mixed`、`sae`、`sae-mixed`；`sae+ccmp`、`psk3` 这类会被 zmeshd 当成混合模式发给子节点的不算），隐藏设置各频段一致；OWE、企业级（`wpa2`/`wpa3`…）、`sae-ext` 等不能原样携带的，整台不导入，本机 Wi-Fi 不动。某射频只有 MLO AP 时从 MLO AP 导入。
+  - Mesh 配置里的加密方式或密码无法原样应用（不支持的模式、密码不是 8..63 字符或 64 位十六进制）时，该 AP 原样保留，不会变成开放网络；6 GHz 上 PSK/混合模式改为 SAE（只升不降）。
+  - 有线控制器（`role=master`，管理子节点、不动本机 Wi-Fi）：从 zte-meshd 迁移时保持 `master`，不再改成 `controller` 并导入/接管本机 Wi-Fi；zmesh-agent 对开启的 `master` 一律让出，不会把主路由当成 FTTR 从机纳管。
+  - Mesh 的 MAC 过滤关闭时保留用户自己的 `macfilter`/`maclist`（之前被 Mesh 改过的还原为用户原值）。
 
 ---
 

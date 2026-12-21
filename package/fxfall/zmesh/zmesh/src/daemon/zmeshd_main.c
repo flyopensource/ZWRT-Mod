@@ -983,7 +983,8 @@ static bool wsc_m1_admit(struct zmeshd_state *st, const uint8_t src_mac[6],
 
 /*
  * OEM queries (ZTE ACD: MAC ACL, AP policy) are answered only for a source
- * the WSC gate would let in, without enrolling it.
+ * the WSC gate would let in. Read-only: a query never enrolls a source nor
+ * binds a port to an enrolment (a port-less entry is answered as before).
  */
 static bool host_peer_admitted(void *host_ctx, const uint8_t src_mac[6])
 {
@@ -998,7 +999,8 @@ static bool host_peer_admitted(void *host_ctx, const uint8_t src_mac[6])
 	if (have_port && port_is_trusted(st, port))
 		return true;
 	idx = enrolled_idx(st, src_mac);
-	return idx >= 0 && enrolled_port_ok(st, idx, have_port, port);
+	return idx >= 0 && (!have_port || !st->enrolled_port[idx][0] ||
+			    strcmp(st->enrolled_port[idx], port) == 0);
 }
 
 static void set_node_cred(struct zmeshd_state *st,

@@ -125,6 +125,10 @@ int main(void)
 	assert(enrolled_idx(st, MAC_B) < 0);
 	enrolled_add(st, MAC_B, "lan2");
 	assert(host_peer_admitted(st, MAC_B));
+	/* a port-less entry is answered, and a query does not bind it */
+	st->enrolled_port[enrolled_idx(st, MAC_B)][0] = '\0';
+	assert(host_peer_admitted(st, MAC_B));
+	assert(st->enrolled_port[enrolled_idx(st, MAC_B)][0] == '\0');
 	assert(!host_peer_admitted(st, MAC_X));		/* unplaced, not enrolled */
 
 	/* gate off: everything goes */

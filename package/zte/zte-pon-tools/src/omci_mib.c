@@ -573,18 +573,19 @@ static void set_ascii(struct zte_omci_me *e, uint8_t idx, const char *s)
 
 /*
  * LOID and password to report. Behind a ZWRT FTTR master (it said so in
- * OLT-G this session) the FTTR LOID is reported; towards a carrier OLT the
- * carrier LOID is never replaced. No local switch is needed: joining a
- * master is automatic (zte-meshd), and a carrier OLT never names itself
- * ZWRT-FTTR. A master with LOID auth on sends OLT-G
- * before the MIB reset, so it never sees the carrier LOID. A master in the
+ * OLT-G this session) the FTTR LOID is reported, but only when this ONU was
+ * made an FTTR slave locally (pon.main.fttr_slave '1', default '0'): any OLT
+ * can send that equipment ID, and the carrier LOID must never be swapped on
+ * its word alone. Towards a carrier OLT the carrier LOID is never replaced.
+ * A master with LOID auth on sends OLT-G
+ * before the MIB reset, so with fttr_slave on it never sees the carrier LOID. A master in the
  * default legacy mode sends OLT-G only after the first MIB upload of a
  * session, so that one upload still carries the configured carrier LOID
  * (the master ignores it).
  */
 static bool use_fttr_loid(const struct zte_pond_ctx *ctx)
 {
-	return ctx->olt_is_zwrt_fttr;
+	return ctx->cfg.fttr_slave && ctx->olt_is_zwrt_fttr;
 }
 
 static const char *report_loid(const struct zte_pond_ctx *ctx)
@@ -2500,12 +2501,17 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 								   sizeof(ctx->olt_vendor_id));
 					else if (idx == 2U) {
 						bool was = use_fttr_loid(ctx);
+						bool claimed = ctx->olt_is_zwrt_fttr;
 
 						copy_trimmed_ascii(v, 20U, ctx->olt_equipment_id,
 								   sizeof(ctx->olt_equipment_id));
 						/* Before the master reads the LOID */
 						ctx->olt_is_zwrt_fttr =
 							strcmp(ctx->olt_equipment_id, "ZWRT-FTTR") == 0;
+						if (ctx->olt_is_zwrt_fttr && !claimed &&
+						    !ctx->cfg.fttr_slave)
+							zte_pond_log_event(ctx, "auth",
+									   "OLT says it is a ZWRT FTTR master, but fttr_slave is off: keeping the carrier LOID");
 						if (use_fttr_loid(ctx) != was) {
 							refresh_loid_attrs(ctx);
 							zte_pond_log_event(ctx, "auth",

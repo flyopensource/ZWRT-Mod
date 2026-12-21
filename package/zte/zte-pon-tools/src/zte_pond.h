@@ -375,8 +375,10 @@ struct zte_uci_cfg {
 	bool olt_time_utc; /* interpret OLT Synchronize Time as UTC */
 	uint8_t mgmt_vlan; /* enum zte_mgmt_vlan, pon.main.mgmt_vlan */
 	/* The LOID reported to a ZWRT FTTR master instead of the carrier one
-	 * (pon.main.fttr_loid / fttr_loid_password)
+	 * (pon.main.fttr_loid / fttr_loid_password). Only with fttr_slave on:
+	 * the OLT-G equipment ID alone is set by whoever runs the OLT.
 	 */
+	bool fttr_slave;
 	char fttr_loid[28];
 	char fttr_loid_passwd[16];
 };

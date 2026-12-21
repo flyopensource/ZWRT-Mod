@@ -6,7 +6,11 @@
  * The OMCI rules (MEs, attributes, what counts as "not supported", the order
  * of the checks, revoking an unacknowledged success) follow Heroicus
  * ZWRT-G100S-17N3 zwrt-olt omci.rs / daemon.rs (GPL-2.0-only), written anew
- * in C.
+ * in C. One difference on purpose: the Rust code wants zeros in every byte
+ * a GET reply does not use, here those bytes are ignored and LOID / password
+ * padding is normalised (see fttr_loid_parse_get() and
+ * fttr_loid_field_norm()), so slaves with untidy OMCI stacks still get an
+ * answer. What is compared stays exact.
  */
 #include <string.h>
 
@@ -144,6 +148,13 @@ const char *fttr_loid_parse_cfg(struct fttr_cfg *cfg, const struct fttr_loid_opt
 		}
 	}
 
+	/* As a slave's value is read: trailing spaces are padding on the wire */
+	if (!err && !fttr_loid_field_norm(cfg->loid, FTTR_LOID_LEN, cfg->loid) &&
+	    cfg->loid_mode != FTTR_LOID_ANY)
+		err = "loid is empty";
+	(void)fttr_loid_field_norm(cfg->loid_pw, FTTR_LOID_PW_LEN, cfg->loid_pw);
+	cfg->loid_pw_set = cfg->loid_pw[0] != 0U;
+
 	if (err) {
 		cfg->loid_invalid = true;
 		fttr_secure_zero(cfg->loid, sizeof(cfg->loid));
@@ -181,37 +192,33 @@ uint16_t fttr_loid_mask(uint8_t me)
 
 /*
  * Content of a Baseline GET response for one attribute of n bytes:
- * [0] result, [1..2] mask, [3..3+n) value, then zeros up to [27],
+ * [0] result, [1..2] mask, [3..3+n) value, then padding up to [27],
  * [28..29] optional attribute mask, [30..31] execution mask.
  * Returns 1 with the value, 0 when the ONU says plainly that it has no such
  * ME or attribute, -1 for anything else (also a supported attribute it failed
  * to read): only the first two are evidence about the ONU.
+ *
+ * Bytes the result does not use are not looked at: some slave stacks leave
+ * stale data in the padding, or fill in the masks with every result. The
+ * value itself is still bounded by the one attribute asked for.
  */
 int fttr_loid_parse_get(const uint8_t c[32], uint16_t mask, uint8_t *out, unsigned int n)
 {
-	uint8_t tail = 0;
+	uint16_t opt_mask = (uint16_t)((uint16_t)c[28] << 8 | c[29]);
+	uint16_t exec_mask = (uint16_t)((uint16_t)c[30] << 8 | c[31]);
 
-	if (n == 0U || n > 28U)
+	if (n == 0U || n > 25U || !mask)
 		return -1;
 	if (c[0] == OMCI_RES_NOT_SUPPORTED || c[0] == OMCI_RES_UNKNOWN_ME ||
-	    c[0] == OMCI_RES_UNKNOWN_INST) {
-		for (unsigned int i = 1; i < 32U; i++)
-			tail |= c[i];
-		return tail ? -1 : 0;
-	}
+	    c[0] == OMCI_RES_UNKNOWN_INST)
+		return 0;
 	if (c[0] == OMCI_RES_ATTR_FAILED) {
-		for (unsigned int i = 1; i < 28U; i++)
-			tail |= c[i];
-		if (!tail && c[28] == (uint8_t)(mask >> 8) && c[29] == (uint8_t)mask &&
-		    !c[30] && !c[31])
+		/* Unsupported, not failed: the attribute is not there at all */
+		if ((opt_mask & mask) == mask && !(exec_mask & mask))
 			return 0;
 		return -1;
 	}
 	if (c[0] != 0U || c[1] != (uint8_t)(mask >> 8) || c[2] != (uint8_t)mask)
-		return -1;
-	for (unsigned int i = 3U + n; i < 32U; i++)
-		tail |= c[i];
-	if (tail)
 		return -1;
 	memcpy(out, &c[3], n);
 	return 1;
@@ -225,23 +232,6 @@ bool fttr_loid_parse_set(const uint8_t c[32])
 	for (unsigned int i = 0; i < 32U; i++)
 		any |= c[i];
 	return any == 0U;
-}
-
-/* Printable ASCII padded with NULs. out gets the printable part either way. */
-bool fttr_loid_check(const uint8_t raw[FTTR_LOID_LEN], char out[FTTR_LOID_LEN + 1])
-{
-	unsigned int end = 0;
-	bool ok = true;
-
-	while (end < FTTR_LOID_LEN && raw[end] >= 0x20U && raw[end] <= 0x7eU) {
-		out[end] = (char)raw[end];
-		end++;
-	}
-	out[end] = '\0';
-	for (unsigned int i = end; i < FTTR_LOID_LEN; i++)
-		if (raw[i])
-			ok = false;
-	return ok && end > 0U;
 }
 
 /* Leading printable ASCII of raw[0..n), NUL terminated; out has n + 1 bytes */
@@ -266,6 +256,44 @@ void fttr_hex(const uint8_t *raw, unsigned int n, char *out)
 		out[2U * i + 1U] = digits[raw[i] & 0x0fU];
 	}
 	out[2U * n] = '\0';
+}
+
+/*
+ * Value of a fixed size LOID or password field as slaves fill it: up to the
+ * first NUL, trailing spaces dropped (some pad with spaces, some leave stale
+ * bytes after the NUL). norm gets it NUL padded to n bytes; returns its
+ * length. raw and norm may be the same buffer.
+ */
+unsigned int fttr_loid_field_norm(const uint8_t *raw, unsigned int n, uint8_t *norm)
+{
+	unsigned int len = 0;
+
+	while (len < n && raw[len])
+		len++;
+	while (len && raw[len - 1U] == ' ')
+		len--;
+	if (norm != raw)
+		memcpy(norm, raw, len);
+	memset(norm + len, 0, n - len);
+	return len;
+}
+
+/*
+ * A LOID as reported: norm gets it in the form fttr_loid_field_norm() gives,
+ * which is what is compared; out gets its printable part. True when it is
+ * not empty and all printable ASCII.
+ */
+bool fttr_loid_check(const uint8_t raw[FTTR_LOID_LEN], uint8_t norm[FTTR_LOID_LEN],
+		     char out[FTTR_LOID_LEN + 1])
+{
+	unsigned int len = fttr_loid_field_norm(raw, FTTR_LOID_LEN, norm);
+	bool ok = len > 0U;
+
+	for (unsigned int i = 0; i < len; i++)
+		if (norm[i] < 0x20U || norm[i] > 0x7eU)
+			ok = false;
+	fttr_printable_part(norm, FTTR_LOID_LEN, out);
+	return ok;
 }
 
 /* Constant time: the time taken says nothing about the configured password */
@@ -312,12 +340,17 @@ void fttr_onu_auth_reset(const struct fttr_ctx *ctx, struct fttr_onu *o)
 	o->auth_pw_ok = false;
 	memset(o->auth_loid, 0, sizeof(o->auth_loid));
 	memset(o->loid, 0, sizeof(o->loid));
-	o->auth_pw_got = false;
-	memset(o->auth_pw, 0, sizeof(o->auth_pw));
-	memset(o->loid_pw, 0, sizeof(o->loid_pw));
 	o->auth_backoff = ctx->cfg.loid_retry_sec ? ctx->cfg.loid_retry_sec :
 			  FTTR_LOID_RETRY_DEF;
 	o->auth_retry_mono = 0;
+	/* A new session (or none): an OMCI exchange of the old one must not
+	 * go on. Otherwise a re-ranged slave keeps it, omci_olt_auth_start()
+	 * skips the check, and the service model steps are numbered against
+	 * an auth_state that is no longer the one they were built for.
+	 */
+	o->prov_phase = 0U;	/* OMCI_PROV_IDLE */
+	o->prov_step = 0U;
+	o->prov_resends = 0U;
 }
 
 const char *fttr_loid_mode_name(uint8_t mode)

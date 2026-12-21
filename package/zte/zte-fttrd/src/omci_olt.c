@@ -708,32 +708,16 @@ static void omci_zwrt_probe_done(struct fttr_onu *onu, const uint8_t *c)
  * LOID authentication. Until it succeeds the slave has its OMCC and nothing
  * else: no data grant, T-CONT or GEM, no service model, no fttr0 mask bit.
  */
-/* The password part of the decision log: what the ONU reported, if asked */
-static void omci_auth_pw_text(const struct fttr_onu *onu, char *out, size_t len)
-{
-	char hex[2U * FTTR_LOID_PW_LEN + 1U];
-
-	if (!onu->auth_pw_got) {
-		out[0] = '\0';
-		return;
-	}
-	fttr_hex(onu->auth_pw, FTTR_LOID_PW_LEN, hex);
-	(void)snprintf(out, len, " password \"%s\" (hex %s)", onu->loid_pw, hex);
-}
-
 static void omci_auth_finish(struct fttr_ctx *ctx, struct fttr_onu *onu,
 			     bool ok, uint8_t status)
 {
-	char pw_text[2U * FTTR_LOID_PW_LEN + FTTR_LOID_PW_LEN + 32U];
-
-	omci_auth_pw_text(onu, pw_text, sizeof(pw_text));
 	onu->prov_phase = OMCI_PROV_IDLE;
 	onu->auth_status = status;
 	if (ok) {
 		onu->auth_state = FTTR_AUTH_OK;
 		onu->auth_backoff = ctx->cfg.loid_retry_sec;
-		fprintf(stderr, "zte-fttrd: onu=%u SN=%s LOID \"%s\"%s accepted (ME %s)\n",
-			onu->onu_id, onu->sn, onu->loid, pw_text, fttr_loid_me_name(onu->auth_me));
+		fprintf(stderr, "zte-fttrd: onu=%u SN=%s LOID \"%s\" accepted (ME %s)\n",
+			onu->onu_id, onu->sn, onu->loid, fttr_loid_me_name(onu->auth_me));
 		zx201_olt_open_service(ctx, onu);
 		onu->prov_tries = 0U;
 		(void)omci_olt_provision_onu(ctx, onu);
@@ -746,8 +730,8 @@ static void omci_auth_finish(struct fttr_ctx *ctx, struct fttr_onu *onu,
 	onu->auth_state = FTTR_AUTH_REJECTED;
 	onu->auth_rejects++;
 	onu->auth_retry_mono = fttr_mono_sec() + onu->auth_backoff;
-	fprintf(stderr, "zte-fttrd: onu=%u SN=%s LOID \"%s\"%s refused: %s (status %u, ME %s), next try in %us\n",
-		onu->onu_id, onu->sn, onu->loid, pw_text, fttr_auth_status_name(status), status,
+	fprintf(stderr, "zte-fttrd: onu=%u SN=%s LOID \"%s\" refused: %s (status %u, ME %s), next try in %us\n",
+		onu->onu_id, onu->sn, onu->loid, fttr_auth_status_name(status), status,
 		fttr_loid_me_name(onu->auth_me), onu->auth_backoff);
 	onu->auth_backoff = (uint16_t)(onu->auth_backoff * 2U);
 	if (onu->auth_backoff > FTTR_LOID_RETRY_MAX || onu->auth_backoff < FTTR_LOID_RETRY_MIN)
@@ -825,8 +809,7 @@ static void omci_auth_reply(struct fttr_ctx *ctx, struct fttr_onu *onu,
 		}
 		/* From here on everything goes to this ME, refusals included */
 		onu->auth_me = onu->auth_try_me;
-		memcpy(onu->auth_loid, buf, FTTR_LOID_LEN);
-		onu->auth_loid_ok = fttr_loid_check(buf, onu->loid);
+		onu->auth_loid_ok = fttr_loid_check(buf, onu->auth_loid, onu->loid);
 		if (ctx->cfg.loid_mode == FTTR_LOID_PW) {
 			omci_prov_enter(ctx, onu, OMCI_PROV_AUTH_PW);
 			return;
@@ -836,13 +819,10 @@ static void omci_auth_reply(struct fttr_ctx *ctx, struct fttr_onu *onu,
 	case OMCI_PROV_AUTH_PW:
 		rc = strict ? fttr_loid_parse_get(c, (uint16_t)(fttr_loid_mask(onu->auth_me) >> 1),
 						  buf, FTTR_LOID_PW_LEN) : -1;
+		/* Compared as the LOID is: padding and stale bytes dropped */
+		if (rc == 1)
+			(void)fttr_loid_field_norm(buf, FTTR_LOID_PW_LEN, buf);
 		onu->auth_pw_ok = rc == 1 && fttr_loid_pw_equal(buf, ctx->cfg.loid_pw);
-		/* Kept as reported: logged with the decision, shown in ubus status */
-		onu->auth_pw_got = rc == 1;
-		if (rc == 1) {
-			memcpy(onu->auth_pw, buf, FTTR_LOID_PW_LEN);
-			fttr_printable_part(onu->auth_pw, FTTR_LOID_PW_LEN, onu->loid_pw);
-		}
 		fttr_secure_zero(buf, sizeof(buf));
 		omci_auth_decide(ctx, onu);
 		return;
@@ -908,9 +888,6 @@ void omci_olt_auth_start(struct fttr_ctx *ctx, struct fttr_onu *onu)
 	onu->auth_pw_ok = false;
 	memset(onu->auth_loid, 0, sizeof(onu->auth_loid));
 	memset(onu->loid, 0, sizeof(onu->loid));
-	onu->auth_pw_got = false;
-	memset(onu->auth_pw, 0, sizeof(onu->auth_pw));
-	memset(onu->loid_pw, 0, sizeof(onu->loid_pw));
 	if (!onu->auth_backoff)
 		onu->auth_backoff = ctx->cfg.loid_retry_sec;
 	if (ctx->cfg.loid_invalid) {

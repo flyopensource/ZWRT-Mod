@@ -281,11 +281,71 @@ function read_leases(uci) {
 				ipn: ipn,
 				mac: lc(c[1]),
 				hostname: (c[3] == '*') ? '' : clean_ascii(c[3], 63),
-				expires: match(c[0], /^[0-9]+$/) ? +c[0] : 0
+				expires: match(c[0], /^[0-9]+$/) ? +c[0] : 0,
+				cid: lc(c[4] ?? '')
 			});
 		}
 	}
 	return leases;
+}
+
+/* Complete IPv4 ARP entries: [ { ip, ipn, mac } ] */
+function read_arp() {
+	const out = [];
+	let first = true;
+	for (let line in split(readfile('/proc/net/arp') || '', '\n')) {
+		if (first) {
+			first = false;
+			continue;
+		}
+		const c = split(trim(line), /[ \t]+/);
+		if (length(c) < 4 || c[2] == '0x0' || !valid_mac(c[3]))
+			continue;
+		const ipn = ip4_int(c[0]);
+		if (ipn != null)
+			push(out, { ip: c[0], ipn: ipn, mac: lc(c[3]) });
+	}
+	return out;
+}
+
+/* macaddr_setbit_la(macaddr_add(mac, n)), lower case; '' if mac is invalid */
+function mac_la_add(mac, n) {
+	if (!valid_mac(mac))
+		return '';
+	const b = map(split(lc(mac), ':'), (x) => hex(x));
+	const nic = (((b[3] << 16) | (b[4] << 8) | b[5]) + n) & 0xffffff;
+	return sprintf('%02x:%02x:%02x:%02x:%02x:%02x', b[0] | 0x02, b[1], b[2],
+		(nic >> 16) & 0xff, (nic >> 8) & 0xff, nic & 0xff);
+}
+
+/*
+ * LAN address of a ZWRT slave from its PON MAC: its br-lan defaults to
+ * LA(PON MAC + 8) (zte-pon-tools 12-zte-pon-mac), looked up in the leases
+ * then ARP (exact MAC, so no FTTR FDB check: it may be learned on a copper
+ * port or have aged out); else the lease whose client-id is the DUID-LL/LLT
+ * of the PON MAC (13_zte-dhcp-duid-ll), for a changed br-lan MAC. Addresses
+ * in the management subnet are left out. { address, mac, source } or null.
+ */
+function zwrt_lan_lookup(pmac, leases, arp, net, mask) {
+	if (!valid_mac(pmac))
+		return null;
+	pmac = lc(pmac);
+	const usable = (ipn) => (ipn & mask) != net;
+	const brmac = mac_la_add(pmac, 8);
+	for (let l in leases)
+		if (l.mac == brmac && usable(l.ipn))
+			return { address: l.ip, mac: brmac, hostname: l.hostname, source: 'lan' };
+	for (let a in arp)
+		if (a.mac == brmac && usable(a.ipn))
+			return { address: a.ip, mac: brmac, hostname: '', source: 'lan' };
+	for (let l in leases) {
+		if (!usable(l.ipn))
+			continue;
+		const m = match(':' + l.cid, /:00:(03:00:01|01:00:01(:[0-9a-f]{2}){4}):([0-9a-f]{2}(:[0-9a-f]{2}){5})$/);
+		if (m && m[3] == pmac)
+			return { address: l.ip, mac: l.mac, hostname: l.hostname, source: 'lan-duid' };
+	}
+	return null;
 }
 
 /* FTTR FDB text -> [ { mac, vid, gem, onu, age } ], or null when unreadable.
@@ -411,7 +471,7 @@ function lan_lookup(onu_id, data_gem, model, own_mac, leases, fdb, skip_net, ski
  * (stock slave, or ZWRT slave without a management address): lan_lookup().
  * fdb: parse_fttr_fdb() result, null = unknown.
  */
-function mgmt_slaves(onus, leases, fdb, net, mask) {
+function mgmt_slaves(onus, leases, fdb, net, mask, arp, mgmt_reachable) {
 	const out = [];
 	if (type(onus) != 'array')
 		return out;
@@ -451,13 +511,40 @@ function mgmt_slaves(onus, leases, fdb, net, mask) {
 					}
 			if (!length(s.address))
 				s.lan = lan_lookup(onu_id, data_gem, model, mac, leases, fdb, net, mask);
+			/* Its own LAN address (br-lan), for the web UI link */
+			const zl = zwrt_lan_lookup(mac, leases, arp ?? [], net, mask);
+			if (zl) {
+				s.lan_address = zl.address;
+				s.lan_mac = zl.mac;
+				s.lan_source = zl.source;
+			}
+			/* Web UI: LAN address first, the management one if the LAN reaches it */
+			s.web = zl ? { ip: zl.address, path: '/cgi-bin/luci/', source: zl.source } :
+				((length(s.address) && mgmt_reachable) ? { ip: s.address, path: '/cgi-bin/luci/', source: 'mgmt' } :
+				{ ip: '', path: '/cgi-bin/luci/', source: '' });
 			continue;
 		}
 
 		/* Not a ZWRT slave (or the daemon cannot tell): LAN address */
 		s.lan = lan_lookup(onu_id, data_gem, model, '', leases, fdb, null, 0);
+		s.web = (s.lan.state == 'found') ? { ip: s.lan.address, path: '/', source: 'stock-lan' } :
+			{ ip: '', path: '/', source: '' };
 	}
 	return out;
+}
+
+/* mgmt_slaves() of the daemon's ONU list, with the leases, ARP and FDB read here */
+function slaves_of(uci, mgmt, onus) {
+	const plen = mask_prefix(mgmt.netmask);
+	const mask = (0xffffffff << (32 - plen)) & 0xffffffff;
+	const net = ip4_int(mgmt.ipaddr) & mask;
+	const all = read_leases(uci);
+	return {
+		all: all, net: net, mask: mask,
+		slaves: (type(onus) == 'array') ?
+			mgmt_slaves(onus, all, parse_fttr_fdb(readfile(FTTR_FDB_PATH)), net, mask,
+				read_arp(), mgmt.enabled && mgmt.lan_access) : []
+	};
 }
 
 /* A LAN-side VLAN already using vid (sections made by zte-fttr-mgmt are ours) */
@@ -710,6 +797,14 @@ const methods = {
 					});
 				}
 			}
+
+			/* Web UI address of each slave (LAN, or management VLAN for ZWRT) */
+			const web_by_sn = {};
+			for (let s in slaves_of(uci, mgmt, daemon?.onus).slaves)
+				if (s.sn && s.web)
+					web_by_sn[s.sn] = s.web;
+			for (let o in onus)
+				o.web = web_by_sn[o.sn] ?? { ip: '', path: '/', source: '' };
 
 			const up_pon = query_upstream_pon(uci);
 			const rogue_alarm = !!daemon?.rogue_alarm;
@@ -1019,11 +1114,10 @@ const methods = {
 			const uci = cursor();
 			uci.load('zte_fttr');
 			const mgmt = mgmt_config(uci);
-			const plen = mask_prefix(mgmt.netmask);
-			const mask = (0xffffffff << (32 - plen)) & 0xffffffff;
-			const net = ip4_int(mgmt.ipaddr) & mask;
-
-			const all = read_leases(uci);
+			const daemon = (uci.get('zte_fttr', 'global', 'enabled') == '1') ?
+				bus_call('zte.fttr', 'status') : null;
+			const so = slaves_of(uci, mgmt, daemon?.onus);
+			const net = so.net, mask = so.mask, all = so.all;
 			const leases = [];
 			for (let l in all) {
 				if ((l.ipn & mask) != net || length(leases) >= MGMT_MAX_LEASES)
@@ -1034,10 +1128,7 @@ const methods = {
 			for (let l in leases)
 				delete l.ipn;
 
-			const daemon = (uci.get('zte_fttr', 'global', 'enabled') == '1') ?
-				bus_call('zte.fttr', 'status') : null;
-			const slaves = (type(daemon?.onus) == 'array') ?
-				mgmt_slaves(daemon.onus, all, parse_fttr_fdb(readfile(FTTR_FDB_PATH)), net, mask) : [];
+			const slaves = so.slaves;
 
 			const st = bus_call('network.interface.fttr_mgmtdn', 'status');
 			return {

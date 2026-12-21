@@ -35,6 +35,7 @@ return view.extend({
 		});
 
 		var errEl = E('div', { 'class': 'alert-message danger', 'style': 'display:none;margin-bottom:10px;' });
+		var webUrl = api.onuWebUrl(onu);
 
 		/* Request_Password reply as the slave sent it (text + hex) */
 		var pwRow = (onu.password != null || onu.password_replies != null) ?
@@ -52,6 +53,8 @@ return view.extend({
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '终端型号 / GEM'), E('span', {}, [ (onu.model || '-') + ' (GEM: ' + (onu.data_gem || '-') + ')' ]) ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '从光猫光功率'), E('span', {}, [ '收光 (RX): ' + api.fmtDbm(onu.onu_rx_dbm) + ' / 发光 (TX): ' + api.fmtDbm(onu.onu_tx_dbm), api.opticalFixMark(onu) ]) ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '在线时长'), E('span', {}, onu.online ? api.fmtUptime(onu.uptime_s) : '离线') ]),
+					(onu.online && webUrl) ? E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '管理页面'),
+						E('a', { 'href': webUrl, 'target': '_blank', 'rel': 'noopener noreferrer', 'style': 'font-family:var(--zfttr-mono);' }, [ webUrl ]) ]) : '',
 					pwRow,
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '房间/位置别名'), aliasInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '加入准入白名单'), wlCheck ])
@@ -142,6 +145,7 @@ return view.extend({
 		var rows = onus.map(function(o) {
 			var stInfo = api.fmtOnuState(o.state, o.blocked);
 			var rxSt = o.online ? api.rxPowerStatus(o.onu_rx_dbm) : null;
+			var webUrl = api.onuWebUrl(o);
 			return E('tr', {}, [
 				E('td', {}, o.onu_id >= 0 ? ('#' + o.onu_id) : '-'),
 				E('td', {}, E('strong', {}, [ String(o.display_name || o.alias || o.sn || '-') ])),
@@ -156,14 +160,24 @@ return view.extend({
 				]),
 				E('td', {}, [ E('span', {}, api.fmtDbm(o.onu_tx_dbm)), api.opticalFixMark(o) ]),
 				E('td', {}, o.online ? api.fmtUptime(o.uptime_s) : '-'),
-				E('td', {}, E('button', {
-					'type': 'button',
-					'class': 'zfttr-btn',
-					'click': function() {
-						self.selectedSn = o.sn;
-						self.openOnuModal(o, container);
-					}
-				}, '详情/编辑'))
+				E('td', {}, [
+					E('button', {
+						'type': 'button',
+						'class': 'zfttr-btn',
+						'click': function() {
+							self.selectedSn = o.sn;
+							self.openOnuModal(o, container);
+						}
+					}, '详情/编辑'),
+					(o.online && webUrl) ? E('a', {
+						'class': 'zfttr-btn',
+						'style': 'margin-left:6px;',
+						'href': webUrl,
+						'target': '_blank',
+						'rel': 'noopener noreferrer',
+						'title': webUrl
+					}, [ '管理页面' ]) : ''
+				])
 			]);
 		});
 

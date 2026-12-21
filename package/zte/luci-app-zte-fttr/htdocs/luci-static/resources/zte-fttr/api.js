@@ -25,6 +25,21 @@ function isGenericOnuName(val) {
 	return /^(FTTR-ONU-\d+|ZTE[- ]FTTR[- ](Sub-)?ONU|Mesh Agent|ONU|已登记.*|-)$/i.test(s);
 }
 
+/* Dotted-quad IPv4 only */
+function validIPv4(ip) {
+	var s = String(ip == null ? '' : ip);
+	return /^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$/.test(s) &&
+		s.split('.').every(function(o) { return Number(o) <= 255; });
+}
+
+/* Web UI of a slave: LuCI on ZWRT, / on stock firmware; '' when unknown */
+function onuWebUrl(o) {
+	var w = (o && o.web) || {};
+	if (!validIPv4(w.ip))
+		return '';
+	return 'http://' + w.ip + (w.path === '/cgi-bin/luci/' ? '/cgi-bin/luci/' : '/');
+}
+
 function enrichDashboardWithZmesh(data, zmeshData) {
 	if (!data || !Array.isArray(data.onus) || data.onus.length === 0)
 		return data;
@@ -56,6 +71,14 @@ function enrichDashboardWithZmesh(data, zmeshData) {
 			((o.onu_id >= 0 && byOnuId[String(o.onu_id)]) ? byOnuId[String(o.onu_id)] : null);
 		if (!mn && o.online && onlineOnus.length === 1 && fttrNodes.length === 1)
 			mn = fttrNodes[0];
+
+		/* Address the Mesh agent reported (or zmesh resolved) wins */
+		if (mn && validIPv4(mn.ip)) {
+			var wPath = (o.web && o.web.path) || '/';
+			if (mn.fttr_zwrt === true || mn.proto === 'zmesh-ext' || mn.proto === 'owrt-ubus')
+				wPath = '/cgi-bin/luci/';
+			o.web = { ip: String(mn.ip), path: wPath, source: 'mesh' };
+		}
 
 		var rawModel = String(o.model || '').trim();
 		var zModel = mn ? String(mn.model || mn.product_name || '').trim() : '';
@@ -515,6 +538,8 @@ function confirmModal(title, message, confirmLabel, onConfirm, onCancel) {
 return baseclass.extend({
 	ensureCss: ensureCss,
 	getDashboard: getDashboard,
+	validIPv4: validIPv4,
+	onuWebUrl: onuWebUrl,
 	setGlobal: callSetGlobal,
 	setLoid: callSetLoid,
 	setReceiver: callSetReceiver,

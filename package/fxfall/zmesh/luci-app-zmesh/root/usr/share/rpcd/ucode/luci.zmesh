@@ -616,6 +616,211 @@ function read_dhcp_arp_maps() {
 	return { ip_by_mac, host_by_mac, arp_alive };
 }
 
+/*
+ * Web address of the FTTR slaves of a zte-fttrd master.
+ *
+ * zmeshd may not know a slave (not running, or the slave has not joined
+ * yet); the OMCI row then has only the ONU data of zte.fttr status. A ZWRT
+ * slave reports its PON MAC (mgmt_mac); its br-lan defaults to LA(PON MAC +
+ * 8) (zte-pon-tools 12-zte-pon-mac) and its LAN DHCP client-id is the
+ * DUID-LL of the PON MAC (13_zte-dhcp-duid-ll). Order: LAN address by that
+ * br-lan MAC (lease, then ARP), LAN lease by client-id, then the lease in the
+ * management VLAN when the LAN can reach it (as luci.zte_fttr does). A stock slave: the one LAN
+ * lease behind that ONU whose hostname holds the model.
+ */
+const FTTR_FDB_PATH = '/sys/kernel/debug/zx279133-fttr-fdb';
+const FTTR_FDB_FRESH_AGE = 300;
+const FTTR_FDB_MAX_AGE = 43200;
+
+/* Dotted quad -> integer, or null */
+function fttr_ip4(s) {
+	const m = match('' + (s ?? ''), /^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$/);
+	if (!m)
+		return null;
+	let n = 0;
+	for (let i = 1; i <= 4; i++) {
+		if (+m[i] > 255)
+			return null;
+		n = n * 256 + +m[i];
+	}
+	return n;
+}
+
+/* macaddr_setbit_la(macaddr_add(mac, n)), lower case; '' if mac is invalid */
+function fttr_mac_la_add(mac, n) {
+	if (!valid_mac(mac))
+		return '';
+	const b = map(split(lc(mac), ':'), (x) => hex(x));
+	const nic = (((b[3] << 16) | (b[4] << 8) | b[5]) + n) & 0xffffff;
+	return sprintf('%02x:%02x:%02x:%02x:%02x:%02x', b[0] | 0x02, b[1], b[2],
+		(nic >> 16) & 0xff, (nic >> 8) & 0xff, nic & 0xff);
+}
+
+/* Management VLAN of zte-fttrd (zte_fttr.mgmt, same defaults as luci.zte_fttr) */
+function fttr_mgmt_net(uci) {
+	uci.load('zte_fttr');
+	const m = uci.get_all('zte_fttr', 'mgmt') || {};
+	const ipn = fttr_ip4(m.ipaddr) ?? fttr_ip4('172.31.254.1');
+	let maskn = fttr_ip4(m.netmask);
+	let len = 0;
+	if (maskn != null)
+		while (len < 32 && (maskn & (0x80000000 >> len)) != 0)
+			len++;
+	if (maskn == null || len == 0 || (((0xffffffff << (32 - len)) & 0xffffffff) != maskn))
+		maskn = fttr_ip4('255.255.255.0');
+	return {
+		reachable: m.enabled == '1' && m.lan_access != '0',
+		net: ipn & maskn,
+		mask: maskn
+	};
+}
+
+/* Leases (with client-id), ARP and the FTTR FDB, for fttr_onu_web() */
+function fttr_read_web_maps() {
+	const leases = [];
+	for (let line in split(readfile('/tmp/dhcp.leases') || '', '\n')) {
+		const c = split(trim(line), /[ \t]+/);
+		if (length(c) < 4 || !valid_mac(c[1]) || fttr_ip4(c[2]) == null)
+			continue;
+		push(leases, {
+			ip: c[2], ipn: fttr_ip4(c[2]), mac: lc(c[1]),
+			host: (c[3] == '*') ? '' : c[3],
+			cid: lc(c[4] ?? '')
+		});
+	}
+	const arp = [];
+	let first = true;
+	for (let line in split(readfile('/proc/net/arp') || '', '\n')) {
+		if (first) {
+			first = false;
+			continue;
+		}
+		const c = split(trim(line), /[ \t]+/);
+		if (length(c) >= 4 && c[2] != '0x0' && valid_mac(c[3]) && fttr_ip4(c[0]) != null)
+			push(arp, { ip: c[0], ipn: fttr_ip4(c[0]), mac: lc(c[3]) });
+	}
+	const fdb_text = readfile(FTTR_FDB_PATH);
+	let fdb = null;
+	if (fdb_text != null) {
+		fdb = [];
+		for (let line in split(fdb_text, '\n')) {
+			const m = match(trim(line), /^([0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5})[ \t]+vid=([0-9]+)[ \t]+gem=0x([0-9a-fA-F]{1,4})[ \t]+onu=([0-9]+)([ \t]+age=([0-9]+))?([ \t]|$)/);
+			if (!m)
+				continue;
+			const age = (m[7] != null) ? +m[7] : 0;
+			if (age <= FTTR_FDB_MAX_AGE)
+				push(fdb, { mac: lc(m[1]), vid: +m[3], gem: hex(m[4]), onu: +m[5], age: age });
+		}
+	}
+	return { leases, arp, fdb };
+}
+
+/* Model names to look for in a stock slave's hostname */
+function fttr_model_keys(model) {
+	const keys = [];
+	const m = trim('' + (model ?? ''));
+	if (!length(m) || m == 'ZTE-FTTR-ONU')
+		return keys;
+	const whole = replace(lc(m), /[^0-9a-z]/g, '');
+	if (length(whole) >= 4)
+		push(keys, whole);
+	const words = filter(split(m, /[^0-9A-Za-z]+/), (w) => length(w));
+	const last = lc(words[length(words) - 1] ?? '');
+	if (length(words) > 1 && length(last) >= 4 && !(last in keys))
+		push(keys, last);
+	return keys;
+}
+
+/*
+ * { ip, path, source, zwrt, lan_mac } for one zte.fttr ONU; ip '' if none.
+ * source: lan (by the br-lan MAC), lan-duid (by client-id), mgmt, stock-lan.
+ */
+function fttr_onu_web(o, maps, mg) {
+	const res = { ip: '', path: '/', source: '', zwrt: false, lan_mac: '' };
+	if (type(o) != 'object')
+		return res;
+	const in_mgmt = (ipn) => (ipn & mg.mask) == mg.net;
+	const onu_id = (type(o.onu_id) == 'int') ? o.onu_id : -1;
+	const data_gem = (type(o.data_gem) == 'int') ? o.data_gem : 0;
+	let behind = null;
+	if (maps.fdb != null) {
+		behind = {};
+		for (let e in maps.fdb)
+			if (e.vid == 0 && ((onu_id >= 0 && e.onu == onu_id) || (data_gem > 0 && e.gem == data_gem)))
+				if (behind[e.mac] == null || e.age < behind[e.mac])
+					behind[e.mac] = e.age;
+	}
+
+	if (o.zwrt === true || o.zwrt === 1) {
+		res.zwrt = true;
+		res.path = '/cgi-bin/luci/';
+		const pmac = valid_mac(o.mgmt_mac) ? lc(o.mgmt_mac) : '';
+		if (!length(pmac))
+			return res;
+		/* br-lan at its default MAC (exact, so no FDB check: it may be
+		 * learned on a copper port or have aged out of the FTTR FDB)
+		 */
+		const brmac = fttr_mac_la_add(pmac, 8);
+		for (let l in maps.leases)
+			if (l.mac == brmac && !in_mgmt(l.ipn)) {
+				res.ip = l.ip; res.source = 'lan'; res.lan_mac = brmac;
+				return res;
+			}
+		for (let a in maps.arp)
+			if (a.mac == brmac && !in_mgmt(a.ipn)) {
+				res.ip = a.ip; res.source = 'lan'; res.lan_mac = brmac;
+				return res;
+			}
+		/* br-lan MAC changed: the LAN lease carries the PON MAC in its
+		 * DUID-LL (00:03:00:01:<mac>) or DUID-LLT (00:01:00:01:<time>:<mac>)
+		 */
+		for (let l in maps.leases) {
+			if (in_mgmt(l.ipn))
+				continue;
+			const m = match(':' + l.cid, /:00:(03:00:01|01:00:01(:[0-9a-f]{2}){4}):([0-9a-f]{2}(:[0-9a-f]{2}){5})$/);
+			if (m && m[3] == pmac) {
+				res.ip = l.ip; res.source = 'lan-duid'; res.lan_mac = l.mac;
+				return res;
+			}
+		}
+		/* Management VLAN, only if a LAN browser can reach it */
+		const st = o.mgmt_state;
+		if (mg.reachable && (st == null || st == 'provisioned' || st == 'probing'))
+			for (let l in maps.leases)
+				if (l.mac == pmac && in_mgmt(l.ipn)) {
+					res.ip = l.ip; res.source = 'mgmt';
+					return res;
+				}
+		return res;
+	}
+
+	/* Stock slave: one LAN lease behind the ONU whose hostname holds the model */
+	if (behind == null)
+		return res;
+	const keys = fttr_model_keys(o.model);
+	if (!length(keys))
+		return res;
+	const hits = [];
+	const seen = {};
+	for (let l in maps.leases) {
+		if (behind[l.mac] == null || seen[l.mac] || in_mgmt(l.ipn))
+			continue;
+		seen[l.mac] = true;
+		const h = replace(lc(l.host), /[^0-9a-z]/g, '');
+		for (let k in keys)
+			if (length(h) && index(h, k) >= 0) {
+				push(hits, { ip: l.ip, mac: l.mac, age: behind[l.mac] });
+				break;
+			}
+	}
+	const fresh = filter(hits, (h) => h.age <= FTTR_FDB_FRESH_AGE);
+	const pick = (length(fresh) == 1) ? fresh[0] : ((!length(fresh) && length(hits) == 1) ? hits[0] : null);
+	if (pick) {
+		res.ip = pick.ip; res.source = 'stock-lan'; res.lan_mac = pick.mac;
+	}
+	return res;
+}
+
 function read_bridge_fdb(bridge) {
 	const port_by_mac = {};
 	if (!match('' + (bridge ?? ''), /^[A-Za-z0-9_.-]{1,24}$/))
@@ -1896,6 +2101,8 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 			const mesh_by_sn = {};
 			const mesh_by_mac = {};
 			const merged_ids = {};
+			const fttr_maps = fttr_read_web_maps();
+			const fttr_mg = fttr_mgmt_net(uci);
 			for (let mn in nodes) {
 				if (mn.node_id == ctrl_mac)
 					continue;
@@ -1911,9 +2118,15 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 					mesh_by_mac[am_lc] = mn;
 			}
 			const pending_onus = [];
-			const apply_fttr_match = function(matched, o, sn_clean, is_on, onu_rx, onu_tx, olt_rx, health, raw_unis, build_fttr_ports) {
+			const apply_fttr_match = function(matched, o, sn_clean, is_on, onu_rx, onu_tx, olt_rx, health, raw_unis, build_fttr_ports, web) {
 				merged_ids[matched.node_id] = true;
 				matched.fttr_merged = true;
+				/* An address the agent reported (or its al_mac lease) wins */
+				matched.fttr_zwrt = !!web.zwrt || matched.proto == 'zmesh-ext';
+				if (!length(matched.ip || '') && length(web.ip)) {
+					matched.ip = web.ip;
+					matched.ip_source = web.source;
+				}
 				matched.fttr_sn = sn_clean;
 				matched.fttr_onu_id = o.onu_id;
 				matched.fttr_state = o.state || (is_on ? 'ONLINE' : 'OFFLINE');
@@ -2020,13 +2233,18 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 					return out_ports;
 				};
 
+				const web = fttr_onu_web(o, fttr_maps, fttr_mg);
 				const omac_lc = lc(trim('' + (o.mac || '')));
-				const matched = mesh_by_sn[sn_lc] || (length(omac_lc) >= 12 ? mesh_by_mac[omac_lc] : null) || null;
+				/* A ZWRT slave's agent uses its br-lan MAC as AL MAC */
+				const brmac = (o.zwrt === true || o.zwrt === 1) ? fttr_mac_la_add(o.mgmt_mac, 8) : '';
+				const matched = mesh_by_sn[sn_lc] || (length(omac_lc) >= 12 ? mesh_by_mac[omac_lc] : null) ||
+					(length(web.lan_mac) ? mesh_by_mac[web.lan_mac] : null) ||
+					(length(brmac) ? mesh_by_mac[brmac] : null) || null;
 				if (matched && !merged_ids[matched.node_id]) {
-					apply_fttr_match(matched, o, sn_clean, is_on, onu_rx, onu_tx, olt_rx, health, raw_unis, build_fttr_ports);
+					apply_fttr_match(matched, o, sn_clean, is_on, onu_rx, onu_tx, olt_rx, health, raw_unis, build_fttr_ports, web);
 				} else if (!matched) {
 					push(pending_onus, {
-						o, sn_clean, sn_lc, is_on, onu_rx, onu_tx, olt_rx, health, raw_unis, build_fttr_ports
+						o, sn_clean, sn_lc, is_on, onu_rx, onu_tx, olt_rx, health, raw_unis, build_fttr_ports, web
 					});
 				}
 			}
@@ -2041,7 +2259,7 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 			for (let po in pending_onus) {
 				if (po.is_on && fb_idx < length(unmatched_fttr_nodes)) {
 					const matched = unmatched_fttr_nodes[fb_idx++];
-					apply_fttr_match(matched, po.o, po.sn_clean, po.is_on, po.onu_rx, po.onu_tx, po.olt_rx, po.health, po.raw_unis, po.build_fttr_ports);
+					apply_fttr_match(matched, po.o, po.sn_clean, po.is_on, po.onu_rx, po.onu_tx, po.olt_rx, po.health, po.raw_unis, po.build_fttr_ports, po.web);
 					continue;
 				}
 				const o = po.o;
@@ -2060,7 +2278,10 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 					hostname: o.alias || `FTTR-ONU-${o.onu_id || 1}`,
 					name: o.alias || `FTTR-ONU-${o.onu_id || 1}`,
 					alias: o.alias || `FTTR-ONU-${o.onu_id || 1}`,
-					ip: '',
+					ip: po.web.ip,
+					ip_source: po.web.source,
+					fttr_zwrt: po.web.zwrt,
+					lan_mac: po.web.lan_mac,
 					hops: 1,
 					online: is_on,
 					blocked: !!o.blocked,

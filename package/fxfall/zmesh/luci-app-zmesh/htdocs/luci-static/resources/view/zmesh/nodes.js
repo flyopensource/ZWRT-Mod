@@ -538,7 +538,7 @@ return view.extend({
 			var isOem = api.isOemStockProto(n.proto);
 			var isTpEasyMesh = (n.proto === 'tplink-easymesh' || n.proto === 'easymesh');
 			var isExtAp = (n.proto === 'ext-ap');
-			var nodeAdminUrl = !isLocal ? api.formatHostUrl(n.ip, isOem ? '/' : '/cgi-bin/luci/') : '';
+			var nodeAdminUrl = !isLocal ? api.formatHostUrl(n.ip, api.nodeWebPath(n)) : '';
 
 			var isOnline = isLocal || (n.online !== false && !n.blocked);
 			var isFttr = !!(n.fttr_merged || n.is_fttr_onu || n.backhaul_type === 'fttr');

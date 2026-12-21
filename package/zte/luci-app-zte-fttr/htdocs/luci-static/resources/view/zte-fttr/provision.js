@@ -234,15 +234,18 @@ return view.extend({
 		var slaveAddr = function(s) {
 			if (!s.zwrt)
 				return lanAddr(s.lan);
+			/* 从光猫自己的局域网地址（br-lan） */
+			var ownLan = validIp(s.lan_address) ? E('div', {}, [ '局域网地址：', ipLink(s.lan_address),
+				E('span', { 'style': 'color:var(--zfttr-muted);' }, [ s.lan_mac ? ' · ' + s.lan_mac : '' ]) ]) : '';
 			if (s.address)
-				return E('div', {}, [ ipLink(s.address), s.hostname ? E('span', { 'style': 'color:var(--zfttr-muted);' }, [ ' · ' + s.hostname ]) : '' ]);
+				return E('div', {}, [ E('div', {}, [ ipLink(s.address), s.hostname ? E('span', { 'style': 'color:var(--zfttr-muted);' }, [ ' · ' + s.hostname ]) : '' ]), ownLan ]);
 			/* 没有管理地址：说明原因，再给局域网查找的结果 */
 			var pending = !s.mgmt_state || s.mgmt_state === 'provisioned' || s.mgmt_state === 'probing';
 			var why = !pending ? '' : !s.mgmt_mac ? '从光猫未上报 PON MAC' :
 				s.mgmt_state === 'provisioned' ? '已下发，等待管理子网 DHCP 租约' : '管理子网内暂无租约';
 			return E('div', {}, [
 				why ? E('div', { 'style': 'color:var(--zfttr-muted);' }, why) : '',
-				s.lan ? lanAddr(s.lan) : ''
+				ownLan || (s.lan ? lanAddr(s.lan) : '')
 			]);
 		};
 		var slRows = (mlSlaves || []).map(function(s) {

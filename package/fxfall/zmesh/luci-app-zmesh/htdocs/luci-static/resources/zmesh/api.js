@@ -342,6 +342,16 @@ function formatHostUrl(ip, path) {
 	return '';
 }
 
+/* Web UI path of a node: LuCI on OpenWrt/ZWRT nodes, / on stock firmware
+ * (an FTTR slave known only from OMCI is stock unless zte-fttrd saw ZWRT)
+ */
+function nodeWebPath(node) {
+	var n = node || {};
+	if (isOemStockProto(n.proto) || (n.proto === 'fttr-omci' && n.fttr_zwrt !== true))
+		return '/';
+	return '/cgi-bin/luci/';
+}
+
 function formatControllerUrl(ip) {
 	return formatHostUrl(ip, '/cgi-bin/luci/admin/network/zmesh');
 }
@@ -1464,6 +1474,7 @@ return baseclass.extend({
 	protoTag: protoTag,
 	backhaulLabel: backhaulLabel,
 	formatHostUrl: formatHostUrl,
+	nodeWebPath: nodeWebPath,
 	formatControllerUrl: formatControllerUrl,
 	confirmModal: confirmModal,
 	renderPortStrip: renderPortStrip,

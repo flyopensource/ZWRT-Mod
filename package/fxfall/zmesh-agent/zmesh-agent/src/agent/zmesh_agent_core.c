@@ -255,6 +255,7 @@ zmesh_err_t zmesh_agent_apply_intent(struct zmesh_agent_ctx *ag,
 	if (rc == ZMESH_OK) {
 		ag->intents_applied++;
 		ag->configured = true;
+		ag->controller_new = false;
 		(void)zmesh_agent_refresh_telemetry(ag);
 	}
 	return rc;
@@ -394,10 +395,14 @@ zmesh_err_t zmesh_agent_rollback(struct zmesh_agent_ctx *ag, uint32_t tx_id,
  * and the same messages from any other MAC are rejected while the pin is live.
  * Once the pinned controller has been silent for ZMESH_AGENT_CTRL_PIN_TIMEOUT_MS
  * the pin is stale: another controller may take it over with a Response/Renew,
- * and nothing else changes. controller_mac is kept, because a configured agent
- * sends no more Searches: if the pin were dropped, the same controller coming
- * back after a reboot could not steer until its next Renew. Any frame from it
- * makes the pin live again.
+ * and nothing else changes. controller_mac is kept, so the same controller
+ * coming back can steer at once: any frame from it makes the pin live again.
+ *
+ * While the pin is stale the agent searches again (zmesh_agent_needs_search):
+ * a controller sends its Renew only at start and on a sync, so the one of a
+ * replacement that started before the timeout was rejected and is not
+ * repeated. After a takeover it goes on until the new controller has sent a
+ * config, since its WSC gate may refuse the M1 until a pairing window opens.
  */
 static bool pin_blocks(const struct zmesh_agent_ctx *ag, const uint8_t src_mac[6])
 {
@@ -408,6 +413,8 @@ static bool pin_blocks(const struct zmesh_agent_ctx *ag, const uint8_t src_mac[6
 static void pin_controller(struct zmesh_agent_ctx *ag, const uint8_t src_mac[6],
 			   uint64_t now_ms)
 {
+	if (ag->controller_pinned && memcmp(ag->controller_mac, src_mac, 6U) != 0)
+		ag->controller_new = true;
 	memcpy(ag->controller_mac, src_mac, 6U);
 	ag->controller_pinned    = true;
 	ag->controller_pin_stale = false;
@@ -427,6 +434,24 @@ void zmesh_agent_expire_controller_pin(struct zmesh_agent_ctx *ag)
 {
 	if (ag && ag->controller_pinned)
 		ag->controller_pin_stale = true;
+}
+
+void zmesh_agent_release_controller(struct zmesh_agent_ctx *ag)
+{
+	if (!ag)
+		return;
+	zmesh_agent_expire_controller_pin(ag);
+	/*
+	 * The unit's own Wi-Fi comes back (an FTTR unbind also resets the names)
+	 * while this process stays: a later rejoin has to ask for the config again.
+	 */
+	ag->configured = false;
+}
+
+bool zmesh_agent_needs_search(const struct zmesh_agent_ctx *ag)
+{
+	return ag && (!ag->configured || ag->controller_new ||
+		      (ag->controller_pinned && ag->controller_pin_stale));
 }
 
 void zmesh_agent_tick(struct zmesh_agent_ctx *ag, uint64_t now_ms)

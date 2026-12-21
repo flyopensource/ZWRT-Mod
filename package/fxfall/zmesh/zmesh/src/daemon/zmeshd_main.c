@@ -5228,5 +5228,6 @@ static void zmeshd_no_main_keep_refs(void)
 	(void)zmeshd_load_cluster_ft_state;
 	(void)zmeshd_reconcile_11k_neighbors;
 	(void)zmeshd_run_roam_arbitrator_tick;
+	(void)enrolled_load;
 }
 #endif /* !ZMESHD_NO_MAIN */

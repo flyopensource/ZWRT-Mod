@@ -325,7 +325,7 @@ return view.extend({
 				}).then(function(r) {
 					saveBtn.removeAttribute('disabled');
 					if (r && r.ok === false)
-						ui.addTimeLimitedNotification(null, E('p', {}, r.error), 4000, 'danger');
+						ui.addTimeLimitedNotification(null, E('p', {}, [ String(r.error || '') ]), 4000, 'danger');
 					else if (!wantOn)
 						ui.addTimeLimitedNotification(null, E('p', {}, _('Mesh service disabled; background daemon stopped')), 3000, 'notice');
 					else

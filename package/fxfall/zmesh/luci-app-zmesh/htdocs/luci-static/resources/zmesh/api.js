@@ -314,7 +314,7 @@ function svgEl(tag, attrs, children) {
 }
 
 function pill(tone, text) {
-	return E('span', { 'class': 'zmesh-pill zmesh-pill-' + tone }, text);
+	return E('span', { 'class': 'zmesh-pill zmesh-pill-' + tone }, [ String(text == null ? '' : text) ]);
 }
 
 function formatHostUrl(ip, path) {
@@ -1010,9 +1010,9 @@ function renderPortStrip(ports) {
 			'title': titleTip
 		}, [
 			E('span', { 'class': 'zmesh-port-dot' }),
-			E('strong', {}, p.label || p.ifname || ('LAN' + (p.slot || ''))),
-			roleTxt ? E('span', { 'class': 'zmesh-port-role' }, roleTxt) : '',
-			E('span', {}, spdTxt)
+			E('strong', {}, [ String(p.label || p.ifname || ('LAN' + (p.slot || ''))) ]),
+			roleTxt ? E('span', { 'class': 'zmesh-port-role' }, [ String(roleTxt) ]) : '',
+			E('span', {}, [ String(spdTxt) ])
 		]);
 	}));
 }
@@ -1219,8 +1219,8 @@ function openClientActionModal(client, currentNode, allNodes, onDone, onCancel) 
 			E('div', { 'class': 'zmesh-modal' }, [
 				errEl,
 				E('div', { 'class': 'zmesh-sub', 'style': 'margin-bottom:10px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;' }, [
-					E('span', { 'style': 'font-family:var(--zmesh-mono);' }, 'MAC: ' + (c.mac || '-') + ' | IP: ' + (c.ip || '-')),
-					E('span', {}, (_('| Current Node:') + ' ') + (curNode.alias || curNode.hostname || curNode.node_id || '-'))
+					E('span', { 'style': 'font-family:var(--zmesh-mono);' }, [ 'MAC: ' + (c.mac || '-') + ' | IP: ' + (c.ip || '-') ]),
+					E('span', {}, [ (_('| Current Node:') + ' ') + (curNode.alias || curNode.hostname || curNode.node_id || '-') ])
 				].concat(renderClientBandPills(c))),
 				mapEl,
 				E('div', { 'class': 'button-row', 'style': 'display:flex;gap:8px;justify-content:flex-end;align-items:center;flex-wrap:wrap;margin-top:14px;' }, [
@@ -1292,7 +1292,7 @@ function confirmModal(title, message, confirmLabel, onConfirm, onCancel) {
 	ui.showModal(title || _('Confirm Action'), [
 		E('div', { 'class': 'zmesh-modal' }, [
 			errEl,
-			E('p', { 'style': 'margin:0 0 14px;white-space:pre-line;line-height:1.55;' }, message || ''),
+			E('p', { 'style': 'margin:0 0 14px;white-space:pre-line;line-height:1.55;' }, [ String(message || '') ]),
 			E('div', { 'class': 'button-row', 'style': 'display:flex;gap:8px;justify-content:flex-end;margin-top:14px;' }, [
 				cancelBtn,
 				okBtn

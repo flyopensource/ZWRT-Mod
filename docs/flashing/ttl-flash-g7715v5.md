@@ -81,4 +81,4 @@ PON 使用注意：
 
 ---
 
-规范参考：[新机型与 PR 规范](new-device-and-pr-guide.md)。
+规范参考：[新机型与 PR 规范](../development/new-device-and-pr-guide.md) · [刷机总览](README.md)。

@@ -5,6 +5,9 @@
 - **硬件规格**：`ZX279133`（双核 A53 @ 1 GHz）、512 MiB DDR、256 MiB 并行 Denali NAND（Toshiba `TC58BVG1S3HTA00`，128 KiB 擦除块 / 2 KiB 页 / 64 B OOB，ECC step 512 / 4 bit）、Combo PON（GPON / XG-PON，双 BOSA）+ 1× 2.5G (`Motorcomm YT8821` @ MDIO1 PHY5，挂 `ZX279201A` 伴随桥) + 3× 1G + FTTR 下行 mini-OLT (`UX3326C`) + 16-bit 面板移位 LED + MT7916 Wi-Fi 6
 - **引导特点**：**`zxboot-ubi` 零环境变量修改方案**。原厂 `zxboot` 读取 `others+0x400000` 的 `ZXICVID`（SOFT VID）拼出 `#conf@<id>` 选中纯 FIT 配置节点。本机实测 `ZXIC SOFT VID: 0x02080002`（U-Boot 同时打印 `the phy_id is 0x2080002`），FIT 内已生成 `conf@02080002` / `conf@2080002` 及 `conf@133` 回退节点。
 
+> [!IMPORTANT]
+> **当前主线构建状态（`IMAGES :=`）**：为保障刷机安全，`cmdc_dcmg150.mk` 当前默认**仅编译产出 `initramfs.itb` 内存引导包**，暂缓默认产出 `squashfs-sysupgrade.bin`，待真机完整持久化升级、回退与 `zwrt-ppu-selftest` 报告确认后放开。下述持久化步骤供本地取消 `IMAGES :=` 验证时参考。
+
 > [!NOTE]
 > DCMG150 的 2.5G 与 FTTR 硬件按 **ZTE G7615AV5** 同构：`Motorcomm YT8821`（C45，PHY ID `0x4f51ea19`）位于 MDIO1 PHY5，挂在 `ZX279201A` 伴随桥的 RJ45 XMAC3（2500BASE-X），伴随桥经 SSP0 接入 SoC、innerport XMAC0 走 10GBASE-R；下行 FTTR 由 `UX3326C`（gpio0.9/0.10，`zte-fttrd`）驱动。早期"直连 XMAC0/XPCS0、无伴随桥"的假设已被原厂 U-Boot 日志（`zx279201 outerphy_name:[phy_YT8821] ... outerphy_address:[5]`）推翻，本 profile 已按伴随桥方案修正。GPON 上行 BOSA 为 `ZX279511`（主 `i2c-pon` 总线 0x51），`UX3326C` 只负责 FTTR 下行。
 

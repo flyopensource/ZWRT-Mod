@@ -453,8 +453,7 @@ const char *ux3326_cal_file_name(const struct ux3326_ctx *b)
 static void ux3326_cache_cal_tmp(const struct ux3326_ctx *b,
 				 const struct ux3326_cal_desc *d)
 {
-	int cfd = open(d->cache_tmp,
-		       O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	int cfd = open(d->cache_tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 
 	if (cfd < 0)
 		return;
@@ -509,21 +508,15 @@ static void ux3326_put_le_double(uint8_t *p, double v)
  * (static init programming, CRC reporting, DDM decoding) works as on
  * boards that do carry the binary blob.  DDM conversion coefficients use
  * the same generic fallbacks as ux3326_sample_ddm().
- *
- * Plain UX3326 only: the offsets and the CRC position below follow the
- * 1344-byte UX3326 blob layout, not the UX3326S one.
  */
 static bool ux3326_try_read_ini(const char *path, struct ux3326_ctx *b,
 				bool cache_tmp)
 {
-	FILE *fp;
+	FILE *fp = fopen(path, "r");
 	char line[256];
 	uint64_t seen = 0;
 	uint32_t crc;
 
-	if (b->chip != FTTR_BOB_UX3326)
-		return false;
-	fp = fopen(path, "r");
 	if (!fp)
 		return false;
 
@@ -587,16 +580,15 @@ static bool ux3326_try_read_ini(const char *path, struct ux3326_ctx *b,
 
 static int ux3326_load_cal_file(struct ux3326_ctx *b)
 {
-	static const char * const mtd_parts[] = {
-		"parameter tags", "parameter_tags", "tagparam", "GN25L95_datas", "usercfg", NULL
-	};
-	/* UX3326.ini fallbacks, plain UX3326 only (see ux3326_try_read_ini) */
 	static const char * const local_ini_cands[] = {
 		"/tagparam/UX3326.ini",
 		"/tagparam/GN28L95_datas_backup/UX3326.ini",
 		"/lib/firmware/zte/UX3326.ini",
 		"/etc/zte/UX3326.ini",
 		NULL
+	};
+	static const char * const mtd_parts[] = {
+		"parameter tags", "parameter_tags", "tagparam", "GN25L95_datas", "usercfg", NULL
 	};
 	static const char * const ini_rel_names[] = {
 		"GN28L95_datas_backup/UX3326.ini",
@@ -607,9 +599,12 @@ static int ux3326_load_cal_file(struct ux3326_ctx *b)
 		"UX3326.ini",
 		NULL
 	};
+
 	const struct ux3326_cal_desc *d = ux3326_cal_desc_of(b);
 	const char * const *local_cands = d->local_cands;
 	const char * const *rel_names = d->rel_names;
+	/* UX3326.ini holds the UX3326 register block only */
+	bool try_ini = b->chip == FTTR_BOB_UX3326;
 
 	if (b->cal_loaded)
 		return 0;
@@ -655,13 +650,16 @@ static int ux3326_load_cal_file(struct ux3326_ctx *b)
 					break;
 				}
 			}
-			for (int r = 0; !found && d == &ux3326_cal && ini_rel_names[r]; r++) {
-				char fp[256];
-				snprintf(fp, sizeof(fp), "%s/%s", mnt_dir, ini_rel_names[r]);
-				if (ux3326_try_read_ini(fp, b, true)) {
-					b->cal_name = ini_rel_names[r];
-					snprintf(b->cal_src, sizeof(b->cal_src), "mtdblock%d", idx);
-					found = true;
+			if (!found && try_ini) {
+				for (int r = 0; ini_rel_names[r]; r++) {
+					char fp[256];
+					snprintf(fp, sizeof(fp), "%s/%s", mnt_dir, ini_rel_names[r]);
+					if (ux3326_try_read_ini(fp, b, true)) {
+						b->cal_name = ini_rel_names[r];
+						snprintf(b->cal_src, sizeof(b->cal_src), "mtdblock%d", idx);
+						found = true;
+						break;
+					}
 				}
 			}
 			(void)umount(mnt_dir);
@@ -672,10 +670,10 @@ static int ux3326_load_cal_file(struct ux3326_ctx *b)
 	}
 
 	/* Last resort: default UX3326.ini shipped in rootfs (OEM oumifei values) */
-	for (int i = 0; d == &ux3326_cal && local_ini_cands[i]; i++) {
+	for (int i = 0; try_ini && local_ini_cands[i]; i++) {
 		if (ux3326_try_read_ini(local_ini_cands[i], b, true)) {
 			b->cal_name = local_ini_cands[i];
-			snprintf(b->cal_src, sizeof(b->cal_src), "file");
+			snprintf(b->cal_src, sizeof(b->cal_src), "ini");
 			return 0;
 		}
 	}

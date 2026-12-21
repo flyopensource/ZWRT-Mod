@@ -186,7 +186,7 @@ return view.extend({
 				var m = String(c.mac || '').toLowerCase();
 				if (m && !seenCli[m]) {
 					seenCli[m] = true;
-					onlineClientOpts.push(E('option', { 'value': m }, m + ' (' + (n.alias || n.hostname || n.node_id) + ')'));
+					onlineClientOpts.push(E('option', { 'value': m }, [ m + ' (' + (n.alias || n.hostname || n.node_id) + ')' ]));
 				}
 			});
 		});
@@ -229,7 +229,7 @@ return view.extend({
 			}
 			dom.content(aclTagsHost, E('div', { 'class': 'zmesh-mac-tags' }, aclMacs.map(function(m, idx) {
 				return E('span', { 'class': 'zmesh-mac-tag' }, [
-					E('span', {}, m),
+					E('span', {}, [ String(m) ]),
 					!isAgent ? E('button', {
 						'class': 'zmesh-btn zmesh-btn-sm',
 						'type': 'button',
@@ -274,10 +274,10 @@ return view.extend({
 						(drv === 'mtwifi' ? _('Wired / MWDS') :
 							(r0.supports_wds ? _('Wired / WDS') : _('EasyMesh / Wired'))))));
 			return E('tr', {}, [
-				E('td', {}, n.alias || n.hostname || n.node_id),
+				E('td', {}, [ String(n.alias || n.hostname || n.node_id) ]),
 				E('td', {}, api.pill('accent', api.protoTag(n))),
-				E('td', {}, bhCap),
-				E('td', {}, accel)
+				E('td', {}, [ String(bhCap) ]),
+				E('td', {}, [ String(accel) ])
 			]);
 		});
 
@@ -313,7 +313,7 @@ return view.extend({
 				}).then(function(r) {
 					saveAdvBtn.removeAttribute('disabled');
 					if (r && r.ok === false)
-						ui.addTimeLimitedNotification(null, E('p', {}, r.error), 4000, 'danger');
+						ui.addTimeLimitedNotification(null, E('p', {}, [ String(r.error || '') ]), 4000, 'danger');
 					else if (r && r.enabled === false)
 						ui.addTimeLimitedNotification(null, E('p', {}, _('Advanced settings saved (Mesh is disabled; will take effect once enabled)')), 3000, 'notice');
 					else
@@ -334,7 +334,7 @@ return view.extend({
 				api.meshAction({ cmd: 'oem_sniff', seconds: 30 }).then(function(r) {
 					sniffBtn.removeAttribute('disabled');
 					if (r && r.ok === false) {
-						ui.addTimeLimitedNotification(null, E('p', {}, r.error || _('Failed to start diagnostic capture')), 4000, 'danger');
+						ui.addTimeLimitedNotification(null, E('p', {}, [ String(r.error || _('Failed to start diagnostic capture')) ]), 4000, 'danger');
 						return;
 					}
 					ui.addTimeLimitedNotification(null, E('p', {}, _('Started 30s protocol handshake and wireless beacon capture')), 3000, 'notice');
@@ -383,10 +383,10 @@ return view.extend({
 						var stageDesc = String(e.stage || e.proto || e.ethertype || '-');
 						var noteDesc = String(e.detail || e.note || e.summary || '-');
 						return E('tr', {}, [
-							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, ageDesc),
-							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, String(e.src_mac || e.peer_mac || '-')),
-							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, stageDesc),
-							E('td', {}, noteDesc)
+							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, [ String(ageDesc) ]),
+							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, [ String(e.src_mac || e.peer_mac || '-') ]),
+							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, [ String(stageDesc) ]),
+							E('td', {}, [ String(noteDesc) ])
 						]);
 					}))
 				])
@@ -404,11 +404,11 @@ return view.extend({
 					E('tbody', {}, airList.map(function(a) {
 						var feat = [ a.candidate_type || a.vendor || '', a.wps_pbc ? 'WPS' : '' ].filter(Boolean).join(' · ') || '802.11 Beacon';
 						return E('tr', {}, [
-							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, String(a.bssid || '-')),
+							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, [ String(a.bssid || '-') ]),
 							E('td', {}, api.pill('purple', String(a.vendor || _('Unknown')))),
-							E('td', {}, String(a.ssid || _('(Hidden SSID)'))),
-							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, 'CH ' + String(a.channel || a.freq || '-') + (a.signal != null ? (' · ' + a.signal + 'dBm') : '')),
-							E('td', {}, feat)
+							E('td', {}, [ String(a.ssid || _('(Hidden SSID)')) ]),
+							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, [ 'CH ' + String(a.channel || a.freq || '-') + (a.signal != null ? (' · ' + a.signal + 'dBm') : '') ]),
+							E('td', {}, [ String(feat) ])
 						]);
 					}))
 				])

@@ -15,7 +15,7 @@ DEVICE_TYPE:=basic
 SCAN_DEPS = image/boards/*.mk image/boards/community/*.mk
 
 define Target/Description
-	Build images for the ZTE ZX279133 SoC family (routers and XGPON/10G-EPON ONUs).
+	Build images for the ZTE ZX279133 / ZX279132 SoC family (routers and XGPON/10G-EPON ONUs).
 endef
 
 include $(INCLUDE_DIR)/target.mk

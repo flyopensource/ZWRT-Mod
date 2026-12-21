@@ -36,7 +36,7 @@
 - **存放位置**：原厂 `/tmp` 仅 20 MB，`/var` 为 87 MB tmpfs，68 MB 的固件包请放在 **`/var/tmp/`**（重启后清空）。
 - **原厂 Web 不可用**：原厂 Web 管理后台上传 ZWRT 包会报“完整性校验失败”，不写槽；原厂 Web 上传接口没有槽位参数，`fw_flashing` 同样没有选槽参数，恒写非活动槽（A 运行时即 B 槽）。
 - **U-Boot 白名单**：打包器与 `zte-fwslot check` 都要求镜像内嵌 U-Boot 的 CRC 为已知可用版本（`patched7` / `patched8`），非白名单 U-Boot 会被拒绝；这是为了防止“包内自洽但 U-Boot 本身有问题”导致刷完起不来。
-- **外部打包文件（项目非开箱即用）**：仓库不包含 `sr7420-uboot.bin` / `sr7420-header.bin`；构建前必须自行准备并校验 SHA256：`sr7420-header.bin` `761b54a24178986ab8a84d26ea11e65caa0425da8023dd03bed4a997623c83d3`；`sr7420-uboot.bin`（patched8）`7210909f446a72b5644ada338a3f6fa8d879dda8db357cdf91d20bf08fca4797`。获取地址与构建方法见 `docs/sr7420.md`“一·补”节；通过 `SR7420_UBOOT_BIN` / `SR7420_HEADER_BIN` 传入，缺失时构建明确报错。
+- **外部打包文件（项目非开箱即用）**：仓库不包含 `sr7420-uboot.bin` / `sr7420-header.bin`；构建前必须自行准备并校验 SHA256：`sr7420-header.bin` `761b54a24178986ab8a84d26ea11e65caa0425da8023dd03bed4a997623c83d3`；`sr7420-uboot.bin`（patched8）`7210909f446a72b5644ada338a3f6fa8d879dda8db357cdf91d20bf08fca4797`。获取地址与构建方法见 [`sr7420.md`](sr7420.md)“一·补”节；通过 `SR7420_UBOOT_BIN` / `SR7420_HEADER_BIN` 传入，缺失时自动跳过 `sysupgrade.bin` 产出。
 - **网络与默认管理地址**：原厂地址以设备当前配置为准；ZWRT 默认使用标准路由模式：面板 WAN 口（DSA `wan`）运行 `network.wan`（DHCP + `wan6`），`br-lan` 包含 `eth4`（10G SFP+ LAN）与 `lan1`–`lan3`（Wi-Fi AP 起来后也会加入 `br-lan`），LAN 为 `192.168.1.1/24` 并启用 DHCP 服务器，默认管理地址为 `http://192.168.1.1`。旧 AP/桥接默认且 LAN 地址已自定义的安装保持原样。LuCI 默认 `root` 空密码可直接登录；dropbear SSH 会拒绝空密码登录，远程 SSH 前需先通过串口 console 或 LuCI 设置 root 密码（或预置 `/etc/dropbear/authorized_keys`）。
 - **默认无线配置**：v4.0 的 `wifi-scripts` 会按频段生成默认 SSID `ZWRT-2G` / `ZWRT-5G`（默认不预置 WPA 密钥，请首次登录 LuCI 后立即设置加密）；MLO 默认关闭，通过标准 `wireless` UCI 的 `mlo` 选项开启并 `wifi reload`。
 - 下文统一使用 `192.168.1.x` 示例（电脑 `192.168.1.100`、设备 `192.168.1.1`），操作时请替换为设备实际地址。

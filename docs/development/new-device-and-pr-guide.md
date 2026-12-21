@@ -1,6 +1,8 @@
-# ZWRT（v4.0 / `ZFP V4.0` `master` 主线）新机型适配与 Pull Request 提交标准规范
+# ZWRT（v4.0 / `ZFP V4.0` `next` 主线）新机型适配与 Pull Request 提交标准规范
 
-本文档定义向 ZWRT `master` 主线（**ZWRT v4.0**，Linux `7.3.x` + 四分区 `ZFP V4.0` 三层全栈硬件加速与双 SoC 微码平权架构 + 7 包域解耦用户态）提交 **新机型适配、驱动修复、用户态工具与 LuCI 插件 Pull Request（PR）** 的统一工程标准与验收门禁。
+**简体中文** | [English](new-device-and-pr-guide.en.md) · [返回项目首页](../../README.md) · [文档目录](../README.md)
+
+本文档定义向 ZWRT `next` 主线（**ZWRT v4.0**，Linux `7.3.9` + 四分区 `ZFP V4.0` 三层全栈硬件加速与双 SoC 微码平权架构 + 7 包域解耦用户态 + `ZX279131` 独立架构扩展）提交 **新机型适配、驱动修复、用户态工具与 LuCI 插件 Pull Request（PR）** 的统一工程标准与验收门禁。
 
 > [!IMPORTANT]
 > **提交 PR 前请先阅读本文档全文**。凡违反下述分区保护、文件隔离、补丁 `0-offset` 归口折叠或 PPU 指令槽 **「登记 → 注册 → 销毁」** 生命周期红线的 PR 将无法直接合入。
@@ -9,12 +11,12 @@
 
 ## 一、PR 准入分级与目标分支规则
 
-1. **目标分支**：所有面向 `ZWRT v4.0`（四分区 `ZFP V4.0` 架构 + 7 包解耦用户态）的功能、修复与新机型 PR 请统一提交至 **`master`** 主线分支。
+1. **目标分支**：所有面向 `ZWRT v4.0`（四分区 `ZFP V4.0` 架构 + 7 包解耦用户态）的功能、修复与新机型 PR 请统一提交至 **`next`** 主线分支。
 2. **三级审核通道（Green / Yellow / Red）**：
 
 | 通道等级 | 涉及目录范围 | 核心准入要求 |
 | :--- | :--- | :--- |
-| **Green 通道**<br>*（社区新机型独立准入，优先快速合入）* | 新增单板 `.dts`、`image/boards/community/<vendor>_<model>.mk`（可选附 `docs/ttl-flash-<model>.md`、`README.md`） | 构建系统自动通配加载，纯板级适配直接增加 `.dts` + `community/*.mk` 即可；**若同时需补充新外设驱动或通用功能（如新 BOSA 校准、新 PHY / SerDes 参数、通用特性等），允许按通用抽象原则同步新增或扩展公共模块**（建议将通用功能提交与单板提交分拆为独立 commit，严禁写死单板 `board_name` 硬编码）；提供原厂分区与硬件实测采集证据。 |
+| **Green 通道**<br>*（社区新机型独立准入，优先快速合入）* | 新增单板 `.dts`、`image/boards/community/<vendor>_<model>.mk`（或 `target/linux/zx279131/image/boards/*.mk`；可选附 `docs/flashing/ttl-flash-<model>.md`、`README.md` / `README.en.md`） | 构建系统自动通配加载，纯板级适配直接增加 `.dts` + `community/*.mk` 即可；**若同时需补充新外设驱动或通用功能（如新 BOSA 校准、新 PHY / SerDes 参数、通用特性等），允许按通用抽象原则同步新增或扩展公共模块**（建议将通用功能提交与单板提交分拆为独立 commit，严禁写死单板 `board_name` 硬编码）；提供原厂分区与硬件实测采集证据。 |
 | **Yellow 通道**<br>*（用户态包与 LuCI 插件）* | `package/zte/*`、`package/fxfall/*`、`feeds/luci/*` | 严格遵守 **7 包 × 9 独立原生 ELF** 职责边界（严禁跨包拷贝源码或重新耦合回单体 `zte-core`，热路径/常驻守护零 `libm`）；C11 代码开启 `-Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections` 零警告编译。 |
 | **Red 通道**<br>*（内核补丁、公共 `.dtsi`、`ZFP` 微码、`base-files`）* | `target/linux/zte/patches-7.3/*`、`*.dtsi`、`config-7.3`、`target/linux/zte/base-files/*`、`include/*` | 建议先提交 Issue 说明根因；全部内核补丁必须满足干净树 `patch -p1 -F0` **`100% 0-offset / 0-fuzz`**，既有驱动 Bug 修复必须**归口折叠回所属宿主补丁**（严禁堆叠 `7xx-fix-*` 杂糅补丁）；每次开发触碰 PPU 微码必须严格执行 **`ZFP` 指令槽「登记 → 注册 → 销毁」全生命周期闭环** 并通过全机型回归自检。 |
 
@@ -93,7 +95,7 @@
 	};
 
 	reserved-memory {
-		/* 若原厂 cmdline 含 patch=9ff70000 则必须保留；se-ddr @ 0x91000000 已由公共 dtsi 统一预留 */
+		/* 若原厂 cmdline 含 patch=9ff70000 则必须保留；16 MiB se-hash @ 0x90000000 已由公共 dtsi 统一预留（32 MiB se-ddr 已全系退役，切勿新增） */
 		secmon_reserved: buffer@9ff70000 {
 			reg = <0x0 0x9ff70000 0x0 0x00090000>;
 			no-map;
@@ -244,8 +246,8 @@ TARGET_DEVICES += vendor_modelname
    - `target/linux/zte/patches-7.3/` 下的所有补丁在执行 `make target/linux/{clean,prepare} QUILT=` 时必须 **零 offset、零 fuzz、零 warning**（`patch -p1 -F0` 一次全过）；严禁手改补丁行却不修正 `@@ -a,b +c,d @@` 计数头。
    - **归口折叠铁律**：针对既有 ZTE 驱动或子系统的 Bug 修复与微调，**必须直接折叠合并回该源码所属的宿主补丁**（如 `317`/`340`/`380`/`406`/`420`/`425`/`735`/`736`/`737`）并同步刷新下游补丁保持 `0-offset`，**严禁在补丁栈顶无序堆叠 `739-fix-*`、`740-fix-*` 等杂糅修补补丁**（仅全新独立外设驱动或正交特性子系统可按号段新增补丁）。
 4. **`ZFP` 四分区 PPU 指令槽「登记 → 注册 → 销毁」全生命周期强制闭环（每次触碰微码必逐条执行）**：
-   1. **第一步 · 登记（台账申请与四分区准入）**：凡新增、扩容、搬迁或释放任何 `PC 5272..12207` 微码，动代码前必须先填报 `ZFP` 四分区指令槽申请表，统一使用 `ZFP_*` / `zfp-*` 语义化命名（严禁使用未登记硬编码 `PC` 或新增 `D-23+` 旧代号），并同步更新仓库 [`README.md`](../README.md) `ZFP` 分区表与微码台账：
-      - **Zone G（`ZFP_GOLDEN_RESERVE_PC = 5748..8191`，空闲 `2,444+` 槽）最高级别冻结保护**：**唯有被 13-bit `CBR`/`BREG`（`0x0290`/`0x0298`/`0x0690`/`0x0698`）直接作为跳转目标且单模块 `<= 16` 槽（4 个基本块）的极小分发桩才可申请 Zone G**；凡可通过 16-bit `0x0108 BR/JMP`、`0x0110 CALL` 或 14-bit `SPA PORT_FLOW/PKT_TYPE` 到达的指令主体，**必须 100% 放入 `>= 8192` 扩展池**（**Zone E1 `9064..9323` / `9356..10799`** 通用协议转发，`9324..9355` 已由 4-Bulk DDR Miss-Chain 占用 / **Zone E2A `11336..11799`** Wi-Fi·SQM·伴侣口 / **Zone E2B `11880..12207`** 代理·TUN·隧道）。Zone E2A 按分段申请，各分段只在自己的范围内放代码并用 `static_assert` 守界（2026-12-19 lane 固定分配：`11336..11351` 保留（原计划给 kernel lane 746，746 没有占用任何槽）、`11352..11383` 组播（`zfp-fttr-mcgem` 11352..11359、实验性 `zfp-mcast-route` 11360..11383）、`11384..11447` fttr-olt-hw（755 已用 `11384..11403`，`11404..11447` 保留给 fttr-olt-hw）、`11448..11575` tunnel-hw（默认关闭的实验性 `zfp-6in4`：程序占 `11448..11539`，只在启用时写入；`11540..11575` 保留）、`11576..11607` wired-wan-hw、`11608..11671` av5-wifi-mesh（实验性 `zfp-l2b-wifi-iso`，783，默认关闭：程序占 `11608..11627`，只在启用时写入；`11628..11671` 保留）、`11672..11799` 预留）；有线/WAN 分段为 `11576..11607`（`ZFP_WIRED_WAN_START..END`，现有 `zfp-l2b-ut-ovf @ 11576..11579`）。
+   1. **第一步 · 登记（台账申请与四分区准入）**：凡新增、扩容、搬迁或释放任何 `PC 5272..12207` 微码，动代码前必须先填报 `ZFP` 四分区指令槽申请表，统一使用 `ZFP_*` / `zfp-*` 语义化命名（严禁使用未登记硬编码 `PC` 或新增 `D-23+` 旧代号），并同步更新仓库 [`docs/architecture/zfp-v4-acceleration.md`](../architecture/zfp-v4-acceleration.md) `ZFP` 分区表与微码台账：
+      - **Zone G（`ZFP_GOLDEN_RESERVE_PC = 5748..8191`，空闲 `2,444` 槽）最高级别冻结保护**：**唯有被 13-bit `CBR`/`BREG`（`0x0290`/`0x0298`/`0x0690`/`0x0698`）直接作为跳转目标且单模块 `<= 16` 槽（4 个基本块）的极小分发桩才可申请 Zone G**；凡可通过 16-bit `0x0108 BR/JMP`、`0x0110 CALL` 或 14-bit `SPA PORT_FLOW/PKT_TYPE` 到达的指令主体，**必须 100% 放入 `>= 8192` 扩展池**（**Zone E1 `9324..10799`** [避开 `ZX279132` `8956..9323` SE/SDT26 跳板与冷启序言；ZWRT-Mod 中 `9324..9355` 已由 4-Bulk DDR Miss-Chain 占用，空闲从 `9356` 起] 通用协议转发 / **Zone E2A `11328..11799`** [`11316..11327` 已分配 `zfp-fttr`；ZWRT-Mod 中 `zfp-fttr` 用到 `11335`，按分段从 `11336` 起申请] Wi-Fi·SQM·伴侣口·FTTR / **Zone E2B `11880..12207`** [328 槽] 代理·TUN·隧道）。ZWRT-Mod 的 Zone E2A 按分段申请，各分段只在自己的范围内放代码并用 `static_assert` 守界（2026-12-19 lane 固定分配：`11336..11351` 保留（原计划给 kernel lane 746，746 没有占用任何槽）、`11352..11383` 组播（`zfp-fttr-mcgem` 11352..11359、实验性 `zfp-mcast-route` 11360..11383）、`11384..11447` fttr-olt-hw（755 已用 `11384..11403`，`11404..11447` 保留给 fttr-olt-hw）、`11448..11575` tunnel-hw（默认关闭的实验性 `zfp-6in4`：程序占 `11448..11539`，只在启用时写入；`11540..11575` 保留）、`11576..11607` wired-wan-hw、`11608..11671` av5-wifi-mesh（实验性 `zfp-l2b-wifi-iso`，783，默认关闭：程序占 `11608..11627`，只在启用时写入；`11628..11671` 保留）、`11672..11799` 预留）；有线/WAN 分段为 `11576..11607`（`ZFP_WIRED_WAN_START..END`，现有 `zfp-l2b-ut-ovf @ 11576..11579`）。
    2. **第二步 · 注册（编译期断言与原子安全挂载）**：
       - 必须在 `zx279133.h` / `zx279133-np.c` 显式定义 `ZFP_<MOD>_PC` / `ZFP_<MOD>_WORDS` 宏（满足 `PC % 4 == 0` 基本块对齐）并补齐防重叠与越界 `static_assert`；
       - 写 `SPR`（如 `LD_PKT`/`LD_META`/`MOVI`/`copy`）与读同一 `SPR` 之间必须保证 **至少 1 拍硬件隔离（`NOP` 或无关指令）**；在原厂 `0x0110 CALL` 子程序上下文内（如 `PC 1893`、`PC 2216` 钩子链）严禁未保存 `SPR[1]` 嵌套 `CALL`；严禁泄漏 `0x533` 异常计数器或 `bank2`（`0x30..0x33`）暂存器；
@@ -338,7 +340,7 @@ Commit 标题建议采用清晰模块前缀，例如：
 - Wi-Fi / USB 硬件状态（无 USB 是否已禁 `&usb2/&usb3` 释放 `zfp-usb` 指令槽）：
 
 ## 本地与实机验收核对清单
-- [ ] 已完整阅读 `docs/new-device-and-pr-guide.md`，无任何硬编码、旧 `sg351-ge` 命名与分区红线违例
+- [ ] 已完整阅读 `docs/development/new-device-and-pr-guide.md`，无任何硬编码、旧 `sg351-ge` 命名、退役 `se-ddr` 节点与分区红线违例
 - [ ] `make target/linux/{clean,prepare} QUILT=` 补丁栈 100% `0-offset / 0-fuzz`，既有驱动修复已归口折叠回宿主补丁
 - [ ] （如涉及微码）已完整落实 `ZFP` 指令槽「登记（台账与申请表）→ 注册（`static_assert` 与原子先体后钩）→ 销毁（逆序摘钩排空与 `100% IDLE` 擦除）」闭环，零无故侵占 `< 8192` 黄金槽
 - [ ] 目标机型内核、DTB 与固件镜像编译通过（未验证写闪存前已设 `IMAGES :=` 仅生成 `initramfs.itb`）

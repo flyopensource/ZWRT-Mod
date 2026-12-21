@@ -1,9 +1,9 @@
-# ZTE ZXHN G7615（CU / CT）TTL 引导与环境变量说明【测试 / 未实机验证】
+# ZTE ZXHN G7615（CU / CT / CMCC）TTL 引导与 Syzygy 双 UBI 持久化说明
 
-- **适用机型**：ZTE ZXHN G7615（兼容联通 CU `vid=57` / 电信 CT `vid=141`）— **测试 / 未实机验证**
+- **适用机型**：ZTE ZXHN G7615 V1（兼容联通 CU `vid=57` / 电信 CT `vid=91,141` / 移动 CMCC）— **🔵 待更多真机反馈**
 - **Target Profile**：`zte_g7615`
-- **硬件规格**：**`ZX279132`**（四核 A53，`132s` 安全启动）、512 MiB DDR（含 32 MiB WOE 预留）、SPI-NAND、10G XG-PON/10G-EPON + 1× 2.5G (`RTL8221B`) + 3× 1G + 双 USB + MT7916 Wi-Fi 6
-- **当前状态**：主线**暂仅产出 `initramfs.itb`**，`squashfs-sysupgrade.bin` 已暂时取消生成（社区正在推进 webuboot 跳转方案，闪存持久化分区尚未最终定型）。
+- **硬件规格**：**`ZX279132`**（四核 A53 @ 250..1100 MHz）、512 MiB DDR（含 32 MiB WOE 预留）、256 MiB SPI-NAND、多制式自适应 10G PON（`&i2c0`）+ 1× 2.5G (`RTL8221B`) + 3× 1G + 双 USB 3.0 + MT7976CN/MT7916AN Wi-Fi 6（0-CPU WOE 已启用）
+- **当前主线状态（`next`）**：已升级为 **Syzygy `prod-single-104` 双 UBI 持久化方案**（`13 MiB` 只读校准保护区 + `12 MiB` 64-bit FIT `kernel` + `1 MiB` RO `bootmeta` + `104 MiB` 单卷 `rootfs` UBI + `125 MiB` 独立 `rootfs_data` UBIFS + `1 MiB` RO `bbt_reserved`），同时产出 `initramfs.itb` 与 `squashfs-sysupgrade.bin`（`platform.sh` 会自动检测 `mtd0` 签名：若设备仍运行原厂 ZTE `U-Boot 2016.01` 且未刷入现代 Syzygy `M6.16-OPEN` U-Boot，将拒绝直刷 `sysupgrade.bin` 以防软砖）。
 
 ---
 
@@ -11,8 +11,8 @@
 
 | 用途 | 文件名 |
 | :--- | :--- |
-| **内存引导测试包**（64-bit FIT `conf@132SG`） | `immortalwrt-zte-zx279133-zte_g7615-initramfs.itb` |
-| **正式持久化包** | *(暂缓生成，待 webuboot 与分区方案定型)* |
+| **内存引导测试包**（64-bit FIT `conf@132SG`，兼容原厂与 Syzygy U-Boot） | `zwrt-zte-zx279133-zte_g7615-initramfs.itb` |
+| **正式持久化包**（Syzygy `prod-single-104` 双 UBI，需先刷入现代 Syzygy U-Boot） | `zwrt-zte-zx279133-zte_g7615-squashfs-sysupgrade.bin` |
 
 ---
 

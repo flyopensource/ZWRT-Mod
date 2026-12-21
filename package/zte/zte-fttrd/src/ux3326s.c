@@ -484,6 +484,8 @@ static bool s_reload(struct fttr_ctx *ctx, bool relight, const char *why)
 	if (++b->reloads > UX3326S_MAX_RELOADS) {
 		b->calibrated = false;
 		b->i2c_fault = false;
+		zx201_olt_drop_onus(ctx);
+		fttr_sync_datapath_sysfs(ctx, true);
 		fprintf(stderr, "zte-fttrd: ux3326s %s again; laser stays off until restart\n", why);
 		return false;
 	}
@@ -491,6 +493,8 @@ static bool s_reload(struct fttr_ctx *ctx, bool relight, const char *why)
 		why, b->reloads);
 	s_hw_reset(ctx);
 	if (s_program(ctx) != 0) {
+		zx201_olt_drop_onus(ctx);
+		fttr_sync_datapath_sysfs(ctx, true);
 		fprintf(stderr, "zte-fttrd: ux3326s reload failed; laser stays off\n");
 		return false;
 	}

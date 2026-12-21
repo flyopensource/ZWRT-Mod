@@ -230,11 +230,11 @@ return view.extend({
 		var blocks = [
 			errEl,
 			E('div', { 'style': 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;' }, [
-				E('span', { 'class': 'zmesh-sub' },
+				E('span', { 'class': 'zmesh-sub' }, [
 					(_('Vendor Model:') + ' ') + (node.oem_name || node.model || '-') +
 					(' ' + _('| Protocol:') + ' ') + api.protoTag(node) +
 					(node.fw_ver ? ((' ' + _('| Firmware:') + ' ') + node.fw_ver) : '') +
-					(' ' + _('| Management IP:') + ' ') + (node.ip || '-'))
+					(' ' + _('| Management IP:') + ' ') + (node.ip || '-') ])
 			].concat(ledPills)),
 			(Array.isArray(node.ports) && node.ports.length) ? E('div', { 'style': 'margin:8px 0 10px;' }, [
 				E('div', { 'class': 'zmesh-sub', 'style': 'margin-bottom:5px;font-weight:600;' }, _('Physical Port Status & Link Rate')),
@@ -255,14 +255,14 @@ return view.extend({
 					((c.conn_type === 'lan') ?
 						_('Shared Port (rate/medium unknown)') : wifiRate);
 				var hostCell = E('span', { 'style': 'display:inline-flex;align-items:center;gap:4px;' }, [
-					E('span', {}, c.alias || c.hostname || c.ip || c.mac || '-')
+					E('span', {}, [ String(c.alias || c.hostname || c.ip || c.mac || '-') ])
 				]);
 				api.decorateOUI(hostCell, c.mac, false);
 				return E('tr', {}, [
 					E('td', {}, hostCell),
 					E('td', { 'style': 'font-family:var(--zmesh-mono);font-size:12px;' }, [
-						E('div', {}, c.ip || '-'),
-						E('div', { 'style': 'color:var(--zmesh-muted);' }, c.mac || '-')
+						E('div', {}, [ String(c.ip || '-') ]),
+						E('div', { 'style': 'color:var(--zmesh-muted);' }, [ String(c.mac || '-') ])
 					]),
 					E('td', {}, E('div', { 'style': 'display:flex;gap:4px;flex-wrap:wrap;' }, api.renderClientBandPills(c))),
 					E('td', {}, sig),
@@ -322,7 +322,7 @@ return view.extend({
 						}).then(function(r) {
 							if (r && r.ok === false)
 								return r;
-							ui.addTimeLimitedNotification(null, E('p', {}, (_('Removed node:') + ' ') + disp), 3000, 'notice');
+							ui.addTimeLimitedNotification(null, E('p', {}, [ (_('Removed node:') + ' ') + disp ]), 3000, 'notice');
 							if (container)
 								self.refresh(container);
 							return r;
@@ -337,7 +337,7 @@ return view.extend({
 		blocks.push(E('div', { 'class': 'button-row', 'style': 'margin-top:14px;display:flex;justify-content:flex-end;align-items:center;gap:8px;flex-wrap:wrap;' }, [
 			E('button', { 'type': 'button', 'class': 'btn cbi-button cbi-button-neutral zmesh-btn', 'click': ui.hideModal }, _('Off')),
 			isTpStockRe ? E('span', { 'class': 'zmesh-pill muted', 'title': _('Stock firmware on this model disables its standalone Web UI once joined; settings are managed by the controller') }, _('Standalone Web UI Unavailable')) : '',
-			nodeUrl ? E('a', { 'class': 'btn zmesh-btn', 'href': nodeUrl, 'target': '_blank', 'rel': 'noopener' }, _('Open Node Web UI (') + node.ip + ')') : '',
+			nodeUrl ? E('a', { 'class': 'btn zmesh-btn', 'href': nodeUrl, 'target': '_blank', 'rel': 'noopener' }, [ _('Open Node Web UI (') + node.ip + ')' ]) : '',
 			delBtn
 		]));
 
@@ -355,7 +355,7 @@ return view.extend({
 		api.meshAction({ cmd: 'wps_press', seconds: 120, prefer_role: pref }).then(function(r) {
 			self.busy = false;
 			if (r && r.ok === false) {
-				ui.addTimeLimitedNotification(null, E('p', {}, r.error || _('Unable to open pairing window')), 4000, 'danger');
+				ui.addTimeLimitedNotification(null, E('p', {}, [ String(r.error || _('Unable to open pairing window')) ]), 4000, 'danger');
 				return;
 			}
 			var isSub = (r && r.pair_mode === 'agent_onboard') || pref === 'agent';
@@ -455,8 +455,8 @@ return view.extend({
 					var tone = ev.step >= 3 ? 'ok' : (ev.step < 0 ? 'warn' : 'accent');
 					return E('div', { 'style': 'display:flex;align-items:center;gap:7px;flex-wrap:wrap;' }, [
 						api.pill(tone, ev.brand || 'Mesh'),
-						E('span', {}, ev.msg || ev.stage || '-'),
-						ev.mac ? E('span', { 'style': 'font-family:var(--zmesh-mono);color:var(--zmesh-muted);' }, '(' + ev.mac + ')') : ''
+						E('span', {}, [ String(ev.msg || ev.stage || '-') ]),
+						ev.mac ? E('span', { 'style': 'font-family:var(--zmesh-mono);color:var(--zmesh-muted);' }, [ '(' + ev.mac + ')' ]) : ''
 					]);
 				})
 			) : ''
@@ -531,7 +531,7 @@ return view.extend({
 			var c = item.client;
 			var n = item.node;
 			var hostCell = E('span', { 'style': 'display:inline-flex;align-items:center;gap:5px;font-weight:600;' }, [
-				E('span', {}, c.alias || c.hostname || c.ip || c.mac || '-')
+				E('span', {}, [ String(c.alias || c.hostname || c.ip || c.mac || '-') ])
 			]);
 			api.decorateOUI(hostCell, c.mac, false);
 			var sig = (c.signal !== null && c.signal !== undefined) ? (c.signal + ' dBm') : '-';
@@ -546,8 +546,8 @@ return view.extend({
 			return E('tr', {}, [
 				E('td', {}, hostCell),
 				E('td', { 'style': 'font-family:var(--zmesh-mono);font-size:12px;' }, [
-					E('div', {}, c.ip || '-'),
-					E('div', { 'style': 'color:var(--zmesh-muted);' }, c.mac || '-')
+					E('div', {}, [ String(c.ip || '-') ]),
+					E('div', { 'style': 'color:var(--zmesh-muted);' }, [ String(c.mac || '-') ])
 				]),
 				E('td', {}, E('a', {
 					'href': '#',
@@ -556,7 +556,7 @@ return view.extend({
 						ev.preventDefault();
 						self.showNodeDetailModal(n, container, nodes);
 					}
-				}, n.alias || n.hostname || n.node_id)),
+				}, [ String(n.alias || n.hostname || n.node_id) ])),
 				E('td', {}, E('div', { 'style': 'display:flex;gap:4px;flex-wrap:wrap;' }, api.renderClientBandPills(c))),
 				E('td', { 'style': 'font-family:var(--zmesh-mono);font-size:12px;' }, [
 					E('div', {}, sig !== '-' ? ((_('Signal') + ' ') + sig) : rateTxt),
@@ -796,10 +796,10 @@ return view.extend({
 					]),
 					E('div', { 'class': 'zmesh-stat' }, [
 						E('div', { 'class': 'zmesh-stat-k' }, _('Primary Wi-Fi (SSID)')),
-						E('div', { 'class': 'zmesh-stat-v' },
+						E('div', { 'class': 'zmesh-stat-v' }, [
 							(d.smart_connect === false && d.ssid_5g && d.ssid_5g !== d.ssid) ?
 							((d.ssid || '-') + ' / ' + d.ssid_5g + (d.ssid_5gh ? (' / ' + d.ssid_5gh) : '')) :
-							((d.ssid || '-') + (d.mlo_enable ? ' · MLO' : '') + (d.iot_enabled ? ' + IoT' : '')))
+							((d.ssid || '-') + (d.mlo_enable ? ' · MLO' : '') + (d.iot_enabled ? ' + IoT' : '')) ])
 					]),
 					E('div', { 'class': 'zmesh-stat' }, [
 						E('div', { 'class': 'zmesh-stat-k' }, _('Online Nodes')),
@@ -879,14 +879,17 @@ return view.extend({
 								E('td', {}, api.pill('muted', nb.vendor || 'IEEE-1905')),
 								E('td', {}, api.pill(pTone, pLabel + portInfo)),
 								E('td', { 'style': 'white-space:normal;min-width:200px;max-width:360px;' }, [
-									E('div', { 'style': 'font-weight:600;' }, nb.model || '-'),
-									nb.hint ? E('div', { 'style': 'font-size:11px;opacity:.78;margin-top:2px;white-space:normal;word-break:break-word;line-height:1.45;' }, nb.hint) : ''
+									E('div', { 'style': 'font-weight:600;' }, [ String(nb.model || '-') ]),
+									nb.hint ? E('div', { 'style': 'font-size:11px;opacity:.78;margin-top:2px;white-space:normal;word-break:break-word;line-height:1.45;' }, [ String(nb.hint) ]) : ''
 								]),
-								E('td', { 'style': 'font-family:var(--zmesh-mono);' }, nb.al_mac || '-'),
+								E('td', { 'style': 'font-family:var(--zmesh-mono);' }, [ String(nb.al_mac || '-') ]),
 								E('td', { 'style': 'font-family:var(--zmesh-mono);' },
-									(nb.ip && nb.ip.indexOf('.') !== -1) ?
-										E('a', { 'href': 'http://' + nb.ip + '/', 'target': '_blank', 'rel': 'noopener' }, nb.ip) :
-										(nb.ip || '-')),
+									(function(rawIp) {
+										var safeUrl = api.formatHostUrl(rawIp, '/');
+										return safeUrl ?
+											E('a', { 'href': safeUrl, 'target': '_blank', 'rel': 'noopener' }, [ String(rawIp) ]) :
+											[ String(rawIp || '-') ];
+									})(nb.ip)),
 								E('td', {}, canAdopt ? E('button', {
 									'type': 'button',
 									'class': 'zmesh-btn zmesh-btn-primary',

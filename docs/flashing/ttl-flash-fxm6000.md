@@ -2,7 +2,7 @@
 
 - **适用机型**：中国移动 FXM6000（繁星智算 FTTR Wi-Fi 6 主网关，`ZX279133`，`256 MiB` 并行 Denali NAND）
 - **Target Profile**：`cmcc_fxm6000`
-- **持久化方案**：**`zxboot-ubi` 双段拼接 UBI（方案 A）** — 原厂 `zxboot` 免改 U-Boot 环境变量；同时产出 `initramfs.itb`（TFTP 内存引导）与 `squashfs-sysupgrade.bin`（持久化升级）
+- **持久化方案**：**`zxboot-ubi` 双段拼接 UBI（方案 A）** — 原厂 `zxboot` 免改 U-Boot 环境变量（注：**当前主线 `cmcc_fxm6000.mk` 默认设置 `IMAGES :=` 仅编译产出 `initramfs.itb` 内存引导包**，待真机持久化与 `zwrt-ppu-selftest` 回报确认后放开 `squashfs-sysupgrade.bin`）
 - **已确认硬件事实**（来自原厂 U-Boot `V6F4.AA1.02` 的 `printenv` / `mtd list`、原厂备份 DTB/内核/`kmodule`/脚本与运行中 RAM 镜像实测）：
   - SoC：`ZTE ZXIC ZX279133`（双核 Cortex-A53），串口 `ttyAMA0 @ 115200 8N1`
   - 内存：`512 MiB` DDR（平台默认内存节点 `0x80000000..0xa0000000`）
@@ -12,7 +12,7 @@
   - 3× 1G 内置 GE PHY（`MDIO0` `0xb..0xd` → `lan2..lan4`）
   - **USB 3.0 接口**：1 个 USB 3.0（SuperSpeed）口，由 ZX279133 双 xHCI 控制器承载（`&usb2` @ `0x15008000` / `&usb3` @ `0x15010000`，原厂 DTB 两节点均 `okay`，板级 DTS 已显式全部启用，`usb=gpio2.6` 状态灯走 `usbport` 触发器绑定 `usb2_port1`/`usb3_port1`）；`MT7916` DBDC Wi-Fi 6（`PCIe0/1` + `32 MiB` WOE `@ 0x93000000`，`kmod-mt7915e` + `zte-wlan-caldata`）
   - 上行 `XG-PON` BOSA 位于 `I2C0` 默认引脚（`gpio0.7/0.8`）
-  - **FTTR 下行 mini-OLT**：`ZX279201` 伴随桥 + `UX3326` BoB（I2C `p0-8`/`p0-9`，`i2c-gpio` 实现；`UX3326` 复位为 `ZX279201` GPIO6 低有效；`&nppt` 声明 `zte,companion-miniolt` / `zte,companion-fttr`，板级包含 `zte-fttrd` / `zte-meshd`）
+  - **FTTR 下行 mini-OLT**：`ZX279201` 伴随桥 + `UX3326` BoB（I2C `p0-8`/`p0-9`，`i2c-gpio` 实现；`UX3326` 复位为 `ZX279201` GPIO6 低有效；`&nppt` 声明 `zte,companion-miniolt` / `zte,companion-fttr`，板级包含 `zte-fttrd` / `luci-app-zte-fttr` / `prplmesh`）
   - 内核已启用 `CONFIG_MOTORCOMM_PHY=y`（驱动 YT8821C）
   - **前面板 LED**：12 路独立低有效 GPIO LED：`power=gpio1.4`、`pon=gpio3.15`、`los=gpio2.2`、`net=gpio1.12`、`wlan=gpio4.1`、`wps=gpio1.0`（`p1-1`，已从 `SSP0` 释放）、`usb=gpio2.6`、`phone=gpio1.5`、`fttr=gpio1.11`、`lan2..lan4=gpio4.3..gpio4.5`；2.5G `lan1` 插口灯是 `YT8821C` 的 `LED0` 引脚（PHY 节点 `mdio1` 下 `yt8821: ethernet-phy@5` 的 `leds/led@0 { reg = <0>; function = "lan1"; }`，驱动写入 `0xA00C = 0x1E00` 即任意双工链路常亮 + 收发闪烁，`gpio4.2`（原厂 `led_lan0`）未连接任何 LED、不再占用）
   - **前面板按键**：3 路低有效 GPIO 按键（标准 `gpio-keys`）：`reset=gpio0.0`（`KEY_RESTART`）、`wps=gpio1.7`（`KEY_WPS_BUTTON`）、`ledctl=gpio2.3`（`KEY_STOP`）

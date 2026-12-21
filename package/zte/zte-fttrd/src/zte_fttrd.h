@@ -643,7 +643,7 @@ struct ux3326_ctx {
 	uint8_t reloads;	/* UX3326S reloads after it lost the calibration */
 	uint32_t verify_errors;	/* UX3326S bytes that did not read back as written */
 	const char *cal_name;	/* file the calibration came from */
-	char cal_src[24];	/* "file" or the mtdblock it was found on */
+	char cal_src[24];	/* "file", "ini" or the mtdblock it was found on */
 	double rx_power_dbm;	/* UX3326S DDM RX power (last triggered burst) */
 };
 

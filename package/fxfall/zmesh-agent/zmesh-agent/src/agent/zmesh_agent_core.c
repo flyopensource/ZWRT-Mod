@@ -389,6 +389,46 @@ zmesh_err_t zmesh_agent_rollback(struct zmesh_agent_ctx *ag, uint32_t tx_id,
 	return rc;
 }
 
+/*
+ * Controller pin. The first AP-Autoconfig Response/Renew pins controller_mac
+ * and the same messages from any other MAC are rejected while the pin is live.
+ * Once the pinned controller has been silent for ZMESH_AGENT_CTRL_PIN_TIMEOUT_MS
+ * the pin is stale: another controller may take it over with a Response/Renew,
+ * and nothing else changes. controller_mac is kept, because a configured agent
+ * sends no more Searches: if the pin were dropped, the same controller coming
+ * back after a reboot could not steer until its next Renew. Any frame from it
+ * makes the pin live again.
+ */
+static bool pin_blocks(const struct zmesh_agent_ctx *ag, const uint8_t src_mac[6])
+{
+	return ag->controller_pinned && !ag->controller_pin_stale &&
+	       memcmp(ag->controller_mac, src_mac, 6U) != 0;
+}
+
+static void pin_controller(struct zmesh_agent_ctx *ag, const uint8_t src_mac[6],
+			   uint64_t now_ms)
+{
+	memcpy(ag->controller_mac, src_mac, 6U);
+	ag->controller_pinned    = true;
+	ag->controller_pin_stale = false;
+	ag->controller_seen_ms   = now_ms;
+}
+
+static void note_controller_alive(struct zmesh_agent_ctx *ag,
+				  const uint8_t src_mac[6], uint64_t now_ms)
+{
+	if (ag->controller_pinned && memcmp(ag->controller_mac, src_mac, 6U) == 0) {
+		ag->controller_pin_stale = false;
+		ag->controller_seen_ms   = now_ms;
+	}
+}
+
+void zmesh_agent_expire_controller_pin(struct zmesh_agent_ctx *ag)
+{
+	if (ag && ag->controller_pinned)
+		ag->controller_pin_stale = true;
+}
+
 void zmesh_agent_tick(struct zmesh_agent_ctx *ag, uint64_t now_ms)
 {
 	const struct zmesh_agent_backend_ops *ops = active_ops(ag);
@@ -396,6 +436,13 @@ void zmesh_agent_tick(struct zmesh_agent_ctx *ag, uint64_t now_ms)
 
 	if (!ag)
 		return;
+	if (ag->controller_pinned && !ag->controller_pin_stale) {
+		if (ag->controller_seen_ms == 0ULL)
+			ag->controller_seen_ms = now_ms;
+		else if (now_ms > ag->controller_seen_ms &&
+			 now_ms - ag->controller_seen_ms >= ZMESH_AGENT_CTRL_PIN_TIMEOUT_MS)
+			zmesh_agent_expire_controller_pin(ag);
+	}
 	/* Auto-expire 0x8016 temporary deny-ACL entries (FG-MIR-029 <= 30s safety) */
 	for (i = 0U; i < ZMESH_AGENT_MAX_ACL_BLOCKS; ++i) {
 		struct zmesh_acl_block_slot *s = &ag->acl_blocks[i];
@@ -601,6 +648,7 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 		if (vrc != ZMESH_OK)
 			return vrc;
 		ag->last_ext_seq = new_seq;
+		note_controller_alive(ag, src_mac, zmesh_mono_ms());
 	} else if (ag->controller_pinned &&
 		   memcmp(src_mac, ag->controller_mac, 6U) != 0) {
 		return ZMESH_ERR_AUTH;
@@ -868,6 +916,9 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 
 	now_ms = zmesh_mono_ms();
 	ag->rx_frames++;
+	/* With a pairing key, vendor frames count only once their HMAC is verified */
+	if (hdr.msg_type != ZMESH_CMDU_VENDOR_SPECIFIC || ag->ext_psk_len == 0U)
+		note_controller_alive(ag, src_mac, now_ms);
 	check_peer_ext_upgrade(ag, tlvs);
 
 	/*
@@ -908,11 +959,9 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 	}
 
 	if (hdr.msg_type == ZMESH_CMDU_AP_AUTOCFG_RESP) {
-		if (ag->controller_pinned &&
-		    memcmp(ag->controller_mac, src_mac, 6U) != 0)
+		if (pin_blocks(ag, src_mac))
 			return ZMESH_ERR_AUTH;
-		memcpy(ag->controller_mac, src_mac, 6U);
-		ag->controller_pinned = true;
+		pin_controller(ag, src_mac, now_ms);
 #ifndef ZMESH_NO_WSC
 		/* QWRT-038: 5s inflight guard prevents dual-band 0x0008 overwriting active DH keypair */
 		if (ag->wsc.active && now_ms < ag->wsc_inflight_until_ms)
@@ -943,8 +992,7 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 		uint8_t band = (fb && fb->len >= 1U) ? fb->val[0] : ZMESH_1905_BAND_5G;
 
 		/* Reject spoofed Renew from non-controller peers once pinned */
-		if (ag->controller_pinned &&
-		    memcmp(ag->controller_mac, src_mac, 6U) != 0)
+		if (pin_blocks(ag, src_mac))
 			return ZMESH_ERR_AUTH;
 
 		/* Debounce back-to-back Renews so in-flight WSC DH keypair is not overwritten */
@@ -953,8 +1001,7 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 		    ag->wsc_inflight_until_ms > now_ms)
 			return ZMESH_OK;
 
-		memcpy(ag->controller_mac, src_mac, 6U);
-		ag->controller_pinned = true;
+		pin_controller(ag, src_mac, now_ms);
 		ag->wsc_inflight_until_ms = 0ULL;
 #ifndef ZMESH_NO_WSC
 		if (reply_buf && reply_cap >= 512U) {

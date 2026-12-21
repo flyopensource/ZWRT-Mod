@@ -491,8 +491,11 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 			}
 			zmesh_fttr_adopt_tick(fc, ag, now_ms, &need_reopen_l2);
 			if (fc->state == ZMESH_FTTR_ST_YIELDED) {
-				if (net->l2_active || net->udp_active)
+				if (net->l2_active || net->udp_active) {
 					zmesh_agent_net_close(net);
+					/* No longer an agent: do not hold on to the old controller */
+					zmesh_agent_expire_controller_pin(ag);
+				}
 				continue;
 			}
 			if (need_reopen_l2 || (!net->l2_active && !net->udp_active)) {

@@ -86,6 +86,15 @@ function findKey(o, keys, depth) {
 
 var FW_PATH = '/tmp/zte_roompon_fw.bin';
 
+/*
+ * Text from a slave or its answers. E() with a string third argument sets
+ * innerHTML; strings inside an array become text nodes. Every value that
+ * came over RoomPON (unauthenticated TCP 23003) goes through this.
+ */
+function txt(v) {
+	return [ String(v) ];
+}
+
 function fmtAge(s) {
 	s = +s || 0;
 	if (s < 60) return s + ' 秒';
@@ -112,10 +121,10 @@ function uplinkRow(u) {
 	u = u || {};
 	return E('tr', { 'class': 'tr' }, [
 		E('td', { 'class': 'td left', 'style': 'width:30%' },
-			UPLINK_REASONS[u.reason] || u.reason || '-'),
-		E('td', { 'class': 'td left' }, (u.power ? u.power + ' dBm' : '-') +
+			txt(UPLINK_REASONS[u.reason] || u.reason || '-')),
+		E('td', { 'class': 'td left' }, txt((u.power ? u.power + ' dBm' : '-') +
 			' · 告警范围 ' + (u.threshold || '-') + ' dBm · ' + fmtTime(u.time) +
-			(u.count > 1 ? ' · 共 ' + u.count + ' 次' : ''))
+			(u.count > 1 ? ' · 共 ' + u.count + ' 次' : '')))
 	]);
 }
 
@@ -127,7 +136,7 @@ function errText(err) {
 
 function preJson(obj) {
 	return E('pre', { 'style': 'max-height:28em;overflow:auto;white-space:pre-wrap;font-size:90%' },
-		JSON.stringify(obj, null, 2));
+		txt(JSON.stringify(obj, null, 2)));
 }
 
 function viaText(via) {
@@ -171,19 +180,19 @@ return view.extend({
 	resultBody: function(res) {
 		var parts = [];
 		if (res && res.via)
-			parts.push(E('p', {}, '应答通道：' + viaText(res.via) +
-				(res.mf ? '（MF 失败：' + (res.mf.error || '') + '，已改用 ZSCP）' : '')));
+			parts.push(E('p', {}, txt('应答通道：' + viaText(res.via) +
+				(res.mf ? '（MF 失败：' + (res.mf.error || '') + '，已改用 ZSCP）' : ''))));
 		if (res && res.ok === false && res.response)
-			parts.push(E('p', {}, '从光猫返回失败：' + (res.error || '')));
+			parts.push(E('p', {}, txt('从光猫返回失败：' + (res.error || ''))));
 		else if (res && res.ok === false)
-			parts.push(E('p', {}, '从光猫未应答：' + (res.error || '未知错误') +
-				(res.maybe_done ? '（指令可能已执行）' : '')));
+			parts.push(E('p', {}, txt('从光猫未应答：' + (res.error || '未知错误') +
+				(res.maybe_done ? '（指令可能已执行）' : ''))));
 		if (res && res.partial)
 			parts.push(E('p', {}, '注意：MF 只返回了部分终端列表。'));
 		if (res && res.mf_partial)
-			parts.push(E('p', {}, '注意：MF 只返回了部分终端列表（' +
+			parts.push(E('p', {}, txt('注意：MF 只返回了部分终端列表（' +
 				(Array.isArray(res.mf_partial_list) ? res.mf_partial_list.length + ' 个' : '数量未知') +
-				'），已改用 ZSCP 查询。'));
+				'），已改用 ZSCP 查询。')));
 		if (res && res.response)
 			parts.push(preJson(res.response));
 		else if (!res || res.ok !== false)
@@ -205,7 +214,7 @@ return view.extend({
 				self.resultBody(res);
 			ui.showModal(title, body.concat([ closeBtn() ]));
 		}).catch(function(err) {
-			ui.showModal(title, [ E('p', {}, '调用失败：' + errText(err)), closeBtn() ]);
+			ui.showModal(title, [ E('p', {}, txt('调用失败：' + errText(err))), closeBtn() ]);
 		});
 	},
 
@@ -236,11 +245,11 @@ return view.extend({
 			var staRows = Object.keys(stations).map(function(k) {
 				var sta = stations[k];
 				return E('tr', { 'class': 'tr' }, [
-					E('td', { 'class': 'td' }, k),
-					E('td', { 'class': 'td' }, sta.Interface || '-'),
-					E('td', { 'class': 'td' }, sta.PowerLevel ? sta.PowerLevel + ' dBm' : '-'),
-					E('td', { 'class': 'td' }, (sta.downLinkNegotiationRate || '-') + ' / ' +
-						(sta.upLinkNegotiationRate || '-'))
+					E('td', { 'class': 'td' }, txt(k)),
+					E('td', { 'class': 'td' }, txt(sta.Interface || '-')),
+					E('td', { 'class': 'td' }, txt(sta.PowerLevel ? sta.PowerLevel + ' dBm' : '-')),
+					E('td', { 'class': 'td' }, txt((sta.downLinkNegotiationRate || '-') + ' / ' +
+						(sta.upLinkNegotiationRate || '-')))
 				]);
 			});
 			var active = info.alarms_active || [];
@@ -266,7 +275,7 @@ return view.extend({
 				E('table', { 'class': 'table' }, rows.map(function(r) {
 					return E('tr', { 'class': 'tr' }, [
 						E('td', { 'class': 'td left', 'style': 'width:30%' }, r[0]),
-						E('td', { 'class': 'td left' }, r[1])
+						E('td', { 'class': 'td left' }, txt(r[1]))
 					]);
 				})),
 				E('h4', {}, '已上报的终端（' + staRows.length + '）'),
@@ -281,8 +290,8 @@ return view.extend({
 				E('h4', {}, '当前告警（ZSCP，' + active.length + '）'),
 				active.length ? E('table', { 'class': 'table' }, active.map(function(a) {
 					return E('tr', { 'class': 'tr' }, [
-						E('td', { 'class': 'td left', 'style': 'width:30%' }, a.eventName || '-'),
-						E('td', { 'class': 'td left' }, JSON.stringify(a.parameters || {}))
+						E('td', { 'class': 'td left', 'style': 'width:30%' }, txt(a.eventName || '-')),
+						E('td', { 'class': 'td left' }, txt(JSON.stringify(a.parameters || {})))
 					]);
 				})) : E('p', {}, '无'),
 				uplinkKeys.length ? E('h4', {}, '上行光口异常（最近一次）') : '',
@@ -300,7 +309,7 @@ return view.extend({
 						return E('tr', { 'class': 'tr' }, [
 							E('td', { 'class': 'td left', 'style': 'width:30%' }, fmtTime(a.time) +
 								' · ' + (a.event === 12 ? 'ZSCP' : 'MF')),
-							E('td', { 'class': 'td left' }, a.eventName || ''),
+							E('td', { 'class': 'td left' }, txt(a.eventName || '')),
 							E('td', { 'class': 'td left' }, preJson(a))
 						]);
 					}))
@@ -316,16 +325,16 @@ return view.extend({
 				].map(function(r) {
 					return E('tr', { 'class': 'tr' }, [
 						E('td', { 'class': 'td left', 'style': 'width:30%' }, r[0]),
-						E('td', { 'class': 'td left' }, r[1])
+						E('td', { 'class': 'td left' }, txt(r[1]))
 					]);
 				})) : '',
 				E('h4', {}, '性能数据（ZSCP event 44）'),
 				perfKeys.length ? E('table', { 'class': 'table' }, perfKeys.map(function(k) {
 					var p = perf[k];
 					return E('tr', { 'class': 'tr' }, [
-						E('td', { 'class': 'td left', 'style': 'width:30%' }, '字段 ' + k + ' · ' + fmtTime(p.time)),
+						E('td', { 'class': 'td left', 'style': 'width:30%' }, txt('字段 ' + k + ' · ' + fmtTime(p.time))),
 						E('td', { 'class': 'td left', 'style': 'word-break:break-all' },
-							(p.len || 0) + ' 字节（protobuf，未解码）：' + (p.gpb_hex || ''))
+							txt((p.len || 0) + ' 字节（protobuf，未解码）：' + (p.gpb_hex || '')))
 					]);
 				})) : E('p', {}, '尚未收到。'),
 				E('div', {}, [
@@ -359,7 +368,7 @@ return view.extend({
 				closeBtn()
 			]);
 		}).catch(function(err) {
-			ui.addNotification(null, E('p', {}, '读取失败：' + errText(err)), 'danger');
+			ui.addNotification(null, E('p', {}, txt('读取失败：' + errText(err))), 'danger');
 			ui.hideModal();
 		});
 	},
@@ -391,20 +400,20 @@ return view.extend({
 				var bw = E('select', { 'class': 'cbi-input-select' }, WIDTHS.concat(
 					WIDTHS.indexOf(cur.FrequencyWidth) < 0 && cur.FrequencyWidth ? [ cur.FrequencyWidth ] : []
 				).map(function(w) {
-					return E('option', { 'value': w, 'selected': w === cur.FrequencyWidth ? '' : null }, w);
+					return E('option', { 'value': w, 'selected': w === cur.FrequencyWidth ? '' : null }, txt(w));
 				}));
 				var tp = E('select', { 'class': 'cbi-input-select' }, [ '100', '80', '60', '40', '20' ].concat(
 					[ '100', '80', '60', '40', '20' ].indexOf(cur.TransmitPower) < 0 && cur.TransmitPower ?
 						[ cur.TransmitPower ] : []
 				).map(function(p) {
-					return E('option', { 'value': p, 'selected': p === cur.TransmitPower ? '' : null }, p + ' %');
+					return E('option', { 'value': p, 'selected': p === cur.TransmitPower ? '' : null }, txt(p + ' %'));
 				}));
 				return {
 					type: String(r.RadioType || ''),
 					cur: cur,
 					inputs: { Enable: en, Channel: ch, FrequencyWidth: bw, TransmitPower: tp },
 					row: E('tr', { 'class': 'tr' }, [
-						E('td', { 'class': 'td' }, [ E('strong', {}, r.RadioType || '-'), E('br'),
+						E('td', { 'class': 'td' }, [ E('strong', {}, txt(r.RadioType || '-')), E('br'),
 							(r.Standard || '') + (String(r.AutoChannelEnable) === '1' ||
 								String(r.AutoChannelEnable) === 'true' ? ' · 自动信道' : '') ]),
 						E('td', { 'class': 'td' }, en),
@@ -444,8 +453,8 @@ return view.extend({
 			};
 
 			ui.showModal('射频设置 ' + mac, [
-				E('p', {}, '读取通道：' + viaText(res.via) + '。只下发改动过的项（MF SET_FU_RADIO_INFO，' +
-					'MF 失败时单频段的改动改用 ZSCP SET_FSU_WLAN_RADIO_INFO）。信道 0 表示自动。'),
+				E('p', {}, txt('读取通道：' + viaText(res.via) + '。只下发改动过的项（MF SET_FU_RADIO_INFO，' +
+					'MF 失败时单频段的改动改用 ZSCP SET_FSU_WLAN_RADIO_INFO）。信道 0 表示自动。')),
 				E('table', { 'class': 'table' }, [
 					E('tr', { 'class': 'tr table-titles' }, [
 						E('th', { 'class': 'th' }, '频段'),
@@ -461,7 +470,7 @@ return view.extend({
 				])
 			]);
 		}).catch(function(err) {
-			ui.showModal('射频设置 ' + mac, [ E('p', {}, '读取失败：' + errText(err)), closeBtn() ]);
+			ui.showModal('射频设置 ' + mac, [ E('p', {}, txt('读取失败：' + errText(err))), closeBtn() ]);
 		});
 	},
 
@@ -484,7 +493,7 @@ return view.extend({
 			}));
 		}).catch(function(err) {
 			if (err && err.message !== 'Upload has been cancelled')
-				ui.addNotification(null, E('p', {}, '上传失败：' + errText(err)), 'danger');
+				ui.addNotification(null, E('p', {}, txt('上传失败：' + errText(err))), 'danger');
 		});
 	},
 
@@ -492,7 +501,7 @@ return view.extend({
 		callWanled(s.mac, on).then(function() {
 			ui.addNotification(null, E('p', {}, '已发送 WAN 灯状态。'), 'info');
 		}).catch(function(err) {
-			ui.addNotification(null, E('p', {}, '发送失败：' + errText(err)), 'danger');
+			ui.addNotification(null, E('p', {}, txt('发送失败：' + errText(err))), 'danger');
 		});
 	},
 
@@ -564,13 +573,13 @@ return view.extend({
 					'click': function() { self.doForget(s, container); } }, '移除')
 			];
 			return E('tr', { 'class': 'tr' }, [
-				E('td', { 'class': 'td' }, [ E('strong', {}, s.DeviceType || '原厂从光猫'), E('br'), s.mac ]),
-				E('td', { 'class': 'td' }, s.SN || '-'),
-				E('td', { 'class': 'td' }, s.SoftwareVersion || '-'),
-				E('td', { 'class': 'td' }, s.ip || '-'),
-				E('td', { 'class': 'td' }, onu ?
+				E('td', { 'class': 'td' }, [ E('strong', {}, txt(s.DeviceType || '原厂从光猫')), E('br'), s.mac ]),
+				E('td', { 'class': 'td' }, txt(s.SN || '-')),
+				E('td', { 'class': 'td' }, txt(s.SoftwareVersion || '-')),
+				E('td', { 'class': 'td' }, txt(s.ip || '-')),
+				E('td', { 'class': 'td' }, txt(onu ?
 					('ONU ' + onu.onu_id + ' · ' + (onu.state || '') +
-					 (onu.distance_m ? ' · ' + Math.round(onu.distance_m) + ' m' : '')) : '-'),
+					 (onu.distance_m ? ' · ' + Math.round(onu.distance_m) + ' m' : '')) : '-')),
 				E('td', { 'class': 'td' }, [
 					badge(!!s.online, '在线', '离线'),
 					s.alarms_active ? [ ' ', badge(null, '', '', s.alarms_active + ' 告警') ] : '',

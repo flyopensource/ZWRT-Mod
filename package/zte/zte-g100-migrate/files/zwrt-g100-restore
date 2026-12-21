@@ -5,7 +5,8 @@
 # G100P/G100S-17N3 (512 MiB NAND): write a full physical stock backup back,
 # from the ZWRT RAM transit system. NOT TESTED ON HARDWARE YET.
 #
-#   zwrt-g100-restore -s 192.168.1.100:8000
+#   zwrt-g100-restore -s 192.168.1.100:8000 [--sha256 <hex>]
+#   (plain HTTP: --sha256 is the SHA-256 of restore/restore.manifest on the PC)
 #
 # The PC prepares restore/ with "zttl.sh restore-prep <backup dir>": thirty
 # 16 MiB slices of flash 0x1c00000..0x1fc00000 (stock kernel1, kernel2,
@@ -37,13 +38,14 @@
 . /usr/lib/zwrt-g100/lib.sh
 
 usage() {
-	sed -n '8p' "$0" | sed 's/^# //'
+	sed -n '8,9p' "$0" | sed 's/^# //'
 	exit 2
 }
 
 while [ $# -gt 0 ]; do
 	case "$1" in
 	-s) [ $# -ge 2 ] || usage; ZT_SRC="$2"; shift 2 ;;
+	--sha256) [ $# -ge 2 ] || usage; ZT_PIN="$2"; shift 2 ;;
 	-h | --help) usage ;;
 	*) usage ;;
 	esac
@@ -65,6 +67,7 @@ zt_fwenv_cfg
 
 MAN=$ZT_WORK/restore.manifest
 zt_fetch_url restore/restore.manifest "$MAN"
+zt_pin_check "$MAN"
 head -n 1 "$MAN" | grep -qx 'zttl-restore 1' || zt_die "restore.manifest has an unknown format"
 mval() { awk -v k="$1" '$1 == k { print $2; exit }' "$MAN"; }
 [ "$(mval base)" = 0x1c00000 ] && [ "$(mval slices)" = "$NSLICES" ] ||

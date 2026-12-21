@@ -36,6 +36,14 @@ log() {
 	logger -t "$TAG" -p "daemon.$1" "$2" 2>/dev/null || true
 }
 
+# A netdev name that is safe inside the nft script and the sysfs paths
+valid_ifname() {
+	case "$1" in
+	''|.|..|*[!A-Za-z0-9_.-]*) return 1 ;;
+	esac
+	[ "${#1}" -le 15 ]
+}
+
 # "uc_dev mc_dev br_name uc_sec mc_sec" per managed bridge with a mcast port
 collect_pairs() {
 	local msec mname bsec bname ports vid ucsec ucname
@@ -57,6 +65,11 @@ collect_pairs() {
 			[ -n "$ucname" ] && [ "$ucname" != "$mname" ] || continue
 			bname="$(uci -q get "network.${bsec}.name")"
 			[ -n "$bname" ] || bname="br-pon-${vid}"
+			if ! valid_ifname "$ucname" || ! valid_ifname "$mname" ||
+			   ! valid_ifname "$bname"; then
+				log err "${bsec}: invalid device name, not isolating"
+				continue
+			fi
 			printf '%s %s %s %s %s\n' "$ucname" "$mname" "$bname" "$ucsec" "$msec"
 		done
 	done

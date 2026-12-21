@@ -54,6 +54,19 @@ static uint32_t rd32(const uint8_t *p)
 	       ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
+static bool deny_peer(void *host_ctx, const uint8_t src_mac[6])
+{
+	(void)host_ctx;
+	assert(memcmp(src_mac, PEER, 6U) == 0);
+	return false;
+}
+
+static bool admit_peer(void *host_ctx, const uint8_t src_mac[6])
+{
+	(void)host_ctx;
+	return memcmp(src_mac, PEER, 6U) == 0;
+}
+
 static void setup(struct zmesh_mod_host_api *host)
 {
 	memset(host, 0, sizeof(*host));
@@ -168,6 +181,14 @@ static void test_ssid_conf(void)
 	/* Not a controller: no answer */
 	host.is_controller = false;
 	assert(send_query(&host, 0U, 1U, q0, sizeof(q0)) == 0);
+
+	/* A source the host does not admit (WSC gate): no answer */
+	host.is_controller = true;
+	host.peer_admitted = deny_peer;
+	assert(send_query(&host, 0U, 1U, q0, sizeof(q0)) == 0);
+	host.peer_admitted = admit_peer;
+	assert(send_query(&host, 0U, 1U, q0, sizeof(q0)) == 1);
+	host.peer_admitted = NULL;
 
 	/* Other OEM vendor TLVs (version 2 telemetry) are not ACD queries */
 	host.is_controller = true;

@@ -134,6 +134,14 @@ test: bins plugins
 		$(COMMON_SRCS) tests/test_tpds_bands.c \
 		-o $(BUILD_DIR)/tests/test_tpds_bands
 	$(BUILD_DIR)/tests/test_tpds_bands
+ifeq ($(UNAME_S),Linux)
+	$(CC) $(CFLAGS) $(SAN_FLAGS) $(BUILTIN_FLAGS) \
+		$(COMMON_SRCS) $(TRANS_SRCS) $(BUILTIN_SRCS) \
+		src/daemon/zmeshd_net.c src/daemon/zmeshd_datapath.c src/daemon/zmeshd_local_hapd.c src/daemon/zmeshd_roam.c \
+		tests/test_wps_gate.c $(EXPORT_FLAG) $(DL_LIBS) \
+		-o $(BUILD_DIR)/tests/test_wps_gate
+	$(BUILD_DIR)/tests/test_wps_gate
+endif
 	$(CC) $(CFLAGS) $(SAN_FLAGS) $(BUILTIN_FLAGS) \
 		$(COMMON_SRCS) $(TRANS_SRCS) $(BUILTIN_SRCS) \
 		src/daemon/zmeshd_net.c src/daemon/zmeshd_datapath.c src/daemon/zmeshd_local_hapd.c src/daemon/zmeshd_roam.c \

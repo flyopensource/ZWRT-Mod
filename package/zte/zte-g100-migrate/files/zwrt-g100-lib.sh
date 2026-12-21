@@ -12,6 +12,8 @@ ZT_ITB=zwrt-zte-zx279133-zte_g100s-17n3-migrate-initramfs.itb
 ZT_IMG=zwrt-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin
 ZT_SRC=
 ZT_DIR=
+# --sha256: SHA-256 of the list fetched over -s (SHA256SUMS, restore.manifest)
+ZT_PIN=
 
 ZT_BOOT="bootm 0x88000000#config-1"
 ZT_LOAD_KERNEL="nand read 0x88000000 0x1c00000 0xf00000"
@@ -173,13 +175,30 @@ zt_bad_count() {
 	"$ZT_HELPER" info "mtd$1" | awk '$1 == "badblocks" { print $2 }'
 }
 
+# zt_pin_check FILE: -s is plain HTTP, so the file list fetched over it only
+# guards against corruption. With --sha256 it must have that SHA-256
+# (sha256sum of the file on the PC); without, say so.
+zt_pin_check() {
+	local got
+	got=$(zt_sha "$1")
+	if [ -n "$ZT_PIN" ]; then
+		[ "$got" = "$ZT_PIN" ] ||
+			zt_die "${1##*/} SHA-256 is $got, --sha256 says $ZT_PIN: not the file from your PC, stopping"
+		# stderr: zt_sums runs inside $(zt_get ...)
+		zt_log "${1##*/} matches --sha256" >&2
+	else
+		zt_warn "${1##*/} came over plain HTTP and is not authenticated (SHA-256 $got); compare it with 'sha256sum ${1##*/}' on the PC, or rerun with --sha256 <that value>, or use --dir"
+	fi
+}
+
 # Where files come from: -s HOST:PORT (HTTP from the PC kit) or --dir DIR.
 # zt_get NAME -> path of a verified local copy (against SHA256SUMS)
 zt_sums() {
-	[ -s "$ZT_WORK/SHA256SUMS" ] && return 0
+	[ -s "$ZT_WORK/SHA256SUMS" ] && { [ -z "$ZT_SRC" ] || zt_pin_check "$ZT_WORK/SHA256SUMS"; return 0; }
 	if [ -n "$ZT_SRC" ]; then
 		wget -q -O "$ZT_WORK/SHA256SUMS" "http://$ZT_SRC/SHA256SUMS" ||
 			zt_die "cannot download http://$ZT_SRC/SHA256SUMS (is 'zttl.sh serve' running?)"
+		zt_pin_check "$ZT_WORK/SHA256SUMS"
 	else
 		[ -f "$ZT_DIR/SHA256SUMS" ] || zt_die "$ZT_DIR/SHA256SUMS missing (copy it with the files)"
 		cp "$ZT_DIR/SHA256SUMS" "$ZT_WORK/SHA256SUMS"
@@ -220,6 +239,11 @@ zt_tmp_free_kb() { df -k /tmp | awk 'NR == 2 { print $4 }'; }
 
 # Parse "-s HOST:PORT", "--dir DIR"; leaves the rest in ZT_REST
 zt_check_src() {
+	case "$ZT_PIN" in
+	'') ;;
+	*[!0-9a-f]*) zt_die "--sha256 takes 64 lowercase hex digits" ;;
+	*) [ "${#ZT_PIN}" -eq 64 ] || zt_die "--sha256 takes 64 lowercase hex digits" ;;
+	esac
 	if [ -n "$ZT_SRC" ]; then
 		case "$ZT_SRC" in
 		*[!A-Za-z0-9.:-]* | '') zt_die "bad -s value '$ZT_SRC' (use HOST:PORT, e.g. 192.168.1.100:8000)" ;;

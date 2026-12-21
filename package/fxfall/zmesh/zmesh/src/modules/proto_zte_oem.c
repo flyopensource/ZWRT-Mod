@@ -218,6 +218,9 @@ static int zte_oem_on_rx_cmdu(const struct zmesh_mod_host_api *host,
 	if (!host || !host->is_controller || !host->send_cmdu_frag ||
 	    msg_type != ZMESH_CMDU_VENDOR_SPECIFIC || !tlv_buf)
 		return 0;
+	/* The answer carries the MAC ACL: only for agents the host admits. */
+	if (host->peer_admitted && !host->peer_admitted(host->host_ctx, src_mac))
+		return 0;
 
 	while (p + 3U <= tlv_len) {
 		uint8_t t = tlv_buf[p];

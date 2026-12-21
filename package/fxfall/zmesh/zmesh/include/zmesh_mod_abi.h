@@ -116,6 +116,14 @@ struct zmesh_mod_host_api {
 	char           ssid_5g[33];
 	char           passphrase_5g[65];
 	uint8_t        akm_mask_5g;
+
+	/*
+	 * Whether the host lets src_mac see local policy in OEM query
+	 * answers (ZTE ACD): with the WSC gate, only agents it would admit
+	 * (pairing window, trusted port, enrolled on that port). NULL =
+	 * everyone. Appended after akm_mask_5g.
+	 */
+	bool (*peer_admitted)(void *host_ctx, const uint8_t src_mac[6]);
 };
 
 /*

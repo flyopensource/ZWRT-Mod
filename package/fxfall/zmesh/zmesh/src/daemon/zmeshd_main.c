@@ -217,13 +217,16 @@ struct zmeshd_state {
 	 * WSC M1 gate: with wps_gate, M2 only goes to enrolled agents, inside
 	 * the pairing window, or to agents whose frames the bridge learned on
 	 * a trusted port (an FTTR fibre port, whose slaves passed ONU
-	 * registration). Enrolled AL MACs persist in enroll_path.
+	 * registration). Enrolled AL MACs persist in enroll_path, each with
+	 * the bridge port it was enrolled on: an enrolled MAC seen on another
+	 * port needs the pairing window again (an AL MAC is no secret).
 	 */
 	bool                       wps_gate;
 	char                       trusted_ports[ZMESH_TRUSTED_PORTS_MAX][IFNAMSIZ];
 	size_t                     trusted_count;
 	char                       enroll_path[160];
 	uint8_t                    enrolled[ZMESH_MAX_NODES][6];
+	char                       enrolled_port[ZMESH_MAX_NODES][IFNAMSIZ];
 	size_t                     enrolled_count;
 };
 
@@ -746,7 +749,10 @@ static void enrolled_save(const struct zmeshd_state *st)
 	for (i = 0U; i < st->enrolled_count; ++i) {
 		char ms[18];
 		zmesh_format_mac(st->enrolled[i], ms);
-		fprintf(fp, "%s\n", ms);
+		if (st->enrolled_port[i][0])
+			fprintf(fp, "%s %s\n", ms, st->enrolled_port[i]);
+		else
+			fprintf(fp, "%s\n", ms);
 	}
 	if (fclose(fp) != 0 || rename(tmp, st->enroll_path) != 0)
 		(void)unlink(tmp);
@@ -767,24 +773,54 @@ static void enrolled_load(struct zmeshd_state *st)
 		return;
 	while (fgets(line, sizeof(line), fp) && st->enrolled_count < ZMESH_MAX_NODES) {
 		uint8_t m[6];
-		line[strcspn(line, " \t\r\n")] = '\0';
-		if (zmesh_parse_mac(line, m) && !zmesh_mac_is_zero(m) && enrolled_idx(st, m) < 0)
-			memcpy(st->enrolled[st->enrolled_count++], m, 6U);
+		char *port;
+		size_t n = strcspn(line, " \t\r\n");
+
+		/* "<mac>[ <port>]"; a line without a port (older file) gets one later */
+		port = line + n + strspn(line + n, " \t");
+		port[strcspn(port, " \t\r\n")] = '\0';
+		line[n] = '\0';
+		if (zmesh_parse_mac(line, m) && !zmesh_mac_is_zero(m) && enrolled_idx(st, m) < 0) {
+			size_t pl = strlen(port);
+
+			memcpy(st->enrolled[st->enrolled_count], m, 6U);
+			if (pl >= IFNAMSIZ)
+				pl = 0U;
+			memcpy(st->enrolled_port[st->enrolled_count], port, pl);
+			st->enrolled_port[st->enrolled_count][pl] = '\0';
+			st->enrolled_count++;
+		}
 	}
 	fclose(fp);
 }
 
-static void enrolled_add(struct zmeshd_state *st, const uint8_t al_mac[6])
+/* Enroll al_mac on port ("" = unknown), or move an enrolled one to port. */
+static void enrolled_add(struct zmeshd_state *st, const uint8_t al_mac[6],
+			 const char *port)
 {
-	if (zmesh_mac_is_zero(al_mac) || enrolled_idx(st, al_mac) >= 0)
+	int i;
+
+	if (zmesh_mac_is_zero(al_mac))
 		return;
+	i = enrolled_idx(st, al_mac);
+	if (i >= 0) {
+		if (!port || !port[0] || strcmp(st->enrolled_port[i], port) == 0)
+			return;
+		(void)snprintf(st->enrolled_port[i], IFNAMSIZ, "%s", port);
+		enrolled_save(st);
+		return;
+	}
 	if (st->enrolled_count >= ZMESH_MAX_NODES) {
 		/* Drop the oldest entry */
 		memmove(st->enrolled[0], st->enrolled[1],
 			(ZMESH_MAX_NODES - 1U) * sizeof(st->enrolled[0]));
+		memmove(st->enrolled_port[0], st->enrolled_port[1],
+			(ZMESH_MAX_NODES - 1U) * sizeof(st->enrolled_port[0]));
 		st->enrolled_count--;
 	}
-	memcpy(st->enrolled[st->enrolled_count++], al_mac, 6U);
+	memcpy(st->enrolled[st->enrolled_count], al_mac, 6U);
+	(void)snprintf(st->enrolled_port[st->enrolled_count], IFNAMSIZ, "%s", port ? port : "");
+	st->enrolled_count++;
 	enrolled_save(st);
 }
 
@@ -794,9 +830,12 @@ static void enrolled_remove(struct zmeshd_state *st, const uint8_t al_mac[6])
 
 	if (i < 0)
 		return;
-	if ((size_t)i + 1U < st->enrolled_count)
+	if ((size_t)i + 1U < st->enrolled_count) {
 		memmove(st->enrolled[i], st->enrolled[i + 1],
 			(st->enrolled_count - (size_t)i - 1U) * sizeof(st->enrolled[0]));
+		memmove(st->enrolled_port[i], st->enrolled_port[i + 1],
+			(st->enrolled_count - (size_t)i - 1U) * sizeof(st->enrolled_port[0]));
+	}
 	st->enrolled_count--;
 	enrolled_save(st);
 }
@@ -868,6 +907,37 @@ static bool bridge_port_of_mac(const char *bridge, const uint8_t mac[6],
 #endif
 }
 
+static bool port_is_trusted(const struct zmeshd_state *st, const char *port)
+{
+	size_t i;
+
+	for (i = 0U; i < st->trusted_count; ++i)
+		if (strcmp(port, st->trusted_ports[i]) == 0)
+			return true;
+	return false;
+}
+
+/*
+ * An enrolled MAC is only a claim: the AL MAC in M1 (or a frame's source)
+ * is chosen by the sender and visible to every LAN host in topology
+ * frames. Honour the enrolment only where the frame came in on the port
+ * the agent was enrolled on, or on a trusted port. A port of "" (unknown
+ * port at enrolment, or an older enroll file) takes the first port seen;
+ * a frame the bridge FDB cannot place (no bridge) is let through as before.
+ */
+static bool enrolled_port_ok(struct zmeshd_state *st, int idx, bool have_port,
+			     const char *port)
+{
+	if (!have_port || port_is_trusted(st, port))
+		return true;
+	if (!st->enrolled_port[idx][0]) {
+		(void)snprintf(st->enrolled_port[idx], IFNAMSIZ, "%s", port);
+		enrolled_save(st);
+		return true;
+	}
+	return strcmp(st->enrolled_port[idx], port) == 0;
+}
+
 /*
  * Decide whether a WSC M1 gets an M2. A recently unbound node waits for the
  * pairing window even on a trusted port.
@@ -875,32 +945,35 @@ static bool bridge_port_of_mac(const char *bridge, const uint8_t mac[6],
 static bool wsc_m1_admit(struct zmeshd_state *st, const uint8_t src_mac[6],
 			 const uint8_t al_mac[6])
 {
-	char ms[18], port[IFNAMSIZ];
+	char ms[18], port[IFNAMSIZ] = "";
 	bool pair_open = (zmesh_mono_ms() < st->pair_until_ms);
-	size_t i;
+	bool have_port;
+	int idx;
 
 	if (!st->wps_gate)
 		return true;
 	zmesh_format_mac(al_mac, ms);
+	have_port = st->bridge[0] && bridge_port_of_mac(st->bridge, src_mac, port);
 	if (pair_open) {
-		enrolled_add(st, al_mac);
+		enrolled_add(st, al_mac, have_port ? port : "");
 		return true;
 	}
 	if (host_is_node_unbound(st, al_mac)) {
 		fprintf(stderr, "zmeshd: WSC M1 from unbound agent %s ignored, pairing window closed\n", ms);
 		return false;
 	}
-	if (enrolled_idx(st, al_mac) >= 0)
+	idx = enrolled_idx(st, al_mac);
+	if (idx >= 0) {
+		if (enrolled_port_ok(st, idx, have_port, port))
+			return true;
+		fprintf(stderr, "zmeshd: WSC M1 for enrolled agent %s came in on %s, enrolled on %s: "
+			"pairing window needed\n", ms, port, st->enrolled_port[idx]);
+		return false;
+	}
+	if (have_port && port_is_trusted(st, port)) {
+		fprintf(stderr, "zmeshd: auto-enroll 1905 agent %s learned on %s\n", ms, port);
+		enrolled_add(st, al_mac, port);
 		return true;
-	if (st->trusted_count > 0U && bridge_port_of_mac(st->bridge, src_mac, port)) {
-		for (i = 0U; i < st->trusted_count; ++i) {
-			if (strcmp(port, st->trusted_ports[i]) == 0) {
-				fprintf(stderr, "zmeshd: auto-enroll 1905 agent %s learned on %s\n",
-					ms, port);
-				enrolled_add(st, al_mac);
-				return true;
-			}
-		}
 	}
 	/* Stock agents repeat M1 every 10-20 s: log a refused agent once a minute */
 	{
@@ -915,6 +988,28 @@ static bool wsc_m1_admit(struct zmeshd_state *st, const uint8_t src_mac[6],
 		}
 	}
 	return false;
+}
+
+/*
+ * OEM queries (ZTE ACD: MAC ACL, AP policy) are answered only for a source
+ * the WSC gate would let in. Read-only: a query never enrolls a source nor
+ * binds a port to an enrolment (a port-less entry is answered as before).
+ */
+static bool host_peer_admitted(void *host_ctx, const uint8_t src_mac[6])
+{
+	struct zmeshd_state *st = (struct zmeshd_state *)host_ctx;
+	char port[IFNAMSIZ] = "";
+	bool have_port;
+	int idx;
+
+	if (!st || !st->wps_gate || zmesh_mono_ms() < st->pair_until_ms)
+		return true;
+	have_port = st->bridge[0] && bridge_port_of_mac(st->bridge, src_mac, port);
+	if (have_port && port_is_trusted(st, port))
+		return true;
+	idx = enrolled_idx(st, src_mac);
+	return idx >= 0 && (!have_port || !st->enrolled_port[idx][0] ||
+			    strcmp(st->enrolled_port[idx], port) == 0);
 }
 
 static void set_node_cred(struct zmeshd_state *st,
@@ -1891,6 +1986,7 @@ static void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *h
 		host->akm_mask_5g = b5.akm_mask;
 		zmesh_wipe_secret(&b5, sizeof(b5));
 	}
+	host->peer_admitted = host_peer_admitted;
 }
 
 /* ---- L0 Datapath Callbacks ---- */

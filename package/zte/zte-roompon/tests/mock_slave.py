@@ -249,7 +249,10 @@ class SlaveServer(threading.Thread):
     def run(self):
         while True:
             self.running.wait()
-            c, _ = self.ls.accept()
+            try:
+                c, _ = self.ls.accept()
+            except OSError:
+                return      # listening socket shut down by the test
             c.settimeout(5)
             try:
                 t, p = recv_frame(c)
@@ -884,16 +887,18 @@ def main():
         check(P.get("CmdType") == "SET_SFU_UPGRADE" and P.get("AutoReboot") == "1" and
               P.get("SequenceId") == out.get("seq") and
               url and url.startswith("http://127.0.0.1:23080/fw/"), "SET_SFU_UPGRADE with UpgURL %s" % url)
-        # a request from another address is refused
+        # a request from another address is closed unanswered, without a fork
         try:
             src = socket.create_connection(("127.0.0.1", 23080), timeout=5,
                                            source_address=("127.0.0.3", 0))
             src.sendall(("GET %s HTTP/1.0\r\n\r\n" % url.split(":23080")[1]).encode())
             got = src.recv(64)
             src.close()
-            check(b"404" in got, "image refused to another host")
+        except ConnectionResetError:
+            got = b""
         except Exception as e:
-            check(False, "other-host request: %s" % e)
+            got = ("error %s" % e).encode()
+        check(got == b"", "image refused to another host (closed): %r" % got[:40])
         s = socket.create_connection(("127.0.0.1", 23080), timeout=5, source_address=(SLAVE_IP, 0))
         s.sendall(("GET %s HTTP/1.0\r\nHost: x\r\n\r\n" % url.split(":23080")[1]).encode())
         data = b""
@@ -1153,6 +1158,18 @@ def zscp_tests(restart_with):
     post_json(br0_msg(Z1_IP, Z1_MAC), ip=Z1_IP)
     check(t_before >= 2 and slave_entry(Z1_MAC17).get("since", 0) >= t_before,
           "BR0 alone keeps the registration")
+    # Another LAN host reporting Z1's MAC does not take the online slave over
+    att = "127.0.0.9"
+    post_json(cap_msg(Z1_MAC17, SLAVE_HANDLED), compress="stock", ip=att)
+    post_json(br0_msg(att, Z1_MAC), ip=att)
+    e = slave_entry(Z1_MAC17)
+    check(e.get("ip") == Z1_IP and e.get("online"),
+          "BR0 for an online slave from another address is held: ip %s" % e.get("ip"))
+    # A BR0_Address other than the source address is not used to send to
+    post_json(br0_msg("192.0.2.1", Z1_MAC), ip=Z1_IP)
+    check(slave_entry(Z1_MAC17).get("ip") == Z1_IP,
+          "BR0_Address other than the source: the source is used")
+    takeover_tests()
 
     stall_test()
 
@@ -1185,6 +1202,53 @@ def http_get(ip, path):
         data += c
     s.close()
     return data
+
+
+def takeover_tests():
+    """A BR0 claim for an online slave from another address is held: the
+    next send to the slave's address decides (fake MACs and addresses)."""
+    def fake(ip, mac):
+        z = ZscpSlave(ip, mac)
+        srv = SlaveServer(ip, z, mac)
+        srv.start()
+        register(ip, mac, ":".join(mac[i:i + 2] for i in range(0, 12, 2)).lower(), NO_MF)
+        srv.wait(4)
+        return srv
+
+    def stop(srv):
+        # shutdown, not only close: close does not wake the accept() thread,
+        # which keeps the socket listening
+        srv.running.clear()
+        try:
+            srv.ls.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        srv.ls.close()
+
+    # old address dead: the claim takes over
+    m1, m1_17 = "0011223344A1", "00:11:22:33:44:a1"
+    s6 = fake("127.0.0.10", m1)
+    post_json(br0_msg("127.0.0.11", m1), ip="127.0.0.11")
+    check(slave_entry(m1_17).get("ip") == "127.0.0.10", "claim from another address held")
+    stop(s6)
+    ubus("resync", {"mac": m1_17})
+    time.sleep(1.5)
+    check(slave_entry(m1_17).get("ip") == "127.0.0.11",
+          "old address dead: the held claim takes over: %s" % slave_entry(m1_17).get("ip"))
+    ubus("forget", {"mac": m1_17})
+
+    # old address alive: the claim is dropped, a later failure does not move it
+    m2, m2_17 = "0011223344A2", "00:11:22:33:44:a2"
+    s7 = fake("127.0.0.12", m2)
+    post_json(br0_msg("127.0.0.13", m2), ip="127.0.0.13")
+    ubus("resync", {"mac": m2_17})
+    time.sleep(1.5)
+    stop(s7)
+    ubus("resync", {"mac": m2_17})
+    time.sleep(1.5)
+    check(slave_entry(m2_17).get("ip") == "127.0.0.12",
+          "old address alive: the claim is dropped: %s" % slave_entry(m2_17).get("ip"))
+    ubus("forget", {"mac": m2_17})
 
 
 def force_upgrade_test(s2):
@@ -1259,8 +1323,12 @@ def force_upgrade_test(s2):
     u = (info or {}).get("upgrade", {})
     check(u.get("state") == "superseded" and u.get("seq") == seq_a and "forced" in u.get("error", ""),
           "Z2 info.upgrade: superseded, seq %s" % seq_a)
-    old = http_get(Z2_IP, url_a.split(":23080")[1]) if ":23080" in url_a else b""
-    check(b"404" in old.split(b"\r\n", 1)[0], "old image URL no longer served")
+    try:
+        old = http_get(Z2_IP, url_a.split(":23080")[1]) if ":23080" in url_a else b"x"
+    except ConnectionResetError:
+        old = b""
+    # Z2 is no longer the allowed address: closed unanswered
+    check(old == b"", "old image URL no longer served: %r" % old[:40])
     new = http_get(Z4_IP, url_b.split(":23080")[1]) if ":23080" in url_b else b""
     body = new.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in new else b""
     check(body == payload, "Z4 downloads the image from the new URL")

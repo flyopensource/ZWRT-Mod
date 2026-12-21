@@ -40,6 +40,16 @@
 注意：这是 CPU 上的软件快转，省掉的是 netfilter 逐包遍历，不是硬件转发。WireGuard / OpenVPN 的加解密
 本来就在 CPU（G30 "本质 CPU"）。
 
+安全上要知道的（与其他 flowtable 成员相同，不是隧道特有）：
+
+- 一条流在 forward 链里被接受并卸载后，后续包不再经过 forward 规则。之后改防火墙规则、
+  zone 或策略路由，对已经卸载的流要等它在 flowtable 里超时（或连接重建）才生效；
+  要立刻生效可以 `fw4 reload`（重建 flowtable），装了 conntrack 工具时也可以 `conntrack -F`。
+- 只有 forward 链接受的流才会进 flowtable，第一个包照常过完整规则；input / output 不受影响。
+- IPsec（xfrm）解密后的包带 sec_path，内核不会把它们放进 flowtable，策略检查照常。
+- 不想让隧道流量走快转：`uci set firewall.@defaults[0].flow_offloading_tunnels=0`，
+  `uci commit firewall`，`fw4 reload`。
+
 ## 为什么不给 LAN 网卡开 `NETIF_F_SG`（G29）
 
 - IDM 发送描述符（`struct zx279133_idm_desc`）只有一个 32 位缓冲地址和长度，没有链式字段。

@@ -47,6 +47,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <strings.h>
 #include <syslog.h>
 #include <time.h>
@@ -74,6 +75,10 @@
 #define RP_MAX_PERF		40	/* perf samples per slave (field ids) */
 #define RP_MAX_RAW_EVENT	4096
 #define RP_MAX_PUSHES		16
+/* Caps against a peer that floods or never reads (own design) */
+#define RP_MAX_STA		256	/* STA_INFO entries per slave */
+#define RP_MAX_OUTQ		64	/* queued sends per slave */
+#define RP_MAX_WBUF		65536	/* unsent answer bytes per connection */
 
 /* ------------------------------------------------------------------ */
 /* configuration                                                       */
@@ -153,6 +158,13 @@ struct rp_slave {
 	struct in_addr ip;	/* BR0_Address */
 	struct in_addr peer;	/* last TCP peer */
 	struct in_addr local;	/* our address towards it */
+	/*
+	 * BR0_ADDRESS for this MAC from another address while the slave is
+	 * still up at s->peer: taken over only once a send to s->ip fails
+	 * (own design, see slave_held)
+	 */
+	struct in_addr pending_ip;
+	json_object *pending_br0;
 	json_object *cap_slave;
 	json_object *cap_bin;
 	json_object *br0;
@@ -173,6 +185,7 @@ struct rp_slave {
 	int out_fail;
 	struct list_head outq;
 	struct rp_out *active;
+	bool in_next;		/* out_next is running for this slave */
 	struct uloop_timeout reg_timer;
 };
 
@@ -233,12 +246,14 @@ static unsigned long stat_frames_in, stat_frames_bad, stat_out_ok, stat_out_fail
 /* upgrade server (own design) */
 static struct {
 	struct uloop_fd lfd;
+	int img;		/* the image as checked by upg_start, -1 = none */
 	char path[256];
 	char token[33];
 	struct in_addr allow;
 	time_t expires;
 	off_t size;
-} upg = { .lfd = { .fd = -1 } };
+	pid_t kids[2];		/* image streams at once (own design) */
+} upg = { .lfd = { .fd = -1 }, .img = -1 };
 
 static void rp_log(int prio, const char *fmt, ...)
 	__attribute__((format(printf, 2, 3)));
@@ -434,6 +449,36 @@ static struct rp_slave *slave_find_ip(struct in_addr ip)
 }
 
 static void slave_reg_cb(struct uloop_timeout *t);
+static void slave_free(struct rp_slave *s);
+static bool slave_silent(const struct rp_slave *s);
+static void state_save(void);
+
+/*
+ * Free a slot for a new MAC when the table is full (own design): the
+ * oldest slot that never registered (REPORT_CAP only), else the oldest
+ * registered one that is offline. Online slaves are never dropped, nor a
+ * slave with a send under way (its reply may be what is being parsed).
+ */
+static bool slave_evict(void)
+{
+	struct rp_slave *s, *v = NULL;
+
+	list_for_each_entry(s, &slaves, list)
+		if (!s->registered && !s->active &&
+		    (!v || s->first_seen < v->first_seen))
+			v = s;
+	if (!v)
+		list_for_each_entry(s, &slaves, list)
+			if ((!s->online || slave_silent(s)) && !s->active &&
+			    (!v || s->first_seen < v->first_seen))
+				v = s;
+	if (!v)
+		return false;
+	rp_log(LOG_NOTICE, "slave table full, dropping %s slave %s",
+	       v->registered ? "offline" : "unregistered", v->mac_str);
+	slave_free(v);
+	return true;
+}
 
 static struct rp_slave *slave_get(const char *mac_str)
 {
@@ -445,7 +490,7 @@ static struct rp_slave *slave_get(const char *mac_str)
 	s = slave_find(mac);
 	if (s)
 		return s;
-	if (n_slaves >= RP_MAX_SLAVES) {
+	if (n_slaves >= RP_MAX_SLAVES && !slave_evict()) {
 		rp_log(LOG_WARNING, "slave table full, ignoring %s", mac_str);
 		return NULL;
 	}
@@ -512,6 +557,19 @@ static bool slave_silent(const struct rp_slave *s)
 	       (!s->last_rx || mono() - s->last_rx > cfg.offline_timeout);
 }
 
+/*
+ * The registration listener has no authentication (as stock), so a
+ * frame naming a slave's MAC from another address must not take over a
+ * slave that is still up (own design). A slave that comes back on a new
+ * address is taken over when a send to the old one fails (out_done).
+ */
+static bool slave_held(const struct rp_slave *s, struct in_addr peer)
+{
+	return s->registered && s->peer.s_addr && peer.s_addr &&
+	       s->peer.s_addr != peer.s_addr && s->ip.s_addr != peer.s_addr &&
+	       s->online && !slave_silent(s);
+}
+
 static void out_done(struct rp_out *o, bool ok)
 {
 	struct rp_slave *s = o->s;
@@ -533,6 +591,12 @@ static void out_done(struct rp_out *o, bool ok)
 		}
 	if (ok) {
 		stat_out_ok++;
+		if (s->pending_ip.s_addr) {
+			/* The slave answers at its address: the other claim was not it. */
+			rp_log(LOG_NOTICE, "slave %s still at its address, other claim dropped", mac);
+			s->pending_ip.s_addr = 0;
+			jset(&s->pending_br0, NULL);
+		}
 		if (s->out_fail)
 			rp_log(LOG_INFO, "sending to %s works again after %d failed sends", mac,
 			       s->out_fail);
@@ -552,6 +616,22 @@ static void out_done(struct rp_out *o, bool ok)
 		/* Logged once per run of failures (the slave is usually off the fibre). */
 		rp_log(s->out_fail ? LOG_DEBUG : LOG_INFO, "send event %u to %s failed", o->event,
 		       mac);
+		if (s->pending_ip.s_addr) {
+			char ipbuf[INET_ADDRSTRLEN];
+
+			/* The old address is gone: the slave moved (see slave_held). */
+			s->ip = s->peer = s->pending_ip;
+			s->pending_ip.s_addr = 0;
+			if (s->pending_br0) {
+				jset(&s->br0, s->pending_br0);
+				s->pending_br0 = NULL;
+			}
+			s->out_fail = 0;
+			rp_log(LOG_NOTICE, "slave %s moved to %s", mac,
+			       inet_ntop(AF_INET, &s->ip, ipbuf, sizeof(ipbuf)));
+			state_save();
+			uloop_timeout_set(&s->reg_timer, 300);
+		}
 		if (++s->out_fail >= 3 && s->online) {
 			s->online = false;
 			rp_log(LOG_NOTICE, "slave %s offline: %d sends failed", mac, s->out_fail);
@@ -672,6 +752,14 @@ static void out_start(struct rp_out *o)
 	}
 	set_nonblock(fd);
 	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	/* Slaves sit on the listener's bridge: send nowhere else (own design). */
+	if (cfg.listen_device[0] &&
+	    setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, cfg.listen_device,
+		       (socklen_t)strlen(cfg.listen_device) + 1)) {
+		close(fd);
+		out_done(o, false);
+		return;
+	}
 	memset(&sa, 0, sizeof(sa));
 	sa.sin_family = AF_INET;
 	sa.sin_port = htons((uint16_t)cfg.slave_port);
@@ -688,16 +776,24 @@ static void out_start(struct rp_out *o)
 	uloop_timeout_set(&o->tmo, 3000);
 }
 
+/*
+ * A loop, not recursion: out_start can fail at once and call out_done,
+ * which calls out_next again (returns at once here, the loop goes on).
+ */
 static void out_next(struct rp_slave *s)
 {
 	struct rp_out *o;
 
-	if (s->active || list_empty(&s->outq))
+	if (s->in_next)
 		return;
-	o = list_first_entry(&s->outq, struct rp_out, list);
-	list_del(&o->list);
-	s->active = o;
-	out_start(o);
+	s->in_next = true;
+	while (!s->active && !list_empty(&s->outq)) {
+		o = list_first_entry(&s->outq, struct rp_out, list);
+		list_del(&o->list);
+		s->active = o;
+		out_start(o);
+	}
+	s->in_next = false;
 }
 
 static uint16_t next_bin_seq(void)
@@ -714,9 +810,15 @@ static int send_event_tag(struct rp_slave *s, uint32_t event, const void *body,
 {
 	struct rp_out *o;
 	uint8_t *payload;
-	size_t plen;
+	size_t plen, n = 0;
 	char mac[18];
 
+	list_for_each_entry(o, &s->outq, list)
+		n++;
+	if (n >= RP_MAX_OUTQ) {
+		rp_log(LOG_WARNING, "send queue of %s full, dropping event %u", s->mac_str, event);
+		return -1;
+	}
 	payload = rp_mevent_build(event, body, blen, next_bin_seq(), &plen);
 	if (!payload)
 		return -1;
@@ -1525,6 +1627,7 @@ static void state_load(void)
 			continue;
 		if (inet_pton(AF_INET, ip, &s->ip) != 1)
 			continue;
+		s->peer = s->ip;
 		if (lo)
 			(void)inet_pton(AF_INET, lo, &s->local);
 		if (json_object_object_get_ex(e, "reg_time", &v)) {
@@ -1619,6 +1722,11 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 
 	if (!strcmp(cmd, "ROOMPON_SLAVE_REPORT_CAP")) {
 		s = slave_get(mac);
+		if (s && slave_held(s, peer)) {
+			rp_log(LOG_WARNING, "REPORT_CAP for %s from %s ignored: slave is up at another address",
+			       s->mac_str, inet_ntop(AF_INET, &peer, ipbuf, sizeof(ipbuf)));
+			s = NULL;
+		}
 		if (s) {
 			/* The slave (re)joins: REPORT_CAP, then BR0_ADDRESS. */
 			s->rejoin = true;
@@ -1636,6 +1744,28 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 		json_object *copy, *pp;
 
 		s = slave_get(mac);
+		if (s && slave_held(s, peer)) {
+			/* Kept for the takeover in out_done (see slave_held). */
+			rp_log(LOG_WARNING, "BR0_ADDRESS for %s from %s held: slave is up at another address",
+			       s->mac_str, inet_ntop(AF_INET, &peer, ipbuf, sizeof(ipbuf)));
+			s->pending_ip = peer;
+			copy = json_object_new_object();
+			json_object_object_foreach(p, k0, val0)
+				json_object_object_add(copy, k0, json_object_get(val0));
+			jset(&s->pending_br0, copy);
+			/*
+			 * Settle the claim soon: the next send to the current
+			 * address keeps it (success) or moves it (failure). The
+			 * registration push, rate-limited as below.
+			 */
+			if (!s->reg_timer.pending) {
+				time_t el = time(NULL) - s->last_push;
+
+				uloop_timeout_set(&s->reg_timer, (el < 0 || el >= 10) ? 300 :
+						  (int)(10 - el) * 1000 + 300);
+			}
+			s = NULL;
+		}
 		if (s) {
 			/*
 			 * The G1615 sends REPORT_CAP and BR0_ADDRESS when it joins
@@ -1654,10 +1784,27 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 			if (mac && *mac)
 				read_mac_str(mac, s->mac_str, sizeof(s->mac_str));
 			touch_slave(s, peer, local);
-			if (br0 && inet_pton(AF_INET, br0, &s->ip) != 1)
+			/*
+			 * Talk back to the address the report came from: the stock
+			 * slave connects from its br0 address and listens on
+			 * 0.0.0.0:23002, so BR0_Address is only checked (an
+			 * unauthenticated peer must not point the master's sends
+			 * elsewhere; own design).
+			 */
+			{
+				struct in_addr b;
+
+				if (br0 && (inet_pton(AF_INET, br0, &b) != 1 ||
+					    b.s_addr != peer.s_addr) && peer.s_addr)
+					rp_log(LOG_WARNING, "slave %s reports BR0_Address %s, using its source address",
+					       s->mac_str, br0);
+			}
+			if (peer.s_addr)
 				s->ip = peer;
-			else if (!br0)
-				s->ip = peer;
+			else if (br0)
+				(void)inet_pton(AF_INET, br0, &s->ip);
+			s->pending_ip.s_addr = 0;
+			jset(&s->pending_br0, NULL);
 			copy = json_object_new_object();
 			json_object_object_foreach(p, k, val)
 				json_object_object_add(copy, k, json_object_get(val));
@@ -1710,11 +1857,17 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 			s = slave_find(pm);
 		if (!s)
 			s = slave_find_ip(peer);
+		if (s && slave_held(s, peer))
+			s = NULL;
 		if (s && mac && !rp_mac_parse(mac, sm)) {
 			touch_slave(s, peer, local);
 			rp_mac_fmt17(sm, key);
 			if (off && !strcmp(off, "true")) {
 				json_object_object_del(s->sta, key);
+			} else if (!json_object_object_get_ex(s->sta, key, NULL) &&
+				   json_object_object_length(s->sta) >= RP_MAX_STA) {
+				rp_log(LOG_INFO, "station table of %s full, ignoring %s",
+				       s->mac_str, key);
 			} else {
 				json_object *e = json_object_new_object();
 
@@ -2021,6 +2174,10 @@ static void handle_binary(const uint8_t *p, size_t len, struct in_addr peer,
 		rp_log(LOG_INFO, "event %u from unknown slave %s", ev.event, mac);
 		return;
 	}
+	if (slave_held(s, peer)) {
+		rp_log(LOG_INFO, "event %u for %s from another address ignored", ev.event, mac);
+		return;
+	}
 	touch_slave(s, peer, local);
 	rp_log(LOG_DEBUG, "rx event %u (%s) from %s, %zu bytes", ev.event,
 	       rp_event_name(ev.event) ? rp_event_name(ev.event) : "?", mac, ev.len);
@@ -2171,6 +2328,14 @@ static void conn_reply(struct rp_conn *c, json_object *resp)
 	uint8_t *nb;
 
 	rp_log_json("tx", NULL, js);
+	/*
+	 * A peer that sends but does not read gets no more answers. wbuf is
+	 * freed only once fully sent, so count all of it.
+	 */
+	if (c->wlen + jl + 5 > RP_MAX_WBUF) {
+		rp_log(LOG_INFO, "peer does not read its answers, dropping one");
+		return;
+	}
 	/* Stock answers type 1, uncompressed (PA_JSON_Sender_to_PlugC a3=0). */
 	nb = realloc(c->wbuf, c->wlen + jl + 5);
 	if (!nb)
@@ -2362,6 +2527,10 @@ static void upg_stop(void)
 		close(upg.lfd.fd);
 		upg.lfd.fd = -1;
 	}
+	if (upg.img >= 0) {
+		close(upg.img);
+		upg.img = -1;
+	}
 	upg.path[0] = '\0';
 }
 
@@ -2370,7 +2539,7 @@ static void upg_serve(int fd, struct in_addr peer)
 	char req[1024], hdr[256], want[64];
 	ssize_t n;
 	size_t got = 0;
-	int img = -1;
+	off_t pos = 0;
 	struct timeval tv = { .tv_sec = 5 };
 
 	/*
@@ -2394,8 +2563,8 @@ static void upg_serve(int fd, struct in_addr peer)
 		goto deny;
 	if (strncmp(req, want, strlen(want)) || time(NULL) > upg.expires)
 		goto deny;
-	img = open(upg.path, O_RDONLY | O_CLOEXEC);
-	if (img < 0)
+	/* The file upg_start checked, not whatever the path names now. */
+	if (upg.img < 0)
 		goto deny;
 	n = snprintf(hdr, sizeof(hdr),
 		     "HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n"
@@ -2405,10 +2574,12 @@ static void upg_serve(int fd, struct in_addr peer)
 		goto out;
 	for (;;) {
 		char buf[16384];
-		ssize_t r = read(img, buf, sizeof(buf)), w, o = 0;
+		/* pread: two streams share the file offset of upg.img */
+		ssize_t r = pread(upg.img, buf, sizeof(buf), pos), w, o = 0;
 
 		if (r <= 0)
 			break;
+		pos += r;
 		while (o < r) {
 			w = send(fd, buf + o, (size_t)(r - o), MSG_NOSIGNAL);
 			if (w <= 0)
@@ -2422,9 +2593,26 @@ deny:
 	if (send(fd, hdr, (size_t)n, MSG_NOSIGNAL) < 0)
 		goto out;
 out:
-	if (img >= 0)
-		close(img);
 	close(fd);
+}
+
+/* A free slot in upg.kids, -1 when ARRAY_SIZE(upg.kids) streams run. */
+static int upg_kid_slot(void)
+{
+	size_t i;
+	pid_t r;
+
+	for (i = 0; i < ARRAY_SIZE(upg.kids); i++) {
+		if (upg.kids[i] > 0) {
+			/* uloop's SIGCHLD handler may have reaped it already */
+			r = waitpid(upg.kids[i], NULL, WNOHANG);
+			if (r == upg.kids[i] || (r < 0 && errno == ECHILD))
+				upg.kids[i] = 0;
+		}
+		if (upg.kids[i] <= 0)
+			return (int)i;
+	}
+	return -1;
 }
 
 static void upg_accept_cb(struct uloop_fd *u, unsigned int events)
@@ -2432,7 +2620,7 @@ static void upg_accept_cb(struct uloop_fd *u, unsigned int events)
 	struct sockaddr_in sa;
 	socklen_t sl = sizeof(sa);
 	pid_t pid;
-	int fd;
+	int fd, slot;
 
 	(void)events;
 	fd = accept4(u->fd, (struct sockaddr *)&sa, &sl, SOCK_CLOEXEC);
@@ -2441,6 +2629,25 @@ static void upg_accept_cb(struct uloop_fd *u, unsigned int events)
 	if (time(NULL) > upg.expires) {
 		close(fd);
 		upg_stop();
+		return;
+	}
+	/*
+	 * Only the slave being upgraded is served, and by at most two
+	 * children: close anyone else's connection before forking (no answer:
+	 * the request may not have arrived yet, and closing on it would reset
+	 * the connection anyway), so LAN hosts cannot make the daemon fork
+	 * once per connection.
+	 */
+	if (upg.allow.s_addr && sa.sin_addr.s_addr != upg.allow.s_addr) {
+		rp_log(LOG_DEBUG, "upgrade server: refusing %s", inet_ntoa(sa.sin_addr));
+		close(fd);
+		return;
+	}
+	slot = upg_kid_slot();
+	if (slot < 0) {
+		rp_log(LOG_INFO, "upgrade server busy, closing a connection from %s",
+		       inet_ntoa(sa.sin_addr));
+		close(fd);
 		return;
 	}
 	pid = fork();
@@ -2457,8 +2664,10 @@ static void upg_accept_cb(struct uloop_fd *u, unsigned int events)
 		_exit(0);
 	}
 	close(fd);
-	if (pid > 0)
+	if (pid > 0) {
+		upg.kids[slot] = pid;
 		rp_log(LOG_NOTICE, "serving upgrade image to %s", inet_ntoa(sa.sin_addr));
+	}
 }
 
 /*
@@ -2504,24 +2713,33 @@ static int upg_start(const char *path, struct in_addr allow, const char *model)
 	struct stat st;
 	uint8_t hdr[0x240];
 	unsigned char rnd[16];
-	int fd, one = 1, i;
+	int fd, img, one = 1, i;
 	FILE *f;
 
-	if (stat(path, &st) || !S_ISREG(st.st_mode))
+	/*
+	 * Keep the descriptor that was checked and serve from it: a path
+	 * opened again later may name another file by then. Only a regular
+	 * file owned by root (LuCI uploads as root), never through a link.
+	 */
+	img = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (img < 0)
 		return -ENOENT;
-	fd = open(path, O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
+	if (fstat(img, &st) || !S_ISREG(st.st_mode) || st.st_uid != 0) {
+		close(img);
 		return -ENOENT;
-	i = (int)read(fd, hdr, sizeof(hdr));
-	close(fd);
-	if (i != (int)sizeof(hdr) || rp_check_stock_image(hdr, sizeof(hdr), model))
+	}
+	i = (int)pread(img, hdr, sizeof(hdr), 0);
+	if (i != (int)sizeof(hdr) || rp_check_stock_image(hdr, sizeof(hdr), model)) {
+		close(img);
 		return -EINVAL;
+	}
 
 	upg_stop();
 	f = fopen("/dev/urandom", "r");
 	if (!f || fread(rnd, 1, sizeof(rnd), f) != sizeof(rnd)) {
 		if (f)
 			fclose(f);
+		close(img);
 		return -EIO;
 	}
 	fclose(f);
@@ -2529,8 +2747,10 @@ static int upg_start(const char *path, struct in_addr allow, const char *model)
 		snprintf(upg.token + i * 2, 3, "%02x", rnd[i]);
 
 	fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-	if (fd < 0)
+	if (fd < 0) {
+		close(img);
 		return -EIO;
+	}
 	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 	if (cfg.listen_device[0])
 		setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, cfg.listen_device,
@@ -2540,9 +2760,11 @@ static int upg_start(const char *path, struct in_addr allow, const char *model)
 	sa.sin_port = htons((uint16_t)cfg.upgrade_port);
 	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) || listen(fd, 4)) {
 		close(fd);
+		close(img);
 		return -EADDRINUSE;
 	}
 	set_nonblock(fd);
+	upg.img = img;
 	upg.lfd.fd = fd;
 	upg.lfd.cb = upg_accept_cb;
 	uloop_fd_add(&upg.lfd, ULOOP_READ);
@@ -3767,6 +3989,7 @@ static void slave_free(struct rp_slave *s)
 	jset(&s->cap_slave, NULL);
 	jset(&s->cap_bin, NULL);
 	jset(&s->br0, NULL);
+	jset(&s->pending_br0, NULL);
 	jset(&s->sta, NULL);
 	jset(&s->sfu_info, NULL);
 	jset(&s->alarms, NULL);

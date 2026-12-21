@@ -5,11 +5,13 @@
 # G100P/G100S-17N3 (512 MiB NAND): from the ZWRT RAM transit system to ZWRT
 # on flash (16 MiB kernel @ 0x1c00000 + 464 MiB UBI @ 0x2c00000).
 #
-#   zwrt-g100-install -s 192.168.1.100:8000 [-i <sysupgrade.bin>]
+#   zwrt-g100-install -s 192.168.1.100:8000 [--sha256 <hex>] [-i <sysupgrade.bin>]
 #   zwrt-g100-install --dir /tmp [-i <sysupgrade.bin>]   (files + SHA256SUMS copied with scp -O)
 #   zwrt-g100-install --check -s ...                       (read-only checks only)
 #   zwrt-g100-install --abort                              (back to stock, only before ubiformat)
 #
+# -s is plain HTTP: SHA256SUMS then only guards against corruption. Give its
+# SHA-256 from the PC ("sha256sum SHA256SUMS") as --sha256, or use --dir.
 # Order, so that a power cut outside two short windows boots the transit again:
 #   B0 read-only checks           nothing written
 #   B1 env: bootcmd=run zwrt_load_k zwrt_boot (U-Boot now always boots the transit)
@@ -32,7 +34,7 @@
 . /usr/lib/zwrt-g100/lib.sh
 
 usage() {
-	sed -n '8,11p' "$0" | sed 's/^# //'
+	sed -n '8,14p' "$0" | sed 's/^#[ ]\{0,1\}//'
 	exit 2
 }
 
@@ -41,6 +43,7 @@ while [ $# -gt 0 ]; do
 	case "$1" in
 	-s) [ $# -ge 2 ] || usage; ZT_SRC="$2"; shift 2 ;;
 	--dir) [ $# -ge 2 ] || usage; ZT_DIR="$2"; shift 2 ;;
+	--sha256) [ $# -ge 2 ] || usage; ZT_PIN="$2"; shift 2 ;;
 	-i) [ $# -ge 2 ] || usage; ZT_IMG="$2"; shift 2 ;;
 	--check) MODE=check; shift ;;
 	--abort) MODE=abort; shift ;;

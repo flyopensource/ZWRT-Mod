@@ -1388,7 +1388,7 @@ diff --git a/net/bridge/br_mdb.c b/net/bridge/br_mdb.c
 index b690a80..a1fac24 100644
 --- a/net/bridge/br_mdb.c
 +++ b/net/bridge/br_mdb.c
-@@ -1768,10 +1768,12 @@ int br_mdb_snapshot(const struct net_device *br_dev,
+@@ -1767,10 +1767,12 @@ int br_mdb_snapshot(const struct net_device *br_dev,
  			if (p->filter_mode == MCAST_INCLUDE ||
  			    !hlist_empty(&p->src_list))
  				out->has_src_filter = true;

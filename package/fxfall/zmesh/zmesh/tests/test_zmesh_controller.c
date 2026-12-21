@@ -660,6 +660,8 @@ static void test_tplink_cap_announce_not_adopted(void)
 	const uint8_t slave[6] = { 0x02, 0x5A, 0x00, 0x00, 0x00, 0x08 };
 	const uint8_t ctrl[6]  = { 0x02, 0x5A, 0x00, 0x00, 0x00, 0x01 };
 	const uint8_t re[6]    = { 0x02, 0x5A, 0x00, 0x00, 0x00, 0x2E };
+	const uint8_t slave2[6] = { 0x02, 0x5A, 0x00, 0x00, 0x00, 0x09 };
+	const uint8_t re2[6]   = { 0x02, 0x5A, 0x00, 0x00, 0x00, 0x2F };
 	const uint8_t tp_oui[3] = { 0x00, 0x0A, 0xEB };
 	struct zmeshd_ir_ctx ctx;
 	struct zmesh_mod_host_api agent_h, ctrl_h;
@@ -669,8 +671,8 @@ static void test_tplink_cap_announce_not_adopted(void)
 	struct zmesh_tlv_index tlvs;
 	struct zmesh_rx_frame rx;
 	struct zmesh_ir_event ev;
-	uint8_t disc[600], buf[1536], body[16];
-	size_t dlen = 0U, blen = 0U;
+	uint8_t disc[600], buf[1536], srch[256], body[16];
+	size_t dlen = 0U, blen = 0U, slen = 0U;
 
 	assert(enr);
 	zmeshd_ir_init(&ctx);
@@ -741,19 +743,60 @@ static void test_tplink_cap_announce_not_adopted(void)
 					       ZMESH_1905_BAND_5G, NULL) == ZMESH_OK);
 	assert(tp_feed(&ctx, &ctrl_h, re, buf, blen) == 1);
 
-	/* 5. a peer adopted earlier (old firmware race) is dropped on the next announce */
+	/*
+	 * 5. a second slave whose plain TPDS frame won the race was adopted;
+	 *    its next CAP announce releases it
+	 */
 	zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_TOPO_DISCOVERY, 12U,
 			ZMESH_1905_FLAG_LAST_FRAG);
-	assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AL_MAC, slave, 6U) == ZMESH_OK);
+	assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AL_MAC, slave2, 6U) == ZMESH_OK);
 	body[0] = 0x92U; body[1] = 0x00U; body[2] = 0x01U; body[3] = 0x01U;
 	assert(zmesh_cmdu_put_vendor_tlv(&w, tp_oui, body, 4U) == ZMESH_OK);
 	assert(zmesh_cmdu_finish(&w, &blen) == ZMESH_OK);
-	(void)tp_feed(&ctx, &ctrl_h, slave, buf, blen);
-	assert(zmesh_1905_build_autocfg_search(buf, sizeof(buf), &blen, 13U, slave,
+	(void)tp_feed(&ctx, &ctrl_h, slave2, buf, blen);
+	assert(zmesh_1905_build_autocfg_search(srch, sizeof(srch), &slen, 13U, slave2,
 					       ZMESH_1905_BAND_5G, NULL) == ZMESH_OK);
-	assert(tp_feed(&ctx, &ctrl_h, slave, buf, blen) == 1); /* hijacked */
-	assert(tp_feed(&ctx, &ctrl_h, slave, disc, dlen) == 0);
-	assert(tp_feed(&ctx, &ctrl_h, slave, buf, blen) == 0); /* released */
+	assert(tp_feed(&ctx, &ctrl_h, slave2, srch, slen) == 1); /* hijacked */
+
+	tp_mock_host(&agent_h, slave2, true, 20000U); /* slave2's own announce */
+	g_tp_last_disc_len = 0U;
+	zmeshd_ir_dispatch_tick(&ctx, &agent_h, NULL, 0U);
+	assert(g_tp_last_disc_len > 0U);
+	disc[5] = 0x0EU;
+	memcpy(disc + ZMESH_1905_HDR_LEN, g_tp_last_disc, g_tp_last_disc_len);
+	dlen = ZMESH_1905_HDR_LEN + g_tp_last_disc_len;
+	memset(disc + dlen, 0, 3U);
+	dlen += 3U;
+	assert(tp_feed(&ctx, &ctrl_h, slave2, disc, dlen) == 0);
+	assert(tp_feed(&ctx, &ctrl_h, slave2, srch, slen) == 0); /* released */
+
+	/*
+	 * 6. an older zmeshd's encrypted multicast (sub 0x59, undecryptable here)
+	 *    must not re-adopt a sender known as CAP
+	 */
+	zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_VENDOR_SPECIFIC, 14U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	memset(body, 0xA5, sizeof(body));
+	body[0] = 0x59U; body[1] = 0x00U; body[2] = 0x06U;
+	assert(zmesh_cmdu_put_vendor_tlv(&w, tp_oui, body, 12U) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &blen) == ZMESH_OK);
+	ctrl_h.now_ms = 21000U;
+	assert(tp_feed(&ctx, &ctrl_h, slave2, buf, blen) == 1);
+	assert(tp_feed(&ctx, &ctrl_h, slave2, srch, slen) == 0);
+
+	/* 7. nor does the tick's node-table sync (node still labelled tplink_tpds) */
+	memset(&g_tp_nodes[3], 0, sizeof(g_tp_nodes[3]));
+	memcpy(g_tp_nodes[3].al_mac, slave2, 6U);
+	snprintf(g_tp_nodes[3].proto_id, sizeof(g_tp_nodes[3].proto_id), "tplink_tpds");
+	g_tp_nodes[3].online = true;
+	zmeshd_ir_dispatch_tick(&ctx, &ctrl_h, &g_tp_nodes[3], 1U);
+	assert(tp_feed(&ctx, &ctrl_h, slave2, srch, slen) == 0);
+
+	/* counter-check: the same 0x59 frame from an unknown sender still kicks an RE */
+	assert(tp_feed(&ctx, &ctrl_h, re2, buf, blen) == 1);
+	assert(zmesh_1905_build_autocfg_search(srch, sizeof(srch), &slen, 15U, re2,
+					       ZMESH_1905_BAND_5G, NULL) == ZMESH_OK);
+	assert(tp_feed(&ctx, &ctrl_h, re2, srch, slen) == 1);
 
 	free(enr);
 	zmeshd_ir_destroy(&ctx);

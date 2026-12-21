@@ -490,6 +490,60 @@ static void tp_drop_peer(const uint8_t al_mac[6], const uint8_t src_mac[6])
 		memset(p, 0, sizeof(*p));
 }
 
+/*
+ * MACs that announced themselves as CAP recently. Such a sender also sends
+ * frames that carry no 0x68 (e.g. an older zmeshd's encrypted sub 0x59
+ * bh_info_inform, which we cannot decrypt), so every adoption point has to
+ * remember it, not only the frame that showed 0x68.
+ */
+#define TP_CAP_SEEN_TTL_MS 120000ULL
+
+struct tp_cap_seen {
+	bool     used;
+	uint8_t  mac[6];
+	uint64_t seen_ms;
+};
+
+static struct tp_cap_seen g_tp_caps[ZMESH_MAX_NODES];
+
+static void tp_cap_mark(const uint8_t mac[6], uint64_t now_ms)
+{
+	size_t i, slot = ZMESH_MAX_NODES, oldest = 0U;
+
+	if (!mac || zmesh_mac_is_zero(mac))
+		return;
+	for (i = 0U; i < ZMESH_MAX_NODES; ++i) {
+		if (g_tp_caps[i].used && memcmp(g_tp_caps[i].mac, mac, 6U) == 0) {
+			g_tp_caps[i].seen_ms = now_ms;
+			return;
+		}
+		if (!g_tp_caps[i].used && slot == ZMESH_MAX_NODES)
+			slot = i;
+		if (g_tp_caps[i].seen_ms < g_tp_caps[oldest].seen_ms)
+			oldest = i;
+	}
+	if (slot == ZMESH_MAX_NODES)
+		slot = oldest;
+	g_tp_caps[slot].used = true;
+	memcpy(g_tp_caps[slot].mac, mac, 6U);
+	g_tp_caps[slot].seen_ms = now_ms;
+}
+
+static bool tp_cap_known(const uint8_t mac[6], uint64_t now_ms)
+{
+	size_t i;
+
+	if (!mac || zmesh_mac_is_zero(mac))
+		return false;
+	for (i = 0U; i < ZMESH_MAX_NODES; ++i) {
+		if (!g_tp_caps[i].used || memcmp(g_tp_caps[i].mac, mac, 6U) != 0)
+			continue;
+		return now_ms < g_tp_caps[i].seen_ms ||
+		       now_ms - g_tp_caps[i].seen_ms <= TP_CAP_SEEN_TTL_MS;
+	}
+	return false;
+}
+
 static struct zmesh_node_ir *tp_sync_node_ir(const struct zmesh_mod_host_api *host,
 					     const struct tp_peer_ctx *peer)
 {
@@ -3588,7 +3642,8 @@ static int tplink_match(const struct zmesh_rx_frame *rx)
 	if (!rx || rx->ethertype != ZMESH_ETH_P_1905)
 		return 0;
 	/* Another controller's CAP announce (e.g. a peer zmeshd), not an RE */
-	if (tp_index_is_cap_announce(rx->tlvs, rx->src_mac))
+	if (tp_index_is_cap_announce(rx->tlvs, rx->src_mac) ||
+	    tp_cap_known(rx->src_mac, zmesh_mono_ms()))
 		return 0;
 	if (rx->tlvs && zmesh_tlv_find_vendor(rx->tlvs, TPDS_OUI))
 		return 95;
@@ -3785,6 +3840,10 @@ static int tp_process_tlvs(const struct zmesh_mod_host_api *host,
 	 * standard 1905 registrar instead of the TP-Link engine.
 	 */
 	if (tp_sub68_is_self(sub68, sub68_len, orig_al, src_mac)) {
+		tp_cap_mark(orig_al, now_ms);
+		tp_cap_mark(src_mac, now_ms);
+	}
+	if (tp_cap_known(orig_al, now_ms) || tp_cap_known(src_mac, now_ms)) {
 		struct tp_wsc_sess *ws = tp_wsc_find_by_src(src_mac, now_ms);
 
 		if (ws)
@@ -3979,7 +4038,11 @@ static int tplink_on_rx_cmdu(const struct zmesh_mod_host_api *host,
 		 * already-paired RE still encrypts with old keys): reset pw_ready
 		 * and kick RE immediately (2s rate limit) with 0x0000 + 0x4C so
 		 * RE initiates pairwise 0x53 4-way handshake!
+		 * Not for a sender known as CAP: an older zmeshd multicasts its
+		 * own encrypted bh_info_inform, which is not an RE's traffic.
 		 */
+		if (tp_cap_known(src_mac, now_ms))
+			return 1;
 		peer = tp_find_or_alloc_peer(src_mac, src_mac, now_ms);
 		if (peer) {
 			peer->pw_ready = false;
@@ -4019,8 +4082,9 @@ static void tplink_on_tick(const struct zmesh_mod_host_api *host,
 
 	/* Sync any TP-Link nodes present in host table into our peer table */
 	for (i = 0U; i < node_count && nodes; ++i) {
-		if (strcmp(nodes[i].proto_id, "tplink_tpds") == 0 ||
-		    tp_is_tplink_mac(nodes[i].al_mac)) {
+		if ((strcmp(nodes[i].proto_id, "tplink_tpds") == 0 ||
+		     tp_is_tplink_mac(nodes[i].al_mac)) &&
+		    !tp_cap_known(nodes[i].al_mac, now_ms)) {
 			struct tp_peer_ctx *p = tp_find_peer(nodes[i].al_mac, nodes[i].al_mac);
 			if (!p && nodes[i].online)
 				p = tp_find_or_alloc_peer(nodes[i].al_mac, nodes[i].al_mac,

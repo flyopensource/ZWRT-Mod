@@ -1,0 +1,179 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: wifi: punt same-VAP unicast of client-isolated SSIDs
+
+"option isolate 1" on a Wi-Fi interface did not isolate clients while
+WOE offload was on: the stock mcode forwards same-VAP STA<->STA unicast
+in hardware (PC 4766 -> 4842), and the driver only asks it to drop or
+punt that traffic for BR_ISOLATED (F_ISOLATE) or for a hairpin port with
+npu.wifi_hairpin_cpu=Y (F_HAIRPIN_CPU). netifd implements the option by
+leaving bridge hairpin off (wireless_isolate) and does not set
+BR_ISOLATED, so neither bit was set. Neither mac80211's ap_isolate nor
+the bridge netfilter rules see frames on the WOE path.
+
+hostapd's ap_isolate cannot be used as the signal: OpenWrt writes
+ap_isolate=1 for every bridged AP with multicast_to_unicast (the bridge
+does same-VAP forwarding through hairpin), so it is 1 on ordinary SSIDs
+too. What is left in the kernel is the bridge port pair: netifd turns
+multicast_to_unicast on for every AP port and hairpin on with it, except
+when the interface is isolated.
+
+So set F_HAIRPIN_CPU (D-17a, trap 0x26) also on a port that has
+multicast_to_unicast and no hairpin. The bridge then drops the punted
+frame because it does not send a frame back out of a non-hairpin port,
+which matches stock trapping isolated stations to the CPU. The MT76 slot
+path and the QCA r36 builder share one helper, and the QCA AP refresh now
+also tracks BR_MULTICAST_TO_UNICAST. Ports with BR_ISOLATED, hairpin
+ports and mesh backhaul ports get the same bits as before.
+
+Limits: same-VAP unicast only. An isolated SSID whose multicast_to_unicast
+was also turned off by hand is not detected (hairpin and mc2uc both off).
+
+Static analysis and -Werror compile only; not run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -159,6 +159,7 @@ struct zx279133_woe_sta {
+ 	bool is_wan;
+ 	bool isolate;
+ 	bool hairpin_cpu;
++	bool mc2uc;
+ 	bool mac_hashed;
+ 	struct zx279133_woe_ap_row ssid;
+ 	struct zx279133_woe_ap_row bssid;
+@@ -1760,13 +1761,14 @@ static int zx279133_woe_row_clear(struct zte_nppt *np,
+ }
+ 
+ static u32 zx279133_woe_ap_bssid_r36(const struct zte_nppt_woe_peer *peer,
+-				     bool isolate, bool hairpin_cpu)
++				     bool isolate, bool hairpin_cpu,
++				     bool mc2uc)
+ {
+ 	u32 flags = 0;
+ 
+ 	if (isolate)
+ 		flags |= ZX279133_WIFI_VPORT_F_ISOLATE;
+-	if (hairpin_cpu && zx279133_wifi_hairpin_cpu_enabled())
++	if (zx279133_wifi_hairpin_punt(hairpin_cpu, mc2uc, isolate))
+ 		flags |= ZX279133_WIFI_VPORT_F_HAIRPIN_CPU;
+ 	return BIT(31) | BIT(27) | BIT(25) | flags |
+ 	       FIELD_PREP(GENMASK(21, 20), peer->pdev_id) |
+@@ -1844,7 +1846,7 @@ static int zx279133_woe_ap_add(struct zx279133_woe_provider *provider,
+ 	struct zx279133_woe_sta *sta = &provider->stations[group];
+ 	u32 *row = sta->bssid.installed;
+ 	u32 slots;
+-	bool isolate = false, hairpin = false, is_wan = false;
++	bool isolate = false, hairpin = false, mc2uc = false, is_wan = false;
+ 	unsigned int i;
+ 	int ret;
+ 
+@@ -1870,6 +1872,8 @@ static int zx279133_woe_ap_add(struct zx279133_woe_provider *provider,
+ 		if (netif_is_bridge_port(ap_dev)) {
+ 			isolate = br_port_flag_is_set(ap_dev, BR_ISOLATED);
+ 			hairpin = br_port_flag_is_set(ap_dev, BR_HAIRPIN_MODE);
++			mc2uc = br_port_flag_is_set(ap_dev,
++						    BR_MULTICAST_TO_UNICAST);
+ 		}
+ 	}
+ 
+@@ -1879,13 +1883,14 @@ static int zx279133_woe_ap_add(struct zx279133_woe_provider *provider,
+ 	sta->is_wan = is_wan;
+ 	sta->isolate = isolate;
+ 	sta->hairpin_cpu = hairpin;
++	sta->mc2uc = mc2uc;
+ 
+ 	row[0] = get_unaligned_be32(peer->mac + 2);
+ 	row[1] = get_unaligned_be16(peer->mac) | ((u32)(group * 8) << 16);
+ 	row[2] = FIELD_PREP(GENMASK(20, 15), peer->bank_id) |
+ 		 FIELD_PREP(GENMASK(11, 6), 49) |
+ 		 FIELD_PREP(GENMASK(5, 1), ZX279133_WIFI_IDM_PUNT_Q);
+-	row[3] = zx279133_woe_ap_bssid_r36(peer, isolate, hairpin);
++	row[3] = zx279133_woe_ap_bssid_r36(peer, isolate, hairpin, mc2uc);
+ 
+ 	sta->ssid.installed[0] = BIT(31) | ((u32)(peer->pmac_id & 1U) << 24) |
+ 				 sta->logical_ssid;
+@@ -2668,7 +2673,7 @@ static void zx279133_qca_refresh_ap_policy(struct zx279133_eth *eth,
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(lease->aps); i++) {
+ 		struct zx279133_woe_sta *ap = &provider->stations[i];
+-		bool now_wan, now_iso = false, now_hp = false;
++		bool now_wan, now_iso = false, now_hp = false, now_mc = false;
+ 		u32 new_r36;
+ 
+ 		if (rcu_access_pointer(lease->aps[i].dev) != dev ||
+@@ -2678,14 +2683,18 @@ static void zx279133_qca_refresh_ap_policy(struct zx279133_eth *eth,
+ 		if (netif_is_bridge_port(dev)) {
+ 			now_iso = br_port_flag_is_set(dev, BR_ISOLATED);
+ 			now_hp = br_port_flag_is_set(dev, BR_HAIRPIN_MODE);
++			now_mc = br_port_flag_is_set(dev,
++						     BR_MULTICAST_TO_UNICAST);
+ 		}
+ 		if (now_wan == ap->is_wan && now_iso == ap->isolate &&
+-		    now_hp == ap->hairpin_cpu)
++		    now_hp == ap->hairpin_cpu && now_mc == ap->mc2uc)
+ 			break;
+ 		ap->is_wan = now_wan;
+ 		ap->isolate = now_iso;
+ 		ap->hairpin_cpu = now_hp;
+-		new_r36 = zx279133_woe_ap_bssid_r36(&ap->peer, now_iso, now_hp);
++		ap->mc2uc = now_mc;
++		new_r36 = zx279133_woe_ap_bssid_r36(&ap->peer, now_iso, now_hp,
++						    now_mc);
+ 		ap->bssid.installed[3] = new_r36;
+ 		spin_unlock_bh(&provider->ap_lock);
+ 
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -173,6 +173,28 @@ bool zx279133_wifi_hairpin_cpu_enabled(void)
+ 	return READ_ONCE(wifi_hairpin_cpu);
+ }
+ 
++/*
++ * Should same-VAP unicast leave the hardware for the CPU bridge?
++ *
++ * netifd sets multicast_to_unicast on every AP port and also turns hairpin
++ * on, unless the interface has "option isolate 1" (wireless_isolate), where
++ * it leaves hairpin off. BR_ISOLATED is not set for that option, and the
++ * ap_isolate that hostapd gets is 1 on every bridged AP with
++ * multicast_to_unicast, so it cannot tell the two cases apart. A port with
++ * multicast_to_unicast but no hairpin is therefore a client-isolated SSID:
++ * punt its same-VAP unicast (D-17a, trap 0x26) so the bridge, which will not
++ * send a frame back out of a non-hairpin port, drops it, as stock traps
++ * isolated stations to the CPU. Without this the stock mcode forwards
++ * STA<->STA unicast of an isolated SSID in hardware. A port that already
++ * gets F_ISOLATE (BR_ISOLATED) is left as it was.
++ */
++bool zx279133_wifi_hairpin_punt(bool hairpin_mode, bool mc2uc, bool isolated)
++{
++	if (hairpin_mode)
++		return READ_ONCE(wifi_hairpin_cpu);
++	return mc2uc && !isolated;
++}
++
+ bool zx279133_wifi_d21_tagged_enabled(void)
+ {
+ 	return READ_ONCE(wifi_d21_tagged);
+@@ -295,7 +317,11 @@ EXPORT_SYMBOL_GPL(zte_wifi_ps_q11_punt_enabled);
+ static inline bool
+ zx279133_wifi_slot_hairpin_punt(const struct zx279133_wifi_slot *s)
+ {
+-	return READ_ONCE(s->hairpin_cpu) && READ_ONCE(wifi_hairpin_cpu);
++	if (READ_ONCE(s->is_mesh_backhaul) && !READ_ONCE(s->hairpin_cpu))
++		return false;
++	return zx279133_wifi_hairpin_punt(READ_ONCE(s->hairpin_cpu),
++					  READ_ONCE(s->mc2uc),
++					  READ_ONCE(s->isolate));
+ }
+ 
+ static inline u32
+--- a/drivers/net/ethernet/zte/zx279133-wifi.h
++++ b/drivers/net/ethernet/zte/zx279133-wifi.h
+@@ -300,6 +300,7 @@ struct zte_woe_ops {
+ 
+ bool zx279133_wifi_wmm_qos_enabled(void);
+ bool zx279133_wifi_hairpin_cpu_enabled(void);
++bool zx279133_wifi_hairpin_punt(bool hairpin_mode, bool mc2uc, bool isolated);
+ bool zx279133_wifi_d21_tagged_enabled(void);
+ bool zx279133_wifi_d21_pon_untagged_punt_enabled(void);
+ bool zx279133_wifi_d21_isolated_enabled(void);

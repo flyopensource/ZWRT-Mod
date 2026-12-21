@@ -525,8 +525,9 @@ return view.extend({
 				]),
 				E('tr', { 'class': 'tr' }, [
 					E('td', { 'class': 'td left' }, '从光猫 WAN 灯'),
-					E('td', { 'class': 'td left' }, badge(st.push_wanled !== false,
-						'连通即点亮', '不自动下发'))
+					E('td', { 'class': 'td left' }, badge(st.push_wanled === true ? true :
+						st.push_wanled === false ? false : null,
+						'连通即点亮', '不自动下发', '未知'))
 				]),
 				E('tr', { 'class': 'tr' }, [
 					E('td', { 'class': 'td left' }, 'Mesh 开关（下发给从光猫）'),
@@ -573,7 +574,8 @@ return view.extend({
 				E('td', { 'class': 'td' }, [
 					badge(!!s.online, '在线', '离线'),
 					s.alarms_active ? [ ' ', badge(null, '', '', s.alarms_active + ' 告警') ] : '',
-					s.uplink_pon ? [ ' ', badge(null, '', '', '上行光口异常') ] : '',
+					s.uplink_pon ? [ ' ', E('span', { 'title': '最近一次：' + fmtTime(s.uplink_pon_time) },
+						badge(null, '', '', '曾报上行光口异常')) ] : '',
 					E('br'),
 					s.registered ? '注册 ' + fmtAge(s.since) : '未注册', E('br'),
 					s.last_seen != null ? '上次通信 ' + fmtAge(s.last_seen) + '前' : '', E('br'),

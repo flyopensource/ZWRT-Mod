@@ -75,6 +75,10 @@
 #define RP_MAX_PERF		40	/* perf samples per slave (field ids) */
 #define RP_MAX_RAW_EVENT	4096
 #define RP_MAX_PUSHES		16
+/* Caps against a peer that floods or never reads (own design) */
+#define RP_MAX_STA		256	/* STA_INFO entries per slave */
+#define RP_MAX_OUTQ		64	/* queued sends per slave */
+#define RP_MAX_WBUF		65536	/* unsent answer bytes per connection */
 
 /* ------------------------------------------------------------------ */
 /* configuration                                                       */
@@ -181,6 +185,7 @@ struct rp_slave {
 	int out_fail;
 	struct list_head outq;
 	struct rp_out *active;
+	bool in_next;		/* out_next is running for this slave */
 	struct uloop_timeout reg_timer;
 };
 
@@ -763,16 +768,24 @@ static void out_start(struct rp_out *o)
 	uloop_timeout_set(&o->tmo, 3000);
 }
 
+/*
+ * A loop, not recursion: out_start can fail at once and call out_done,
+ * which calls out_next again (returns at once here, the loop goes on).
+ */
 static void out_next(struct rp_slave *s)
 {
 	struct rp_out *o;
 
-	if (s->active || list_empty(&s->outq))
+	if (s->in_next)
 		return;
-	o = list_first_entry(&s->outq, struct rp_out, list);
-	list_del(&o->list);
-	s->active = o;
-	out_start(o);
+	s->in_next = true;
+	while (!s->active && !list_empty(&s->outq)) {
+		o = list_first_entry(&s->outq, struct rp_out, list);
+		list_del(&o->list);
+		s->active = o;
+		out_start(o);
+	}
+	s->in_next = false;
 }
 
 static uint16_t next_bin_seq(void)
@@ -789,9 +802,15 @@ static int send_event_tag(struct rp_slave *s, uint32_t event, const void *body,
 {
 	struct rp_out *o;
 	uint8_t *payload;
-	size_t plen;
+	size_t plen, n = 0;
 	char mac[18];
 
+	list_for_each_entry(o, &s->outq, list)
+		n++;
+	if (n >= RP_MAX_OUTQ) {
+		rp_log(LOG_WARNING, "send queue of %s full, dropping event %u", s->mac_str, event);
+		return -1;
+	}
 	payload = rp_mevent_build(event, body, blen, next_bin_seq(), &plen);
 	if (!payload)
 		return -1;
@@ -1826,6 +1845,10 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 			rp_mac_fmt17(sm, key);
 			if (off && !strcmp(off, "true")) {
 				json_object_object_del(s->sta, key);
+			} else if (!json_object_object_get_ex(s->sta, key, NULL) &&
+				   json_object_object_length(s->sta) >= RP_MAX_STA) {
+				rp_log(LOG_INFO, "station table of %s full, ignoring %s",
+				       s->mac_str, key);
 			} else {
 				json_object *e = json_object_new_object();
 
@@ -2286,6 +2309,11 @@ static void conn_reply(struct rp_conn *c, json_object *resp)
 	uint8_t *nb;
 
 	rp_log_json("tx", NULL, js);
+	/* A peer that sends but never reads gets no more answers. */
+	if (c->wlen - c->woff + jl + 5 > RP_MAX_WBUF) {
+		rp_log(LOG_INFO, "peer does not read its answers, dropping one");
+		return;
+	}
 	/* Stock answers type 1, uncompressed (PA_JSON_Sender_to_PlugC a3=0). */
 	nb = realloc(c->wbuf, c->wlen + jl + 5);
 	if (!nb)

@@ -418,5 +418,36 @@ reload_service
 	ok "reload: profile imported by the sync -> restart" || bad "reload after import: $(cat "$T/order")"
 rm -f "$T/sync-import"
 
+# 13. Stock ZTE agents take 32 ACL entries per band: the 33rd is logged, and
+#     only where the list is handed out (zte_acd on, a mode set)
+fresh_config
+uci set zmesh.global.acl_mode='deny'
+uci set zmesh.global.zte_acd='1'
+i=1
+while [ "$i" -le 32 ]; do
+	uci add_list zmesh.global.acl_mac="$(printf '02:00:00:00:00:%02x' "$i")"
+	i=$((i + 1))
+done
+uci commit zmesh
+: > "$T/logger.log"
+generate_json_config
+grep -q 'per band' "$T/logger.log" && bad "32 ACL entries warned" || ok "32 ACL entries: no warning"
+uci add_list zmesh.global.acl_mac='02:00:00:00:00:21'
+uci commit zmesh
+generate_json_config
+grep -q 'acl_mac has 33 entries.*first 32 per band' "$T/logger.log" &&
+	ok "33 ACL entries: warning" || bad "33 ACL entries: no warning"
+grep -q '02:00:00:00:00:21' "$CONF_JSON" && ok "33rd entry kept for other agents" || bad "33rd entry lost"
+: > "$T/logger.log"
+uci set zmesh.global.acl_mode='disabled'
+uci commit zmesh
+generate_json_config
+uci set zmesh.global.acl_mode='deny'
+uci set zmesh.global.zte_acd='0'
+uci commit zmesh
+generate_json_config
+grep -q 'per band' "$T/logger.log" && bad "warned with ACL or zte_acd off" ||
+	ok "no warning with ACL or zte_acd off"
+
 [ "$fail" -eq 0 ] && echo "test_band_creds: all passed" || echo "test_band_creds: $fail failure(s)"
 exit "$fail"

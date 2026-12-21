@@ -225,6 +225,7 @@ struct zmeshd_state {
 		 * zte_acd: stock ZTE agents only start their ACD vendor
 		 * queries when the M2 Manufacturer is on their own ZTE list,
 		 * so the per-band M2 then echoes the agent's M1 Manufacturer.
+		 * Off: "ZWRT", and ACD queries get no answer.
 		 */
 		bool                   zte_acd;
 	} fh_cfg;
@@ -484,7 +485,9 @@ static void fh_bss_set(struct zmesh_host_bss *b, const char *ssid,
 {
 	memset(b, 0, sizeof(*b));
 	(void)snprintf(b->ssid, sizeof(b->ssid), "%.32s", ssid ? ssid : "");
-	(void)snprintf(b->passphrase, sizeof(b->passphrase), "%.64s", pass ? pass : "");
+	/* An open BSS holds no key: Guest and IoT open up on a key under 8 */
+	if (pass && (akm & ZMESH_AKM_OPEN) == 0U)
+		(void)snprintf(b->passphrase, sizeof(b->passphrase), "%.64s", pass);
 	b->akm_mask = akm;
 	b->kind = kind;
 }
@@ -505,9 +508,6 @@ static void fh_primary_set(const struct zmeshd_state *st, unsigned int b,
 	/* 6G: its own set, else the 5G one */
 	if (b == 1U || (b == 2U && !zmesh_intent_band_cred(in, ZMESH_RF_6G, &ssid, &pass, &akm)))
 		(void)zmesh_intent_band_cred(in, ZMESH_RF_5G, &ssid, &pass, &akm);
-	/* An open band never holds a key */
-	if ((akm & ZMESH_AKM_OPEN) != 0U)
-		pass = "";
 	fh_bss_set(p, ssid, pass, akm, ZMESH_HOST_BSS_PRIMARY);
 }
 
@@ -2003,7 +2003,8 @@ static void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *h
 	 * TP-Link TPDS and the ZTE ACD answers stay off on such a unit.
 	 */
 	host->is_controller = (st->role == ZMESH_ROLE_CONTROLLER);
-	host->fronthaul = &st->fh;
+	/* No table, no ACD answers: with zte_acd off the queries are ignored */
+	host->fronthaul = st->fh_cfg.zte_acd ? &st->fh : NULL;
 #ifndef ZMESH_NO_WSC
 	host->peer_admitted = host_peer_admitted;
 #endif

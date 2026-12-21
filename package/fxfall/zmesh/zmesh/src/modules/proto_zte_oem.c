@@ -34,6 +34,13 @@ static uint16_t g_zte_mid = 200U;
 #define ZTE_ACD_SSID_MAX     4U      /* stock SSID index 0..3 */
 #define ZTE_ACD_MAX_HOP      4U
 #define ZTE_ACD_ACL_LIMIT    64U     /* stock agent default ("ACL Limit") */
+/*
+ * The limit counts the entries of the whole agent, both bands together:
+ * the stock client (acdcSetAclConf) takes a band's list and, when the other
+ * band leaves too little room, deletes the other band's list. Both bands
+ * get the same list here, so each may take half of it.
+ */
+#define ZTE_ACD_ACL_PER_BAND (ZTE_ACD_ACL_LIMIT / ZTE_ACD_BANDS)
 #define ZTE_ACD_TLV_FILL     0x3CAU  /* stock server stops filling a TLV past this */
 #define ZTE_ACD_TLV_VMAX     0x3FFU  /* stock client drops longer vendor TLVs */
 #define ZTE_ACD_RSP_TLVS     4U      /* stock client reads at most 4 per CMDU */
@@ -60,12 +67,13 @@ struct zte_acd_query {
 	uint8_t  msgtype;
 	uint8_t  ssid_idx;     /* msgtype 1; stock default 0 */
 	uint32_t bss_num;      /* agent BSS count on this band */
-	uint32_t acl_limit;    /* msgtype 2 */
+	uint32_t acl_limit;    /* msgtype 2; entries over all bands */
+	uint32_t band_num;     /* msgtype 2; bands sharing acl_limit */
 };
 
 /* Reply buffer: static to keep the rx path stack small (single-threaded) */
 static uint8_t g_acd_rsp[ZTE_ACD_RSP_TLVS * (3U + ZTE_ACD_TLV_VMAX)];
-static uint64_t g_acd_acl_warn_ms;
+static uint64_t g_acd_acl_warn_ms[ZTE_ACD_BANDS];
 static uint64_t g_acd_drop_warn_ms;
 
 static uint16_t zte_rd_be16(const uint8_t *p)
@@ -112,6 +120,7 @@ static bool zte_acd_parse_query(const uint8_t *v, size_t l, struct zte_acd_query
 	q->msgtype = v[5];
 	q->bss_num = ZTE_ACD_SSID_MAX;     /* stock server default */
 	q->acl_limit = ZTE_ACD_ACL_LIMIT;
+	q->band_num = ZTE_ACD_BANDS;
 
 	while (p < l) {
 		uint8_t t;
@@ -141,6 +150,7 @@ static bool zte_acd_parse_query(const uint8_t *v, size_t l, struct zte_acd_query
 		} else if (t == ZTE_ACD_T_BAND_NUM && q->msgtype == 0x02U) {
 			if (sl != 4U)
 				return false;
+			q->band_num = zte_rd_be32(sv);
 		}
 		p += 3U + (size_t)sl;
 	}
@@ -235,10 +245,20 @@ static size_t zte_acd_build_ssid(const struct zmesh_host_fronthaul *fh,
 	return e;
 }
 
+/* Entries one band may get so that the lists of all bands fit the agent */
+static uint32_t zte_acd_acl_cap(const struct zte_acd_query *q)
+{
+	uint32_t bands = (q->band_num >= 1U && q->band_num <= ZTE_ACD_BANDS) ?
+			 q->band_num : ZTE_ACD_BANDS;
+	uint32_t cap = q->acl_limit / bands;
+
+	return (cap > ZTE_ACD_ACL_PER_BAND) ? ZTE_ACD_ACL_PER_BAND : cap;
+}
+
 /*
  * msgtype 2, stock acdsGetAclConf: repeated {0x14 SSID index, 0x15 name,
  * 0x16 MAC} over at most 4 vendor TLVs, a TLV being closed once it passes
- * 0x3CA bytes, at most the agent's 0x1B limit entries. The agent replaces
+ * 0x3CA bytes, at most zte_acd_acl_cap() entries. The agent replaces
  * the band's ACL with this list (stock acdcSetAclConf), so the list cannot
  * be paged over several replies; what does not fit is reported instead.
  */
@@ -252,6 +272,7 @@ static size_t zte_acd_build_acl(const struct zmesh_mod_host_api *host,
 	size_t toff = 0U, e = zte_acd_tlv_open(0U, hdr6);
 	unsigned int ntlv = 1U, sent = 0U, want = 0U, si, mi;
 	unsigned int nslot = hb->bss_count;
+	const uint32_t cap = zte_acd_acl_cap(q);
 
 	if (nslot > ZMESH_HOST_BSS_MAX)
 		nslot = ZMESH_HOST_BSS_MAX;
@@ -270,7 +291,7 @@ static size_t zte_acd_build_acl(const struct zmesh_mod_host_api *host,
 			const uint8_t *m = fh->acl_macs[mi];
 			char name[ZTE_ACD_MAC_STR + 1U];
 
-			if (sent >= q->acl_limit)
+			if (sent >= cap)
 				break;
 			if (e - toff - 3U > ZTE_ACD_TLV_FILL) {
 				if (ntlv >= ZTE_ACD_RSP_TLVS)
@@ -292,19 +313,19 @@ static size_t zte_acd_build_acl(const struct zmesh_mod_host_api *host,
 
 	if (want > sent) {
 		uint64_t now = host->now_ms;
+		uint64_t *warn_ms = &g_acd_acl_warn_ms[q->band];
 
-		if (g_acd_acl_warn_ms == 0U || now < g_acd_acl_warn_ms ||
-		    now - g_acd_acl_warn_ms >= 60000U) {
+		if (*warn_ms == 0U || now < *warn_ms || now - *warn_ms >= 60000U) {
 			char who[18];
 
-			g_acd_acl_warn_ms = now ? now : 1U;
+			*warn_ms = now ? now : 1U;
 			zmesh_format_mac(src_mac, who);
 			fprintf(stderr,
 				"zte_oem: ACD ACL to %s band %u: %u of %u entries sent "
-				"(agent limit %u, reply room %u TLVs); the rest are not "
-				"applied on that agent\n",
+				"(at most %u per band, agent limit %u for all bands); the "
+				"rest are not applied on that agent\n",
 				who, (unsigned)q->band, sent, want,
-				(unsigned)q->acl_limit, (unsigned)ZTE_ACD_RSP_TLVS);
+				(unsigned)cap, (unsigned)q->acl_limit);
 		}
 	}
 	return e;
@@ -328,6 +349,7 @@ static int zte_oem_on_rx_cmdu(const struct zmesh_mod_host_api *host,
 	int rc;
 
 	(void)flags;
+	/* fronthaul is NULL while zmesh.global.zte_acd is 0: no ACD at all */
 	if (!host || !host->is_controller || !host->fronthaul || !host->send_cmdu_frag ||
 	    msg_type != ZMESH_CMDU_VENDOR_SPECIFIC || !tlv_buf || !src_mac)
 		return 0;

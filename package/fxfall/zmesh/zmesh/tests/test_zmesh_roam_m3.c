@@ -293,6 +293,7 @@ static void test_m3_r4_per_band_ssid_candidates(void)
 	uint8_t rf_pb[2] = { ZMESH_RF_2G, ZMESH_RF_5G };
 	uint8_t rf_one[1] = { ZMESH_RF_5G };
 	uint8_t rf_flat[1] = { ZMESH_RF_2G | ZMESH_RF_5G };
+	struct zmesh_intent_ir m2_pb[2], m2_one[1], m2_flat[1];
 	struct zmesh_node_ir nd;
 	struct zmesh_radio_ir r5, r2;
 	struct zmesh_mod_host_api host;
@@ -311,6 +312,11 @@ static void test_m3_r4_per_band_ssid_candidates(void)
 	(void)snprintf(st->intent.passphrase_5g, sizeof(st->intent.passphrase_5g), "pass-5g-456");
 	st->intent.akm_mask_5g = 0x02U;
 	assert((zmesh_intent_band_mask(&st->intent) & ZMESH_RF_5G) != 0U);
+	/* What each M2 carried, as zmesh_wsc_m2_plan builds it */
+	zmesh_intent_for_band(&st->intent, rf_pb[0], &m2_pb[0]);
+	zmesh_intent_for_band(&st->intent, rf_pb[1], &m2_pb[1]);
+	zmesh_intent_for_band(&st->intent, rf_one[0], &m2_one[0]);
+	zmesh_intent_for_band(&st->intent, rf_flat[0], &m2_flat[0]);
 
 	for (i = 0U; i < 4U; ++i) {
 		memset(&nd, 0, sizeof(nd));
@@ -319,9 +325,9 @@ static void test_m3_r4_per_band_ssid_candidates(void)
 		idx[i] = upsert_node_idx(st, &nd, NULL);
 		assert(idx[i] >= 0);
 	}
-	wsc_note_band_creds(st, (size_t)idx[0], rf_pb, 2U);
-	wsc_note_band_creds(st, (size_t)idx[1], rf_one, 1U);
-	wsc_note_band_creds(st, (size_t)idx[2], rf_flat, 1U);
+	wsc_note_band_creds(st, (size_t)idx[0], m2_pb, rf_pb, 2U);
+	wsc_note_band_creds(st, (size_t)idx[1], m2_one, rf_one, 1U);
+	wsc_note_band_creds(st, (size_t)idx[2], m2_flat, rf_flat, 1U);
 
 	memset(&r5, 0, sizeof(r5));
 	r5.band = 1U;
@@ -334,8 +340,9 @@ static void test_m3_r4_per_band_ssid_candidates(void)
 	/* Per-band agent and a one-band (5G-only) M1 sender */
 	assert(strcmp(effective_radio_ssid(st, &st->nodes[idx[0]], &r5), "Home-5G") == 0);
 	assert(strcmp(effective_radio_ssid(st, &st->nodes[idx[1]], &r5), "Home-5G") == 0);
-	/* Flat M2 (all bands 2.4G) and a node with no WSC: 5G stays out */
-	assert(effective_radio_ssid(st, &st->nodes[idx[2]], &r5)[0] == '\0');
+	/* Flat M2 (one TLV, all bands 2.4G): its 5G runs the 2.4G SSID */
+	assert(strcmp(effective_radio_ssid(st, &st->nodes[idx[2]], &r5), "Home") == 0);
+	/* A node with no WSC: 5G stays out */
 	assert(effective_radio_ssid(st, &st->nodes[idx[3]], &r5)[0] == '\0');
 	assert(strcmp(effective_radio_ssid(st, &st->nodes[idx[2]], &r2), "Home") == 0);
 	/* A reported SSID always wins */
@@ -343,9 +350,9 @@ static void test_m3_r4_per_band_ssid_candidates(void)
 	assert(strcmp(effective_radio_ssid(st, &st->nodes[idx[3]], &r5), "Other") == 0);
 	r5.ssid[0] = '\0';
 
-	/* Flat M2 after a per-band one drops the mark */
-	wsc_note_band_creds(st, (size_t)idx[0], rf_flat, 1U);
-	assert(effective_radio_ssid(st, &st->nodes[idx[0]], &r5)[0] == '\0');
+	/* Flat M2 after a per-band one: the 2.4G SSID from then on */
+	wsc_note_band_creds(st, (size_t)idx[0], m2_flat, rf_flat, 1U);
+	assert(strcmp(effective_radio_ssid(st, &st->nodes[idx[0]], &r5), "Home") == 0);
 
 	/* Host API: modules see the 5G credentials */
 	build_host_api(st, &host);

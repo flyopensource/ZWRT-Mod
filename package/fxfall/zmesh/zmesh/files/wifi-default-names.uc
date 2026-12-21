@@ -199,6 +199,11 @@ for (let b in [ [ r5, '_5g' ], [ r5h, '_5gh' ] ]) {
 	if (sec) {
 		zm_changed = set_if_diff('zmesh', 'global', `key${sfx}`, sec.key) || zm_changed;
 		zm_changed = set_if_diff('zmesh', 'global', `encryption${sfx}`, sec.enc) || zm_changed;
+		if (g[`passphrase${sfx}`] != null) {
+			/* It would win over key${sfx} */
+			uci.delete('zmesh', 'global', `passphrase${sfx}`);
+			zm_changed = true;
+		}
 	}
 }
 /* One name for all bands would hide the per-band defaults */

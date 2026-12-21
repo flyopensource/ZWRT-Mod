@@ -134,6 +134,23 @@ zmesh-ctl roam AA:BB:CC:11:22:33 68:DB:54:AA:11:25
   - 版型来源：`zmesh.global.edition`（固件 overlay 可在编号小于 91 的 uci-defaults 里设置），否则取编译选项 `CONFIG_ZMESH_EDITION`；都为空时保持包默认值。
   - 每个版型只执行一次（`edition_applied`），尊重 `user_disabled`，不会改动已入网的子节点。
 - 控制器接管本机 Wi-Fi 时，用户 AP 上被修改的选项先保存为 `zmesh_orig_<opt>`；关闭 Mesh（或 role=master）时执行 `sync-local-wifi --restore` 原样还原。
+- 频段合一（`smart_connect`）关闭时，各频段的 SSID/密码/加密按同一规则取值，控制器本机（`sync-local-wifi`）和下发给子节点的（zmeshd）一致：
+  - 2.4G：`ssid`、`passphrase`、`encryption`。
+  - 5G（每个 5G 射频）：`ssid_5g`，留空为 `ssid` + `essid_suffix`（超过 32 字节时截短 `ssid`，不切断 UTF-8 字符）；`key_5g`、`encryption_5g` 留空跟随 2.4G。
+  - 第三频段：设了 `ssid_5gh` 时用它和 `key_5gh`、`encryption_5gh`（留空跟随 5G）；没设时整体跟随 5G，残留的 `key_5gh`/`encryption_5gh` 不生效。本机的第二个 5G 射频和 6G 射频用这组值；子节点只有 6G 射频用它，1905 区分不出第二个 5G 射频，子节点的 5G 射频一律用 5G 的值。6G 射频的加密在本机固定为 SAE。
+  - 一个 M1 同时报 2.4G、5G、6G 且三组值都不同时，一个 1905 帧只放得下两个 WSC TLV，6G 跟 5G 走同一个 TLV，这类子节点的 6G 射频拿到的是 5G 的值。
+  - 留空的选项原样写进 zmeshd 的配置 JSON（`*_5g`、`*_5gh`），由 zmeshd 按当前 2.4G 值解析，sync RPC 改了 2.4G 后，跟随它的频段一起变。
+- 密码必须是 8..63 个字符或 64 位十六进制，任何一个会用到的频段不满足就不会变成开放网络：
+  - LuCI 保存时拒绝（频段合一打开时，存下来的 5G 密码也检查）。
+  - 直接改 uci 的情况：Mesh 不启动（RoomPON 需要时 zmeshd 仍以 `--mgmt-only` 运行），reload 时保持当前运行的配置，日志写明是哪个频段（`logread -e zmeshd`）。
+  - `sync-local-wifi` 不动这个 AP，sync RPC 返回错误。
+  - 访客/IoT 不填密码是有意的开放网络；填了但长度不对时不建这个 AP。
+  - 密码留空、加密不是 none 的未配置默认 profile 不在此列，行为不变。
+- `role=auto`（LuCI 里的“自动检测”）目前没有任何检测逻辑，不会自己变成控制器或子节点：
+  - 本机 Wi-Fi 按控制器处理：接管、关 zmesh-agent。
+  - zmeshd 不当注册方：不回 AP-Autoconfig Search 和 WSC M1，不查拓扑，不做 11v 仲裁，不发 Renew，TP-Link TPDS 和 ZTE ACD 应答也关着。
+  - 本机射频的 11k/FT 照常维护。
+  - 要配置子节点请用 `controller`。
 - 由 `91-zmesh-edition`（full）或 `90-zmesh-migrate` 经 uci 开启、仍是默认配置（SSID `ZMesh`、无密码）的控制器带 `import_local_wifi=1`，首次启动会把用户现有 AP 的 SSID/密码导入配置，开启 Mesh 不改 SSID。包默认配置不导入，zmesh-agent 照常自动入网。
 
 ---

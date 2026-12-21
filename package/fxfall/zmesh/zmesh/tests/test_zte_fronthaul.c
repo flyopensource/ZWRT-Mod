@@ -94,7 +94,7 @@ static void test_config(const char *conf_path)
 
 	/*
 	 * Split band with the 5G/6G keys empty: sync-local-wifi.uc defaults
-	 * (ssid + essid_suffix, ssid + "-6G", the 2.4G key and encryption)
+	 * (ssid + essid_suffix, the 2.4G key and encryption; 6G as 5G)
 	 */
 	write_file_str(conf_path,
 		       "{\n"
@@ -112,7 +112,7 @@ static void test_config(const char *conf_path)
 	assert(strcmp(st->fh.band[1].bss[0].ssid, "Home_5") == 0);
 	assert(strcmp(st->fh.band[1].bss[0].passphrase, "home-pass-24") == 0);
 	assert(st->fh.band[1].bss[0].akm_mask == ZMESH_AKM_PSK2);
-	assert(strcmp(st->fh.band[2].bss[0].ssid, "Home-6G") == 0);
+	assert(strcmp(st->fh.band[2].bss[0].ssid, "Home_5") == 0);
 
 	/* Reload with the keys gone (smart connect, no guest/iot/acl): cleared */
 	write_file_str(conf_path,

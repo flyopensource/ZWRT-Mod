@@ -214,6 +214,42 @@ static void test_wsc_m2_per_band(void)
 	assert(run_m2(&in, ZMESH_RF_2G | ZMESH_RF_5G, ZMESH_EXT_CAP_WSC_PER_BAND, got, rf) == 1U);
 	assert(strcmp(got[0].ssid, "Home-2G") == 0);
 
+	/* 6G with its own values (UCI ssid_5gh) */
+	perband_intent(&in);
+	snprintf(in.ssid_5gh, sizeof(in.ssid_5gh), "Home-6G");
+	snprintf(in.passphrase_5gh, sizeof(in.passphrase_5gh), "pass-6g-9012");
+	in.akm_mask_5gh = ZMESH_AKM_SAE;
+	/* 5G+6G M1 (no 2.4G radio): a TLV each */
+	assert(run_m2(&in, ZMESH_RF_5G | ZMESH_RF_6G, ZMESH_EXT_CAP_WSC_PER_BAND, got, rf) == 2U);
+	assert(rf[0] == ZMESH_RF_5G && strcmp(got[0].ssid, "Home-5G") == 0);
+	assert(rf[1] == ZMESH_RF_6G && strcmp(got[1].ssid, "Home-6G") == 0);
+	assert(strcmp(got[1].passphrase, "pass-6g-9012") == 0);
+	/* 6G-only M1 */
+	assert(run_m2(&in, ZMESH_RF_6G, 0U, got, rf) == 1U && strcmp(got[0].ssid, "Home-6G") == 0);
+	/* All three differ: two TLVs fit a frame, 6G rides with 5G */
+	assert(run_m2(&in, ZMESH_RF_2G | ZMESH_RF_5G | ZMESH_RF_6G,
+		      ZMESH_EXT_CAP_WSC_M1M2 | ZMESH_EXT_CAP_WSC_PER_BAND, got, rf) == 2U);
+	assert(rf[0] == ZMESH_RF_2G && strcmp(got[0].ssid, "Home-2G") == 0);
+	assert(rf[1] == (ZMESH_RF_5G | ZMESH_RF_6G) && strcmp(got[1].ssid, "Home-5G") == 0);
+	/* Older agent: still the single TLV with the 2.4G values */
+	assert(run_m2(&in, ZMESH_RF_2G | ZMESH_RF_5G | ZMESH_RF_6G, 0U, got, rf) == 1U);
+	assert(strcmp(got[0].ssid, "Home-2G") == 0);
+	/* 6G equal to 5G shares the 5G TLV */
+	perband_intent(&in);
+	assert(run_m2(&in, ZMESH_RF_2G | ZMESH_RF_5G | ZMESH_RF_6G,
+		      ZMESH_EXT_CAP_WSC_PER_BAND, got, rf) == 2U);
+	assert(rf[0] == ZMESH_RF_2G && rf[1] == (ZMESH_RF_5G | ZMESH_RF_6G));
+	assert(strcmp(got[1].ssid, "Home-5G") == 0);
+	/* Only 6G own: 2.4G and 5G share a TLV, 6G gets its own */
+	memcpy(in.ssid_5gh, in.ssid_5g, sizeof(in.ssid_5gh));
+	memcpy(in.passphrase_5gh, in.passphrase_5g, sizeof(in.passphrase_5gh));
+	in.akm_mask_5gh = in.akm_mask_5g;
+	in.ssid_5g[0] = '\0';
+	assert(run_m2(&in, ZMESH_RF_2G | ZMESH_RF_5G | ZMESH_RF_6G,
+		      ZMESH_EXT_CAP_WSC_PER_BAND, got, rf) == 2U);
+	assert(rf[0] == (ZMESH_RF_2G | ZMESH_RF_5G) && strcmp(got[0].ssid, "Home-2G") == 0);
+	assert(rf[1] == ZMESH_RF_6G && strcmp(got[1].ssid, "Home-5G") == 0);
+
 	/* zmesh_intent_for_band */
 	perband_intent(&in);
 	zmesh_intent_for_band(&in, ZMESH_RF_2G | ZMESH_RF_5G, &flat);

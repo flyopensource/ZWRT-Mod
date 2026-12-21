@@ -36,7 +36,7 @@ generate_json_config() {
 	local mobility_domain ft_over_ds roam_rssi_2g roam_rssi_5g roam_rssi_threshold
 	local roam_hysteresis roam_cooldown roam_auto_steer roam_force fast_roam_offload
 	local fttr_master wps_gate_1905 fttr_auto_enroll
-	local ssid_5gh psk_5gh enc_5gh
+	local ssid_5gh psk_5gh='' enc_5gh=''
 	local hidden wifi5_compat beacon_interval zte_acd
 	local guest_enabled guest_ssid guest_key iot_enabled iot_ssid iot_key acl_mode
 
@@ -51,47 +51,38 @@ generate_json_config() {
 	[ -z "$psk_5g" ] && config_get psk_5g global key_5g ''
 	config_get enc_5g global encryption_5g ''
 	config_get ssid_5gh global ssid_5gh ''
-	config_get psk_5gh global passphrase_5gh ''
-	[ -z "$psk_5gh" ] && config_get psk_5gh global key_5gh ''
-	config_get enc_5gh global encryption_5gh ''
+	ssid_5gh=$(trim_ws "$ssid_5gh")
+	# No own name: the band follows 5G, a leftover key is not used
+	if [ -n "$ssid_5gh" ]; then
+		config_get psk_5gh global passphrase_5gh ''
+		[ -z "$psk_5gh" ] && config_get psk_5gh global key_5gh ''
+		config_get enc_5gh global encryption_5gh ''
+	fi
 	config_get ubus_pass global ubus_pass ''
 	config_get mod_dir global mod_dir '/usr/lib/zmesh/modules'
 	config_get profile_dir global profile_dir '/usr/share/zmesh/profiles'
 	config_get hook_dir global hook_dir '/usr/libexec/zmesh/hooks.d/roam.d'
 
 	# Dual-band unification (smart_connect, default off): one SSID/key for
-	# all bands. Off: 5G gets its own, resolved like sync-local-wifi does for
-	# this unit's radios (ssid_5g, else ssid + essid_suffix; key_5g and
-	# encryption_5g fall back to the 2.4G ones), so agents match the master.
+	# all bands. Off: the per-band options go out as set (blank = follow),
+	# zmeshd resolves them against the 2.4G values by the rule sync-local-wifi
+	# applies to this unit's radios, so agents match the master and a later
+	# 2.4G change (sync RPC) carries over to the bands that follow it:
+	#   5G: ssid_5g, else ssid + essid_suffix; key_5g / encryption_5g, else
+	#       the 2.4G ones
+	#   6G: ssid_5gh with key_5gh / encryption_5gh (else the 5G ones); no
+	#       ssid_5gh: the 5G values, key and encryption included
 	config_get sfx global essid_suffix '-5G'
 	config_get_bool unified global smart_connect 0
 	smart_connect=$unified
-	if [ "$unified" -eq 0 ]; then
-		ssid_5g=$(trim_ws "$ssid_5g")
-		[ -n "$ssid_5g" ] || ssid_5g="${ssid}${sfx}"
-		psk_5g=$(trim_ws "$psk_5g")
-		[ -n "$psk_5g" ] || psk_5g="$psk"
-		enc_5g=$(trim_ws "$enc_5g")
-		[ -n "$enc_5g" ] || enc_5g="$enc"
-		# 6G (5gh): only its own SSID splits it off; empty key/encryption
-		# take the 2.4G ones in zmeshd
-		ssid_5gh=$(trim_ws "$ssid_5gh")
-		if [ -n "$ssid_5gh" ]; then
-			psk_5gh=$(trim_ws "$psk_5gh")
-			enc_5gh=$(trim_ws "$enc_5gh")
-		else
-			psk_5gh=''
-			enc_5gh=''
-		fi
-	fi
 	# All six keys always: a SIGHUP reload keeps a key the JSON leaves out
 	band5="
-  \"ssid_5g\": \"$(json_escape "$ssid_5g")\",
-  \"passphrase_5g\": \"$(json_escape "$psk_5g")\",
-  \"encryption_5g\": \"$(json_escape "$enc_5g")\",
+  \"ssid_5g\": \"$(json_escape "$(trim_ws "$ssid_5g")")\",
+  \"passphrase_5g\": \"$(json_escape "$(trim_ws "$psk_5g")")\",
+  \"encryption_5g\": \"$(json_escape "$(trim_ws "$enc_5g")")\",
   \"ssid_5gh\": \"$(json_escape "$ssid_5gh")\",
-  \"passphrase_5gh\": \"$(json_escape "$psk_5gh")\",
-  \"encryption_5gh\": \"$(json_escape "$enc_5gh")\","
+  \"passphrase_5gh\": \"$(json_escape "$(trim_ws "$psk_5gh")")\",
+  \"encryption_5gh\": \"$(json_escape "$(trim_ws "$enc_5gh")")\","
 
 	config_get_bool mlo_enable global mlo_enable 1
 	config_get_bool band_steering global band_steering 1
@@ -344,6 +335,13 @@ start_mgmt_only() {
 	write_cli_signature
 }
 
+# A Wi-Fi key was refused: no Mesh, but RoomPON does not depend on it
+start_keys_refused() {
+	if roompon_wanted; then
+		start_mgmt_only
+	fi
+}
+
 print_node_mac() {
 	local mac
 	config_get mac "$1" "$2"
@@ -351,6 +349,61 @@ print_node_mac() {
 }
 
 SYNC_WIFI=/usr/libexec/zmesh/sync-local-wifi
+
+# WPA key as hostapd takes it: 8..63 characters or 64 hex digits
+wifi_key_ok() {
+	local n
+	n=$(printf '%s' "$1" | wc -c)
+	[ "$n" -ge 8 ] && [ "$n" -le 63 ] && return 0
+	[ "$n" -eq 64 ] || return 1
+	case "$1" in
+	*[!0-9a-fA-F]*) return 1 ;;
+	esac
+	return 0
+}
+
+# Every band's key, resolved as zmeshd and sync-local-wifi do. A set key
+# that hostapd would refuse is never sent to the agents nor put on this
+# unit's APs (sync-local-wifi would have opened them): Mesh does not start
+# or reload with it. A blank key is the untouched profile, left alone.
+check_wifi_keys() {
+	local enc psk unified enc5 psk5 ssid6 enc6 psk6 band
+	config_get enc global encryption 'sae-mixed'
+	config_get psk global passphrase ''
+	[ -z "$psk" ] && config_get psk global key ''
+	config_get_bool unified global smart_connect 0
+	set -- "2.4G" "$enc" "$psk"
+	if [ "$unified" -eq 0 ]; then
+		config_get enc5 global encryption_5g ''
+		enc5=$(trim_ws "$enc5")
+		[ -n "$enc5" ] || enc5=$enc
+		config_get psk5 global passphrase_5g ''
+		[ -n "$psk5" ] || config_get psk5 global key_5g ''
+		psk5=$(trim_ws "$psk5")
+		[ -n "$psk5" ] || psk5=$psk
+		set -- "$@" "5G" "$enc5" "$psk5"
+		config_get ssid6 global ssid_5gh ''
+		if [ -n "$(trim_ws "$ssid6")" ]; then
+			config_get enc6 global encryption_5gh ''
+			enc6=$(trim_ws "$enc6")
+			[ -n "$enc6" ] || enc6=$enc5
+			config_get psk6 global passphrase_5gh ''
+			[ -n "$psk6" ] || config_get psk6 global key_5gh ''
+			psk6=$(trim_ws "$psk6")
+			[ -n "$psk6" ] || psk6=$psk5
+			set -- "$@" "5G-High/6G" "$enc6" "$psk6"
+		fi
+	fi
+	while [ $# -ge 3 ]; do
+		band=$1 enc=$2 psk=$3
+		shift 3
+		[ "$enc" = "none" ] || [ -z "$psk" ] || wifi_key_ok "$psk" && continue
+		logger -t zmeshd -p daemon.err \
+			"$band Wi-Fi key of zmesh.global is not 8..63 characters or 64 hex digits; Mesh profile not applied"
+		return 1
+	done
+	return 0
+}
 CLI_SIG=/var/run/zmesh/zmeshd.cli
 
 print_list_item() {
@@ -466,9 +519,13 @@ start_service() {
 	# Take over the local Wi-Fi first: on a controller switched on through uci
 	# only this also imports the user's SSID/key into the profile, so read the
 	# profile again afterwards
-	if [ "$role" != "agent" ] && [ -x "$SYNC_WIFI" ]; then
-		"$SYNC_WIFI" >/dev/null 2>&1 || true
-		config_load zmesh
+	if [ "$role" != "agent" ]; then
+		check_wifi_keys || { start_keys_refused; return 1; }
+		if [ -x "$SYNC_WIFI" ]; then
+			"$SYNC_WIFI" >/dev/null 2>&1 || true
+			config_load zmesh
+			check_wifi_keys || { start_keys_refused; return 1; }
+		fi
 	fi
 	config_get bridge global bridge 'br-lan'
 	config_get ssid global ssid 'ZMesh'
@@ -519,7 +576,10 @@ stop_service() {
 
 # Profile / roaming changes: hot reload through the JSON + SIGHUP, so the
 # node table survives. A changed command-line option, or no running daemon,
-# goes through start, which restarts the instance.
+# goes through start, which restarts the instance. As in start, this unit's
+# Wi-Fi is synced first and the profile read again (the sync may import the
+# user's SSID/key into it), so zmeshd re-reads a JSON written from the
+# profile the local APs now run.
 reload_service() {
 	local role mode
 	config_load zmesh
@@ -540,20 +600,25 @@ reload_service() {
 	fi
 	config_get role global role 'controller'
 	seed_enroll_file
-	if [ -S "$SOCK_PATH" ] && procd_running zmeshd &&
-	   [ -f "$CLI_SIG" ] && [ "$(cli_signature | md5sum)" = "$(cat "$CLI_SIG")" ]; then
-		generate_roompon_conf
-		if [ "$mode" = mgmt ]; then
-			generate_mgmt_json_config
+	if [ "$mode" = full ] && [ "$role" != "agent" ] && ! check_wifi_keys; then
+		# Keep what runs: no new profile to the agents nor to this unit's APs
+		return 0
+	fi
+	if [ -S "$SOCK_PATH" ] && procd_running zmeshd && [ -f "$CLI_SIG" ]; then
+		if [ "$mode" = full ] && [ "$role" != "agent" ] && [ -x "$SYNC_WIFI" ]; then
+			"$SYNC_WIFI" >/dev/null 2>&1 || true
+			config_load zmesh
+		fi
+		if [ "$(cli_signature | md5sum)" = "$(cat "$CLI_SIG")" ]; then
+			generate_roompon_conf
+			if [ "$mode" = mgmt ]; then
+				generate_mgmt_json_config
+			else
+				generate_json_config
+			fi
 			procd_send_signal zmeshd '*' HUP 2>/dev/null || true
 			return 0
 		fi
-		generate_json_config
-		procd_send_signal zmeshd '*' HUP 2>/dev/null || true
-		if [ "$role" != "agent" ] && [ -x "$SYNC_WIFI" ]; then
-			"$SYNC_WIFI" >/dev/null 2>&1 || true
-		fi
-		return 0
 	fi
 	start
 }

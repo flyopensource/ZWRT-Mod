@@ -68,6 +68,9 @@ migrate() { sh "$T/migrate"; }
 # shellcheck source=../files/zmeshd.init
 . "$HERE/files/zmeshd.init"
 RUN_DIR=$T/run
+ZMESH_STATE_DIR=$T/state
+ROOMPON_MARK=$T/roompon.mark
+ROOMPON_CONF=$T/run/roompon-conf.json
 CONF_JSON=$T/run/zmeshd.json
 
 # Start zmeshd the way start_service does: the passphrase only in the JSON
@@ -155,13 +158,40 @@ generate_json_config
 s=$(status_of)
 [ "$(printf "%s\n" "$s" | json_field ssid_5g)" = "Home-Net-5G" ] &&
 	ok "empty ssid_5g -> ssid + essid_suffix" || bad "fallback: $s"
+# The JSON carries the options as set: no frozen copy of the 2.4G key
+grep -q '"passphrase_5g": ""' "$CONF_JSON" && grep -q '"ssid_5g": ""' "$CONF_JSON" &&
+	! grep -q '"passphrase_5gh*": "pass-2g-1234"' "$CONF_JSON" &&
+	ok "blank 5G options stay blank in the JSON" || bad "JSON: $(cat "$CONF_JSON")"
+[ "$(printf "%s\n" "$s" | json_field ssid_5gh)" = "Home-Net-5G" ] &&
+	ok "no ssid_5gh: 6G runs the 5G SSID" || bad "6G fallback: $s"
+
+# 3b. Own third band (ssid_5gh): 6G values; a stale key_5gh without
+#     ssid_5gh is not used
+uci set zmesh.global.ssid_5gh='Home-Net-6'
+uci set zmesh.global.key_5gh='pass-6g-9012'
+uci commit zmesh
+generate_json_config
+grep -q '"ssid_5gh": "Home-Net-6"' "$CONF_JSON" &&
+grep -q '"passphrase_5gh": "pass-6g-9012"' "$CONF_JSON" &&
+	ok "init writes the 6G values" || bad "6G JSON: $(cat "$CONF_JSON")"
+s=$(status_of)
+[ "$(printf "%s\n" "$s" | json_field ssid_5gh)" = "Home-Net-6" ] &&
+	ok "zmeshd 6G=Home-Net-6" || bad "6G status: $s"
+uci -q delete zmesh.global.ssid_5gh
+uci commit zmesh
+generate_json_config
+grep -q '"passphrase_5gh": ""' "$CONF_JSON" &&
+	ok "key_5gh without ssid_5gh ignored" || bad "stale key_5gh: $(cat "$CONF_JSON")"
+uci -q delete zmesh.global.key_5gh
+uci commit zmesh
 
 # 4. Option absent from the config: off as well
 uci -q delete zmesh.global.smart_connect
 uci commit zmesh
 generate_json_config
-grep -q '"ssid_5g": "Home-Net-5G"' "$CONF_JSON" && ok "smart_connect unset -> per-band" ||
-	bad "smart_connect unset: $(cat "$CONF_JSON")"
+s=$(status_of)
+[ "$(printf "%s\n" "$s" | json_field ssid_5g)" = "Home-Net-5G" ] &&
+	ok "smart_connect unset -> per-band" || bad "smart_connect unset: $s"
 
 # 5. Dual-band unification on: 5G values empty, zmeshd sends one SSID
 uci set zmesh.global.smart_connect='1'
@@ -240,6 +270,11 @@ uci commit zmesh
 [ "$(cli_signature | md5sum)" != "$(cat "$CLI_SIG")" ] &&
 	ok "cli signature: 5G change -> restart" || bad "cli signature missed ssid_5g"
 write_cli_signature
+uci set zmesh.global.ssid_5gh='Home-Net-6G'
+uci commit zmesh
+[ "$(cli_signature | md5sum)" != "$(cat "$CLI_SIG")" ] &&
+	ok "cli signature: 6G change -> restart" || bad "cli signature missed ssid_5gh"
+write_cli_signature
 uci set zmesh.global.passphrase='pass-2g-9999'
 uci commit zmesh
 [ "$(cli_signature | md5sum)" != "$(cat "$CLI_SIG")" ] &&
@@ -296,6 +331,92 @@ if command -v python3 >/dev/null 2>&1; then
 	python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$CONF_JSON" 2>/dev/null &&
 		ok "config JSON parses" || bad "config JSON does not parse"
 fi
+# 11. Keys hostapd would refuse: Mesh does not start / reload with them
+logger() { echo "logger: $*" >> "$T/logger.log"; }
+for k in 12345678 0123456789012345678901234567890123456789012345678901234567890ab \
+	 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef; do
+	wifi_key_ok "$k" || bad "wifi_key_ok refused '$k'"
+done
+for k in 1234567 0123456789012345678901234567890123456789012345678901234567890abcd \
+	 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg; do
+	wifi_key_ok "$k" && bad "wifi_key_ok took '$k'"
+done
+ok "wifi_key_ok: 8..63 characters or 64 hex digits"
+fresh_config
+uci set zmesh.global.ssid='Home-Net'
+uci set zmesh.global.passphrase='pass-2g-1234'
+uci set zmesh.global.smart_connect='0'
+uci commit zmesh
+check_wifi_keys && ok "valid profile passes" || bad "valid profile refused"
+uci set zmesh.global.key_5g='short'
+uci commit zmesh
+check_wifi_keys && bad "short key_5g passed" || ok "short key_5g refused"
+grep -q '5G Wi-Fi key' "$T/logger.log" && ok "refusal logged" || bad "no log line"
+uci set zmesh.global.smart_connect='1'
+uci commit zmesh
+check_wifi_keys && ok "unified: key_5g not used, not checked" || bad "unified refused on key_5g"
+uci set zmesh.global.smart_connect='0'
+uci set zmesh.global.key_5g='pass-5g-5678'
+uci set zmesh.global.ssid_5gh='Home-Net-6'
+uci set zmesh.global.key_5gh='abc'
+uci commit zmesh
+check_wifi_keys && bad "short key_5gh passed" || ok "short key_5gh refused"
+uci -q delete zmesh.global.ssid_5gh
+uci commit zmesh
+check_wifi_keys && ok "key_5gh without ssid_5gh not used" || bad "stale key_5gh refused"
+uci set zmesh.global.passphrase='abc'
+uci set zmesh.global.encryption='none'
+uci commit zmesh
+check_wifi_keys && ok "encryption none: key not checked" || bad "open profile refused"
+uci set zmesh.global.passphrase=''
+uci set zmesh.global.encryption='sae-mixed'
+uci -q delete zmesh.global.key_5g
+uci commit zmesh
+check_wifi_keys && ok "blank key (untouched profile) left alone" || bad "blank key refused"
+
+# 11b. Refused key: RoomPON, when wanted, still gets its --mgmt-only zmeshd
+(
+	start_mgmt_only() { echo mgmt; }
+	roompon_wanted() { return "$RP"; }
+	[ "$(RP=0 start_keys_refused)" = mgmt ] && [ -z "$(RP=1 start_keys_refused)" ]
+) && ok "refused key: RoomPON kept in --mgmt-only" || bad "refused key: RoomPON"
+# passphrase_5g wins over key_5g, as in generate_json_config
+uci set zmesh.global.passphrase='pass-2g-1234'
+uci set zmesh.global.key_5g='pass-5g-5678'
+uci set zmesh.global.passphrase_5g='bad'
+uci commit zmesh
+check_wifi_keys && bad "short passphrase_5g passed" || ok "short passphrase_5g refused"
+
+# 12. reload_service hot path: this unit's Wi-Fi synced before zmeshd
+#     re-reads the JSON; a sync that changed a restart option restarts
+fresh_config
+uci set zmesh.global.ssid='Home-Net'
+uci set zmesh.global.passphrase='pass-2g-1234'
+uci commit zmesh
+python3 -c "import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])" "$T/fake.sock"
+SOCK_PATH=$T/fake.sock
+cat > "$T/sync" <<EOS
+#!/bin/sh
+echo sync >> "$T/order"
+[ -f "$T/sync-import" ] && uci set zmesh.global.ssid='Imported' && uci commit zmesh
+exit 0
+EOS
+chmod +x "$T/sync"
+SYNC_WIFI=$T/sync
+procd_running() { return 0; }
+procd_send_signal() { echo "hup $(sed -n 's/.*"ssid": "\([^"]*\)".*/\1/p' "$CONF_JSON" | head -1)" >> "$T/order"; }
+start() { echo start >> "$T/order"; }
+write_cli_signature
+rm -f "$T/order"
+reload_service
+[ "$(tr '\n' ' ' < "$T/order")" = "sync hup Home-Net " ] &&
+	ok "reload: sync-local-wifi before SIGHUP" || bad "reload order: $(cat "$T/order")"
+touch "$T/sync-import"
+rm -f "$T/order"
+reload_service
+[ "$(tr '\n' ' ' < "$T/order")" = "sync start " ] &&
+	ok "reload: profile imported by the sync -> restart" || bad "reload after import: $(cat "$T/order")"
+rm -f "$T/sync-import"
 
 [ "$fail" -eq 0 ] && echo "test_band_creds: all passed" || echo "test_band_creds: $fail failure(s)"
 exit "$fail"

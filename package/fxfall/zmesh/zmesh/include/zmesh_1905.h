@@ -302,10 +302,12 @@ zmesh_err_t zmesh_wsc_build_m2_multi_cmdu(struct zmesh_wsc_session *sess,
 					  uint8_t *buf, size_t cap, size_t *out_len);
 /*
  * Fronthaul TLVs of the M2 answering an M1 with RF Bands peer_rf (0 = not
- * sent): one band -> that band's SSID/key; several bands -> one TLV for 2.4G
- * and one for 5G/6G if the agent advertised ZMESH_EXT_CAP_WSC_PER_BAND in
- * peer_ext_caps, else the single 2.4G TLV (older agents apply one TLV to
- * every radio). Returns the TLV count (1 or 2).
+ * sent): one band -> that band's SSID/key; several bands -> one TLV per
+ * distinct set of 2.4G / 5G / 6G credentials (bands with equal ones share
+ * it; at most two, 6G joins the 5G TLV when all three differ) if the agent
+ * advertised ZMESH_EXT_CAP_WSC_PER_BAND in peer_ext_caps, else one TLV for
+ * all of peer_rf (older agents apply one TLV to every radio). Returns the
+ * TLV count (1 or 2).
  */
 size_t zmesh_wsc_m2_plan(const struct zmesh_intent_ir *intent, uint8_t peer_rf,
 			 uint32_t peer_ext_caps,

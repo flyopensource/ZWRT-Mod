@@ -258,9 +258,10 @@ struct zmesh_intent_ir {
 /*
  * Own fronthaul of one high band (ZMESH_RF_5G or ZMESH_RF_6G) from the
  * split-band fields: split_band on and that band's SSID set; an empty
- * passphrase or zero AKM takes the 2.4G one. Values equal to the 2.4G ones
- * count as none (same result as dual-band unification). Out pointers may be
- * NULL; false leaves them alone.
+ * passphrase or zero AKM takes the 2.4G one. Values equal to what the band
+ * falls back to (5G: 2.4G; 6G: the 5G ones, else 2.4G) count as none, as
+ * with dual-band unification. Out pointers may be NULL; false leaves them
+ * alone.
  */
 bool zmesh_intent_band_cred(const struct zmesh_intent_ir *in, uint8_t bit,
 			    const char **ssid, const char **passphrase,

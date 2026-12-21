@@ -583,6 +583,39 @@ const iot_en = (g.iot_enabled == '1' && length(trim('' + (g.iot_ssid || ''))) > 
 const iot_ssid = trim('' + (g.iot_ssid || 'ZMesh-IoT'));
 const iot_key = trim('' + (g.iot_key || g.iot_passphrase || ''));
 
+/* Cut s to at most max bytes, not inside a UTF-8 sequence */
+function utf8_cut(s, max) {
+	if (length(s) <= max)
+		return s;
+	let n = (max > 0) ? max : 0;
+	while (n > 0 && (ord(s, n) & 0xc0) == 0x80)
+		n--;
+	return substr(s, 0, n);
+}
+
+/*
+ * Per-band values while dual-band unification is off: the rule zmeshd
+ * applies to what it sends the agents (load_conf_band_creds), so every node
+ * runs the same SSID per band.
+ *   5G (every 5G radio): ssid_5g, else ssid cut to fit + essid_suffix;
+ *       key_5g / encryption_5g, else the 2.4G ones.
+ *   second 5G / 6G radio: ssid_5gh with key_5gh / encryption_5gh, each else
+ *       the 5G value; no ssid_5gh: the 5G values. Agents give ssid_5gh to
+ *       their 6G radios only: a second 5G radio is not told apart in 1905.
+ */
+const opt_s = (v) => trim('' + (v ?? ''));
+const band5 = {
+	ssid: length(opt_s(g.ssid_5g)) ? opt_s(g.ssid_5g) :
+		(utf8_cut(ssid, 32 - length(sfx)) + sfx),
+	enc: length(opt_s(g.encryption_5g)) ? opt_s(g.encryption_5g) : enc_raw,
+	key: length(opt_s(g.key_5g)) ? opt_s(g.key_5g) : key
+};
+const band_hi = length(opt_s(g.ssid_5gh)) ? {
+	ssid: opt_s(g.ssid_5gh),
+	enc: length(opt_s(g.encryption_5gh)) ? opt_s(g.encryption_5gh) : band5.enc,
+	key: length(opt_s(g.key_5gh)) ? opt_s(g.key_5gh) : band5.key
+} : band5;
+
 const all_ifaces = [];
 uci.foreach('wireless', 'wifi-iface', (s) => {
 	push(all_ifaces, s);
@@ -634,15 +667,11 @@ for (let r in radios) {
 		let t_ssid = ssid;
 		let t_enc = enc_raw;
 		let t_key = key;
-		if (!smart_connect && band == '5g') {
-			t_ssid = length(trim('' + (g.ssid_5g || ''))) > 0 ? trim('' + g.ssid_5g) : (ssid + sfx);
-			t_enc = length(trim('' + (g.encryption_5g || ''))) > 0 ? trim('' + g.encryption_5g) : enc_raw;
-			t_key = (g.key_5g != null && length(trim('' + g.key_5g)) > 0) ? trim('' + g.key_5g) : key;
-		} else if (!smart_connect && (band == '5gh' || band == '6g')) {
-			const fb5 = length(trim('' + (g.ssid_5g || ''))) > 0 ? trim('' + g.ssid_5g) : (ssid + (band == '6g' ? '-6G' : '-5G2'));
-			t_ssid = length(trim('' + (g.ssid_5gh || ''))) > 0 ? trim('' + g.ssid_5gh) : fb5;
-			t_enc = length(trim('' + (g.encryption_5gh || ''))) > 0 ? trim('' + g.encryption_5gh) : (g.encryption_5g || enc_raw);
-			t_key = (g.key_5gh != null && length(trim('' + g.key_5gh)) > 0) ? trim('' + g.key_5gh) : ((g.key_5g != null && length(trim('' + g.key_5g)) > 0) ? trim('' + g.key_5g) : key);
+		if (!smart_connect && band != '2g') {
+			const bc = (band == '5g') ? band5 : band_hi;
+			t_ssid = bc.ssid;
+			t_enc = bc.enc;
+			t_key = bc.key;
 		}
 		const ov_ssid = local_ov ? trim('' + (local_ov.ssid_override || '')) : '';
 		if (length(ov_ssid) > 0)

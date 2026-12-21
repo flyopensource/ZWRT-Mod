@@ -148,6 +148,32 @@ generate_json_config
 s=$(status_of)
 [ "$(printf "%s\n" "$s" | json_field ssid_5g)" = "Home-Net-5G" ] &&
 	ok "empty ssid_5g -> ssid + essid_suffix" || bad "fallback: $s"
+# The JSON carries the options as set: no frozen copy of the 2.4G key
+grep -q '"passphrase_5g": ""' "$CONF_JSON" && grep -q '"ssid_5g": ""' "$CONF_JSON" &&
+	! grep -q 'pass-2g-1234' "$CONF_JSON" &&
+	ok "blank 5G options stay blank in the JSON" || bad "JSON: $(cat "$CONF_JSON")"
+[ "$(printf "%s\n" "$s" | json_field ssid_6g)" = "Home-Net-5G" ] &&
+	ok "no ssid_5gh: 6G runs the 5G SSID" || bad "6G fallback: $s"
+
+# 3b. Own third band (ssid_5gh): 6G values; a stale key_5gh without
+#     ssid_5gh is not used
+uci set zmesh.global.ssid_5gh='Home-Net-6'
+uci set zmesh.global.key_5gh='pass-6g-9012'
+uci commit zmesh
+generate_json_config
+grep -q '"ssid_6g": "Home-Net-6"' "$CONF_JSON" &&
+grep -q '"passphrase_6g": "pass-6g-9012"' "$CONF_JSON" &&
+	ok "init writes the 6G values" || bad "6G JSON: $(cat "$CONF_JSON")"
+s=$(status_of)
+[ "$(printf "%s\n" "$s" | json_field ssid_6g)" = "Home-Net-6" ] &&
+	ok "zmeshd 6G=Home-Net-6" || bad "6G status: $s"
+uci -q delete zmesh.global.ssid_5gh
+uci commit zmesh
+generate_json_config
+grep -q '"passphrase_6g": ""' "$CONF_JSON" &&
+	ok "key_5gh without ssid_5gh ignored" || bad "stale key_5gh: $(cat "$CONF_JSON")"
+uci -q delete zmesh.global.key_5gh
+uci commit zmesh
 
 # 4. Option absent from the config: off as well
 uci -q delete zmesh.global.smart_connect
@@ -233,6 +259,11 @@ uci set zmesh.global.ssid_5g='Home-Net-Third'
 uci commit zmesh
 [ "$(cli_signature | md5sum)" != "$(cat "$CLI_SIG")" ] &&
 	ok "cli signature: 5G change -> restart" || bad "cli signature missed ssid_5g"
+write_cli_signature
+uci set zmesh.global.ssid_5gh='Home-Net-6G'
+uci commit zmesh
+[ "$(cli_signature | md5sum)" != "$(cat "$CLI_SIG")" ] &&
+	ok "cli signature: 6G change -> restart" || bad "cli signature missed ssid_5gh"
 write_cli_signature
 uci set zmesh.global.passphrase='pass-2g-9999'
 uci commit zmesh

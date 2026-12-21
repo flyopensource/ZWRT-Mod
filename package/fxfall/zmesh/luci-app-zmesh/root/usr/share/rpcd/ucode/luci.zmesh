@@ -2815,8 +2815,9 @@ const methods = {
 				return { ok: false, error: (sc ? '主 Wi-Fi 密码' : '2.4G Wi-Fi 密码') + '长度需为 8..63 个字符' };
 
 			let ssid_5g = clean_text(p.ssid_5g, 0);
+			/* Same cut as zmeshd / sync-local-wifi: no split UTF-8 character */
 			if (!length(ssid_5g))
-				ssid_5g = substr(ssid, 0, 32 - length(sfx)) + sfx;
+				ssid_5g = ((length(sfx) < 32) ? clean_text(ssid, 32 - length(sfx)) : '') + sfx;
 			const enc_5g = (p.encryption_5g in [ 'sae-mixed', 'sae', 'psk2', 'none' ]) ? p.encryption_5g : enc;
 			const key_5g = (p.key_5g != null) ? ('' + p.key_5g) : key;
 
@@ -2947,7 +2948,10 @@ const methods = {
 					uci.set('zmesh', 'global', 'key_5gh', key_5gh);
 					uci.set('zmesh', 'global', 'encryption_5gh', enc_5gh);
 				} else {
+					/* No own name: the band follows 5G, key included */
 					uci.delete('zmesh', 'global', 'ssid_5gh');
+					uci.delete('zmesh', 'global', 'key_5gh');
+					uci.delete('zmesh', 'global', 'encryption_5gh');
 				}
 			}
 			uci.set('zmesh', 'global', 'hidden', p.hidden ? '1' : '0');

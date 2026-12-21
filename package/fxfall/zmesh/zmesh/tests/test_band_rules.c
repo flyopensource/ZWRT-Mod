@@ -1,0 +1,191 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * test_band_rules.c - per-band fronthaul in zmeshd: the fallback rule applied
+ * to the init JSON (5G and 6G), its re-resolution after a sync RPC, the WSC
+ * M2 marks behind effective_radio_ssid, and the checks on what a sync RPC
+ * may set.
+ */
+#define ZMESHD_NO_MAIN 1
+#include "../src/daemon/zmeshd_main.c"
+
+#include <assert.h>
+
+static char g_conf[64];
+
+static void write_conf(const char *body)
+{
+	FILE *fp = fopen(g_conf, "w");
+
+	assert(fp);
+	fputs(body, fp);
+	fclose(fp);
+}
+
+static struct zmeshd_state *new_state(const char *ssid, const char *psk)
+{
+	struct zmeshd_state *st = zmeshd_state_alloc();
+
+	assert(st);
+	(void)snprintf(st->conf_path, sizeof(st->conf_path), "%s", g_conf);
+	(void)snprintf(st->intent.ssid, sizeof(st->intent.ssid), "%s", ssid);
+	(void)snprintf(st->intent.passphrase, sizeof(st->intent.passphrase), "%s", psk);
+	st->intent.akm_mask = parse_encryption_akm("sae-mixed");
+	st->roam_cfg.smart_connect = false;
+	st->net.l2_fd = -1;
+	st->net.udp_fd = -1;
+	return st;
+}
+
+static void test_conf_rule(void)
+{
+	struct zmeshd_state *st = new_state("Home", "pass-2g-1234");
+
+	/* Blank 5G options follow 2.4G: ssid + suffix, the 2.4G key */
+	write_conf("{\"smart_connect\": false, \"ssid_5g\": \"\", \"essid_suffix\": \"-5G\","
+		   " \"passphrase_5g\": \"\", \"encryption_5g\": \"\", \"ssid_6g\": \"\","
+		   " \"passphrase_6g\": \"\", \"encryption_6g\": \"\"}");
+	load_conf_band_creds(st);
+	assert(st->intent.per_band_mask == ZMESH_RF_5G);
+	assert(strcmp(st->intent.per_band[1].ssid, "Home-5G") == 0);
+	assert(strcmp(st->intent.per_band[1].passphrase, "pass-2g-1234") == 0);
+	assert(strcmp(band_cred_ssid(&st->intent, ZMESH_RF_6G), "Home-5G") == 0);
+
+	/* ssid + suffix longer than 32 bytes: cut before the suffix, not inside a UTF-8 character */
+	(void)snprintf(st->intent.ssid, sizeof(st->intent.ssid),
+		       "ABCDEFGHIJKLMNOPQRSTUVWXYZabc\xe4\xbd\xa0");
+	assert(strlen(st->intent.ssid) == 32U);
+	load_conf_band_creds(st);
+	assert(strcmp(st->intent.per_band[1].ssid, "ABCDEFGHIJKLMNOPQRSTUVWXYZabc-5G") == 0);
+	(void)snprintf(st->intent.ssid, sizeof(st->intent.ssid),
+		       "ABCDEFGHIJKLMNOPQRSTUVWXYZa\xe4\xbd\xa0");
+	load_conf_band_creds(st);
+	assert(strcmp(st->intent.per_band[1].ssid, "ABCDEFGHIJKLMNOPQRSTUVWXYZa-5G") == 0);
+	(void)snprintf(st->intent.ssid, sizeof(st->intent.ssid), "Home");
+
+	/* Own 6G (UCI ssid_5gh) without a key: the 5G key */
+	write_conf("{\"ssid_5g\": \"Home-5\", \"essid_suffix\": \"-5G\","
+		   " \"passphrase_5g\": \"pass-5g-5678\", \"encryption_5g\": \"sae\","
+		   " \"ssid_6g\": \"Home-6\", \"passphrase_6g\": \"\", \"encryption_6g\": \"\"}");
+	load_conf_band_creds(st);
+	assert(st->intent.per_band_mask == (ZMESH_RF_5G | ZMESH_RF_6G));
+	assert(strcmp(st->intent.per_band[2].ssid, "Home-6") == 0);
+	assert(strcmp(st->intent.per_band[2].passphrase, "pass-5g-5678") == 0);
+	assert(st->intent.per_band[2].akm_mask == parse_encryption_akm("sae"));
+
+	/* 6G equal to 2.4G but not to 5G stays its own (6G falls back to 5G) */
+	write_conf("{\"ssid_5g\": \"Home-5\", \"essid_suffix\": \"-5G\","
+		   " \"passphrase_5g\": \"pass-5g-5678\", \"encryption_5g\": \"\","
+		   " \"ssid_6g\": \"Home\", \"passphrase_6g\": \"pass-2g-1234\", \"encryption_6g\": \"\"}");
+	load_conf_band_creds(st);
+	assert((st->intent.per_band_mask & ZMESH_RF_6G) != 0U);
+	assert(strcmp(band_cred_ssid(&st->intent, ZMESH_RF_6G), "Home") == 0);
+
+	/* 6G equal to 5G: nothing of its own */
+	write_conf("{\"ssid_5g\": \"Home-5\", \"essid_suffix\": \"-5G\","
+		   " \"passphrase_5g\": \"pass-5g-5678\", \"encryption_5g\": \"\","
+		   " \"ssid_6g\": \"Home-5\", \"passphrase_6g\": \"\", \"encryption_6g\": \"\"}");
+	load_conf_band_creds(st);
+	assert(st->intent.per_band_mask == ZMESH_RF_5G);
+
+	/* Unification on: no per-band block in the JSON */
+	write_conf("{\"smart_connect\": true}");
+	load_conf_band_creds(st);
+	assert(st->intent.per_band_mask == 0U);
+
+	zmeshd_state_free(st);
+	printf("[PASS] band rule: 5G/6G fallbacks, UTF-8 cut, 6G vs 5G, unified\n");
+}
+
+/* A sync RPC that changes the 2.4G values carries them to the bands following them */
+static void test_sync_rpc_reresolves(void)
+{
+	struct zmeshd_state *st = new_state("Home", "pass-2g-1234");
+	char resp[512];
+
+	write_conf("{\"ssid_5g\": \"\", \"essid_suffix\": \"-5G\", \"passphrase_5g\": \"\","
+		   " \"encryption_5g\": \"\", \"ssid_6g\": \"\", \"passphrase_6g\": \"\","
+		   " \"encryption_6g\": \"\"}");
+	load_conf_band_creds(st);
+	rpc_handle_sync(st, "{\"ssid\":\"Office\",\"passphrase\":\"pass-new-0000\"}",
+			resp, sizeof(resp));
+	assert(strstr(resp, "\"ok\":true"));
+	assert(strcmp(st->intent.ssid, "Office") == 0);
+	assert(strcmp(st->intent.per_band[1].ssid, "Office-5G") == 0);
+	assert(strcmp(st->intent.per_band[1].passphrase, "pass-new-0000") == 0);
+
+	/* An own 5G key is kept */
+	write_conf("{\"ssid_5g\": \"\", \"essid_suffix\": \"-5G\", \"passphrase_5g\": \"pass-5g-5678\","
+		   " \"encryption_5g\": \"\", \"ssid_6g\": \"\", \"passphrase_6g\": \"\","
+		   " \"encryption_6g\": \"\"}");
+	rpc_handle_sync(st, "{\"ssid\":\"Office2\"}", resp, sizeof(resp));
+	assert(strcmp(st->intent.per_band[1].ssid, "Office2-5G") == 0);
+	assert(strcmp(st->intent.per_band[1].passphrase, "pass-5g-5678") == 0);
+
+	zmeshd_state_free(st);
+	printf("[PASS] sync RPC: 5G values following 2.4G follow the new ones\n");
+}
+
+/* M2 marks: what effective_radio_ssid reports for a node's radios without an SSID */
+static void test_wsc_marks(void)
+{
+	struct zmeshd_state *st = new_state("Home", "pass-2g-1234");
+	struct zmesh_intent_ir m2i[2];
+	struct zmesh_radio_ir r5, r6;
+	uint8_t m2rf[2];
+	size_t n;
+
+	write_conf("{\"ssid_5g\": \"Home-5\", \"essid_suffix\": \"-5G\","
+		   " \"passphrase_5g\": \"pass-5g-5678\", \"encryption_5g\": \"\","
+		   " \"ssid_6g\": \"Home-6\", \"passphrase_6g\": \"\", \"encryption_6g\": \"\"}");
+	load_conf_band_creds(st);
+	st->node_count = 1U;
+	memset(&st->nodes[0], 0, sizeof(st->nodes[0]));
+	st->nodes[0].al_mac[0] = 0x02;
+	st->nodes[0].al_mac[5] = 0x01;
+	memset(&r5, 0, sizeof(r5));
+	memset(&r6, 0, sizeof(r6));
+	r5.band = 1U;
+	r6.band = 2U;
+
+	/* Per-band agent, 5G+6G M1: each band its own */
+	n = zmesh_wsc_m2_plan(&st->intent, ZMESH_RF_5G | ZMESH_RF_6G,
+			      ZMESH_EXT_CAP_WSC_PER_BAND, m2i, m2rf);
+	assert(n == 2U);
+	wsc_note_band_creds(st, 0U, m2i, m2rf, n);
+	assert(strcmp(effective_radio_ssid(st, &st->nodes[0], &r5), "Home-5") == 0);
+	assert(strcmp(effective_radio_ssid(st, &st->nodes[0], &r6), "Home-6") == 0);
+
+	/* Per-band agent, tri-band M1 with three different sets: 6G rides with
+	 * the 5G TLV, so its 6G radio is not reported as running Home-6 */
+	n = zmesh_wsc_m2_plan(&st->intent, ZMESH_RF_2G | ZMESH_RF_5G | ZMESH_RF_6G,
+			      ZMESH_EXT_CAP_WSC_PER_BAND, m2i, m2rf);
+	assert(n == 2U);
+	wsc_note_band_creds(st, 0U, m2i, m2rf, n);
+	assert(strcmp(effective_radio_ssid(st, &st->nodes[0], &r5), "Home-5") == 0);
+	assert(strcmp(effective_radio_ssid(st, &st->nodes[0], &r6), "Home-6") != 0);
+
+	/* 5G+6G M1 from an agent without per-band WSC: one TLV with the 5G values */
+	n = zmesh_wsc_m2_plan(&st->intent, ZMESH_RF_5G | ZMESH_RF_6G, 0U, m2i, m2rf);
+	assert(n == 1U && strcmp(m2i[0].ssid, "Home-5") == 0);
+	wsc_note_band_creds(st, 0U, m2i, m2rf, n);
+	assert(strcmp(effective_radio_ssid(st, &st->nodes[0], &r5), "Home-5") == 0);
+	/* its 6G radio got the 5G SSID, not the 6G one: not reported as Home-6 */
+	assert(strcmp(effective_radio_ssid(st, &st->nodes[0], &r6), "Home-6") != 0);
+
+	/* This unit's own radios */
+	assert(strcmp(effective_radio_ssid(st, NULL, &r6), "Home-6") == 0);
+
+	zmeshd_state_free(st);
+	printf("[PASS] WSC marks: per-band agents, one-TLV agents\n");
+}
+
+int main(void)
+{
+	(void)snprintf(g_conf, sizeof(g_conf), "/tmp/zmesh-band-rules.%d.json", (int)getpid());
+	test_conf_rule();
+	test_sync_rpc_reresolves();
+	test_wsc_marks();
+	(void)unlink(g_conf);
+	printf("test_band_rules: all passed\n");
+	return 0;
+}

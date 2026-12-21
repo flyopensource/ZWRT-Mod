@@ -1769,23 +1769,53 @@ zmesh_err_t zmesh_wsc_build_m2_multi_cmdu(struct zmesh_wsc_session *sess,
 	return rc;
 }
 
+static bool intent_same_creds(const struct zmesh_intent_ir *a,
+			      const struct zmesh_intent_ir *b)
+{
+	return strcmp(a->ssid, b->ssid) == 0 &&
+	       strcmp(a->passphrase, b->passphrase) == 0 &&
+	       a->akm_mask == b->akm_mask;
+}
+
 size_t zmesh_wsc_m2_plan(const struct zmesh_intent_ir *intent, uint8_t peer_rf,
 			 uint32_t peer_ext_caps,
 			 struct zmesh_intent_ir out[2], uint8_t out_rf[2])
 {
+	static const uint8_t bands[3] = { ZMESH_RF_2G, ZMESH_RF_5G, ZMESH_RF_6G };
 	uint8_t rf = (peer_rf != 0U) ? peer_rf : (ZMESH_RF_2G | ZMESH_RF_5G);
-	uint8_t hi = (uint8_t)(rf & (ZMESH_RF_5G | ZMESH_RF_6G));
+	struct zmesh_intent_ir cur;
+	size_t n = 0U, i, k;
 
 	out_rf[0] = rf;
 	zmesh_intent_for_band(intent, rf, &out[0]);
-	if (intent->per_band_mask == 0U || (rf & ZMESH_RF_2G) == 0U || hi == 0U ||
+	if (intent->per_band_mask == 0U || (rf & (uint8_t)(rf - 1U)) == 0U ||
 	    (peer_ext_caps & ZMESH_EXT_CAP_WSC_PER_BAND) == 0U)
 		return 1U;
-	out_rf[0] = ZMESH_RF_2G;
-	zmesh_intent_for_band(intent, ZMESH_RF_2G, &out[0]);
-	out_rf[1] = hi;
-	zmesh_intent_for_band(intent, hi, &out[1]);
-	return 2U;
+	/* One TLV per distinct set of credentials, bands with equal ones share it */
+	for (i = 0U; i < 3U; ++i) {
+		if ((rf & bands[i]) == 0U)
+			continue;
+		zmesh_intent_for_band(intent, bands[i], &cur);
+		for (k = 0U; k < n && !intent_same_creds(&out[k], &cur); ++k)
+			;
+		if (k < n) {
+			out_rf[k] |= bands[i];
+		} else if (n < 2U) {
+			out[n] = cur;
+			out_rf[n++] = bands[i];
+		} else {
+			/*
+			 * 2.4G, 5G and 6G all differ: a third WSC TLV does not
+			 * fit one 1905 frame and agents do not reassemble
+			 * fragments. 6G goes with the 5G TLV, so an own 6G SSID
+			 * reaches such an agent's 6G radio only through a 6G-only
+			 * or 5G+6G M1 (marked per band by the caller).
+			 */
+			out_rf[1] |= bands[i];
+		}
+	}
+	zmesh_wipe_secret(&cur, sizeof(cur));
+	return n;
 }
 
 zmesh_err_t zmesh_wsc_build_m2_cmdu(struct zmesh_wsc_session *sess,

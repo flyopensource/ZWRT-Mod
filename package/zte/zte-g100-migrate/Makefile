@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-g100-migrate
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 PKG_FILE_DEPENDS:=$(CURDIR)/files $(CURDIR)/src
 PKG_LICENSE:=GPL-2.0-only
 # static, non-PIE: no program interpreter, runs on the stock userland

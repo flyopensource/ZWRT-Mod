@@ -184,7 +184,8 @@ zt_pin_check() {
 	if [ -n "$ZT_PIN" ]; then
 		[ "$got" = "$ZT_PIN" ] ||
 			zt_die "${1##*/} SHA-256 is $got, --sha256 says $ZT_PIN: not the file from your PC, stopping"
-		zt_log "${1##*/} matches --sha256"
+		# stderr: zt_sums runs inside $(zt_get ...)
+		zt_log "${1##*/} matches --sha256" >&2
 	else
 		zt_warn "${1##*/} came over plain HTTP and is not authenticated (SHA-256 $got); compare it with 'sha256sum ${1##*/}' on the PC, or rerun with --sha256 <that value>, or use --dir"
 	fi

@@ -25,6 +25,8 @@ echo "\$*" >> "$T/init.calls"
 EOS
 chmod +x "$T/bin/zmeshd.init"
 export ZMESHD_INIT="$T/bin/zmeshd.init"
+export ZMESH_ROOMPON_MARK="$T/mark"	# RoomPON built in
+touch "$T/mark"
 export UCI_CONFIG_DIR="$T/etc"
 PATH="$T/bin:$PATH"
 
@@ -62,17 +64,34 @@ is "mf_timeout 10 (old default) -> 6" "$(get zmesh.roompon.mf_timeout)" 6
 is "cfg_rev 2" "$(get zmesh.roompon.cfg_rev)" 2
 [ -e "$T/etc/zte_roompon" ] && bad "old config file removed" || ok "old config file removed"
 is "zmesh.global untouched" "$(get zmesh.global.enabled)" 1
-is "from zte-roompon: zmeshd enabled" "$(cat "$T/init.calls" 2>/dev/null)" enable
+is "Mesh on: zmeshd enable state left alone" "$(cat "$T/init.calls" 2>/dev/null)" ""
 cp "$T/etc/zmesh" "$T/before"
 run
 cmp -s "$T/before" "$T/etc/zmesh" && ok "second run leaves zmesh as it is" ||
 	bad "second run changed zmesh"
 is "second run: zmeshd enable state left alone" "$(cat "$T/init.calls" 2>/dev/null)" ""
 
-# 1b. RoomPON was off in zte_roompon: zmeshd enable state left alone
+# 1b. from zte-roompon with Mesh off (older LuCI disabled zmeshd then):
+# zmeshd enabled, Mesh stays off
+setup "\toption debug '1'\n"
+uci set zmesh.global.enabled=0; uci commit zmesh
+run
+is "Mesh off: zmeshd enabled" "$(cat "$T/init.calls" 2>/dev/null)" enable
+is "Mesh off: Mesh stays off" "$(get zmesh.global.enabled)" 0
+
+# 1c. RoomPON was off in zte_roompon: zmeshd enable state left alone
 setup "\toption enabled '0'\n"
+uci set zmesh.global.enabled=0; uci commit zmesh
 run
 is "RoomPON off: zmeshd not enabled" "$(cat "$T/init.calls" 2>/dev/null)" ""
+
+# 1d. RoomPON not built in: zmeshd enable state left alone
+setup "\toption debug '1'\n"
+uci set zmesh.global.enabled=0; uci commit zmesh
+rm -f "$T/mark"
+run
+is "no RoomPON marker: zmeshd not enabled" "$(cat "$T/init.calls" 2>/dev/null)" ""
+touch "$T/mark"
 
 # 2. old settings already migrated with cfg_rev 2: a user 10 stays
 setup "\toption mf_timeout '10'\n\toption cfg_rev '2'\n"

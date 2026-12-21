@@ -576,6 +576,12 @@ msgstr "LOID 密码"
 msgid "Optional LOID password paired with the LOID above (max 12 chars)."
 msgstr "可选的 LOID 认证密码（最多 12 字符）。"
 
+msgid "FTTR Slave (Report FTTR LOID)"
+msgstr "FTTR 从光猫（上报 FTTR LOID）"
+
+msgid "Report the FTTR LOID instead of the LOID above to a ZWRT FTTR master, needed when it checks the LOID. Joining the FTTR network turns this on, unbinding restores it."
+msgstr "向 ZWRT 主光猫上报 FTTR LOID，而不是上面的 LOID；主光猫开启 LOID 认证时需要打开。加入 FTTR 组网时自动打开，解绑时恢复原值。"
+
 msgid "Registration ID / PLOAM Password"
 msgstr "Registration ID / PLOAM 认证密码"
 

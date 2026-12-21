@@ -3374,10 +3374,10 @@ case "$cmd" in
 		printf '{"ok":true,"path":"%s","filename":"zte-pon-debug.tar.gz"}\n' "$(json_escape "$out")"
 		;;
 	capture-omci)
-		exec /usr/sbin/zte-ponctl omci-dump
+		exec /usr/sbin/zte-ponctl omci-dump --redact
 		;;
 	capture-omci-json)
-		exec /usr/sbin/zte-ponctl omci-dump --json
+		exec /usr/sbin/zte-ponctl omci-dump --json --redact
 		;;
 	hw-regs)
 		if [ -x /usr/sbin/zte-pon-debug ]; then

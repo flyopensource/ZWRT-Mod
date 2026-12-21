@@ -2595,7 +2595,6 @@ static int upg_kid_slot(void)
 
 static void upg_accept_cb(struct uloop_fd *u, unsigned int events)
 {
-	static const char deny[] = "HTTP/1.0 404 Not Found\r\nConnection: close\r\n\r\n";
 	struct sockaddr_in sa;
 	socklen_t sl = sizeof(sa);
 	pid_t pid;
@@ -2612,12 +2611,13 @@ static void upg_accept_cb(struct uloop_fd *u, unsigned int events)
 	}
 	/*
 	 * Only the slave being upgraded is served, and by at most two
-	 * children: refuse anyone else before forking, so LAN hosts cannot
-	 * make the daemon fork once per connection.
+	 * children: close anyone else's connection before forking (no answer:
+	 * the request may not have arrived yet, and closing on it would reset
+	 * the connection anyway), so LAN hosts cannot make the daemon fork
+	 * once per connection.
 	 */
 	if (upg.allow.s_addr && sa.sin_addr.s_addr != upg.allow.s_addr) {
-		if (send(fd, deny, sizeof(deny) - 1, MSG_NOSIGNAL | MSG_DONTWAIT) < 0)
-			rp_log(LOG_DEBUG, "upgrade server: refusing %s", inet_ntoa(sa.sin_addr));
+		rp_log(LOG_DEBUG, "upgrade server: refusing %s", inet_ntoa(sa.sin_addr));
 		close(fd);
 		return;
 	}

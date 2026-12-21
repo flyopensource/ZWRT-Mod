@@ -884,16 +884,18 @@ def main():
         check(P.get("CmdType") == "SET_SFU_UPGRADE" and P.get("AutoReboot") == "1" and
               P.get("SequenceId") == out.get("seq") and
               url and url.startswith("http://127.0.0.1:23080/fw/"), "SET_SFU_UPGRADE with UpgURL %s" % url)
-        # a request from another address is refused
+        # a request from another address is closed unanswered, without a fork
         try:
             src = socket.create_connection(("127.0.0.1", 23080), timeout=5,
                                            source_address=("127.0.0.3", 0))
             src.sendall(("GET %s HTTP/1.0\r\n\r\n" % url.split(":23080")[1]).encode())
             got = src.recv(64)
             src.close()
-            check(b"404" in got, "image refused to another host")
+        except ConnectionResetError:
+            got = b""
         except Exception as e:
-            check(False, "other-host request: %s" % e)
+            got = ("error %s" % e).encode()
+        check(got == b"", "image refused to another host (closed): %r" % got[:40])
         s = socket.create_connection(("127.0.0.1", 23080), timeout=5, source_address=(SLAVE_IP, 0))
         s.sendall(("GET %s HTTP/1.0\r\nHost: x\r\n\r\n" % url.split(":23080")[1]).encode())
         data = b""
@@ -1259,8 +1261,12 @@ def force_upgrade_test(s2):
     u = (info or {}).get("upgrade", {})
     check(u.get("state") == "superseded" and u.get("seq") == seq_a and "forced" in u.get("error", ""),
           "Z2 info.upgrade: superseded, seq %s" % seq_a)
-    old = http_get(Z2_IP, url_a.split(":23080")[1]) if ":23080" in url_a else b""
-    check(b"404" in old.split(b"\r\n", 1)[0], "old image URL no longer served")
+    try:
+        old = http_get(Z2_IP, url_a.split(":23080")[1]) if ":23080" in url_a else b"x"
+    except ConnectionResetError:
+        old = b""
+    # Z2 is no longer the allowed address: closed unanswered
+    check(old == b"", "old image URL no longer served: %r" % old[:40])
     new = http_get(Z4_IP, url_b.split(":23080")[1]) if ":23080" in url_b else b""
     body = new.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in new else b""
     check(body == payload, "Z4 downloads the image from the new URL")

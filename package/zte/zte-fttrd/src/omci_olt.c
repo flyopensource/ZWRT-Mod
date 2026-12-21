@@ -738,15 +738,21 @@ static void omci_auth_finish(struct fttr_ctx *ctx, struct fttr_onu *onu,
 		onu->auth_backoff = FTTR_LOID_RETRY_MAX;
 }
 
-/* Another slave already carries traffic under this LOID */
+/* Another slave already carries traffic under this LOID, or is being told that
+ * it is accepted: several may be checked at the same time.
+ */
 static bool omci_auth_duplicate(const struct fttr_ctx *ctx, const struct fttr_onu *onu)
 {
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
 		const struct fttr_onu *o = &ctx->onus[i];
 
-		if (o == onu || o->auth_state != FTTR_AUTH_OK || o->auth_status != 1U ||
-		    !o->auth_loid_ok || !fttr_onu_service_open(ctx, o) ||
-		    strcmp(o->sn, onu->sn) == 0)
+		bool taken = o->auth_state == FTTR_AUTH_OK && o->auth_status == 1U &&
+			     fttr_onu_service_open(ctx, o);
+
+		if (o->present && o->online && o->prov_phase == OMCI_PROV_AUTH_SET &&
+		    o->auth_set_val == 1U)
+			taken = true;
+		if (o == onu || !taken || !o->auth_loid_ok || strcmp(o->sn, onu->sn) == 0)
 			continue;
 		if (!memcmp(o->auth_loid, onu->auth_loid, FTTR_LOID_LEN))
 			return true;
@@ -810,7 +816,12 @@ static void omci_auth_reply(struct fttr_ctx *ctx, struct fttr_onu *onu,
 		/* From here on everything goes to this ME, refusals included */
 		onu->auth_me = onu->auth_try_me;
 		onu->auth_loid_ok = fttr_loid_check(buf, onu->auth_loid, onu->loid);
-		if (ctx->cfg.loid_mode == FTTR_LOID_PW) {
+		/* The password is asked for only if the LOID is the right one:
+		 * otherwise it may be a carrier's.
+		 */
+		if (ctx->cfg.loid_mode == FTTR_LOID_PW &&
+		    fttr_loid_decide(&ctx->cfg, onu->auth_loid, onu->auth_loid_ok, true,
+				     false) == 1U) {
 			omci_prov_enter(ctx, onu, OMCI_PROV_AUTH_PW);
 			return;
 		}

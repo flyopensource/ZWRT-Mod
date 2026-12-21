@@ -132,6 +132,21 @@ static void test_loid_check(void)
 	assert(!strcmp(out, "sub"));
 }
 
+static void test_parse_set(void)
+{
+	uint8_t c[32];
+
+	memset(c, 0, sizeof(c));
+	assert(fttr_loid_parse_set(c));
+	/* Result 0 with stale bytes in the masks and the padding */
+	memset(&c[1], 0x55, sizeof(c) - 1U);
+	assert(fttr_loid_parse_set(c));
+	for (unsigned int r = 1; r < 256U; r++) {
+		c[0] = (uint8_t)r;
+		assert(!fttr_loid_parse_set(c));
+	}
+}
+
 static void test_cfg_and_decide(void)
 {
 	struct fttr_cfg cfg;
@@ -193,6 +208,16 @@ static void test_cfg_and_decide(void)
 	assert(fttr_loid_parse_cfg(&cfg, &o) && cfg.loid_invalid);
 	assert(fttr_loid_decide(&cfg, loid, ok, true, false) == 0U);
 
+	/* Checking a password needs one; checking the LOID alone does not */
+	o.loid = "LOID123";
+	o.password = NULL;
+	assert(fttr_loid_parse_cfg(&cfg, &o) && cfg.loid_invalid);
+	o.password = "  ";
+	assert(fttr_loid_parse_cfg(&cfg, &o) && cfg.loid_invalid);
+	assert(fttr_loid_decide(&cfg, loid, ok, true, false) == 0U);
+	o.auth = "loid";
+	assert(!fttr_loid_parse_cfg(&cfg, &o) && !cfg.loid_invalid);
+
 	/* accept_any takes anything, an empty LOID setting included */
 	o.auth = "accept_any";
 	o.loid = "";
@@ -210,6 +235,7 @@ static void test_cfg_and_decide(void)
 int main(void)
 {
 	test_parse_get();
+	test_parse_set();
 	test_loid_check();
 	test_cfg_and_decide();
 	printf("test_loid_auth: all passed\n");

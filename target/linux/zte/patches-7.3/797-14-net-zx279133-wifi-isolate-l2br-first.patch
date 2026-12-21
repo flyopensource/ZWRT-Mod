@@ -5,7 +5,9 @@ When a Wi-Fi port's isolate flag changes, zx279133_wifi_vport_set_flag()
 queues wifi_sync_work and the l2br resync (wan_port_work) on two
 workqueues, so either may run first. Make wifi_sync_work flush
 wan_port_work first after an isolate change, so the port has left the
-hardware L2 bridge before its slot flags are reprogrammed. The flush runs
+hardware L2 bridge before its slot flags are reprogrammed. The flag is set
+after wan_port_work is queued: a wifi_sync_work that was already pending
+cannot use it up before there is something to flush. The flush runs
 before wifi_sync_work takes any lock; wan_port_work takes np->access and
 datapath_lock and never waits for wifi_sync_work.
 
@@ -45,8 +47,8 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
  			 */
 -			if (flag_bit == ZX279133_WIFI_VPORT_F_ISOLATE)
 +			if (flag_bit == ZX279133_WIFI_VPORT_F_ISOLATE) {
-+				WRITE_ONCE(eth->wifi_iso_l2br_first, true);
  				zx279133_wan_port_schedule_sync(eth);
++				WRITE_ONCE(eth->wifi_iso_l2br_first, true);
 +			}
 +			queue_work(system_percpu_wq, &eth->wifi_sync_work);
  			if (flag_bit == ZX279133_WIFI_VPORT_F_MC2UC) {

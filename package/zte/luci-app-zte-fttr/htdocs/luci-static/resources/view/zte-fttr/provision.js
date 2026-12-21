@@ -90,7 +90,7 @@ return view.extend({
 			['legacy', '关闭（只按 SN 准入，默认）'],
 			['loid', '校验 LOID'],
 			['loid_pw', '校验 LOID 和密码'],
-			['accept_any', '读取 LOID，全部放行']
+			['accept_any', '不比对 LOID，读到即放行']
 		], loidMode));
 		var lpSel = E('select', { 'class': 'zfttr-select' }, mkOpts([
 			['ct_fttr', '电信 FTTR 预设（LOID subGateway，密码 0000000000）'],

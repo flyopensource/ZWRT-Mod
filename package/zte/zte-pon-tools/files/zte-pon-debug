@@ -43,13 +43,13 @@ restart_pond() {
 }
 
 mask_uci_secrets() {
-	sed -E "s/(option[[:space:]]+(loid_password|loid_passwd|password|enh_sec_psk|regid|registration_id)[[:space:]]+).*/\1'***REDACTED***'/" "$1" 2>/dev/null || true
+	sed -E "s/(option[[:space:]]+((fttr_)?loid_password|(fttr_)?loid_passwd|password|enh_sec_psk|regid|registration_id)[[:space:]]+).*/\1'***REDACTED***'/" "$1" 2>/dev/null || true
 }
 
 mask_stream_secrets() {
 	sed -E \
-		-e 's/^((factory_loid_password|factory_regid|pon_regid|loid_passwd|loid_password|enh_sec_psk)[[:space:]]*[:=][[:space:]]*).+/\1***REDACTED***/' \
-		-e 's/("(regid|loid_password|loid_passwd|enh_sec_psk|password|private_key|preshared_key)":[[:space:]]*")[^"]+(")/\1***REDACTED***\3/g'
+		-e 's/^((factory_loid_password|factory_regid|pon_regid|(fttr_)?loid_passwd|(fttr_)?loid_password|enh_sec_psk)[[:space:]]*[:=][[:space:]]*).+/\1***REDACTED***/' \
+		-e 's/("(regid|(fttr_)?loid_password|(fttr_)?loid_passwd|enh_sec_psk|password|private_key|preshared_key)":[[:space:]]*")[^"]+(")/\1***REDACTED***\5/g'
 }
 
 cmd_summary() {

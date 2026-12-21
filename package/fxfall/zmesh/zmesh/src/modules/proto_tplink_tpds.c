@@ -1618,17 +1618,18 @@ static int tp_build_wireless_json(const struct zmesh_mod_host_api *host,
 {
 	char f_bs[340], f_2g[320], f_5g[320];
 	int n_bs = 0, n_2g, n_5g, jn = -1;
+	bool bs_en;
 
 	if (!host || !out || out_cap == 0U)
 		return -1;
 	/*
-	 * wlan_bs on (TP smart connect) runs one SSID on both bands; with
-	 * dual-band unification off and a 5G of its own, turn it off so the
-	 * RE keeps wlan_host_5g.
+	 * wlan_bs (TP smart connect) runs one SSID on both bands: off whenever
+	 * dual-band unification is off, as upstream, also when 5G happens to
+	 * carry the 2.4G values.
 	 */
+	bs_en = !host->split_band;
 	if (!bands_only)
-		n_bs = tp_fmt_host_band_fields(f_bs, sizeof(f_bs), host, 0U, true,
-					       !zmesh_host_5g_differs(host), compat_psk);
+		n_bs = tp_fmt_host_band_fields(f_bs, sizeof(f_bs), host, 0U, true, bs_en, compat_psk);
 	n_2g = tp_fmt_host_band_fields(f_2g, sizeof(f_2g), host, 0U, false, false, compat_psk);
 	n_5g = tp_fmt_host_band_fields(f_5g, sizeof(f_5g), host, 1U, false, false, compat_psk);
 

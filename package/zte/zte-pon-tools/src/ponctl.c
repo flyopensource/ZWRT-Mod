@@ -18,6 +18,7 @@
 #include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <syslog.h>
 #include <unistd.h>
 
 #ifdef __linux__
@@ -231,6 +232,95 @@ static bool pon_driver_is_active(bool have_drv,
 {
 	return have_drv && info && info->initialized &&
 	       (!init_stage || strcmp(init_stage, "disabled") != 0);
+}
+
+#ifndef ZTE_PON_DEBUGFS_STATUS
+#define ZTE_PON_DEBUGFS_STATUS "/sys/kernel/debug/zx279133_pon/status"
+#endif
+
+/*
+ * Dual-BoB boards (GPON on the aux GN25L95): the driver only prints
+ * aux_txp_synced / aux_bob_0x6e in the debugfs status file. aux_txp_synced=0
+ * means the last I2C write of aux BoB reg 0x6e failed; the O3 guard then
+ * keeps re-arming TX and the ONU cannot leave O3.
+ */
+struct pon_aux_bob {
+	bool dual_bob;      /* board DT has the aux GPON BoB */
+	bool readable;      /* debugfs status could be read */
+	int tx_synced;      /* -1 = not reported, 0/1 = aux_txp_synced */
+	char reg_6e[8];     /* raw "0x.." or "" */
+};
+
+static void load_aux_bob(struct pon_aux_bob *ab)
+{
+	const char *path = getenv("ZTE_PON_DEBUGFS_STATUS");
+	char line[160];
+	FILE *fp;
+
+	memset(ab, 0, sizeof(*ab));
+	ab->tx_synced = -1;
+	ab->dual_bob = zte_has_dual_bob_optics();
+	if (!ab->dual_bob)
+		return;
+	fp = fopen(path && *path ? path : ZTE_PON_DEBUGFS_STATUS, "r");
+	if (!fp)
+		return;
+	ab->readable = true;
+	while (fgets(line, sizeof(line), fp)) {
+		char *eq = strchr(line, '=');
+		size_t vlen;
+
+		if (!eq)
+			continue;
+		*eq++ = '\0';
+		vlen = strlen(eq);
+		while (vlen > 0 && (eq[vlen - 1] == '\n' || eq[vlen - 1] == '\r'))
+			eq[--vlen] = '\0';
+		if (!strcmp(line, "aux_txp_synced"))
+			ab->tx_synced = strcmp(eq, "0") ? 1 : 0;
+		else if (!strcmp(line, "aux_bob_0x6e"))
+			snprintf(ab->reg_6e, sizeof(ab->reg_6e), "%s", eq);
+	}
+	fclose(fp);
+}
+
+static void append_diag_json(struct zte_strbuf *sb,
+			     const struct zte_uci_cfg *ucfg,
+			     const struct zte_pon_info *info, bool have_drv,
+			     const struct pon_aux_bob *ab)
+{
+	/* PON optical master switch, same rule as zte-pond.init */
+	sb_appendf(sb, ",\"master_switch\":{\"enabled\":%s,\"set\":%s,\"raw\":",
+		   ucfg->enabled ? "true" : "false",
+		   ucfg->enabled_set ? "true" : "false");
+	sb_put_json_str(sb, ucfg->enabled_raw);
+	sb_puts(sb, "}");
+
+	/* Which SN goes where; raw values on purpose (no masking) */
+	sb_puts(sb, ",\"sn_info\":{\"source\":");
+	sb_put_json_str(sb, ucfg->sn_source);
+	sb_puts(sb, ",\"configured\":");
+	sb_put_json_str(sb, ucfg->sn);
+	sb_appendf(sb, ",\"invalid\":%s,\"rejected\":",
+		   ucfg->sn_rejected[0] ? "true" : "false");
+	sb_put_json_str(sb, ucfg->sn_rejected);
+	sb_puts(sb, ",\"rejected_from\":");
+	sb_put_json_str(sb, ucfg->sn_rejected_from);
+	sb_puts(sb, ",\"omci\":");
+	sb_put_json_str(sb, ucfg->sn_omci);
+	sb_puts(sb, ",\"driver\":");
+	sb_put_json_str(sb, have_drv ? info->sn : "");
+	sb_puts(sb, "}");
+
+	sb_appendf(sb, ",\"aux_bob\":{\"dual_bob\":%s,\"readable\":%s,\"tx_synced\":%s,\"reg_0x6e\":",
+		   ab->dual_bob ? "true" : "false",
+		   ab->readable ? "true" : "false",
+		   ab->tx_synced < 0 ? "null" : (ab->tx_synced ? "true" : "false"));
+	if (ab->reg_6e[0])
+		sb_put_json_str(sb, ab->reg_6e);
+	else
+		sb_puts(sb, "null");
+	sb_puts(sb, "}");
 }
 
 #ifdef __linux__
@@ -922,6 +1012,7 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	struct pon_sysfs_extra ex;
 	struct pon_optical_telemetry opt;
 	struct pon_netdev_stat pon_nd, vlans[16];
+	struct pon_aux_bob aux;
 	struct zte_strbuf sb, pond_sb, dp_sb;
 	bool have_drv = false, have_l2br = false, have_epon = false, have_pond, have_dp;
 	char onu_id_buf[32], tag_hex[20];
@@ -947,6 +1038,7 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	}
 
 	load_sysfs_extra(ucfg.netdev, &ex);
+	load_aux_bob(&aux);
 	const char *init_stage = resolve_init_stage(have_drv, &info, &ex);
 	bool pon_active = pon_driver_is_active(have_drv, &info, init_stage);
 	read_optical_telemetry(ucfg.i2c_bus, (int)info.pon_mode, pon_active, false,
@@ -1202,6 +1294,8 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 		   (unsigned int)info.omci_tx_mode,
 		   (unsigned int)info.omci_ik_mode);
 
+	append_diag_json(&sb, &ucfg, &info, have_drv, &aux);
+
 	sb_puts(&sb, ",\"pond\":");
 	sb_puts(&sb, have_pond ? pond_sb.buf : "null");
 	sb_puts(&sb, ",\"datapath\":");
@@ -1232,6 +1326,7 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 	struct pon_sysfs_extra ex;
 	struct pon_optical_telemetry opt;
 	struct pon_netdev_stat pon_nd, vlans[16];
+	struct pon_aux_bob aux;
 	struct zte_strbuf pond_sb, dp_sb;
 	bool have_l2br, have_epon = false;
 	size_t nvlan, i;
@@ -1256,6 +1351,7 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 	close(fd);
 
 	load_sysfs_extra(ucfg.netdev, &ex);
+	load_aux_bob(&aux);
 	const char *init_stage = resolve_init_stage(true, &info, &ex);
 	bool pon_active = pon_driver_is_active(true, &info, init_stage);
 	read_optical_telemetry(ucfg.i2c_bus, (int)info.pon_mode, pon_active, false,
@@ -1354,6 +1450,24 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 		       info.loid_auth_status == 0xffU ? "unreported" :
 		       zte_auth_meaning_str((int)info.loid_auth_status));
 	}
+	printf("Master Switch      : %s (pon.main.enabled=%s)\n",
+	       ucfg.enabled ? "on" : "OFF",
+	       ucfg.enabled_set ? ucfg.enabled_raw : "<unset>");
+	printf("SN Source          : %s (configured=%s, omci=%s, driver=%s)\n",
+	       ucfg.sn_source[0] ? ucfg.sn_source : "-",
+	       ucfg.sn[0] ? ucfg.sn : "-",
+	       ucfg.sn_omci[0] ? ucfg.sn_omci : "-",
+	       info.sn[0] ? info.sn : "-");
+	if (ucfg.sn_rejected[0])
+		printf("SN WARNING         : %s SN '%s' does not parse; OMCI uses %s SN %s, driver keeps '%s'\n",
+		       ucfg.sn_rejected_from, ucfg.sn_rejected,
+		       ucfg.sn_source, ucfg.sn_omci,
+		       info.sn[0] ? info.sn : "");
+	if (aux.dual_bob)
+		printf("Aux GPON BoB       : tx_synced=%s reg_0x6e=%s%s\n",
+		       aux.tx_synced < 0 ? "n/a" : (aux.tx_synced ? "1" : "0"),
+		       aux.reg_6e[0] ? aux.reg_6e : "n/a",
+		       aux.readable ? "" : " (debugfs status not readable)");
 	printf("IRQ / Recoveries   : irq=%llu fifo_recov=%u o5_recov=%u deact=%u dis_sn=%u\n",
 	       (unsigned long long)ex.irq_cnt,
 	       (unsigned int)info.omci_fifo_recoveries,
@@ -1460,6 +1574,7 @@ static int cmd_apply(const char *dev_path, const char *pon_cfg_path,
 	bool mac_changed = false;
 	int rc;
 
+	openlog("zte-ponctl", LOG_PID, LOG_DAEMON);
 	(void)zte_load_factory_info(&fac, false);
 	(void)zte_load_uci_cfg(pon_cfg_path, "/etc/config/zte-pon", &fac, &ucfg);
 
@@ -1471,6 +1586,16 @@ static int cmd_apply(const char *dev_path, const char *pon_cfg_path,
 		zte_secure_zero(&fac, sizeof(fac));
 		zte_secure_zero(&ucfg, sizeof(ucfg));
 		return rc;
+	}
+
+	if (ucfg.sn_rejected[0]) {
+		fprintf(stderr,
+			"zte-ponctl: WARNING: %s SN '%s' is not a valid PON SN (4 letters/digits + 8 hex, or 16 hex)\n",
+			ucfg.sn_rejected_from, ucfg.sn_rejected);
+		syslog(LOG_WARNING,
+		       "%s SN '%s' is not a valid PON SN (4 letters/digits + 8 hex, or 16 hex); OMCI serial falls back to %s SN %s",
+		       ucfg.sn_rejected_from, ucfg.sn_rejected,
+		       ucfg.sn_source, ucfg.sn_omci);
 	}
 
 	if (require_sn && !zte_parse_sn_8b(ucfg.sn, ucfg.sn_bytes)) {
@@ -1514,6 +1639,10 @@ static int cmd_apply(const char *dev_path, const char *pon_cfg_path,
 	rc = send_kernel_cfg(dev_path, &kcfg);
 	if (rc == 0)
 		notify_pond_reload(sock_path);
+	else
+		syslog(LOG_ERR,
+		       "PON config (mode=%s sn='%s') rejected by the driver; the driver keeps its previous settings",
+		       zte_mode_to_str(kcfg.pon_mode), kcfg.sn);
 
 	zte_secure_zero(&kcfg, sizeof(kcfg));
 	zte_secure_zero(&fac, sizeof(fac));

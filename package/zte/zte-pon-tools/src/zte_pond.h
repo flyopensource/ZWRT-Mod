@@ -207,6 +207,7 @@ uint64_t zte_mono_ms(void);
 bool zte_hex_to_bytes(const char *hex, uint8_t *out, size_t out_len);
 void zte_bytes_to_hex(const uint8_t *in, size_t in_len, char *out, bool upper);
 bool zte_parse_sn_8b(const char *s, uint8_t sn8[8]);
+void zte_format_sn_8b(const uint8_t sn8[8], char *out, size_t out_sz);
 bool zte_parse_mac_str(const char *s, uint8_t mac[6]);
 bool zte_is_calib_lock_active(void);
 bool zte_bosa_calib_status_ok(const char *status);
@@ -314,6 +315,19 @@ struct zte_mgmt_state {
 struct zte_uci_cfg {
 	bool enabled;
 	bool enabled_set;
+	char enabled_raw[24]; /* raw pon.main.enabled ("" when absent) */
+	/*
+	 * SN provenance, diagnostics only (raw values, never masked):
+	 * sn_source is where sn_bytes (OMCI serial, enh-sec PSK) came from:
+	 * "uci", "factory", "mac-derived" or "vendor-only" (no MAC found,
+	 * suffix 00000000). sn_rejected holds a configured SN that did not
+	 * parse, sn_rejected_from says whether it came from "uci" or
+	 * "factory". sn_omci is sn_bytes in text form.
+	 */
+	char sn_source[16];
+	char sn_rejected[20];
+	char sn_rejected_from[16];
+	char sn_omci[20];
 	uint8_t led_los; /* 0 = always/on (default), 1 = auto, 2 = off */
 	uint8_t pon_mode;
 	char mode_str[24];

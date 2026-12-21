@@ -1667,6 +1667,25 @@ bool zte_parse_sn_8b(const char *s, uint8_t sn8[8])
 	return false;
 }
 
+void zte_format_sn_8b(const uint8_t sn8[8], char *out, size_t out_sz)
+{
+	if (!out || !out_sz)
+		return;
+	if (!sn8) {
+		out[0] = '\0';
+		return;
+	}
+	if (isalnum(sn8[0]) && isalnum(sn8[1]) &&
+	    isalnum(sn8[2]) && isalnum(sn8[3]))
+		snprintf(out, out_sz, "%c%c%c%c%02X%02X%02X%02X",
+			 sn8[0], sn8[1], sn8[2], sn8[3],
+			 sn8[4], sn8[5], sn8[6], sn8[7]);
+	else
+		snprintf(out, out_sz, "%02X%02X%02X%02X%02X%02X%02X%02X",
+			 sn8[0], sn8[1], sn8[2], sn8[3],
+			 sn8[4], sn8[5], sn8[6], sn8[7]);
+}
+
 bool zte_parse_mac_str(const char *s, uint8_t mac[6])
 {
 	char clean[32];
@@ -2211,11 +2230,18 @@ static void apply_common_pon_opt(struct zte_uci_cfg *cfg, const char *key,
 {
 	if (!strcmp(key, "enabled")) {
 		if (!only_if_empty || !cfg->enabled_set) {
-			cfg->enabled = (val[0] != '\0' &&
-					strcmp(val, "0") != 0 &&
+			/*
+			 * Same rule as pon_master_enabled() in zte-pond.init and
+			 * zte-pon-mgr: only an explicit 0/false/no/off/disabled
+			 * turns the master switch off; empty means default (on).
+			 */
+			cfg->enabled = (strcmp(val, "0") != 0 &&
 					strcasecmp(val, "false") != 0 &&
 					strcasecmp(val, "no") != 0 &&
-					strcasecmp(val, "off") != 0);
+					strcasecmp(val, "off") != 0 &&
+					strcasecmp(val, "disabled") != 0);
+			snprintf(cfg->enabled_raw, sizeof(cfg->enabled_raw),
+				 "%s", val);
 			cfg->enabled_set = true;
 		}
 	} else if ((!strcmp(key, "led") || !strcmp(key, "led_los") ||
@@ -2693,6 +2719,7 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 	int r1, r2;
 	char detected_dev[16] = { 0 };
 	const char *env_net_cfg;
+	bool sn_from_uci;
 
 	if (!out)
 		return -EINVAL;
@@ -2779,6 +2806,7 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 	 * leaves them empty. Never backfill factory RegID/LOID/LOID password and
 	 * never overwrite user-configured LuCI/UCI fields.
 	 */
+	sn_from_uci = out->sn[0] != '\0';
 	if (fac && fac->valid) {
 		if (!out->sn[0] && fac->sn[0])
 			snprintf(out->sn, sizeof(out->sn), "%.19s", fac->sn);
@@ -2812,6 +2840,21 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 		if (!out->equipment_id[0])
 			derive_model_short_id(fac ? fac->model : NULL,
 					      out->equipment_id, sizeof(out->equipment_id));
+		if (sn_parsed) {
+			snprintf(out->sn_source, sizeof(out->sn_source), "%s",
+				 sn_from_uci ? "uci" : "factory");
+		} else if (out->sn[0]) {
+			/*
+			 * A configured SN that does not parse is not used for the
+			 * OMCI serial: record it so zte-pond / zte-ponctl can warn
+			 * and status can show it, instead of falling back silently.
+			 */
+			snprintf(out->sn_rejected, sizeof(out->sn_rejected), "%s",
+				 out->sn);
+			snprintf(out->sn_rejected_from,
+				 sizeof(out->sn_rejected_from), "%s",
+				 sn_from_uci ? "uci" : "factory");
+		}
 		if (!sn_parsed) {
 			/*
 			 * Boards without OEM parameter tags still need a stable,
@@ -2862,7 +2905,11 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 			} else {
 				memset(&out->sn_bytes[4], 0, 4);
 			}
+			snprintf(out->sn_source, sizeof(out->sn_source), "%s",
+				 have_mac ? "mac-derived" : "vendor-only");
 		}
+		zte_format_sn_8b(out->sn_bytes, out->sn_omci,
+				 sizeof(out->sn_omci));
 	}
 
 	if (!out->omcc_ver_explicit)

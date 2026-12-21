@@ -155,6 +155,12 @@ static void test_cfg_and_decide(void)
 	(void)fttr_loid_field_norm(pw, FTTR_LOID_PW_LEN, pw);
 	assert(fttr_loid_decide(&cfg, loid, ok, fttr_loid_pw_equal(pw, cfg.loid_pw), false) == 1U);
 
+	/* Right password, NUL then stale bytes: the stale bytes are dropped */
+	memset(pw, 0x33, sizeof(pw));
+	memcpy(pw, "0000000000", 11);
+	(void)fttr_loid_field_norm(pw, FTTR_LOID_PW_LEN, pw);
+	assert(fttr_loid_decide(&cfg, loid, ok, fttr_loid_pw_equal(pw, cfg.loid_pw), false) == 1U);
+
 	/* Wrong password, NUL then stale bytes */
 	memset(pw, 0x33, sizeof(pw));
 	memcpy(pw, "000000000", 10);

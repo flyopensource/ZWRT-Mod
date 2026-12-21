@@ -166,6 +166,8 @@ static void test_zmesh_ext_auto_upgrade_and_2pc(void)
 	zmesh_agent_init(ag, "br-lan", "/tmp/zmesh-agent");
 	zmesh_agent_set_psk(ag, psk, sizeof(psk) - 1U);
 	assert(zmesh_agent_register_backend(ag, &g_mock_backend) == ZMESH_OK);
+	/* The mock backend writes one SSID for all radios: no per-band WSC */
+	assert((zmesh_agent_local_ext_caps(ag) & ZMESH_EXT_CAP_WSC_PER_BAND) == 0U);
 
 	/* 1. zmeshd replies with 02:5A:4D EXT_CAPS -> agent auto-upgrades to ZMESH_EXT */
 	memset(&ctrl_caps, 0, sizeof(ctrl_caps));

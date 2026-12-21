@@ -64,6 +64,9 @@ struct zmesh_agent_backend_ops {
 						 char *uplink_if, size_t if_sz);
 	zmesh_err_t (*probe_ports)(struct zmesh_port_ir *ports, size_t max_ports,
 				   size_t *count_out);
+
+	/* apply_intent writes intent->per_band[] to the radios of that band */
+	bool per_band_creds;
 };
 
 struct zmesh_agent_ctx {

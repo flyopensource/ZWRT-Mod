@@ -1166,7 +1166,8 @@ static const struct zmesh_agent_backend_ops g_zwrt_ops = {
 	.flush_sta       = zwrt_flush_sta,
 	.assoc_ctrl      = zwrt_assoc_ctrl,
 	.detect_backhaul = zwrt_detect_backhaul,
-	.probe_ports     = zwrt_probe_ports
+	.probe_ports     = zwrt_probe_ports,
+	.per_band_creds  = true
 };
 
 const struct zmesh_agent_backend_ops *zmesh_agent_backend_zwrt_ops(void)

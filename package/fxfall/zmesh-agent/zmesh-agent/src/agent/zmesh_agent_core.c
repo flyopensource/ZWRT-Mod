@@ -400,9 +400,16 @@ uint32_t zmesh_agent_local_ext_caps(const struct zmesh_agent_ctx *ag)
 			ZMESH_EXT_CAP_MULTI_SSID_VLAN |
 			ZMESH_EXT_CAP_UDP_FALLBACK;
 
-	(void)ag;
 #ifndef ZMESH_NO_WSC
-	caps |= ZMESH_EXT_CAP_WSC_M1M2 | ZMESH_EXT_CAP_WSC_PER_BAND;
+	const struct zmesh_agent_backend_ops *ops =
+		zmesh_agent_find_backend(ag, ag->active_backend);
+
+	caps |= ZMESH_EXT_CAP_WSC_M1M2;
+	/* One WSC TLV per band only helps if the backend writes them per radio */
+	if (ops && ops->per_band_creds)
+		caps |= ZMESH_EXT_CAP_WSC_PER_BAND;
+#else
+	(void)ag;
 #endif
 	return caps;
 }

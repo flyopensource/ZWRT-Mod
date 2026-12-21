@@ -54,6 +54,7 @@ define Package/zte-pon-tools/install
 	$(INSTALL_BIN) ./files/zte-pond.init $(1)/etc/init.d/zte-pond
 	$(INSTALL_BIN) ./files/12-zte-pon-mac $(1)/etc/uci-defaults/12_zte-pon-mac
 	$(INSTALL_BIN) ./files/98_zte-pon-mgmt-vlan $(1)/etc/uci-defaults/98_zte-pon-mgmt-vlan
+	$(INSTALL_BIN) ./files/13-zte-pon-mode-default $(1)/etc/uci-defaults/13_zte-pon-mode-default
 	$(INSTALL_BIN) ./files/99-zte-onu-network $(1)/etc/uci-defaults/99-zte-onu-network
 	$(INSTALL_DATA) ./files/85_zte_pon_optical_gate $(1)/lib/preinit/85_zte_pon_optical_gate
 	$(INSTALL_DATA) ./files/99_09_zte_onu_diag $(1)/lib/preinit/99_09_zte_onu_diag

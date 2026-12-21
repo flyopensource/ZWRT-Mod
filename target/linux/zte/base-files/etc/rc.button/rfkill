@@ -1,0 +1,82 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# WLAN key (KEY_RFKILL) on ZTE boards.
+#
+# Same rule as the stock firmware (cspd handle_wlan_key_global_setting):
+# one press switches all radios off when any radio is on, and all radios on
+# when all are off; the new state is saved. This is also what the generic
+# base-files handler does. A rfkill slide switch (TYPE=switch) is handled as
+# there.
+#
+# On top of the generic handler this one keeps zmesh from undoing the key:
+#  - a radio override of this unit in /etc/config/zmesh (node section whose
+#    node_id/al_mac is the bridge MAC, option band_<band>_disabled) is set to
+#    the same state, otherwise the next sync-local-wifi switches the radio
+#    back to the override;
+#  - a zmesh_orig_disabled marker on a wifi-device (the value saved when
+#    zmesh took the radio over) is set to the same state, otherwise turning
+#    Mesh off (sync-local-wifi --restore) brings back the old state.
+# On an agent / FTTR slave zmesh-agent only writes wifi-iface options, so the
+# wifi-device state set here stays. Only uci is written: no reload_config,
+# so zmeshd is not restarted.
+
+[ "${ACTION}" = "released" -o -n "${TYPE}" ] || exit 0
+
+# Tests point these at a scratch config dir / sysfs copy
+UCI="uci${ZTE_RFKILL_CONFDIR:+ -c $ZTE_RFKILL_CONFDIR}"
+SYSROOT="${ZTE_RFKILL_SYSROOT:-}"
+
+# sections <config> <type>: names of all sections of that type
+sections() {
+	$UCI -q -X show "$1" | sed -n "s/^$1\.\([^.=]*\)=$2\$/\1/p"
+}
+
+devs="$(sections wireless wifi-device)"
+[ -n "$devs" ] || exit 0
+
+state=0
+case "${TYPE}" in
+switch)
+	[ "${ACTION}" = "released" ] && state=1
+	;;
+*)
+	for dev in $devs; do
+		[ "$($UCI -q get "wireless.$dev.disabled")" = "1" ] || state=1
+	done
+	;;
+esac
+
+for dev in $devs; do
+	$UCI set "wireless.$dev.disabled=$state"
+	if [ -n "$($UCI -q get "wireless.$dev.zmesh_orig_disabled")" ]; then
+		$UCI set "wireless.$dev.zmesh_orig_disabled=$state"
+	fi
+done
+$UCI commit wireless
+
+zmesh_dirty=0
+if [ -n "$($UCI -q get zmesh.global)" ]; then
+	bridge="$($UCI -q get zmesh.global.bridge)"
+	mac="$(tr 'A-F' 'a-f' < "$SYSROOT/sys/class/net/${bridge:-br-lan}/address" 2>/dev/null)"
+	mac="$(echo $mac)"
+	if [ "${#mac}" -ge 12 ]; then
+		for node in $(sections zmesh node); do
+			id="$($UCI -q get "zmesh.$node.node_id")"
+			[ -n "$id" ] || id="$($UCI -q get "zmesh.$node.al_mac")"
+			id="$(echo $id | tr 'A-F' 'a-f')"
+			[ "$id" = "$mac" ] || continue
+			for opt in $($UCI -q -X show "zmesh.$node" |
+				     sed -n "s/^zmesh\.$node\.\(band_[a-z0-9]*_disabled\)=.*/\1/p"); do
+				$UCI set "zmesh.$node.$opt=$state"
+				zmesh_dirty=1
+			done
+		done
+	fi
+fi
+[ "$zmesh_dirty" = 1 ] && $UCI commit zmesh
+
+logger -t rfkill "WLAN key: Wi-Fi $([ "$state" = 1 ] && echo off || echo on) on all radios"
+wifi up
+
+return 0

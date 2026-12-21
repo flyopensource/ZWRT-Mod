@@ -698,10 +698,16 @@ static void test_t4_l3_scheme_a_handshake_adopt_confirm_and_rollback(const char 
 	(void)snprintf(p, sizeof(p), "%s/etc/zte-mesh-net-pending", root);
 	assert(access(p, F_OK) == 0);
 
-	/* Confirm 2PC once DHCPv4 + Controller pinned -> removes pending sentinel! */
+	/* A pin left from before an unbind does not confirm, also with DHCPv4 */
 	ag.controller_pinned = true;
+	zmesh_agent_release_controller(&ag);
 	(void)snprintf(p, sizeof(p), "%s/tmp/zmesh-test-dhcp-ok", root);
 	write_text(p, "192.168.2.150\n");
+	zmesh_fttr_adopt_tick(&fc, &ag, 14500ULL, &reopen);
+	assert(fc.state == ZMESH_FTTR_ST_ADOPTING_2PC);
+
+	/* Confirm 2PC once DHCPv4 + Controller pinned -> removes pending sentinel! */
+	ag.controller_pin_stale = false;
 	zmesh_fttr_adopt_tick(&fc, &ag, 15000ULL, &reopen);
 	assert(fc.state == ZMESH_FTTR_ST_ADOPTED);
 	(void)snprintf(p, sizeof(p), "%s/etc/zte-mesh-net-pending", root);

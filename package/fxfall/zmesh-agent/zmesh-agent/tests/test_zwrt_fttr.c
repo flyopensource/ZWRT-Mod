@@ -966,10 +966,18 @@ static void test_t9_unbind_restore(const char *root)
 	(void)snprintf(l2br, sizeof(l2br), "%s/sys/module/npu_pon/parameters/l2br_gpon_untagged", root);
 	write_text(l2br, "Y\n");
 	(void)snprintf(p, sizeof(p), "%s/sys/class/net/br-lan/brif/pon", root); mkdir_p(p);
+	/* Live Wi-Fi before the unbind (its security outlives the restore) */
+	(void)snprintf(p, sizeof(p), "%s/tmp", root); mkdir_p(p);
+	(void)snprintf(p, sizeof(p), "%s/etc/config/wireless", root);
+	write_text(p, "config wifi-iface 'default_radio0'\n\toption ssid 'Mesh-Test'\n"
+		      "\toption encryption 'sae-mixed'\n\toption key 'x12345678'\n");
 
 	zmesh_fttr_adopt_init(&fc, "br-lan", true, false, false);
 	zmesh_fttr_adopt_set_paths(&fc, root, NULL);
 	assert(zmesh_fttr_unbind(&fc) == 2);
+	(void)snprintf(p, sizeof(p), "%s/tmp/zmesh-unbind-pre/wireless", root);
+	assert(file_contains(p, "option encryption 'sae-mixed'"));
+	assert(file_contains(p, "option key 'x12345678'"));
 	assert(!zmesh_fttr_is_pon_bridged(&fc));
 
 	(void)snprintf(p, sizeof(p), "%s/etc/config/network", root);
@@ -1001,10 +1009,20 @@ static void test_t9_unbind_restore(const char *root)
 	cm = strstr(sh, "ip link set pon nomaster");
 	assert(strstr(cm, "echo N >") != NULL);
 	assert(strstr(sh, "zte_mesh.global.user_disabled='1'") != NULL);
+	/* Default Wi-Fi names with the pre-unbind security, before any reload */
+	cm = strstr(sh, "$W --keep-from /tmp/zmesh-unbind-pre");
+	assert(cm != NULL && strstr(sh, "W=/usr/libexec/zmesh/wifi-default-names;") < cm);
+	assert(strstr(cm, "rm -rf /tmp/zmesh-unbind-pre;") != NULL);
+	assert(strstr(cm, "/sbin/wifi reload") != NULL);
+	assert(strstr(sh, "/etc/init.d/dnsmasq reload") > cm);
+	/* Fits g_sh_buf (2048) with the "ZBK=n;" prefix, or nothing would run */
+	assert(strlen(sh) + 8U < 2048U);
 
 	(void)snprintf(p, sizeof(p), "%s/etc/config/zmesh", root);
 	(void)unlink(p);
-	printf("[PASS] T9: FTTR unbind restores backup, clears 2PC sentinel, L2BR=N, user_disabled before un-bridging verified\n");
+	(void)snprintf(p, sizeof(p), "%s/etc/config/wireless", root);
+	(void)unlink(p);
+	printf("[PASS] T9: FTTR unbind restores backup, clears 2PC sentinel, L2BR=N, user_disabled before un-bridging, default Wi-Fi names verified\n");
 }
 
 /*

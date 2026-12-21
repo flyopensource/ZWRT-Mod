@@ -1289,6 +1289,9 @@ static __attribute__((noinline)) void ensure_cascade_stp(const struct zmesh_fttr
 	(void)write_flag_file(path, '1');
 }
 
+/* Wireless as it was before the unbind restored its backup */
+#define ZMESH_UNBIND_PRE "/tmp/zmesh-unbind-pre"
+
 static const char g_unbind_sh[] =
 	/*
 	 * user_disabled first: the backup files are already restored (so they
@@ -1338,6 +1341,10 @@ static const char g_unbind_sh[] =
 	"  fi;"
 	"fi;"
 	"uci commit network;"
+	/* Default Wi-Fi names, security as before the backup restore */
+	"W=/usr/libexec/zmesh/wifi-default-names;"
+	"[ -x $W ] && $W --keep-from " ZMESH_UNBIND_PRE ";"
+	"rm -rf " ZMESH_UNBIND_PRE ";"
 	"[ -e /sys/class/net/br-lan/brif/pon ] && ip link set pon nomaster;"
 	/* After nomaster: nothing re-asserts Y for an unbridged pon */
 	"P=/sys/module/npu_pon/parameters/l2br_gpon_untagged;"
@@ -1369,6 +1376,13 @@ int zmesh_fttr_unbind(struct zmesh_fttr_adopt_ctx *fc)
 	mk_path(fc, path, sizeof(path), "/etc/zte-mesh-net-pending");
 	(void)unlink(path);
 
+	/* 0. Live Wi-Fi security kept for wifi-default-names (step 3) */
+	mk_path(fc, path, sizeof(path), ZMESH_UNBIND_PRE);
+	(void)mkdir(path, 0700);
+	(void)snprintf(bak, sizeof(bak), "%.95s/etc/config/wireless", fc->root_prefix);
+	(void)snprintf(dst, sizeof(dst), "%.140s/wireless", path);
+	(void)copy_cfg_file(bak, dst);
+
 	/* 1. Pre-adoption configs back, backup consumed */
 	for (i = 0U; i < sizeof(files) / sizeof(files[0]); ++i) {
 		(void)snprintf(bak, sizeof(bak), "%.95s/etc/zmesh-adopt-backup/%s",
@@ -1392,7 +1406,7 @@ int zmesh_fttr_unbind(struct zmesh_fttr_adopt_ctx *fc)
 			       fc->root_prefix, fc->bridge, fc->pon_ifname);
 		(void)rmdir(path);
 	} else {
-		/* 3. pon out of br-lan, rescue IP + DHCP server, user_disabled, reloads */
+		/* 3. pon out of br-lan, rescue IP + DHCP server, default Wi-Fi names, user_disabled, reloads */
 		int n = snprintf(g_sh_buf, sizeof(g_sh_buf), "ZBK=%d;%s",
 				 restored > 0 ? 1 : 0, g_unbind_sh);
 

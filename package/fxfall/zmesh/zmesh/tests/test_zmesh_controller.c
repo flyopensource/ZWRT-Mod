@@ -618,12 +618,12 @@ static void test_stateful_dispatch_and_1905_tlvs(void)
 
 static void test_stage_z2_foundation(void)
 {
-	/* CP-Z2-01 (FG-ZIR-01): ABI v1 struct size & mismatch rejection */
+	/* CP-Z2-01 (FG-ZIR-01): ABI v2 struct size & mismatch rejection */
 	{
 		struct zmeshd_ir_ctx ctx;
 		struct zmesh_mod_desc bad_desc = g_mock_desc;
 
-		assert(sizeof(struct zmesh_proto_ops) == 7U * sizeof(void *));
+		assert(sizeof(struct zmesh_proto_ops) == 10U * sizeof(void *));
 		zmeshd_ir_init(&ctx);
 		bad_desc.struct_size = (uint32_t)(sizeof(struct zmesh_mod_desc) + 8U);
 		assert(zmeshd_ir_register_builtin(&ctx, &bad_desc) == ZMESH_ERR_ABI_MISMATCH);

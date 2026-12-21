@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """
-End-to-end test of zte-roompond against a mock stock G1615 slave.
+End-to-end test of RoomPON in zmeshd (zte_oem module) against a mock stock
+G1615 slave. Ported from the zte-roompond test: the same checks, the calls
+go to zmesh.mod.call (op = the former ubus method) instead of ubus.
 
 The mock speaks what the G1615 /bin/fttr (V3.0.6P2N3) sends, taken from the
 binary (not from roompond): report_roompon_slave_cap 0x14ca0 (zlib, plain
@@ -17,17 +19,21 @@ session to the master's 23003, no trailing sequence). ZSCP alarms (event
 12) as zscp_notify_slave_event prints them, perf data (event 44) as
 zxscp_gpb_Pd_Msg_Proc frames it (MAC + BE32 field + protobuf).
 
-Usage (WSL or any Linux with qemu-aarch64):
-  mock_slave.py <qroot> [<workdir>]
-qroot holds the aarch64 sysroot pieces: lib/, usr/lib/, sbin/ubusd,
-bin/ubus and zte-roompond. With RP_QEMU=0 the same layout holds native
-binaries and they run without qemu. All MAC/SN/key values here are fake.
+Usage (native Linux, in a network namespace of its own: the slaves use
+127.0.0.2..7 and the fixed ports 23002, 23003 and 23080):
+  unshare -rn sh -c 'ip link set lo up; zte_roompon_mock_slave.py <bindir> [<workdir>]'
+bindir holds zmeshd (built with ZMESH_ZTE_ROOMPON=1, zte_oem builtin),
+zmesh-ctl and, optionally, zte_roompon_fail_bind.so. RP_MODE=mgmt (default)
+runs zmeshd --mgmt-only, RP_MODE=controller as the mesh controller.
+RP_MODDIR: module dir (a zmeshd without zte_oem builtin loads
+mod_zte_oem.so from there). All MAC/SN/key values here are fake.
 """
 import json, os, socket, struct, subprocess, sys, threading, time, zlib
 
 QROOT = sys.argv[1]
 WORK = sys.argv[2] if len(sys.argv) > 2 else "/tmp/rp-mock"
-SOCK = os.path.join(WORK, "ubus.sock")
+SOCK = os.path.join(WORK, "zmesh.sock")
+MODE = os.environ.get("RP_MODE", "mgmt")
 MASTER = ("127.0.0.1", 23003)
 SLAVE_IP = "127.0.0.2"
 SLAVE_MAC = "0011223344AA"          # fake
@@ -307,29 +313,67 @@ def mf_error(P):
                                                 "SequenceId": P.get("SequenceId")}}
 
 
-def q(*args):
-    if os.environ.get("RP_QEMU", "1") == "0":
-        return list(args)
-    return ["qemu-aarch64", "-L", QROOT] + list(args)
+def ipc(req, tmo=10):
+    """One zmeshd IPC request (a JSON line), the answer text."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(tmo)
+    s.connect(SOCK)
+    s.sendall((json.dumps(req) + "\n").encode())
+    b = b""
+    while True:
+        c = s.recv(65536)
+        if not c:
+            break
+        b += c
+    s.close()
+    return b.decode()
+
+
+def mod_call(params):
+    """zmesh.mod.call to zte_oem: (result object, raw answer text)."""
+    raw = ipc({"jsonrpc": "2.0", "id": 1, "method": "zmesh.mod.call",
+               "module": "zte_oem", "params": params})
+    return json.loads(raw).get("result") or {}, raw
+
+
+def result_of(res, raw):
+    """status, data and the raw text of an answer (inline or in a file)."""
+    if "file" in res:
+        txt = open(res["file"]).read()
+        return res.get("status", 9), json.loads(txt), txt
+    return res.get("status", 9), res.get("data"), raw
+
+
+def ubus_raw_call(method, args=None, tmo=30):
+    """The former 'ubus call zte.roompon': waits on the ticket, rc = status."""
+    p = {"op": method}
+    p.update(args or {})
+    try:
+        res, raw = mod_call(p)
+    except (OSError, ValueError) as e:
+        return 9, None, str(e), ""
+    if "ticket" in res:
+        tk = res["ticket"]
+        end = time.time() + tmo
+        while time.time() < end:
+            time.sleep(0.05)
+            res, raw = mod_call({"op": "result", "ticket": tk})
+            if not res.get("pending"):
+                break
+        else:
+            return 7, None, "timeout", ""      # UBUS_STATUS_TIMEOUT
+    rc, data, txt = result_of(res, raw)
+    return rc, data, res.get("error", ""), txt
 
 
 def ubus(method, args=None, tmo=30):
-    cmd = q(os.path.join(QROOT, "bin/ubus"), "-s", SOCK, "-t", str(tmo), "call",
-            "zte.roompon", method)
-    if args is not None:
-        cmd.append(json.dumps(args))
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=tmo + 10)
-    out = r.stdout.strip()
-    return r.returncode, (json.loads(out) if out else None), r.stderr.strip()
+    rc, data, err, _ = ubus_raw_call(method, args, tmo)
+    return rc, data, err
 
 
 def ubus_raw(method, args=None, tmo=30):
-    """ubus call stdout as printed (duplicate keys visible)."""
-    cmd = q(os.path.join(QROOT, "bin/ubus"), "-s", SOCK, "-t", str(tmo), "call",
-            "zte.roompon", method)
-    if args is not None:
-        cmd.append(json.dumps(args))
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=tmo + 10).stdout
+    """the answer text as sent (duplicate keys visible)."""
+    return ubus_raw_call(method, args, tmo)[3]
 
 
 def ubus_async(method, args, result):
@@ -382,11 +426,32 @@ def register(ip, mac, mac17, caps):
     post_json(br0_msg(ip, mac), ip=ip)
 
 
+def write_conf(conf, opts):
+    """roompon-conf.json as zmeshd.init writes it from zmesh.roompon."""
+    tmp = conf + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(opts, f)
+    os.chmod(tmp, 0o600)
+    os.rename(tmp, conf)
+
+
+def apply_uci(opts, text):
+    """'option k v' replaces, 'list k v' appends (as uci reads them)."""
+    for ln in text.splitlines():
+        w = ln.split(None, 2)
+        if len(w) == 3 and w[0] in ("option", "list"):
+            v = w[2].strip().strip("'")
+            if w[0] == "option":
+                opts[w[1]] = v
+            else:
+                opts.setdefault(w[1], []).append(v)
+
+
 def main():
     os.makedirs(WORK, exist_ok=True)
-    conf = os.path.join(WORK, "zte_roompon")
-    with open(conf, "w") as f:
-        f.write("""config roompon 'global'
+    conf = os.path.join(WORK, "roompon-conf.json")
+    opts = {"enabled": "1", "require_fttr": "1"}
+    apply_uci(opts, """
 	option listen_device 'lo'
 	option debug '2'
 	option poll_interval '0'
@@ -398,31 +463,49 @@ def main():
 	option out_read_ms '300'
 	option upgrade_port '23080'
 """)
+    write_conf(conf, opts)
+    zconf = os.path.join(WORK, "zmeshd.json")
+    with open(zconf, "w") as f:
+        json.dump({"fttr_master": True, "bridge": "lo", "role": "controller",
+                   "ssid": "mock-mesh", "passphrase": "mock-mesh-psk1"}, f)
+    for d in ("mods", "profiles", "hooks"):
+        os.makedirs(os.path.join(WORK, d), exist_ok=True)
     if os.path.exists(SOCK):
         os.unlink(SOCK)
-    # Not root: ubusd refuses to let the daemon publish its object unless
-    # a root-owned ACL allows it; run as root or use a test ubusd build.
-    procs.append(subprocess.Popen(q(os.path.join(QROOT, "sbin/ubusd"), "-s", SOCK)))
-    time.sleep(1)
-    state = os.path.join(WORK, "state.json")
+    state = os.path.join(WORK, "roompon.json")
     if os.path.exists(state):
         os.unlink(state)
     log = open(os.path.join(WORK, "roompond.log"), "w")
-    # Native runs: tests/fail_bind.so makes bind() to the upgrade port fail
+    # tests/zte_roompon_fail_bind.so makes bind() to the upgrade port fail
     # while FAIL_BIND exists (forced upgrade test).
     global FAIL_BIND
     denv = dict(os.environ)
-    shim = os.path.join(QROOT, "fail_bind.so")
-    if os.environ.get("RP_QEMU", "1") == "0" and os.path.exists(shim):
+    denv["ZMESH_LOG_STDERR"] = "1"
+    denv["ZMESH_STATE_DIR"] = WORK
+    shim = os.path.join(QROOT, "zte_roompon_fail_bind.so")
+    if os.path.exists(shim):
         FAIL_BIND = os.path.join(WORK, "fail_bind")
         if os.path.exists(FAIL_BIND):
             os.unlink(FAIL_BIND)
         denv.update(LD_PRELOAD=shim, RP_FAIL_BIND=FAIL_BIND, RP_FAIL_BIND_PORT="23080")
 
     def start_daemon():
-        procs.append(subprocess.Popen(q(os.path.join(QROOT, "zte-roompond"), "-f", "-c", conf,
-                                        "-s", SOCK, "-S", state), stderr=log, stdout=log,
-                                      env=denv))
+        args = [os.path.join(QROOT, "zmeshd"), "--config", zconf, "--sock", SOCK,
+                "--mod-dir", os.environ.get("RP_MODDIR") or os.path.join(WORK, "mods"),
+                "--profile-dir", os.path.join(WORK, "profiles"),
+                "--hook-dir", os.path.join(WORK, "hooks")]
+        if MODE == "mgmt":
+            args.append("--mgmt-only")
+        procs.append(subprocess.Popen(args, stderr=log, stdout=log, env=denv))
+        # zmeshd (ASan) takes a while to come up: wait for the listener,
+        # then for the start-up WAN LED timer (1 s), as the 1.5 s did
+        end = time.time() + 20
+        while time.time() < end:
+            time.sleep(0.1)
+            if os.path.exists(SOCK):
+                rc, st, _ = ubus("status", tmo=2)
+                if rc == 0 and st and st.get("listening"):
+                    break
         time.sleep(1.5)
     start_daemon()
 
@@ -430,8 +513,8 @@ def main():
         d = procs.pop()
         d.terminate()
         d.wait(5)
-        with open(conf, "a") as f:
-            f.write(extra)
+        apply_uci(opts, extra)
+        write_conf(conf, opts)
         n = {id(sv): len(sv.events) for sv in SERVERS}
         start_daemon()
         # The WAN LED on goes to every restored slave once at start: let it
@@ -567,7 +650,8 @@ def main():
           "clients: MF event 31, then ZSCP GET_EX_STA_INFO")
     check(rc == 0 and out.get("ok") and out.get("via") == "zscp" and
           out.get("mf", {}).get("error") == "timeout" and out.get("cmd") == "GET_EX_STA_INFO",
-          "MF timeout falls back to ZSCP, reply via zscp with the MF attempt")
+          "MF timeout falls back to ZSCP, reply via zscp with the MF attempt: rc %s %s" %
+          (rc, json.dumps(out)[:300]))
     check("mf_partial" not in out and "mf_partial_list" not in out,
           "MF timeout: no mf_partial")
 
@@ -979,6 +1063,67 @@ def main():
 
     zscp_tests(restart_with)
     wan_cap_tests(restart_with, srv)
+    module_tests(conf, opts, srv)
+
+
+def rpc(method):
+    return json.loads(ipc({"jsonrpc": "2.0", "id": 1, "method": method}))
+
+
+def module_tests(conf, opts, srv):
+    mods = rpc("zmesh.modules.list").get("result", {})
+    check(any(m.get("id") == "zte_oem" for m in mods.get("modules", [])),
+          "zte_oem module loaded (%s)" % ("plugin" if os.environ.get("RP_MODDIR") else "builtin"))
+    if MODE == "mgmt":
+        refused = [m for m in ("zmesh.status", "zmesh.dashboard", "zmesh.nodes.list", "zmesh.pair",
+                               "zmesh.sync", "zmesh.reload", "zmesh.node.action", "zmesh.roam.status")
+                   if rpc(m).get("error", {}).get("code") == -32002]
+        check(len(refused) == 8, "mgmt-only: Mesh calls refused with -32002: %s" % refused)
+    else:
+        raw = ipc({"jsonrpc": "2.0", "id": 1, "method": "zmesh.nodes.list"})
+        nodes = json.loads(raw).get("result", {}).get("nodes", [])
+        ours = [n for n in nodes if str(n.get("serial_number", n.get("sn", ""))).startswith("ZTEGFAKE")
+                or "ZTEGFAKE" in json.dumps(n)]
+        check(ours and all("zte_oem" in json.dumps(n) for n in ours),
+              "controller: registered slaves are zte_oem nodes (%d)" % len(ours))
+    # 22. (zmeshd) a changed config takes effect on SIGHUP, the
+    # module restarts with it; zmesh-ctl mod-call reaches the module
+    opts["mf_timeout"] = "7"
+    write_conf(conf, opts)
+    procs[-1].send_signal(1)
+    time.sleep(1.5)
+    rc, st, _ = ubus("status")
+    check(rc == 0 and st and st.get("mf_timeout") == 7 and st.get("listening"),
+          "SIGHUP: config read again, mf_timeout %s" % (st or {}).get("mf_timeout"))
+    r = subprocess.run([os.path.join(QROOT, "zmesh-ctl"), "--sock", SOCK, "mod-call",
+                        "zte_oem", '{"op":"status"}'], capture_output=True, text=True,
+                       timeout=10)
+    res = json.loads(r.stdout or "{}").get("result", {})
+    check(r.returncode == 0 and res.get("status") == 0 and
+          res.get("data", {}).get("port") == 23003, "zmesh-ctl mod-call zte_oem status")
+    res, _ = mod_call({"op": "nosuch"})
+    check(res.get("status") == 3, "unknown op: status 3 (METHOD_NOT_FOUND)")
+    res, _ = mod_call({"op": "result", "ticket": 999999})
+    check(res.get("status") == 4, "unknown ticket: status 4 (NOT_FOUND)")
+    # disabled: listener closed, calls refused, status still answers
+    opts["enabled"] = "0"
+    write_conf(conf, opts)
+    procs[-1].send_signal(1)
+    time.sleep(1.5)
+    rc, st, _ = ubus("status")
+    res, _ = mod_call({"op": "list"})
+    refused = False
+    try:
+        socket.create_connection(MASTER, timeout=2).close()
+    except OSError:
+        refused = True
+    check(refused and res.get("status") == 4, "enabled 0: 23003 closed, list refused")
+    opts["enabled"] = "1"
+    write_conf(conf, opts)
+    procs[-1].send_signal(1)
+    time.sleep(1.5)
+    rc, st, _ = ubus("status")
+    check(rc == 0 and st and st.get("listening"), "enabled again: listening")
 
 
 def zscp_tests(restart_with):
@@ -1396,7 +1541,7 @@ def stall_test():
     check("SET_FU_WIFI_INFO" not in sent,
           "timed-out queued MF SET never sent late: MF sent %s" % sent)
     check(out.get("mf", {}).get("error") == "send failed" and out.get("via") == "zscp",
-          "queued MF SET dropped at its timeout, then ZSCP: %s" % out)
+          "queued MF SET dropped at its timeout, then ZSCP: %s %s" % (out, res["c"]))
 
 
 def wan_cap_tests(restart_with, srv):

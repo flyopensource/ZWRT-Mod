@@ -40,9 +40,7 @@ define Device/zte_g100s-17n3
 	uboot-envtools \
 	zte-wlan-caldata \
 	zte-fttrd \
-	zte-roompon \
 	luci-app-zte-fttr \
-	luci-app-zte-roompon \
 	zmesh-agent \
 	zmeshd \
 	zmesh-ctl \

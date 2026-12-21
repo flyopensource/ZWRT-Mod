@@ -8,41 +8,100 @@
 
 /*
  * Stock ZTE FTTR slaves (G1615 family) registered over RoomPON
- * (zte-roompond). The fibre link of the same unit is in the FTTR overview;
+ * (zte_oem module of zmeshd). The fibre link of the same unit is in the FTTR overview;
  * both are joined here by serial number.
  *
- * zte-roompond routes each query: MF (the slave's mf_mqtt) first, ZSCP
+ * The module routes each query: MF (the slave's mf_mqtt) first, ZSCP
  * (the slave's fttr) for what MF lacks and, per call, when MF fails. Each
  * answer says which channel answered ("via").
  */
 
-var callStatus = rpc.declare({ object: 'zte.roompon', method: 'status', expect: { '': {} } });
-var callList = rpc.declare({ object: 'zte.roompon', method: 'list', expect: { slaves: [] } });
-var callInfo = rpc.declare({ object: 'zte.roompon', method: 'info', params: [ 'mac' ], expect: { '': {} } });
+/*
+ * RoomPON runs in zmeshd (zte_oem module); luci.zmesh passes the calls on
+ * (zmesh.mod.call). A call that waits for the slave gets a ticket at once
+ * and the answer is fetched until it is in (rpPoll), so neither rpcd nor
+ * zmeshd waits: MF (mf_timeout, 6 s) plus the ZSCP fallback (zscp_timeout,
+ * 10 s) and the slave's queue fit in RP_WAIT.
+ */
+var callRpQuery = rpc.declare({ object: 'luci.zmesh', method: 'roompon_query',
+	params: [ 'op', 'args' ], expect: { '': {} } });
+var callRpCall = rpc.declare({ object: 'luci.zmesh', method: 'roompon_call',
+	params: [ 'op', 'args' ], expect: { '': {} }, nobatch: true });
+var callRpResult = rpc.declare({ object: 'luci.zmesh', method: 'roompon_result',
+	params: [ 'ticket' ], expect: { '': {} }, nobatch: true });
 var callFttr = rpc.declare({ object: 'zte.fttr', method: 'status', expect: { '': {} } });
 
-/*
- * Calls that wait for the slave: MF (mf_timeout, 6 s) and then the ZSCP
- * fallback (zscp_timeout, 10 s) take ~16 s plus the slave's queue, close
- * to LuCI's default 20 s rpc timeout. Give them 30 s (the ubus.call wait
- * of the LuCI ubus endpoint) and never batch them with the quick calls:
- * a batch uses the timeout of its first request.
- */
-var SLAVE_RPC_TIMEOUT = 30;
+var RP_WAIT = 40000;
+
+/* status numbers as the former ubus object returned them */
+var RP_ERRORS = {
+	1: 'Invalid command', 2: 'Invalid argument', 3: 'Method not found',
+	4: 'Not found', 5: 'No data', 6: 'Permission denied', 7: 'Request timed out',
+	8: 'Operation not supported', 9: 'Unspecified error'
+};
+
+function rpAnswer(res) {
+	if (!res || res.status == null)
+		throw new Error('zmeshd 无应答');
+	if (res.status !== 0) {
+		var e = new Error(String((res.data && res.data.error) || res.error ||
+			RP_ERRORS[res.status] || ('status ' + res.status)));
+		e.status = res.status;
+		throw e;
+	}
+	return res.data || {};
+}
+
+function rpPoll(ticket, deadline) {
+	return new Promise(function(resolve, reject) {
+		function step() {
+			callRpResult(ticket).then(function(r) {
+				if (r && r.pending) {
+					if (Date.now() > deadline)
+						return reject(new Error(RP_ERRORS[7]));
+					return window.setTimeout(step, 300);
+				}
+				try {
+					resolve(rpAnswer(r));
+				}
+				catch (e) {
+					reject(e);
+				}
+			}, reject);
+		}
+		step();
+	});
+}
+
+function rpCall(op, args) {
+	return callRpCall(op, args || {}).then(function(r) {
+		if (r && r.ticket)
+			return rpPoll(r.ticket, Date.now() + RP_WAIT);
+		return rpAnswer(r);
+	});
+}
+
+function callStatus() {
+	return callRpQuery('status', {}).then(rpAnswer);
+}
+
+function callList() {
+	return callRpQuery('list', {}).then(rpAnswer).then(function(d) {
+		return Array.isArray(d.slaves) ? d.slaves : [];
+	});
+}
+
+function callInfo(mac) {
+	return callRpQuery('info', { mac: mac }).then(rpAnswer);
+}
 
 function slaveCall(method, params) {
-	var fn = rpc.declare({ object: 'zte.roompon', method: method, params: params,
-		expect: { '': {} }, nobatch: true });
 	return function() {
-		/* rpc.js reads L.env.rpctimeout when the request is built */
-		var old = L.env.rpctimeout;
-		L.env.rpctimeout = Math.max(+old || 20, SLAVE_RPC_TIMEOUT);
-		try {
-			return fn.apply(this, arguments);
-		}
-		finally {
-			L.env.rpctimeout = old;
-		}
+		var a = {};
+		for (var i = 0; i < params.length; i++)
+			if (arguments[i] !== undefined)
+				a[params[i]] = arguments[i];
+		return rpCall(method, a);
 	};
 }
 
@@ -84,7 +143,7 @@ function findKey(o, keys, depth) {
 	return null;
 }
 
-var FW_PATH = '/tmp/zte_roompon_fw.bin';
+var FW_PATH = '/tmp/zmesh_roompon_fw.bin';
 
 /*
  * Text from a slave or its answers. E() with a string third argument sets
@@ -630,12 +689,12 @@ return view.extend({
 			this.renderTable(res[1] || [], res[2] || {}, res[0] || {}, live)
 		]);
 
-		var m = new form.Map('zte_roompon', '原厂从光猫（RoomPON）',
+		var m = new form.Map('zmesh', '原厂从光猫（RoomPON）',
 			'让原厂固件的 ZTE FTTR 从光猫（G1615 等）像接在原厂主光猫下一样注册和管理：' +
 			'主光猫在 LAN 网桥的 TCP 23003 端口接收从光猫的上报，并向从光猫的 23002 端口下发指令。' +
 			'指令优先走 MF（从光猫的 mf_mqtt），MF 没有的或失败时改走 ZSCP（从光猫的 fttr）。' +
 			'Wi-Fi 名称和密码按原厂方式通过 EasyMesh（Mesh 组网）同步。');
-		var s = m.section(form.NamedSection, 'global', 'roompon', '设置');
+		var s = m.section(form.NamedSection, 'roompon', 'roompon', '设置');
 		var o;
 
 		o = s.option(form.Flag, 'enabled', '启用');

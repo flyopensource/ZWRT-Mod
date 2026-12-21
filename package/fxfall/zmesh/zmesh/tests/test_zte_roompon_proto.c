@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Host unit test for rp_proto.c. Build:
- *   cc -Wall -Wextra -Werror -I../src test_proto.c ../src/rp_proto.c -lz
+ * Host unit test for the RoomPON wire helpers (rp_proto.c). Build:
+ *   make -f Makefile.standalone test_zte_roompon_proto
  * Expected bytes follow the stock layouts cited in rp_proto.h.
  */
 #include <stdio.h>

@@ -852,6 +852,20 @@ function iface_set_config(name, config)
 	let phy = config.phy;
 	let phydev = phy_open(phy, config.radio_idx);
 	if (!phydev) {
+		/*
+		 * The phy is gone (driver unloaded or device removed) and netifd
+		 * tears it down with an empty config: drop its BSSes anyway, or
+		 * the stale hostapd.<ifname> objects stay and keep failing to set
+		 * beacons. Forget the config so "reload all" skips the dead phy.
+		 */
+		if (!length(config.bss)) {
+			hostapd.printf(`Phy ${phy} is gone, removing ${name}`);
+			for (let mld_name, mld_data in hostapd.data.mld)
+				delete mld_data.iface[name];
+			iface_config_remove(name, old_config);
+			delete hostapd.data.config[name];
+			return 0;
+		}
 		hostapd.printf(`Failed to open phy ${phy}`);
 		return false;
 	}

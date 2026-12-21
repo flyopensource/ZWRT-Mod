@@ -1,0 +1,47 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] mt7915: woe: do not remove debugfs files after wiphy unregister
+
+- mt7915_zte_woe_exit() runs from mt7915_stop_hardware(). Both callers,
+  mt7915_unregister_device() and the mt7915_register_device() error path,
+  call that after mt76_unregister_device(). By then wiphy unregister has
+  removed the phy's mt76 debugfs dir recursively, zte_woe and
+  zte_woe_reorder included, so the debugfs_remove() calls here worked on
+  freed dentries.
+- On a G7615AV5 'rmmod mt7915e' oopsed in down_write() from
+  __simple_recursive_removal() <- debugfs_remove() <-
+  mt7915_zte_woe_exit+0x40 (read at 0x90). With panic_on_oops=1 the board
+  reset a few seconds later.
+- Only clear the pointers. The recursive removal already waited for open
+  readers. The files are created only from the wiphy debugfs init, which
+  runs after mt76_register_device(), so no path reaches here with them
+  still present.
+--- a/mt7915/zte_woe.c
++++ b/mt7915/zte_woe.c
+@@ -1966,10 +1966,15 @@ void mt7915_zte_woe_exit(struct mt7915_d
+ 
+ 	WRITE_ONCE(ctx->active, false);
+ 	WRITE_ONCE(dev->mt76.woe, NULL);
+-	/* waits for readers that still hold ctx (mt76 debugfs goes later) */
+-	debugfs_remove(ctx->woe_dbg);
++	/*
++	 * zte_woe and zte_woe_reorder live in the wiphy's mt76 debugfs dir.
++	 * Every caller runs this after mt76_unregister_device(): wiphy
++	 * unregister has already removed that dir recursively and waited for
++	 * open readers, so the dentries are freed here. Removing them again
++	 * is a use after free (rmmod oops in down_write() from
++	 * debugfs_remove()). Only forget the pointers.
++	 */
+ 	ctx->woe_dbg = NULL;
+-	debugfs_remove(ctx->reo_dbg);
+ 	ctx->reo_dbg = NULL;
+ 	cancel_delayed_work_sync(&ctx->reo_work);
+ 	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+@@ -3415,7 +3420,7 @@ void mt7915_zte_woe_debugfs(struct mt791
+ 
+ 	if (!dir || !ctx || ctx->reo_dbg)
+ 		return;
+-	/* removed in mt7915_zte_woe_exit() before ctx is freed */
++	/* removed with the wiphy debugfs dir, before mt7915_zte_woe_exit() */
+ 	ctx->reo_dbg = debugfs_create_file("zte_woe_reorder", 0400, dir, dev,
+ 					   &mt7915_woe_reo_debugfs_fops);
+ 	ctx->woe_dbg = debugfs_create_file("zte_woe", 0400, dir, dev,

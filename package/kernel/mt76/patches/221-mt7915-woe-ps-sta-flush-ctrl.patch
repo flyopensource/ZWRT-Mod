@@ -2,23 +2,29 @@ From: ZWRT-Mod <dev@zwrt.local>
 Subject: [PATCH] mt7915: woe: program the WA PS-station flush policy like stock
 
 - Candidate fix, compile-checked only. On a Lite slave with WOE hardware
-  downlink, every hardware-path frame for a client that scans (goes into
-  power save) is returned in TX_FREE under a WLAN index that has no
-  station, with a failed status (tx_free_nosta and tx_free_stat_err grow
-  1:1 with the loss). The CPU path is held by mac80211 (PS_SYNC, TXQ
-  backlog) and loses nothing in the same test.
+  downlink, a client scan loses 8-9.5 % of the hardware-path UDP stream
+  at 20 and 400 Mbit/s. The lost frames come back in TX_FREE under a WLAN
+  index whose wcid has no station, with a failed status (tx_free_nosta
+  and tx_free_stat_err grow with the loss: equal at 20 Mbit/s, 99 % or
+  more of it at 400 Mbit/s). The CPU path is held by mac80211 (PS_SYNC,
+  TXQ backlog) and loses 0-1.7 % in the same test.
 - mt76 never programs the WA PS-station flush policy. Stock mt7916.ko
   sends EXT command 0x0f (MtCmdPsStaFlushCtrl, host to WA and WM) from
-  mt_wifi_init with enable=1, 128 MSDUs per station and a total threshold
-  of 4/5 of the WOE token count (UserCfgInit, Get_WOE_token_cnt() * 4 / 5).
-  The WA default and its handler were not read, so it is not proven that
-  this policy is what drops the frames.
+  mt_wifi_init: {le16 per_sta_max 128, le16 total_thld
+  Get_WOE_token_cnt() * 4 / 5, u8 enable 1}, 8 bytes (UserCfgInit; the
+  MacTableMaintenance re-tune is off by default). It also has a run time
+  setter (iwpriv ps_flush=E-T-P, Set_PS_Flush_Proc). The WA default and
+  its handler were not read, so it is not proven that this policy is what
+  drops the frames, and with 128 MSDUs per station a long doze at high
+  rate may still lose frames.
 - Send the same 8-byte request at the end of mt7915_mcu_init_firmware()
-  while WOE is active, so a SER firmware restart programs it again. mt76
-  cannot address WA and WM in one message (S2D H2CN), so it goes to WA,
-  then to WM. Best effort: the result is logged and a failure keeps the
-  firmware default.
-- zte_woe_ps_flush_ctrl=0 (load time) skips it for A/B testing.
+  while WOE is active, so a full SER restart programs it again (with the
+  values last sent). mt76 cannot address WA and WM in one message (S2D
+  H2CN), so it goes to WA, then to WM; no response is awaited. Best
+  effort: the result is logged and a failure keeps the firmware default.
+- zte_woe_ps_flush_ctrl=0 (load time) skips it at init. debugfs
+  zte_woe_ps_flush reads back the values and, written "E-T-P" like the
+  stock iwpriv, sends others at run time for A/B tests without a reload.
 
 --- a/mt7915/mcu.c
 +++ b/mt7915/mcu.c
@@ -47,21 +53,26 @@ Subject: [PATCH] mt7915: woe: program the WA PS-station flush policy like stock
  #include "zte_woe.h"
  
  static bool zte_woe_en = true;
-@@ -56,6 +57,23 @@ MODULE_PARM_DESC(zte_woe_en,
+@@ -56,6 +57,28 @@ MODULE_PARM_DESC(zte_woe_en,
   *  - zte_woe_desync_ms: watchdog for a BAID whose head stops while the
   *    station keeps receiving on that AC.
   */
 +/*
-+ * Power-save buffering for hardware-path frames. The WOE TX path hands the
-+ * WA CT-mode frames without a host TXD, and the WA applies its PS-station
-+ * flush policy to them. Unconfigured, that policy drops every such frame
-+ * for a dozing station at once (TX_FREE without a WLAN pair, counted as
-+ * tx_free_nosta), so a client that scans or naps loses its hardware
-+ * downlink for the whole time, while the CPU path is buffered by mac80211.
-+ * Stock mt7916.ko sends the same EXT command (MtCmdPsStaFlushCtrl, from
-+ * mt_wifi_init, host->WA+WM) with enable=1, a per-station limit of 128
-+ * MSDUs and a total threshold of 4/5 of the WOE token count
-+ * (UserCfgInit: Get_WOE_token_cnt() * 4 / 5). Send the same values.
++ * WA PS-station flush policy (EXT 0x0f). Stock mt7916.ko sends it from
++ * mt_wifi_init (MtCmdPsStaFlushCtrl, host->WA+WM) with
++ * {le16 per_sta_max_msdu, le16 total_thld_msdu, u8 enable} = {128,
++ * Get_WOE_token_cnt() * 4 / 5, 1} (UserCfgInit; static, as the dynamic
++ * re-tune in MacTableMaintenance is off by default) and can change it at
++ * run time (iwpriv ps_flush=E-T-P, Set_PS_Flush_Proc). mt76 never sent it.
++ *
++ * Candidate fix, not proven: while a client scans or dozes, hardware-path
++ * frames for it come back in TX_FREE under a WLAN index whose wcid has no
++ * station, with a failed status (tx_free_nosta / tx_free_stat_err), while
++ * the CPU path is held by mac80211 (PS_SYNC). Whether the unconfigured WA
++ * policy is the cause was not read from the WA firmware.
++ *
++ * zte_woe_ps_flush_ctrl=0 (load time) skips the request at firmware init;
++ * debugfs zte_woe_ps_flush sends other values at run time for A/B tests.
 + */
 +static bool zte_woe_ps_flush_ctrl = true;
 +module_param(zte_woe_ps_flush_ctrl, bool, 0444);
@@ -71,58 +82,190 @@ Subject: [PATCH] mt7915: woe: program the WA PS-station flush policy like stock
  static bool zte_woe_hw_reorder = true;
  module_param(zte_woe_hw_reorder, bool, 0444);
  MODULE_PARM_DESC(zte_woe_hw_reorder,
-@@ -2465,6 +2483,51 @@ void mt7915_zte_woe_tx_free_sta(struct mt7915_dev *dev,
+@@ -402,6 +425,12 @@ struct mt7915_zte_woe_ctx {
+ 	unsigned long sta_active_next[MT7916_WTBL_SIZE];
+ 	atomic64_t tx_free_nosta;
+ 	atomic64_t tx_free_stat_err;
++	/* WA PS-station flush policy, as last sent (dev->mt76.mutex) */
++	bool ps_flush_set;
++	u8 ps_flush_en;
++	u16 ps_flush_total;
++	u16 ps_flush_per_sta;
++	int ps_flush_ret;
+ 	struct mt7915_woe_band bands[ZTE_WOE_MAX_PORTS];
+ 	struct mt7915_woe_reo *reo;
+ 	struct delayed_work reo_work;
+@@ -2465,6 +2494,77 @@ void mt7915_zte_woe_tx_free_sta(struct mt7915_dev *dev,
  	rcu_read_unlock();
  }
  
 +#define MT7915_ZTE_EXT_CMD_PS_STA_FLUSH		0x0f
 +#define MT7915_ZTE_PS_FLUSH_PER_STA_MSDU	128U
 +
-+int mt7915_zte_woe_set_ps_flush(struct mt7915_dev *dev)
++/* caller holds dev->mt76.mutex, or runs at probe before debugfs exists */
++static int mt7915_zte_woe_send_ps_flush(struct mt7915_dev *dev,
++					struct mt7915_zte_woe_ctx *ctx)
 +{
-+	struct mt7915_zte_woe_ctx *ctx = READ_ONCE(dev->mt76.woe);
 +	struct {
 +		__le16 per_sta_max_msdu;
 +		__le16 total_thld_msdu;
 +		u8 enable;
 +		u8 rsv[3];
 +	} __packed req = {
-+		.per_sta_max_msdu = cpu_to_le16(MT7915_ZTE_PS_FLUSH_PER_STA_MSDU),
-+		.enable = 1,
++		.per_sta_max_msdu = cpu_to_le16(ctx->ps_flush_per_sta),
++		.total_thld_msdu = cpu_to_le16(ctx->ps_flush_total),
++		.enable = ctx->ps_flush_en,
 +	};
 +	u32 cmd = MCU_CMD(EXT_CID) |
 +		  FIELD_PREP(__MCU_CMD_FIELD_EXT_ID,
 +			     MT7915_ZTE_EXT_CMD_PS_STA_FLUSH);
-+	u32 tokens = 0;
-+	int ret, i;
++	int ret;
 +
-+	if (!zte_woe_ps_flush_ctrl || !ctx || !READ_ONCE(ctx->active))
-+		return 0;
-+
-+	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++)
-+		if (ctx->bands[i].configured)
-+			tokens += ctx->bands[i].info.token_count;
-+	if (!tokens)
-+		return 0;
-+	req.total_thld_msdu = cpu_to_le16(min_t(u32, tokens * 4U / 5U,
-+						U16_MAX));
-+
-+	/* stock sends it once to WA and WM (dest 3, S2D H2CN) */
++	/*
++	 * Stock sends it once to WA and WM (dest 3, S2D H2CN); the connac2
++	 * mt76 TXD only has H2C or H2N, so send it to each. No response is
++	 * awaited: ret only says the request was queued.
++	 */
 +	ret = mt76_mcu_send_msg(&dev->mt76, cmd | __MCU_CMD_FIELD_WA, &req,
 +				sizeof(req), false);
 +	if (!ret)
 +		ret = mt76_mcu_send_msg(&dev->mt76, cmd, &req, sizeof(req),
 +					false);
++	WRITE_ONCE(ctx->ps_flush_ret, ret);
 +	dev_info(dev->mt76.dev,
-+		 "WOE PS-sta flush ctrl: enable=1 per_sta=%u total=%u ret=%d\n",
-+		 MT7915_ZTE_PS_FLUSH_PER_STA_MSDU,
-+		 le16_to_cpu(req.total_thld_msdu), ret);
++		 "WOE PS-sta flush ctrl: enable=%u per_sta=%u total=%u ret=%d\n",
++		 ctx->ps_flush_en, ctx->ps_flush_per_sta, ctx->ps_flush_total,
++		 ret);
 +	return ret;
++}
++
++/*
++ * At firmware init (probe and full SER restart). The first time it takes
++ * the stock values; afterwards it sends again whatever was last sent, so a
++ * value set through debugfs survives a firmware restart.
++ */
++int mt7915_zte_woe_set_ps_flush(struct mt7915_dev *dev)
++{
++	struct mt7915_zte_woe_ctx *ctx = READ_ONCE(dev->mt76.woe);
++	u32 tokens = 0;
++	int i;
++
++	if (!ctx || !READ_ONCE(ctx->active))
++		return 0;
++
++	if (!ctx->ps_flush_set) {
++		if (!zte_woe_ps_flush_ctrl)
++			return 0;
++		for (i = 0; i < ZTE_WOE_MAX_PORTS; i++)
++			if (ctx->bands[i].configured)
++				tokens += ctx->bands[i].info.token_count;
++		if (!tokens)
++			return 0;
++		ctx->ps_flush_en = 1;
++		ctx->ps_flush_per_sta = MT7915_ZTE_PS_FLUSH_PER_STA_MSDU;
++		ctx->ps_flush_total = min_t(u32, tokens * 4U / 5U, U16_MAX);
++		WRITE_ONCE(ctx->ps_flush_set, true);
++	}
++
++	return mt7915_zte_woe_send_ps_flush(dev, ctx);
 +}
 +
  void mt7915_zte_woe_note_tx_drop(struct mt7915_dev *dev, u32 pkts, bool no_sta)
  {
  	struct mt7915_zte_woe_ctx *ctx;
+@@ -3414,6 +3514,83 @@ static int mt7915_woe_debugfs_show(struct seq_file *s, void *unused)
+ }
+ DEFINE_SHOW_ATTRIBUTE(mt7915_woe_debugfs);
+ 
++/*
++ * zte_woe_ps_flush: read the WA PS-station flush policy as last sent;
++ * write "E-T-P" (enable-total_thld-per_sta_max, the format of the stock
++ * iwpriv ps_flush) to send other values now, e.g. "0-6553-128" for an
++ * A/B run against the stock "1-6553-128". Debug knob, not persistent.
++ */
++static ssize_t mt7915_woe_ps_flush_read(struct file *file, char __user *ubuf,
++					size_t count, loff_t *ppos)
++{
++	struct mt7915_dev *dev = file->private_data;
++	struct mt7915_zte_woe_ctx *ctx = READ_ONCE(dev->mt76.woe);
++	char buf[128];
++	int len;
++
++	if (!ctx)
++		len = scnprintf(buf, sizeof(buf), "active=0\n");
++	else
++		len = scnprintf(buf, sizeof(buf),
++				"set=%u enable=%u total=%u per_sta=%u ret=%d\n",
++				READ_ONCE(ctx->ps_flush_set),
++				READ_ONCE(ctx->ps_flush_en),
++				READ_ONCE(ctx->ps_flush_total),
++				READ_ONCE(ctx->ps_flush_per_sta),
++				READ_ONCE(ctx->ps_flush_ret));
++	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
++}
++
++static ssize_t mt7915_woe_ps_flush_write(struct file *file,
++					 const char __user *ubuf,
++					 size_t count, loff_t *ppos)
++{
++	struct mt7915_dev *dev = file->private_data;
++	struct mt7915_zte_woe_ctx *ctx;
++	unsigned int en, total, per_sta;
++	char buf[32];
++	ssize_t len;
++	int ret;
++
++	if (*ppos || count >= sizeof(buf))
++		return -EINVAL;
++	len = simple_write_to_buffer(buf, sizeof(buf) - 1, ppos, ubuf, count);
++	if (len < 0)
++		return len;
++	buf[len] = '\0';
++	if (sscanf(buf, "%u-%u-%u", &en, &total, &per_sta) != 3 ||
++	    en > 1 || total > U16_MAX || per_sta > U16_MAX)
++		return -EINVAL;
++
++	mutex_lock(&dev->mt76.mutex);
++	ctx = READ_ONCE(dev->mt76.woe);
++	if (!ctx || !READ_ONCE(ctx->active)) {
++		ret = -ENODEV;
++	} else if (!test_bit(MT76_STATE_MCU_RUNNING, &dev->mphy.state) ||
++		   test_bit(MT76_MCU_RESET, &dev->mphy.state) ||
++		   test_bit(MT76_RESET, &dev->mphy.state) ||
++		   READ_ONCE(ctx->ser_in_progress)) {
++		ret = -EBUSY;
++	} else {
++		ctx->ps_flush_en = en;
++		ctx->ps_flush_total = total;
++		ctx->ps_flush_per_sta = per_sta;
++		WRITE_ONCE(ctx->ps_flush_set, true);
++		ret = mt7915_zte_woe_send_ps_flush(dev, ctx);
++	}
++	mutex_unlock(&dev->mt76.mutex);
++
++	return ret ? ret : count;
++}
++
++static const struct file_operations mt7915_woe_ps_flush_fops = {
++	.open = simple_open,
++	.read = mt7915_woe_ps_flush_read,
++	.write = mt7915_woe_ps_flush_write,
++	.llseek = default_llseek,
++	.owner = THIS_MODULE,
++};
++
+ void mt7915_zte_woe_debugfs(struct mt7915_dev *dev, struct dentry *dir)
+ {
+ 	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
+@@ -3425,6 +3602,8 @@ void mt7915_zte_woe_debugfs(struct mt7915_dev *dev, struct dentry *dir)
+ 					   &mt7915_woe_reo_debugfs_fops);
+ 	ctx->woe_dbg = debugfs_create_file("zte_woe", 0400, dir, dev,
+ 					   &mt7915_woe_debugfs_fops);
++	debugfs_create_file("zte_woe_ps_flush", 0600, dir, dev,
++			    &mt7915_woe_ps_flush_fops);
+ }
+ 
+ /* mac80211 VIF / STA / BA control-plane hooks */
 --- a/mt7915/zte_woe.h
 +++ b/mt7915/zte_woe.h
 @@ -38,6 +38,7 @@ void mt7915_zte_woe_tx_free_sta(struct mt7915_dev *dev,

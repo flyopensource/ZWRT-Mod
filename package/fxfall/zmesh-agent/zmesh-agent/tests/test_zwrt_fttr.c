@@ -730,6 +730,9 @@ static void test_t4_l3_scheme_a_handshake_adopt_confirm_and_rollback(const char 
 	(void)snprintf(p, sizeof(p), "%s/etc/config/network", root);
 	write_text(p, "config interface 'lan'\n\toption proto 'static'\n\toption ipaddr '192.168.1.1'\n");
 
+	(void)snprintf(p, sizeof(p), "%s/etc/config/pon", root);
+	write_text(p, "config pon 'main'\n\toption fttr_slave '0'\n");
+
 	pid = start_mock_pond(sock,
 			      "{\"olt_vendor_id\":\"ZTEG\",\"olt_equipment_id\":\"ZWRT-FTTR\"}\n",
 			      "{\"service_ready\":true,\"count\":2}\n");
@@ -747,8 +750,13 @@ static void test_t4_l3_scheme_a_handshake_adopt_confirm_and_rollback(const char 
 	/* Simulate modified network config while unconfirmed */
 	(void)snprintf(p, sizeof(p), "%s/etc/config/network", root);
 	write_text(p, "config interface 'lan'\n\toption proto 'dhcp'\n\toption fttr_slave '1'\n");
+	(void)snprintf(p, sizeof(p), "%s/etc/config/pon", root);
+	write_text(p, "config pon 'main'\n\toption fttr_slave '1'\n");
 	/* Wait 2s for 1s detached setsid dead-man watchdog to auto-rollback */
 	(void)sleep(2U);
+	assert(file_contains(p, "option fttr_slave '0'"));
+	(void)unlink(p);
+	(void)snprintf(p, sizeof(p), "%s/etc/config/network", root);
 	assert(file_contains(p, "option ipaddr '192.168.1.1'"));
 	(void)snprintf(p, sizeof(p), "%s/etc/zte-mesh-net-pending", root);
 	assert(access(p, F_OK) != 0);
@@ -1048,6 +1056,9 @@ static void test_t9_unbind_restore(const char *root)
 	assert(strstr(sh, "/etc/init.d/dropbear reload") != NULL);
 	assert(strstr(sh, "/etc/init.d/firewall reload") != NULL);
 	assert(strstr(sh, "zte_mesh.global.user_disabled='1'") != NULL);
+	/* pon: fttr_slave as before the adoption, never the whole file */
+	assert(strstr(sh, "pon.main.fttr_slave=\"${PON_FS:-0}\"") != NULL);
+	assert(strstr(sh, "zmesh zte_mesh; do") != NULL);
 	/* user_disabled committed before pon leaves the bridge; L2BR N after it */
 	ud = strstr(sh, "zmesh.global.user_disabled='1'");
 	nm = strstr(sh, "nomaster");

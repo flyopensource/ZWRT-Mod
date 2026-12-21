@@ -1,0 +1,44 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: 6in4: read the debug counters with READ_ONCE()
+
+zx279133_6in4_info() (zte_nppt_6in4_info()) reads the zfp-6in4 state
+and counters without datapath_lock, while zx279133_6in4_get()/put()
+change them under it. Read each field once with READ_ONCE() and compare
+the owner from a single read. The snapshot is for debug output and may
+still mix values from before and after a concurrent get/put.
+
+Compile check only; not run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-6in4.c
++++ b/drivers/net/ethernet/zte/zx279133-6in4.c
+@@ -482,14 +482,20 @@ void zx279133_6in4_put(struct zx279133_eth *eth)
+ 
+ void zx279133_6in4_info(struct zx279133_eth *eth, struct zte_nppt_6in4_info *info)
+ {
++	struct zx279133_eth *owner = READ_ONCE(zfp_6in4.eth);
++
++	/*
++	 * Lockless debug snapshot: the fields are written under datapath_lock
++	 * and may be mutually inconsistent here, but each is read once.
++	 */
+ 	memset(info, 0, sizeof(*info));
+-	if (zfp_6in4.eth && zfp_6in4.eth != eth)
++	if (owner && owner != eth)
+ 		return;
+-	info->armed = zfp_6in4.armed;
+-	info->users = zfp_6in4.users;
+-	info->arms = zfp_6in4.arms;
+-	info->disarms = zfp_6in4.disarms;
+-	info->refused_stale = zfp_6in4.refused_stale;
+-	info->refused_busy = zfp_6in4.refused_busy;
+-	info->hook_lost = zfp_6in4.hook_lost;
++	info->armed = READ_ONCE(zfp_6in4.armed);
++	info->users = READ_ONCE(zfp_6in4.users);
++	info->arms = READ_ONCE(zfp_6in4.arms);
++	info->disarms = READ_ONCE(zfp_6in4.disarms);
++	info->refused_stale = READ_ONCE(zfp_6in4.refused_stale);
++	info->refused_busy = READ_ONCE(zfp_6in4.refused_busy);
++	info->hook_lost = READ_ONCE(zfp_6in4.hook_lost);
+ }

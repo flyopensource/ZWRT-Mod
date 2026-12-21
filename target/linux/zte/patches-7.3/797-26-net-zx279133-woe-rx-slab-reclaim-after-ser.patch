@@ -1,0 +1,249 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: woe: return RX slab slots the Wi-Fi chip dropped at an SER
+
+On a G100P every L1 SER during 5 GHz uplink lost about 140 slots of the RX slab
+(12 SERs: avail 3428 instead of about 5100). The chip had taken them from the
+refill rings but not handed them to WOE, and the reset dropped them. They are
+in no ring, so nobody returned them.
+
+Slots the NPU is forwarding at that moment look the same but do come back
+through the release rings, so nothing can be freed at the SER itself. Add
+zte_woe_rx_slab_mark_lost(): the driver calls it while no slot is posted, and
+it marks every slot that is out. A release or a trap clears the mark. A work
+returns the slots still marked once
+
+- 10 s have passed, so the NPU is done with them, and
+- 128 more PAs came through the release rings. FREE_RING2 has a 32-entry
+  coalescing FIFO that keeps up to 31 released slots while the link is idle.
+  Without this condition such a slot would come back twice.
+
+A slot in the pool still counts as dup when it is released again. debugfs shows
+the slots marked (ser_out, 0 after the work ran) and the slots returned
+(ser_reclaim).
+
+A host model with the driver functions goes to avail 3430 after 12 SERs without
+this change and stays at 5091..5122 with it, with no slot in use twice. Both
+conditions are needed there. Not run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -71,6 +71,14 @@
+ #define ZTE_WOE_RX_SLAB_LUT_MAX			8192U
+ #define ZTE_WOE_RX_SLAB_LUT_NONE		0xffU
+ #define ZTE_WOE_RX_SLAB_RECYCLE_BATCH_MAX	64U
++/* values of slot_in_pool[] */
++#define ZTE_WOE_RX_SLOT_OUT			0U
++#define ZTE_WOE_RX_SLOT_POOL			1U
++#define ZTE_WOE_RX_SLOT_LOST			2U /* out since before an SER */
++#define ZTE_WOE_RX_LOST_WAIT_MS			10000U
++#define ZTE_WOE_RX_LOST_POLL_MS			2000U
++/* four times the coalescing FIFO of FREE_RING2 */
++#define ZTE_WOE_RX_LOST_RLS_MIN			128
+ 
+ static_assert(ZTE_WOE_RX_SLAB_SLOT_SIZE == (1U << ZTE_WOE_RX_SLAB_SLOT_SHIFT));
+ static_assert(ZTE_WOE_RX_SLAB_CHUNK_SIZE == (1U << ZTE_WOE_RX_SLAB_CHUNK_SHIFT));
+@@ -282,6 +290,12 @@ struct zte_woe_rx_slab {
+ 	atomic64_t rls_in_cnt;
+ 	atomic64_t cpu_in_cnt;
+ 	atomic_t		need_wakeup;
++	/* slots the Wi-Fi chip dropped at an SER; prod_lock */
++	struct delayed_work lost_work;
++	s64 lost_rls_base;
++	u32 lost_cnt;
++	bool lost_ripe;
++	atomic64_t lost_reclaim_cnt;
+ };
+ 
+ struct zte_woe_port_ctx {
+@@ -4025,7 +4039,8 @@ static void zte_woe_rx_slab_seed_locked(
+ 				 (s << ZTE_WOE_RX_SLAB_SLOT_SHIFT);
+ 
+ 			slab->slot_pa[idx] = pa;
+-			WRITE_ONCE(slab->slot_in_pool[idx], 1U);
++			WRITE_ONCE(slab->slot_in_pool[idx],
++				   ZTE_WOE_RX_SLOT_POOL);
+ 			slab->free_ring.entries[idx] = idx;
+ 		}
+ 	}
+@@ -4053,6 +4068,8 @@ static void zte_woe_rx_slab_exit_locked(
+ 
+ 	/* Ensure all softirq/NAPI IDM recycle readers observe active == false */
+ 	synchronize_rcu();
++	cancel_delayed_work_sync(&slab->lost_work);
++	slab->lost_cnt = 0;
+ 
+ 	for (c = 0; c < slab->num_chunks; c++) {
+ 		if (slab->chunk_va[c]) {
+@@ -4232,6 +4249,7 @@ int zte_woe_rx_slab_init(u32 woe_id, u32
+ 	atomic64_set(&slab->unknown_pa_cnt, 0);
+ 	atomic64_set(&slab->empty_cnt, 0);
+ 	atomic_set(&slab->need_wakeup, 0);
++	atomic64_set(&slab->lost_reclaim_cnt, 0);
+ 
+ 	zte_woe_rx_slab_seed_locked(slab);
+ 	smp_store_release(&slab->active, true);
+@@ -4315,7 +4333,7 @@ u32 zte_woe_rx_slab_pop_batch(u32 woe_id
+ 		u32 slot_idx = r->entries[cons];
+ 
+ 		cons = (cons + 1U) & r->mask;
+-		WRITE_ONCE(slab->slot_in_pool[slot_idx], 0U);
++		WRITE_ONCE(slab->slot_in_pool[slot_idx], ZTE_WOE_RX_SLOT_OUT);
+ 		pa_out[i] = slab->slot_pa[slot_idx];
+ 	}
+ 	smp_store_release(&r->cons, cons);
+@@ -4388,7 +4406,8 @@ static u32 zte_woe_rx_slab_recycle_port_
+ 			miss_pas[misses++] = pa;
+ 			continue;
+ 		}
+-		if (unlikely(READ_ONCE(slab->slot_in_pool[slot_idx]))) {
++		if (unlikely(READ_ONCE(slab->slot_in_pool[slot_idx]) ==
++			     ZTE_WOE_RX_SLOT_POOL)) {
+ 			dups++;
+ 			continue;
+ 		}
+@@ -4398,7 +4417,7 @@ static u32 zte_woe_rx_slab_recycle_port_
+ 			if (unlikely(next == cons))
+ 				continue;
+ 		}
+-		WRITE_ONCE(slab->slot_in_pool[slot_idx], 1U);
++		WRITE_ONCE(slab->slot_in_pool[slot_idx], ZTE_WOE_RX_SLOT_POOL);
+ 		r->entries[prod] = slot_idx;
+ 		prod = next;
+ 		recycled++;
+@@ -4546,6 +4565,101 @@ void zte_woe_rx_slab_poll_recycle(u32 wo
+ }
+ EXPORT_SYMBOL_GPL(zte_woe_rx_slab_poll_recycle);
+ 
++/*
++ * An L1 SER resets the DMA and the RRO engine of the Wi-Fi chip. The slots the
++ * chip had taken but not handed to WOE yet are in no ring, and nobody returns
++ * them. They look the same as the slots the NPU is still forwarding, and those
++ * do come back through the release rings, so none may be freed at once.
++ *
++ * Call this with the refill rings recycled and nothing posted again: every slot
++ * that is out now is a candidate. A release or a trap takes a slot off the list,
++ * lost_work returns the rest.
++ */
++void zte_woe_rx_slab_mark_lost(u32 woe_id)
++{
++	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
++	struct zte_woe_rx_slab *slab;
++	unsigned long flags;
++	u32 i, n = 0;
++
++	if (!zte_woe_port_valid(w, woe_id))
++		return;
++	slab = &w->ports[woe_id].rx_slab;
++	spin_lock_irqsave(&slab->prod_lock, flags);
++	if (slab->active) {
++		for (i = 0; i < slab->num_slots; i++) {
++			if (READ_ONCE(slab->slot_in_pool[i]) ==
++			    ZTE_WOE_RX_SLOT_POOL)
++				continue;
++			WRITE_ONCE(slab->slot_in_pool[i], ZTE_WOE_RX_SLOT_LOST);
++			n++;
++		}
++		slab->lost_cnt = n;
++		slab->lost_ripe = false;
++		if (n)
++			mod_delayed_work(system_wq, &slab->lost_work,
++					 msecs_to_jiffies(ZTE_WOE_RX_LOST_WAIT_MS));
++	}
++	spin_unlock_irqrestore(&slab->prod_lock, flags);
++}
++EXPORT_SYMBOL_GPL(zte_woe_rx_slab_mark_lost);
++
++/*
++ * Return the slots marked above that nobody released. After LOST_WAIT_MS the NPU
++ * is done with its frames, but up to 31 released slots may still sit in the
++ * 32-entry FIFO in front of FREE_RING2 for as long as the link is idle. Such a
++ * slot must not go back here and a second time through the ring, so wait until
++ * enough later releases have pushed the FIFO out.
++ */
++static void zte_woe_rx_slab_lost_work_fn(struct work_struct *work)
++{
++	struct zte_woe_rx_slab *slab = container_of(to_delayed_work(work),
++						    struct zte_woe_rx_slab,
++						    lost_work);
++	struct zte_woe_port_ctx *p = container_of(slab, struct zte_woe_port_ctx,
++						  rx_slab);
++	struct zte_woe_spsc_pa_ring *r = &slab->free_ring;
++	unsigned long flags;
++	u32 i, prod, n = 0;
++	s64 rls;
++
++	zte_woe_rx_slab_poll_recycle(p->woe_id);
++	/* FREE_RING2 serves the slabs of both bands and is counted on port 0 */
++	rls = atomic64_read(&p->parent->ports[0].rx_slab.rls_in_cnt);
++
++	spin_lock_irqsave(&slab->prod_lock, flags);
++	if (!slab->active || !slab->lost_cnt)
++		goto out;
++	if (!slab->lost_ripe) {
++		slab->lost_ripe = true;
++		slab->lost_rls_base = rls;
++	}
++	if (rls - slab->lost_rls_base < ZTE_WOE_RX_LOST_RLS_MIN) {
++		mod_delayed_work(system_wq, &slab->lost_work,
++				 msecs_to_jiffies(ZTE_WOE_RX_LOST_POLL_MS));
++		goto out;
++	}
++
++	/* the ring has more entries than there are slots, so it cannot be full */
++	prod = r->prod;
++	for (i = 0; i < slab->num_slots; i++) {
++		if (READ_ONCE(slab->slot_in_pool[i]) != ZTE_WOE_RX_SLOT_LOST)
++			continue;
++		WRITE_ONCE(slab->slot_in_pool[i], ZTE_WOE_RX_SLOT_POOL);
++		r->entries[prod] = i;
++		prod = (prod + 1U) & r->mask;
++		n++;
++	}
++	smp_store_release(&r->prod, prod);
++	atomic64_add(n, &slab->recycle_cnt);
++	atomic64_add(n, &slab->lost_reclaim_cnt);
++	slab->lost_cnt = 0;
++out:
++	spin_unlock_irqrestore(&slab->prod_lock, flags);
++	if (n)
++		zte_woe_rx_slab_maybe_wake(p);
++}
++
+ u32 zte_woe_rx_slab_avail(u32 woe_id)
+ {
+ 	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
+@@ -4739,9 +4853,11 @@ static int zx279133_woe_debugfs_show(str
+ 				   (long long)atomic64_read(&p->rx_slab.unknown_pa_cnt),
+ 				   (long long)atomic64_read(&p->rx_slab.empty_cnt));
+ 			seq_printf(s,
+-				   "  rx_slab_in: rls_ring=%lld cpu_trap=%lld\n",
++				   "  rx_slab_in: rls_ring=%lld cpu_trap=%lld ser_out=%u ser_reclaim=%lld\n",
+ 				   (long long)atomic64_read(&p->rx_slab.rls_in_cnt),
+-				   (long long)atomic64_read(&p->rx_slab.cpu_in_cnt));
++				   (long long)atomic64_read(&p->rx_slab.cpu_in_cnt),
++				   READ_ONCE(p->rx_slab.lost_cnt),
++				   (long long)atomic64_read(&p->rx_slab.lost_reclaim_cnt));
+ 		}
+ 		{
+ 			unsigned long lh = READ_ONCE(p->last_heal_jiffies);
+@@ -4959,6 +5075,8 @@ static int zx279133_woe_probe(struct pla
+ 		p->woe_id = i;
+ 		spin_lock_init(&p->tx_lock);
+ 		spin_lock_init(&p->rx_slab.prod_lock);
++		INIT_DELAYED_WORK(&p->rx_slab.lost_work,
++				  zte_woe_rx_slab_lost_work_fn);
+ 		INIT_DELAYED_WORK(&p->irq_heal_work, zte_woe_irq_heal_work_fn);
+ 		tasklet_setup(&p->rx_recycle_tasklet,
+ 			      zte_woe_rx_recycle_tasklet_fn);
+--- a/include/linux/zte_woe.h
++++ b/include/linux/zte_woe.h
+@@ -551,6 +551,7 @@ bool zte_woe_rx_slab_recycle_any(u32 hin
+ void zte_woe_rx_slab_recycle_batch(u32 hint_woe_id, const u32 *pas, u32 count);
+ void *zte_woe_rx_slab_pa_to_va(u32 woe_id, u32 pa, u32 *slot_pa_out);
+ void zte_woe_rx_slab_poll_recycle(u32 woe_id);
++void zte_woe_rx_slab_mark_lost(u32 woe_id);
+ u32 zte_woe_rx_slab_avail(u32 woe_id);
+ bool zte_woe_rx_slab_any_active(void);
+ 

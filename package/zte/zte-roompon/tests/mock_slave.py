@@ -709,6 +709,15 @@ def main():
                                                      "AP_UPLINK_PON_EXCEPTION",
                                                      "AP_UPLINK_PON_EXCEPTION"],
           "unknown MF alarm name and bodies without parameters go to history only")
+    # the FSU twin on event 12 is the only raise/clear; it leaves uplink_pon alone
+    send_event(12, cjson_print(pon("RECEIVE_OPTICAL_POWER", "-40.00")))
+    rc, info, _ = uinfo()
+    check(len(info.get("alarms_active", [])) == 1 and info.get("uplink_pon") == before,
+          "FSU twin raise is active, uplink_pon unchanged")
+    send_event(12, cjson_print(pon("RECEIVE_OPTICAL_POWER", "-18.00", clear=True)))
+    rc, info, _ = uinfo()
+    check(info.get("alarms_active") == [] and info.get("uplink_pon") == before,
+          "FSU twin _CLEAR clears the active entry, uplink_pon kept")
 
     # 9. perf: event 44 request (BE32 field), answer kept per field
     rc, out, evs = call(srv, "perf", SLAVE_MAC17, {"field": 19})

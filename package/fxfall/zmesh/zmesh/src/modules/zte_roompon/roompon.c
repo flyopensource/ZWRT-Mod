@@ -85,6 +85,12 @@
  * module inside the poll entries zmeshd gives it (own design).
  */
 #define RP_MAX_OUT_ACTIVE	16
+/*
+ * Work per poll round on 23003 (own design): bytes read from one session
+ * and sessions accepted, so a LAN peer cannot hold the zmeshd loop.
+ */
+#define RP_CONN_READ_BUDGET	(64U * 1024U)
+#define RP_ACCEPT_BUDGET	8
 
 /*
  * Call status, the numbers the former ubus object returned (ubus CLI exit
@@ -2533,6 +2539,7 @@ static void conn_fd_cb(struct rp_fd *u, unsigned int events)
 {
 	struct rp_conn *c = container_of(u, struct rp_conn, fd);
 	struct rp_frame f;
+	size_t got = 0;
 	ssize_t n;
 	int used;
 
@@ -2541,6 +2548,13 @@ static void conn_fd_cb(struct rp_fd *u, unsigned int events)
 	if (!(events & RP_EV_READ))
 		return;
 	for (;;) {
+		/*
+		 * Bounded per poll round: this runs in the zmeshd loop, so a LAN
+		 * peer that keeps sending must not hold 1905 and IPC up. The rest
+		 * is read on the next round (poll is level-triggered).
+		 */
+		if (got >= RP_CONN_READ_BUDGET)
+			break;
 		if (c->len == c->cap) {
 			size_t ncap = c->cap ? c->cap * 2 : 4096;
 			uint8_t *nb;
@@ -2566,6 +2580,7 @@ static void conn_fd_cb(struct rp_fd *u, unsigned int events)
 			return;
 		}
 		c->len += (size_t)n;
+		got += (size_t)n;
 		for (;;) {
 			conn_drain_pad(c);
 			used = rp_frame_parse(c->buf, c->len, RP_MAX_FRAME, &f);
@@ -2593,10 +2608,11 @@ static void listen_cb(struct rp_fd *u, unsigned int events)
 	struct sockaddr_in sa, la;
 	socklen_t sl, ll;
 	struct rp_conn *c;
-	int fd;
+	int fd, i;
 
 	(void)events;
-	for (;;) {
+	/* the rest of the backlog on the next poll round */
+	for (i = 0; i < RP_ACCEPT_BUDGET; i++) {
 		sl = sizeof(sa);
 		fd = accept4(u->fd, (struct sockaddr *)&sa, &sl, SOCK_NONBLOCK | SOCK_CLOEXEC);
 		if (fd < 0)

@@ -231,6 +231,87 @@ static void t_gating(void)
 	CHECK(num("status") == 2);
 }
 
+/* one zmeshd loop round, nothing more */
+static void round_once(void)
+{
+	struct pollfd p[64];
+	int tmo = 50;
+	size_t n = zte_roompon_fill_pollfds(p, 64, &tmo);
+
+	if (poll(p, n, 50) <= 0)
+		for (size_t i = 0; i < n; i++)
+			p[i].revents = 0;
+	host.now_ms = now_ms();
+	zte_roompon_on_pollfds(&host, p, n);
+}
+
+/*
+ * A LAN peer that keeps sending on 23003 gets a bounded share of each
+ * zmeshd loop round; what it sent is still read in the rounds after.
+ */
+static void t_flood(void)
+{
+	struct sockaddr_in dst = { .sin_family = AF_INET };
+	static char frame[1005];
+	long before, after1, after;
+	size_t flen = sizeof(frame) - 5, sent = 0;
+	int fd = socket(AF_INET, SOCK_STREAM, 0), extra_rounds = 0;
+
+	/* {"rpcMethod":"Get","pad":"xx..."}: a frame with nothing to answer */
+	frame[0] = 0;
+	frame[1] = 0;
+	frame[2] = (char)((flen + 1) >> 8);
+	frame[3] = (char)((flen + 1) & 0xff);
+	frame[4] = 1;
+	memset(frame + 5, 'x', flen);
+	memcpy(frame + 5, "{\"rpcMethod\":\"Get\",\"pad\":\"", 26);
+	memcpy(frame + 5 + flen - 2, "\"}", 2);
+	inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr);
+	dst.sin_port = htons(PORT);
+	CHECK(fd >= 0 && !connect(fd, (struct sockaddr *)&dst, sizeof(dst)));
+	if (fd < 0)
+		return;
+	pump(50);	/* accepted */
+	call("{\"op\":\"status\"}");
+	before = num("frames_in");
+	fcntl(fd, F_SETFL, O_NONBLOCK);
+	while (sent < 300) {
+		ssize_t n = write(fd, frame, sizeof(frame));
+
+		if (n != (ssize_t)sizeof(frame)) {
+			/* a part went out: finish it once the module reads */
+			size_t off = n > 0 ? (size_t)n : 0;
+
+			if (n < 0 && errno != EAGAIN)
+				break;
+			while (off < sizeof(frame)) {
+				round_once();
+				extra_rounds++;
+				n = write(fd, frame + off, sizeof(frame) - off);
+				if (n > 0)
+					off += (size_t)n;
+			}
+			sent++;
+			break;
+		}
+		sent++;
+	}
+	round_once();
+	call("{\"op\":\"status\"}");
+	after1 = num("frames_in");
+	pump(500);
+	call("{\"op\":\"status\"}");
+	after = num("frames_in");
+	if (sent * sizeof(frame) > 80U * 1024U && !extra_rounds)
+		CHECK(after1 - before < (long)sent);
+	else
+		printf("note: %zu frames queued, %d extra rounds: per-round bound not checked\n",
+		       sent, extra_rounds);
+	CHECK(after - before == (long)sent);
+	close(fd);
+	pump(50);
+}
+
 static void t_register_and_nodes(void)
 {
 	struct zmesh_action_ir act;
@@ -442,6 +523,7 @@ int main(void)
 	host.now_ms = now_ms();
 
 	t_gating();
+	t_flood();
 	t_register_and_nodes();
 	t_state_mode();
 	t_tickets();

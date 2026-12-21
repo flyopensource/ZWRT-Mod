@@ -24,6 +24,7 @@ let modal = null;
 const ui = { showModal(title, children) { modal = E('div', {}, null); modal.kids.push(E('h4', {}, title)); append(modal, children); return modal; }, hideModal() {} };
 const api = {
 	ensureCss() {}, fmtDbm: v => String(v), opticalFixMark: () => '', fmtUptime: s => String(s),
+	onuWebUrl: () => '',
 	confirmModal() {}, saveOnu: () => Promise.resolve({}), oltAction: () => Promise.resolve({})
 };
 const view = { extend: o => o };

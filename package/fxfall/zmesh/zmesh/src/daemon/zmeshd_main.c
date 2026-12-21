@@ -739,6 +739,8 @@ static void enrolled_save(const struct zmeshd_state *st)
 		(void)unlink(tmp);
 }
 
+/* Only main() reads the file (the roam tests build without it) */
+__attribute__((unused))
 static void enrolled_load(struct zmeshd_state *st)
 {
 	char line[64];

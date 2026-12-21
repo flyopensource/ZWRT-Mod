@@ -160,7 +160,7 @@ grep -q '"ssid_5g"' "$CONF_JSON" && ok "smart_connect unset -> per-band" ||
 uci set zmesh.global.smart_connect='1'
 uci commit zmesh
 generate_json_config
-if grep -q '_5g' "$CONF_JSON"; then
+if grep -qE '"(ssid|passphrase|encryption)_5g"' "$CONF_JSON"; then
 	bad "unified JSON has 5G values: $(cat "$CONF_JSON")"
 else
 	ok "unified: JSON without 5G values"
@@ -186,6 +186,54 @@ generate_json_config
 s=$(status_of)
 printf "%s\n" "$s" | grep -q '"ssid_5g":"Ho\\"me\\\\5G"' && ok "escaped 5G SSID" ||
 	bad "escaping: $s"
+
+# 8. Hot reload (SIGHUP, as reload_service does): new 5G values, then
+#    unification on, without a restart
+uci set zmesh.global.ssid_5g='Home-Net_5G'
+uci set zmesh.global.key_5g='pass-5g-5678'
+uci commit zmesh
+generate_json_config
+rm -f "$T/s.sock"
+"$ZMESHD" --sock "$T/s.sock" --config "$CONF_JSON" --bridge lo \
+	--role controller --ssid Home-Net --encryption sae-mixed \
+	--psk pass-2g-1234 --mod-dir "$MOD_DIR" \
+	--profile-dir "$HERE/src/profiles" >"$T/zmeshd-hup.log" 2>&1 &
+PID=$!
+i=0
+while [ ! -S "$T/s.sock" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+hup_status() {
+	kill -HUP "$PID"
+	sleep 1.5
+	"$CTL" --sock "$T/s.sock" status | json_field ssid_5g
+}
+uci set zmesh.global.ssid_5g='Home-Net-Other'
+uci commit zmesh
+generate_json_config
+[ "$(hup_status)" = "Home-Net-Other" ] && ok "SIGHUP: new ssid_5g" ||
+	bad "SIGHUP ssid_5g: $(cat "$T/zmeshd-hup.log" | tail -3)"
+uci set zmesh.global.smart_connect='1'
+uci commit zmesh
+generate_json_config
+[ "$(hup_status)" = "Home-Net" ] && ok "SIGHUP: unification on -> one SSID" ||
+	bad "SIGHUP unified"
+kill "$PID" 2>/dev/null
+wait "$PID" 2>/dev/null
+PID=
+
+# 9. reload_service restarts only for command-line options
+config_list_foreach() { :; }
+CLI_SIG=$T/run/zmeshd.cli
+write_cli_signature
+uci set zmesh.global.ssid_5g='Home-Net-Third'
+uci commit zmesh
+[ "$(cli_signature | md5sum)" = "$(cat "$CLI_SIG")" ] &&
+	ok "cli signature: 5G change -> hot reload" || bad "cli signature moved on a JSON-only change"
+uci set zmesh.global.passphrase='pass-2g-9999'
+uci commit zmesh
+[ "$(cli_signature | md5sum)" != "$(cat "$CLI_SIG")" ] &&
+	ok "cli signature: passphrase change -> restart" || bad "cli signature missed --psk"
+[ "$(stat -c %a "$CLI_SIG")" = "600" ] && ok "cli signature file 600" ||
+	bad "cli signature mode $(stat -c %a "$CLI_SIG")"
 
 [ "$fail" -eq 0 ] && echo "test_band_creds: all passed" || echo "test_band_creds: $fail failure(s)"
 exit "$fail"

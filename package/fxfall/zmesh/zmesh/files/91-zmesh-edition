@@ -28,6 +28,14 @@ zget() {
 	uci -q get "zmesh.global.$1"
 }
 
+# What 91-zmesh-edition lite left on a unit that never joined a controller
+lite_default() {
+	[ "$(zget edition_applied)" = "lite" ] &&
+		[ "$(zget role)" = "agent" ] &&
+		[ "$(zget onboard_state)" = "unconfigured" ] &&
+		[ "$(zget fttr_slave)" != "1" ]
+}
+
 apply=1
 # Upgrade from zte-meshd firmware whose overlay already applied the edition:
 # its current Mesh state is the user's choice
@@ -39,7 +47,10 @@ apply=1
 if [ "$apply" = "1" ]; then
 	case "$edition" in
 	full)
-		if [ "$(zget enabled)" != "1" ]; then
+		# The package default is already an enabled controller. enabled=0
+		# is the user's choice (Mesh switched off before this upgrade), kept
+		# as it is: only an unbound Lite agent default turns into a controller.
+		if [ "$(zget enabled)" != "1" ] && lite_default; then
 			uci -q batch <<-'EOI'
 				set zmesh.global.enabled='1'
 				set zmesh.global.role='controller'
@@ -51,7 +62,8 @@ if [ "$apply" = "1" ]; then
 		fi
 		# Let the controller take the user's own SSID/key into the profile
 		# on its first start (sync-local-wifi)
-		[ "$(zget role)" = "controller" ] && uci -q set zmesh.global.import_local_wifi='1'
+		[ "$(zget enabled)" = "1" ] && [ "$(zget role)" = "controller" ] &&
+			uci -q set zmesh.global.import_local_wifi='1'
 		[ -x /etc/init.d/zmeshd ] && /etc/init.d/zmeshd enable
 		;;
 	lite)

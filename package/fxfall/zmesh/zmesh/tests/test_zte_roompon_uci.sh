@@ -18,6 +18,13 @@ cat > "$T/bin/uci" <<EOS
 exec "$UCI_BIN" -c "$T/etc" -t "$T/save" "\$@"
 EOS
 chmod +x "$T/bin/uci"
+# /etc/init.d/zmeshd as the migration calls it: records the call
+cat > "$T/bin/zmeshd.init" <<EOS
+#!/bin/sh
+echo "\$*" >> "$T/init.calls"
+EOS
+chmod +x "$T/bin/zmeshd.init"
+export ZMESHD_INIT="$T/bin/zmeshd.init"
 export UCI_CONFIG_DIR="$T/etc"
 PATH="$T/bin:$PATH"
 
@@ -35,6 +42,7 @@ setup() {	# old zte_roompon body lines (printf format) or -
 	printf "config roompon 'global'\n$1" > "$T/etc/zte_roompon"
 }
 run() {
+	rm -f "$T/init.calls"
 	sh "$SCRIPT"
 	rc=$?
 	[ $rc -eq 0 ] || bad "exit $rc"
@@ -54,10 +62,17 @@ is "mf_timeout 10 (old default) -> 6" "$(get zmesh.roompon.mf_timeout)" 6
 is "cfg_rev 2" "$(get zmesh.roompon.cfg_rev)" 2
 [ -e "$T/etc/zte_roompon" ] && bad "old config file removed" || ok "old config file removed"
 is "zmesh.global untouched" "$(get zmesh.global.enabled)" 1
+is "from zte-roompon: zmeshd enabled" "$(cat "$T/init.calls" 2>/dev/null)" enable
 cp "$T/etc/zmesh" "$T/before"
 run
 cmp -s "$T/before" "$T/etc/zmesh" && ok "second run leaves zmesh as it is" ||
 	bad "second run changed zmesh"
+is "second run: zmeshd enable state left alone" "$(cat "$T/init.calls" 2>/dev/null)" ""
+
+# 1b. RoomPON was off in zte_roompon: zmeshd enable state left alone
+setup "\toption enabled '0'\n"
+run
+is "RoomPON off: zmeshd not enabled" "$(cat "$T/init.calls" 2>/dev/null)" ""
 
 # 2. old settings already migrated with cfg_rev 2: a user 10 stays
 setup "\toption mf_timeout '10'\n\toption cfg_rev '2'\n"
@@ -70,6 +85,7 @@ run
 is "fresh: enabled 1" "$(get zmesh.roompon.enabled)" 1
 is "fresh: require_fttr 1" "$(get zmesh.roompon.require_fttr)" 1
 is "fresh: no mf_timeout" "$(get zmesh.roompon.mf_timeout)" -
+is "fresh: zmeshd enable state left alone" "$(cat "$T/init.calls" 2>/dev/null)" ""
 
 # 4. zmesh.roompon exists: it wins, the old file still goes
 setup "\toption debug '1'\n"
@@ -141,6 +157,18 @@ sig1=$(init_eval 'config_load() { :; }; config_get() { eval "$1=\$4"; }; config_
 uci set zmesh.roompon.debug=2; uci commit zmesh
 sig2=$(init_eval 'config_load() { :; }; config_get() { eval "$1=\$4"; }; config_list_foreach() { :; }; cli_signature')
 is "roompon options are not in the restart signature" "$sig1" "$sig2"
+
+# 7. reload with nothing to run: with RoomPON built in the service stays
+# registered (start, no instance) so its zte_fttr trigger still fires;
+# without it, stop as before
+RL='config_load() { :; }; start() { echo start; }; stop() { echo stop; }; reload_service'
+uci set zmesh.global.enabled=0
+uci set zmesh.roompon.require_fttr=1; uci commit zmesh
+uci set zte_fttr.global.enabled=0; uci commit zte_fttr
+is "mode off, RoomPON built in: reload starts (no instance)" "$(init_eval "$RL")" start
+rm -f "$T/mark"
+is "mode off, no RoomPON: reload stops" "$(init_eval "$RL")" stop
+touch "$T/mark"
 
 rm -rf "$T"
 echo "$fails failure(s)"

@@ -21,7 +21,10 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 # The ubus module is not needed by these methods: drop its import
 mkdir -p "$T/stub"
-sed "s|^import { connect } from 'ubus';|const connect = null;|" "$RPC" > "$T/stub/luci.zmesh"
+# RoomPON marker: a scratch path, present only where a case creates it
+sed -e "s|^import { connect } from 'ubus';|const connect = null;|" \
+    -e "s|^const RP_MARK = .*|const RP_MARK = '$T/rpmark';|" \
+    "$RPC" > "$T/stub/luci.zmesh"
 fails=0
 
 # run <case> <zmesh global options...> -- <harness args>
@@ -104,6 +107,23 @@ want q2 '"agent_started": false'
 # 8. Off->on without an unbind: payload role as before
 run q3 enabled=0 role=controller onboard_state=standalone -- quick "$Q"
 want q3 '"role": "controller"'
+
+Q_OFF='{"enabled":false,"role":"controller","ssid":"Mesh-Test","key":"x12345678","encryption":"sae-mixed","smart_connect":false}'
+
+# 9. Mesh switched off, RoomPON not built in: zmeshd disabled and stopped
+rm -f "$T/rpmark"
+run q4 enabled=1 role=controller onboard_state=standalone -- quick "$Q_OFF"
+want q4 '"enabled": "0"'
+want q4 '"zmeshd_disabled": true'
+
+# 10. Mesh switched off, RoomPON built in: zmeshd stays enabled and is
+# restarted (its init runs it --mgmt-only for RoomPON, or nothing)
+: > "$T/rpmark"
+run q5 enabled=1 role=controller onboard_state=standalone -- quick "$Q_OFF"
+want q5 '"enabled": "0"'
+want q5 '"zmeshd_disabled": false'
+want q5 '"zmeshd_restarted": true'
+rm -f "$T/rpmark"
 
 if [ "$fails" -ne 0 ]; then
 	echo "$fails check(s) FAILED"

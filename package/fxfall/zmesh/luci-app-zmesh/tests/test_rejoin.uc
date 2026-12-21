@@ -32,5 +32,6 @@ print(sprintf('%J\n', {
 	unbound_role: g.unbound_role,
 	controller_id: g.controller_id,
 	agent_started: length(filter(global.calls, (x) => index(x, '/etc/init.d/zmesh-agent start') >= 0)) > 0,
-	zmeshd_restarted: length(filter(global.calls, (x) => index(x, '/etc/init.d/zmeshd restart') >= 0)) > 0
+	zmeshd_restarted: length(filter(global.calls, (x) => index(x, '/etc/init.d/zmeshd restart') >= 0)) > 0,
+	zmeshd_disabled: length(filter(global.calls, (x) => index(x, '/etc/init.d/zmeshd disable') >= 0)) > 0
 }));

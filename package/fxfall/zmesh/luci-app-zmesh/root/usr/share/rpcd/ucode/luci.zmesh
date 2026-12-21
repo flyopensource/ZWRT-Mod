@@ -444,6 +444,8 @@ function call_ctl(args) {
  * Answers are as the slave sent them (no masking, as the ubus object did).
  */
 const RP_DIR = '/var/run/zmesh/rp/';
+/* installed with zmeshd when RoomPON is built into the zte_oem module */
+const RP_MARK = '/usr/share/zmesh/roompon';
 const RP_READ_OPS = { status: true, list: true, info: true };
 const RP_CALL_OPS = {
 	sfu_info: true, pon_info: true, clients: true, ext_clients: true, lan_info: true,
@@ -487,30 +489,15 @@ function sync_local_wifi(force) {
 		system(force ? '/usr/libexec/zmesh/sync-local-wifi --force >/dev/null 2>&1' : '/usr/libexec/zmesh/sync-local-wifi >/dev/null 2>&1');
 }
 
-/*
- * RoomPON wanted with Mesh off: zmeshd stays enabled and runs for it alone
- * (zmeshd.init picks --mgmt-only); same test as the init's roompon_wanted
- */
-function roompon_wanted() {
-	if (!access('/usr/share/zmesh/roompon'))
-		return false;
-	const c = cursor();
-	c.load('zmesh');
-	const r = c.get_all('zmesh', 'roompon');
-	if (!r || r['.type'] != 'roompon')
-		return false;
-	const off = (v) => (v in [ '0', 'off', 'false', 'no', 'disabled' ]);
-	if (off(r.enabled))
-		return false;
-	if (off(r.require_fttr))
-		return true;
-	c.load('zte_fttr');
-	return c.get('zte_fttr', 'global', 'enabled') == '1';
-}
-
 function ensure_zmeshd(want_en, wait_ready, sync_ssid) {
 	if (!want_en) {
-		if (roompon_wanted())
+		/*
+		 * RoomPON built in: zmeshd stays enabled and zmeshd.init decides
+		 * (Mesh off: --mgmt-only when RoomPON is wanted, else no
+		 * instance). A disabled init would keep RoomPON down once the
+		 * FTTR master is switched on later, also across sysupgrade.
+		 */
+		if (access(RP_MARK))
 			system('/etc/init.d/zmeshd enable >/dev/null 2>&1; /etc/init.d/zmeshd restart >/dev/null 2>&1');
 		else
 			system('/etc/init.d/zmeshd disable >/dev/null 2>&1; /etc/init.d/zmeshd stop >/dev/null 2>&1');

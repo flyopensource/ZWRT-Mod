@@ -482,7 +482,16 @@ reload_service() {
 	mode=$(zmesh_mode)
 	if [ "$mode" = off ]; then
 		generate_roompon_conf
-		stop
+		if [ -e "$ROOMPON_MARK" ]; then
+			# RoomPON built in: start (which runs no instance now) rather
+			# than stop, so the service and its zmesh/zte_fttr reload
+			# triggers stay registered and RoomPON starts when wanted
+			# again (FTTR master switched on), as the zte-roompon service
+			# did
+			start
+		else
+			stop
+		fi
 		return 0
 	fi
 	config_get role global role 'controller'

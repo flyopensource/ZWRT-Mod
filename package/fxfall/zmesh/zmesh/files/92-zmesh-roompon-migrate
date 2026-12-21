@@ -5,7 +5,8 @@
 # uci-defaults run again after every sysupgrade that keeps the config.
 #  - zte_roompon kept over the upgrade and no zmesh.roompon yet: every
 #    known option and list is copied; then /etc/config/zte_roompon goes.
-#    An existing zmesh.roompon wins (it is newer).
+#    An existing zmesh.roompon wins (it is newer). zmeshd is enabled
+#    unless RoomPON is off (it hosts RoomPON now).
 #  - no zmesh.roompon at all: one with the defaults (on, FTTR master only).
 #  - wan_interface: the slaves' WAN LED no longer follows a WAN interface
 #    (it is on while the slave is registered), drop the option.
@@ -61,7 +62,20 @@ fi
 
 # the zte-roompon package is gone: its config file too (uci-defaults run
 # from /etc/uci-defaults; the config dir follows UCI_CONFIG_DIR in tests)
-[ -f "${UCI_CONFIG_DIR:-/etc/config}/zte_roompon" ] &&
+if [ -f "${UCI_CONFIG_DIR:-/etc/config}/zte_roompon" ]; then
 	rm -f "${UCI_CONFIG_DIR:-/etc/config}/zte_roompon"
+	# Coming from the zte-roompon service: RoomPON now runs inside
+	# zmeshd. Older LuCI disabled zmeshd when Mesh was switched off, and
+	# sysupgrade keeps that; enable it so RoomPON keeps running (Mesh
+	# itself stays as configured: zmeshd.init starts it --mgmt-only, or
+	# nothing, when Mesh is off).
+	case "$(uci -q get zmesh.roompon.enabled)" in
+	0|off|false|no|disabled) ;;
+	*)
+		zinit=${ZMESHD_INIT:-/etc/init.d/zmeshd}
+		[ -x "$zinit" ] && "$zinit" enable
+		;;
+	esac
+fi
 
 exit 0

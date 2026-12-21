@@ -40,6 +40,14 @@ Six targeted fixes for ZX279133 FTTR and G100P Connac3 WOE datapaths:
    unchanged. Default N (hardware path, as stock): an A/B on a Lite slave
    gave ~870 Mbit/s in hardware vs ~570 Mbit/s punted with qmg enq_drop at
    the idle rate either way; Y is kept as a fallback (l2br resync on write).
+   Open: the same A/B on a second Lite slave (phone receiver) also gave
+   ~2x TCP downlink in hardware, but 1.6-4.6 % UDP loss at 400 Mbit/s vs
+   0.6-1.0 % punted, located after the WOE TX queue, and more TCP
+   retransmits for the phone's uplink (its ACKs take this path); the first
+   slave showed the same direction at a much lower level (0.012 % vs
+   0.0036 %). Cause not known. A candidate: D-21 enters Wi-Fi egress at
+   4842, after stock words 4840/4841, and nothing sets the L2/L3 offsets
+   (r6, r18[8]) for untagged GPON ingress before it.
 
 5. drivers/net/ethernet/zte/zx279133-woe.c (zte_woe_133_program_mt7916_fmt):
    Match stock G100P np.ko woe_rx_setup by setting BIT(1)

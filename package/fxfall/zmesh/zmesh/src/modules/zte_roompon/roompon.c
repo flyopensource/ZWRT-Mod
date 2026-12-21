@@ -79,6 +79,15 @@
 #define RP_MAX_STA		256	/* STA_INFO entries per slave */
 #define RP_MAX_STA_EV		(2 * RP_MAX_STA)	/* station changes not bridged yet */
 #define RP_MAX_OUTQ		64	/* queued sends per slave */
+/*
+ * What is kept of a report, as json_weight() counts it. 23003 has no
+ * authentication and a frame inflates to 256 KB, of which json-c makes many
+ * times that (own design). The stock reports are far below.
+ */
+#define RP_KEEP_REPORT		(32U * 1024U)	/* BR0_ADDRESS, capability lists */
+#define RP_KEEP_STA		(6U * 1024U)
+#define RP_KEEP_ALARM		(8U * 1024U)
+#define RP_KEEP_ANSWER		(64U * 1024U)	/* device info, upgrade answer */
 #define RP_MAX_WBUF		65536	/* unsent answer bytes per connection */
 /*
  * Sends to slaves under way at once (one per slave, at most this many in
@@ -381,6 +390,44 @@ static void jset(json_object **slot, json_object *val)
 	if (*slot)
 		json_object_put(*slot);
 	*slot = val;
+}
+
+/*
+ * Roughly the memory a parsed value takes, counted up to max (an empty
+ * array is two bytes of text and some 350 in json-c).
+ */
+static size_t json_weight(json_object *o, size_t max)
+{
+	size_t w = 80, i, n;
+
+	switch (json_object_get_type(o)) {
+	case json_type_string:
+		return w + (size_t)json_object_get_string_len(o);
+	case json_type_array:
+		w += 320;
+		n = json_object_array_length(o);
+		for (i = 0; i < n && w <= max; i++)
+			w += 8 + json_weight(json_object_array_get_idx(o, i), max - w);
+		return w;
+	case json_type_object:
+		w += 800;
+		json_object_object_foreach(o, k, v) {
+			w += 64 + strlen(k);
+			if (w > max)
+				break;
+			w += json_weight(v, max - w);
+			if (w > max)
+				break;
+		}
+		return w;
+	default:
+		return w;
+	}
+}
+
+static bool json_fits(json_object *o, size_t max)
+{
+	return json_weight(o, max) <= max;
 }
 
 static bool cap_has(json_object *arr, unsigned int id)
@@ -1016,12 +1063,11 @@ static void slave_store_sfu(struct rp_slave *s, json_object *res)
 	if (json_object_object_get_ex(res, "FSUList", &v)) {
 		if (json_object_is_type(v, json_type_array) && json_object_array_length(v))
 			v = json_object_array_get_idx(v, 0);
-		if (json_object_is_type(v, json_type_object)) {
-			jset(&s->sfu_info, json_object_get(v));
-			return;
-		}
+		if (json_object_is_type(v, json_type_object))
+			res = v;
 	}
-	jset(&s->sfu_info, json_object_get(res));
+	if (json_fits(res, RP_KEEP_ANSWER))
+		jset(&s->sfu_info, json_object_get(res));
 }
 
 static const char *ch_name(int ch)
@@ -1387,7 +1433,8 @@ static void upgrade_record(struct rp_slave *s, const char *state, const char *se
 		    json_object_is_type(v, json_type_object) && jstr(v, "Message"))
 			json_object_object_add(u, "message",
 					       json_object_new_string(jstr(v, "Message")));
-		json_object_object_add(u, "response", json_object_get(resp));
+		if (json_fits(resp, RP_KEEP_ANSWER))
+			json_object_object_add(u, "response", json_object_get(resp));
 	}
 	if (err)
 		json_object_object_add(u, "error", json_object_new_string(err));
@@ -1884,6 +1931,14 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 		json_object_put(root);
 		return;
 	}
+	if (!json_fits(p, RP_KEEP_REPORT)) {
+		stat_frames_bad++;
+		rp_log(LOG_INFO, "oversized %.40s from %s ignored", cmd,
+		       inet_ntop(AF_INET, &peer, ipbuf, sizeof(ipbuf)));
+		json_object_put(root);
+		return;
+	}
+
 	if (!strcmp(cmd, "ROOMPON_SLAVE_REPORT_CAP")) {
 		s = slave_get(mac);
 		if (s && slave_held(s, peer)) {
@@ -2030,6 +2085,9 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 				if (json_object_object_get_ex(s->sta, key, NULL))
 					sta_note(s, key, false);
 				json_object_object_del(s->sta, key);
+			} else if (!json_fits(p, RP_KEEP_STA)) {
+				rp_log(LOG_INFO, "oversized station report from %s ignored",
+				       s->mac_str);
 			} else if (!json_object_object_get_ex(s->sta, key, NULL) &&
 				   json_object_object_length(s->sta) >= RP_MAX_STA) {
 				rp_log(LOG_INFO, "station table of %s full, ignoring %s",
@@ -2202,8 +2260,9 @@ static void zscp_alarm(struct rp_slave *s, json_object *o)
 	} else {
 		snprintf(key, sizeof(key), "%s", name);
 	}
-	if (!json_object_object_get_ex(s->alarms_active, key, NULL) &&
-	    json_object_object_length(s->alarms_active) >= RP_MAX_ALARMS)
+	if (!json_fits(o, RP_KEEP_ALARM) ||
+	    (!json_object_object_get_ex(s->alarms_active, key, NULL) &&
+	     json_object_object_length(s->alarms_active) >= RP_MAX_ALARMS))
 		return;
 	rp_log(LOG_NOTICE, "slave %s alarm %s raised", s->mac_str, key);
 	json_object_object_add(s->alarms_active, key, json_object_get(o));
@@ -2401,7 +2460,10 @@ static void handle_binary(const uint8_t *p, size_t len, struct in_addr peer,
 			json_object_object_add(o, "event", json_object_new_int((int)ev.event));
 			json_object_object_add(o, "time", json_object_new_int64((int64_t)time(NULL)));
 			slave_notify(s, "slave.alarm", o);
-			json_object_array_add(s->alarms, o);
+			if (json_fits(o, RP_KEEP_ALARM))
+				json_object_array_add(s->alarms, o);
+			else
+				json_object_put(o);
 			while (json_object_array_length(s->alarms) > RP_MAX_ALARMS)
 				json_object_array_del_idx(s->alarms, 0, 1);
 		}

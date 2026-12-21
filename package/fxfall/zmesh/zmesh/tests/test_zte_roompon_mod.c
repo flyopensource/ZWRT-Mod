@@ -474,6 +474,34 @@ static void t_station_edges(void)
 	CHECK(n_clients == 0);
 }
 
+/* 23003 has no authentication: reports far past the stock size are not kept */
+static void t_oversized(void)
+{
+	char *js = malloc(200000), *p = js;
+	int i;
+
+	if (!js)
+		return;
+	p += sprintf(p, "{\"rpcMethod\":\"Post\",\"parameter\":{\"CmdType\":"
+		     "\"ROOMPON_SLAVE_REPORT_STA_INFO\",\"MAC\":\"a1a2a3a4a5b0\","
+		     "\"ParentMac\":\"0011223344aa\",\"x\":[");
+	for (i = 0; i < 40; i++)
+		p += sprintf(p, "[],");
+	sprintf(p, "[]]}}");
+	CHECK(post(js) == 0);
+	call("{\"op\":\"list\"}");
+	CHECK(num("clients") == 0);
+	p = js + sprintf(js, "{\"rpcMethod\":\"Post\",\"parameter\":{\"CmdType\":"
+			 "\"ROOMPON_SLAVE_REPORT_BR0_ADDRESS\",\"MAC\":\"001122334499\",\"x\":[");
+	for (i = 0; i < 2000; i++)
+		p += sprintf(p, "{},");
+	sprintf(p, "{}]}}");
+	(void)post(js);
+	call("{\"op\":\"list\"}");
+	CHECK(num("status") == 0 && !strstr(resp, "00:11:22:33:44:99"));
+	free(js);
+}
+
 static void t_tickets(void)
 {
 	long tk[20];
@@ -597,6 +625,7 @@ int main(void)
 	t_register_and_nodes();
 	t_state_mode();
 	t_station_edges();
+	t_oversized();
 	t_tickets();
 	t_unbind();
 	zte_roompon_shutdown();

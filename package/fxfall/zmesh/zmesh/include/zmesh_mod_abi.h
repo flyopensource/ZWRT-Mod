@@ -11,6 +11,7 @@
 #ifndef ZMESH_MOD_ABI_H
 #define ZMESH_MOD_ABI_H
 
+#include <poll.h>
 #include <string.h>
 
 #include "zmesh_ir.h"
@@ -19,7 +20,11 @@
 extern "C" {
 #endif
 
-#define ZMESH_MOD_ABI_VERSION   1U
+/*
+ * 2: zmesh_proto_ops grew ipc_call / fill_pollfds / on_pollfds, which zmeshd
+ * reads out of the module: an ABI-1 module has no such fields.
+ */
+#define ZMESH_MOD_ABI_VERSION   2U
 #define ZMESH_MOD_ENTRY_SYMBOL  "zmesh_mod_get_desc"
 
 typedef enum {
@@ -124,6 +129,21 @@ struct zmesh_mod_host_api {
 	 * everyone. Appended after akm_mask_5g.
 	 */
 	bool (*peer_admitted)(void *host_ctx, const uint8_t src_mac[6]);
+
+	/*
+	 * Daemon state for modules that keep their own config and state files
+	 * (appended after peer_admitted). run_dir: zmeshd runtime directory
+	 * (mode 0700). conf_gen: bumped on every config reload (SIGHUP), so a
+	 * module rereads its own file only when it may have changed.
+	 * mgmt_only: Mesh is off and zmeshd runs only for module management
+	 * (no 1905 L2, no Wi-Fi). fttr_master: this unit is an FTTR master.
+	 * mesh_enabled: the Mesh controller is on (false in mgmt_only).
+	 */
+	const char    *run_dir;
+	uint32_t       conf_gen;
+	bool           mgmt_only;
+	bool           fttr_master;
+	bool           mesh_enabled;
 };
 
 /*
@@ -192,6 +212,26 @@ struct zmesh_proto_ops {
 	zmesh_err_t (*exec_action)(const struct zmesh_mod_host_api *host,
 				   struct zmesh_node_ir *target,
 				   const struct zmesh_action_ir *act);
+
+	/*
+	 * ABI 2, all optional. ipc_call: module RPC (zmesh.mod.call). req is
+	 * the whole JSON-RPC request text; the module writes one JSON value
+	 * (the "result") into resp, NUL-terminated, and returns its length,
+	 * or a negative zmesh_err_t. It runs in the zmeshd loop: no blocking.
+	 */
+	int (*ipc_call)(const struct zmesh_mod_host_api *host, const char *req,
+			size_t req_len, char *resp, size_t resp_sz);
+
+	/*
+	 * Module sockets in the zmeshd poll: fill_pollfds adds up to max
+	 * entries and may lower *timeout_ms to its next timer; on_pollfds gets
+	 * the same entries back after every poll (also when none were ready),
+	 * so it runs its due timers there. Without them, a module pumps its
+	 * sockets from on_tick.
+	 */
+	size_t (*fill_pollfds)(struct pollfd *pfds, size_t max, int *timeout_ms);
+	void (*on_pollfds)(const struct zmesh_mod_host_api *host,
+			   const struct pollfd *pfds, size_t n);
 };
 
 struct zmesh_mod_desc {

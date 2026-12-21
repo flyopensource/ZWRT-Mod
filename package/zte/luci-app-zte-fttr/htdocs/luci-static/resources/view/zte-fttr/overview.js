@@ -39,17 +39,17 @@ return view.extend({
 		/* Request_Password reply as the slave sent it (text + hex) */
 		var pwRow = (onu.password != null || onu.password_replies != null) ?
 			E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'Request_Password 回复'),
-				E('span', { 'style': 'font-family:var(--zfttr-mono);' }, (onu.password != null || onu.password_hex != null) ?
+				E('span', { 'style': 'font-family:var(--zfttr-mono);' }, [ (onu.password != null || onu.password_hex != null) ?
 					((onu.password || '') + (onu.password_hex != null ? ' (hex ' + onu.password_hex + ')' : '') +
 						(onu.password_replies != null ? '，共 ' + onu.password_replies + ' 次' : '')) :
-					('尚未收到回复' + (onu.password_replies != null ? '（共 ' + onu.password_replies + ' 次）' : ''))) ]) : '';
+					('尚未收到回复' + (onu.password_replies != null ? '（共 ' + onu.password_replies + ' 次）' : '')) ]) ]) : '';
 
 		ui.showModal('从光猫节点详情 — ' + (onu.alias || onu.sn), [
 			E('div', { 'class': 'zfttr-modal' }, [
 				errEl,
 				E('div', { 'class': 'zfttr-form' }, [
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '设备 SN'), E('strong', {}, onu.sn) ]),
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '终端型号 / GEM'), E('span', {}, (onu.model || '-') + ' (GEM: ' + (onu.data_gem || '-') + ')') ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '设备 SN'), E('strong', {}, [ String(onu.sn || '-') ]) ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '终端型号 / GEM'), E('span', {}, [ (onu.model || '-') + ' (GEM: ' + (onu.data_gem || '-') + ')' ]) ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '从光猫光功率'), E('span', {}, [ '收光 (RX): ' + api.fmtDbm(onu.onu_rx_dbm) + ' / 发光 (TX): ' + api.fmtDbm(onu.onu_tx_dbm), api.opticalFixMark(onu) ]) ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '在线时长'), E('span', {}, onu.online ? api.fmtUptime(onu.uptime_s) : '离线') ]),
 					pwRow,
@@ -145,8 +145,8 @@ return view.extend({
 			return E('tr', {}, [
 				E('td', {}, o.onu_id >= 0 ? ('#' + o.onu_id) : '-'),
 				E('td', {}, E('strong', {}, o.alias || o.sn)),
-				E('td', { 'style': 'font-family:var(--zfttr-mono);' }, o.sn),
-				E('td', {}, o.model || '-'),
+				E('td', { 'style': 'font-family:var(--zfttr-mono);' }, [ String(o.sn || '-') ]),
+				E('td', {}, [ String(o.model || '-') ]),
 				E('td', {}, api.pill(stInfo.tone, stInfo.text)),
 				E('td', {}, o.online ? (Number(o.distance_m || 0).toFixed(1) + ' m') : '-'),
 				E('td', {}, [

@@ -38,7 +38,7 @@ return view.extend({
 				((Number(olt.tx_dbm) - Number(o.onu_rx_dbm)).toFixed(2) + ' dB') : '--';
 			var rxSt = o.online ? api.rxPowerStatus(o.onu_rx_dbm) : null;
 			return E('tr', {}, [
-				E('td', {}, o.alias || o.sn),
+				E('td', {}, [ String(o.alias || o.sn || '-') ]),
 				E('td', {}, o.online ? (Number(o.distance_m || 0).toFixed(1) + ' m') : '-'),
 				E('td', {}, api.fmtDbm(olt.tx_dbm)),
 				E('td', {}, [

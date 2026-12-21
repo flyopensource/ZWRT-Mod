@@ -480,7 +480,8 @@ def main():
         os.unlink(state)
     log = open(os.path.join(WORK, "roompond.log"), "w")
     # tests/zte_roompon_fail_bind.so makes bind() to the upgrade port fail
-    # while FAIL_BIND exists (forced upgrade test).
+    # while FAIL_BIND exists, SO_BINDTODEVICE of a listener while
+    # FAIL_BIND.dev does (forced upgrade test).
     global FAIL_BIND
     denv = dict(os.environ)
     denv["ZMESH_LOG_STDERR"] = "1"
@@ -488,8 +489,9 @@ def main():
     shim = os.path.join(QROOT, "zte_roompon_fail_bind.so")
     if os.path.exists(shim):
         FAIL_BIND = os.path.join(WORK, "fail_bind")
-        if os.path.exists(FAIL_BIND):
-            os.unlink(FAIL_BIND)
+        for flag in (FAIL_BIND, FAIL_BIND + ".dev"):
+            if os.path.exists(flag):
+                os.unlink(flag)
         denv.update(LD_PRELOAD=shim, RP_FAIL_BIND=FAIL_BIND, RP_FAIL_BIND_PORT="23080")
 
     def start_daemon():
@@ -986,6 +988,9 @@ def main():
         except Exception as e:
             got = ("error %s" % e).encode()
         check(got == b"", "image refused to another host (closed): %r" % got[:40])
+        # the file grows after it was checked: not a byte past Content-Length
+        with open(img, "ab") as f:
+            f.write(b"grown" * 1000)
         s = socket.create_connection(("127.0.0.1", 23080), timeout=5, source_address=(SLAVE_IP, 0))
         s.sendall(("GET %s HTTP/1.0\r\nHost: x\r\n\r\n" % url.split(":23080")[1]).encode())
         data = b""
@@ -997,6 +1002,7 @@ def main():
         s.close()
         body = data.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in data else b""
         check(body == payload, "slave downloads the exact image (%d bytes)" % len(body))
+        os.truncate(img, len(payload))
         rc, info, _ = ubus("info", {"mac": SLAVE_MAC17})
         check(info.get("upgrade", {}).get("state") == "started", "info.upgrade state started")
         # a report with another SequenceId does not finish it
@@ -1451,6 +1457,14 @@ def force_upgrade_test(s2):
         except OSError:
             old = b""       # connection refused: nothing listens any more
         check(old == b"", "old image URL no longer served (port closed): %r" % old[:40])
+        # nor without its bind to listen_device: it would listen everywhere
+        open(FAIL_BIND + ".dev", "w").close()
+        rc, out, _ = ubus("upgrade", {"mac": Z4_MAC17, "path": img, "confirm": "upgrade"})
+        os.unlink(FAIL_BIND + ".dev")
+        rc3, st, _ = ubus("status")
+        check(rc != 0 and "image server" in (out or {}).get("error", "") and
+              len(s4.events) == n0 and (st or {}).get("upgrade_serving") is False,
+              "image server not bound to listen_device: refused, no server: %s" % out)
         # nothing waits now: Z2 starts again without force, the flow below goes on
         rc, out, evs = call(s2, "upgrade", Z2_MAC17, {"path": img, "confirm": "upgrade"})
         seq_a = out.get("seq")

@@ -148,7 +148,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
 +		slab->lost_cnt = n;
 +		slab->lost_ripe = false;
 +		if (n)
-+			mod_delayed_work(system_wq, &slab->lost_work,
++			mod_delayed_work(system_percpu_wq, &slab->lost_work,
 +					 msecs_to_jiffies(ZTE_WOE_RX_LOST_WAIT_MS));
 +	}
 +	spin_unlock_irqrestore(&slab->prod_lock, flags);
@@ -186,7 +186,7 @@ Signed-off-by: ZWRT-Mod <dev@zwrt.local>
 +		slab->lost_rls_base = rls;
 +	}
 +	if (rls - slab->lost_rls_base < ZTE_WOE_RX_LOST_RLS_MIN) {
-+		mod_delayed_work(system_wq, &slab->lost_work,
++		mod_delayed_work(system_percpu_wq, &slab->lost_work,
 +				 msecs_to_jiffies(ZTE_WOE_RX_LOST_POLL_MS));
 +		goto out;
 +	}

@@ -1892,3 +1892,60 @@ msgstr "OAM 认证中"
 
 msgid "OAM Discovery"
 msgstr "OAM 发现中"
+
+msgid "unset"
+msgstr "未设置"
+
+msgid "UCI"
+msgstr "UCI 配置"
+
+msgid "factory"
+msgstr "出厂"
+
+msgid "derived from MAC"
+msgstr "由 MAC 生成"
+
+msgid "vendor ID only, no MAC"
+msgstr "仅厂商 ID，无 MAC"
+
+msgid "PON optical master switch is set off (pon.main.enabled=%s) but not applied yet; the TX laser is still on."
+msgstr "PON 光模块总开关已设为关闭（pon.main.enabled=%s），但尚未应用；发射激光器仍处于开启状态。"
+
+msgid "PON optical master switch is off (pon.main.enabled=%s): the TX laser is kept dark and zte-pond is not started. Turn it on under PON Access → Parameters and click Save & Apply."
+msgstr "PON 光模块总开关已关闭（pon.main.enabled=%s）：发射激光器保持关断，zte-pond 未启动，所以不发光。请在「PON 光口接入 → 自定义参数」中开启并点击「保存并应用」。"
+
+msgid "PON driver is not loaded (/dev/zte-pon missing); there is no optical link."
+msgstr "PON 驱动未加载（缺少 /dev/zte-pon），没有光链路。"
+
+msgid "The %s SN \"%s\" is not a valid PON SN (4 letters/digits + 8 hex, or 16 hex). The driver does not accept it and keeps SN \"%s\"; OMCI uses SN \"%s\" (%s). The OLT may not recognise this ONU (stuck at O3)."
+msgstr "%s SN「%s」不是有效的 PON SN（4 位字母/数字 + 8 位十六进制，或 16 位十六进制）。驱动不接受该值，仍使用 SN「%s」；OMCI 使用 SN「%s」（%s）。OLT 可能无法识别此 ONU（会卡在 O3）。"
+
+msgid "Aux GPON BoB TX is not synced (aux_txp_synced=0, reg 0x6e=%s): the I2C write to the GN25L95 failed, the GPON laser may stay off and the ONU stays at O3."
+msgstr "辅助 GPON BoB 发射未同步（aux_txp_synced=0，寄存器 0x6e=%s）：写 GN25L95 的 I2C 失败，GPON 激光器可能不发光，ONU 会停在 O3。"
+
+msgid "Master switch is on but the TX laser is off (init_stage=%s). Use Apply or Re-init to bring it up."
+msgstr "总开关已开启，但发射激光器处于关闭状态（init_stage=%s）。可点击「应用配置」或「重置光口」拉起。"
+
+msgid "SN Invalid"
+msgstr "SN 无效"
+
+msgid "Aux BoB TX: n/a"
+msgstr "辅助 BoB 发射：不可用"
+
+msgid "debugfs status not readable"
+msgstr "无法读取 debugfs 状态"
+
+msgid "Aux BoB TX Synced"
+msgstr "辅助 BoB 发射已同步"
+
+msgid "Aux BoB TX Not Synced"
+msgstr "辅助 BoB 发射未同步"
+
+msgid "Driver SN \"%s\" differs from OMCI SN \"%s\" (%s); the last PON config may have been rejected by the driver (see the system log). The OLT may not recognise this ONU."
+msgstr "驱动 SN「%s」与 OMCI SN「%s」（%s）不一致；上一次 PON 配置可能被驱动拒绝（请查看系统日志）。OLT 可能无法识别此 ONU。"
+
+msgid "PON SerDes is disabled in the driver (Stop Laser, or the last apply failed). Use Apply or Re-init to bring it up."
+msgstr "驱动中 PON SerDes 处于关闭状态（点过「关闭激光」，或上一次应用失败）。可点击「应用配置」或「重置光口」拉起。"
+
+msgid "aux_txp_synced not reported by the driver"
+msgstr "驱动未报告 aux_txp_synced"

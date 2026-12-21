@@ -239,6 +239,18 @@ static void log_cfg_warnings(struct zte_pond_ctx *ctx)
 		zte_pond_log_event_prio(
 			ctx, LOG_WARNING, "config",
 			"WARNING: invalid macaddr ignored (must be unicast XX:XX:XX:XX:XX:XX); using factory MAC");
+	if (ctx->cfg.sn_rejected[0])
+		zte_pond_log_event_prio(
+			ctx, LOG_WARNING, "config",
+			"WARNING: %s SN '%s' is not a valid PON SN (4 letters/digits + 8 hex, or 16 hex); OMCI serial falls back to %s SN %s and the driver keeps its previous SN",
+			ctx->cfg.sn_rejected_from, ctx->cfg.sn_rejected,
+			ctx->cfg.sn_source, ctx->cfg.sn_omci);
+	else if (!strcmp(ctx->cfg.sn_source, "mac-derived") ||
+		 !strcmp(ctx->cfg.sn_source, "vendor-only"))
+		zte_pond_log_event_prio(
+			ctx, LOG_NOTICE, "config",
+			"No PON SN configured and no factory SN; using %s SN %s",
+			ctx->cfg.sn_source, ctx->cfg.sn_omci);
 }
 
 static void ensure_parent_dir(const char *path)

@@ -844,7 +844,12 @@ function read_fttr_slave_status() {
 		mesh_slave = (c.get('zte_mesh', 'global', 'enabled') == '1' &&
 			      c.get('zte_mesh', 'global', 'role') == 'agent');
 	}
-	const en = (c.get('pon', 'main', 'enabled') == '1' && mesh_slave);
+	/* PON master switch: default on, only an explicit 0/false/no/off/
+	 * disabled is off (same rule as zte-pond.init). */
+	const pon_en = c.get('pon', 'main', 'enabled');
+	const pon_on = (pon_en == null ||
+			!match(trim('' + pon_en), /^(0|false|no|off|disabled)$/i));
+	const en = (pon_on && mesh_slave);
 	const joined = !!access('/sys/class/net/br-lan/brif/pon');
 	/* l2br_gpon_untagged only forces the bridge on; the kernel arms it from
 	 * the OMCI flows otherwise (l2br_gpon_untagged_state "... last=armed"). */

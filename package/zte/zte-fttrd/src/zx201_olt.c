@@ -867,6 +867,8 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 			(void)zx201_set_tcont_entry(ctx, (uint16_t)(0x0100U + i), (uint8_t)i, false);
 			(void)zx201_set_gem_dest(ctx, (uint16_t)(0x0100U + i), 0U);
 		}
+		(void)zx201_set_gem_dest(ctx, 0x0ffdU, 0U);
+		(void)zx201_set_gem_dest(ctx, 0x0ffeU, 0U);
 	}
 
 	/* Enable PUB/URSM reassembly & OMCI CRC (rsmcon_0 @ 0x040009: BIT4=omci_crc_en0, BIT0=rsm_en0) */
@@ -1381,11 +1383,13 @@ static void zx201_dba_static_map(struct fttr_ctx *ctx)
 {
 	struct zx201_bwm_entry map[FTTR_MAX_ONUS * 2 + 2];
 	int online_slots[FTTR_MAX_ONUS];
-	int n_on = 0;
+	int n_on = 0, n_svc = 0;
 
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
-		if (ctx->onus[i].present && ctx->onus[i].online && !ctx->onus[i].blocked)
-			online_slots[n_on++] = i;
+		if (!ctx->onus[i].present || !ctx->onus[i].online || ctx->onus[i].blocked)
+			continue;
+		online_slots[n_on++] = i;
+		n_svc += fttr_onu_service_open(ctx, &ctx->onus[i]);
 	}
 
 	if (n_on == 0) {
@@ -1402,15 +1406,20 @@ static void zx201_dba_static_map(struct fttr_ctx *ctx)
 	 * ONU sends one burst holding two adjacent allocations: OMCI + PLOAM
 	 * (alloc_id = onu_id) and data (alloc_id = 0x100 + onu_id). As separate
 	 * bursts the second one would need its own preamble gap.
+	 * One that has not passed LOID authentication takes room for its OMCC
+	 * burst only and leaves the rest to the others.
 	 */
 	const uint16_t omci_len = 256;
-	const uint16_t share = (uint16_t)((19300U - 64U) / (uint32_t)n_on);
+	const uint16_t omcc_only = omci_len + FTTR_BURST_GAP;
+	const uint16_t share = n_svc ?
+		(uint16_t)((19300U - 64U - (uint32_t)(n_on - n_svc) * omcc_only) /
+			   (uint32_t)n_svc) : omcc_only;
+	uint16_t s1 = 64U;
 	int idx = 0;
 
 	for (int k = 0; k < n_on; k++) {
 		struct fttr_onu *o = &ctx->onus[online_slots[k]];
 		const uint32_t rm = zx201_rm(o->rate);	/* stock MakeBwMapAccess */
-		uint16_t s1 = (uint16_t)(64U + (uint32_t)k * share);
 		uint16_t s2 = (uint16_t)(s1 + omci_len);
 		uint16_t e2 = (uint16_t)(s1 + share - FTTR_BURST_GAP - 1U);
 		uint32_t f2 = ZX201_BWM_LAST_OF_BURST;
@@ -1422,12 +1431,14 @@ static void zx201_dba_static_map(struct fttr_ctx *ctx)
 			map[idx++] = zx201_make_bwm(o->onu_id, s1, (uint16_t)(s2 - 1U),
 						    ZX201_BWM_FIRST_OF_BURST |
 						    ZX201_BWM_PLOAM_EN | f2 | rm);
+			s1 = (uint16_t)(s1 + omcc_only);
 			continue;
 		}
 		map[idx++] = zx201_make_bwm(o->onu_id, s1, (uint16_t)(s2 - 1U),
 					    ZX201_BWM_FIRST_OF_BURST |
 					    ZX201_BWM_PLOAM_EN | rm);
 		map[idx++] = zx201_make_bwm(o->alloc_id, s2, e2, f2 | rm);
+		s1 = (uint16_t)(s1 + share);
 	}
 	(void)zx201_dba_commit_bwmap(ctx, map, idx, 0);
 }
@@ -2631,15 +2642,19 @@ static void zx201_send_assign_alloc(struct fttr_ctx *ctx, const struct fttr_onu 
 
 /* URSM destinations of the data GEMs. Closed means dropped: the tables outlive
  * a restart of this daemon, so they are written either way.
+ * The shared GEMs carry downstream only (the slaves get them as ANI-to-UNI) and
+ * this table is about upstream. Legacy mode sets them as it always did; with
+ * LOID authentication they stay closed, or a slave that has not passed could
+ * send on them once any other one has.
  */
 static void zx201_set_service_gems(struct fttr_ctx *ctx, const struct fttr_onu *o,
 				   bool svc)
 {
+	const uint8_t shared = svc && ctx->cfg.loid_mode == FTTR_LOID_LEGACY ? 1U : 0U;
+
 	(void)zx201_set_gem_dest(ctx, o->data_gem, svc ? 1U : 0U); /* 1 = ETH DATA 0x0702 */
-	if (!svc)
-		return;
-	(void)zx201_set_gem_dest(ctx, 0x0ffdU, 1U);     /* Multicast GEM */
-	(void)zx201_set_gem_dest(ctx, 0x0ffeU, 1U);     /* Broadcast GEM */
+	(void)zx201_set_gem_dest(ctx, 0x0ffdU, shared);     /* Multicast GEM */
+	(void)zx201_set_gem_dest(ctx, 0x0ffeU, shared);     /* Broadcast GEM */
 }
 
 static bool zx201_sym_online(const struct fttr_ctx *ctx)

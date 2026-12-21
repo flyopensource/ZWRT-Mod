@@ -415,7 +415,7 @@ enum fttr_loid_mode {
 	FTTR_LOID_LEGACY = 0,	/* no LOID check: SN admission only, as before */
 	FTTR_LOID_ONLY,		/* LOID must match */
 	FTTR_LOID_PW,		/* LOID and password must match */
-	FTTR_LOID_ANY,		/* read the LOID, admit everybody */
+	FTTR_LOID_ANY,		/* read the LOID, do not compare it */
 };
 
 /* Management VLAN outcome of the last provisioning run, for ubus */

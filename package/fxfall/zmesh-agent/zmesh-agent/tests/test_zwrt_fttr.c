@@ -788,8 +788,9 @@ static void test_t6_l2_guard_zmesh_first(const char *root)
 	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
 
 	/*
-	 * Re-enabling Mesh or opening a pairing window (luci.zmesh, the WPS
-	 * hotplug) deletes user_disabled from both configs: eligible again.
+	 * Switching Mesh off->on or the rejoin method (luci.zmesh) deletes
+	 * user_disabled from both configs: eligible again. A pairing window
+	 * and the WPS button do not.
 	 * Deleting it only from zmesh would leave the zte_mesh fallback armed.
 	 */
 	write_text(zm, "config zmesh 'global'\n\toption enabled '1'\n");
@@ -983,6 +984,108 @@ static void test_t9_unbind_restore(const char *root)
 	printf("[PASS] T9: FTTR unbind restores backup, clears 2PC sentinel, L2BR=N, user_disabled before un-bridging verified\n");
 }
 
+/*
+ * (D) ISP-WAN guard: only a routed WAN on pon.<vid> blocks. The FTTR
+ * management VLAN of a ZWRT master (zte-pon-mgmt pon_mgmt on pon.<vid>,
+ * defaultroute 0, tagged zte_pon_mgmt) and bridged VLANs never do.
+ */
+static void test_t10_isp_wan_guard_mgmt_vlan(const char *root)
+{
+	static struct zmesh_fttr_adopt_ctx fc;
+	char p[256], net[256], zm[256], zt[256], reason[96];
+	static const char mgmt[] =
+		"config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'dhcp'\n\n"
+		"config device 'pon_mgmt_dev'\n\toption zte_pon_mgmt '1'\n\toption type '8021q'\n"
+		"\toption ifname 'pon'\n\toption vid '4000'\n\toption name 'pon.4000'\n\n"
+		"config interface 'pon_mgmt'\n\toption zte_pon_mgmt '1'\n\toption device 'pon.4000'\n"
+		"\toption proto 'dhcp'\n\toption defaultroute '0'\n\toption peerdns '0'\n";
+
+	(void)snprintf(net, sizeof(net), "%s/etc/config/network", root);
+	(void)snprintf(zm, sizeof(zm), "%s/etc/config/zmesh", root);
+	(void)snprintf(zt, sizeof(zt), "%s/etc/config/zte_mesh", root);
+	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption role 'agent'\n");
+	write_text(zt, "config mesh 'global'\n\toption enabled '0'\n");
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/pppoe-wan/carrier", root);
+	write_text(p, "0\n");
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/pon.4000", root); mkdir_p(p);
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/pon.4000/carrier", root);
+	write_text(p, "1\n");
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/pon.46", root); mkdir_p(p);
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/pon.46/carrier", root);
+	write_text(p, "1\n");
+
+	zmesh_fttr_adopt_init(&fc, "br-lan", true, false, false);
+	zmesh_fttr_adopt_set_paths(&fc, root, NULL);
+
+	/* No network config: a pon.<vid> carrier alone is no ISP WAN */
+	(void)unlink(net);
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+
+	/* Management VLAN up (the bench slave after an unbind) */
+	write_text(net, mgmt);
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+
+	/* Untagged copy with defaultroute 0 is skipped by the zte-core rule */
+	write_text(net, "config interface 'hostvlan'\n\toption device 'pon.4000'\n"
+		   "\toption proto 'dhcp'\n\toption defaultroute '0'\n");
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+
+	/* An interface on the device a tagged device section names is skipped */
+	write_text(net, "config device\n\toption zte_pon_mgmt '1'\n\toption name 'pon.4000'\n\n"
+		   "config interface 'other'\n\toption device 'pon.4000'\n\toption proto 'dhcp'\n");
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+
+	/* Routed ISP WAN on pon.46 next to the management VLAN blocks */
+	{
+		static char buf[1024];
+
+		(void)snprintf(buf, sizeof(buf), "%s\nconfig interface 'wan'\n"
+			       "\toption device 'pon.46'\n\toption proto 'dhcp'\n", mgmt);
+		write_text(net, buf);
+		assert(!zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+		assert(strcmp(reason, "active ISP pppoe/pon.vlan WAN") == 0);
+
+		/* ... but not while its carrier is down, nor when switched off */
+		(void)snprintf(p, sizeof(p), "%s/sys/class/net/pon.46/carrier", root);
+		write_text(p, "0\n");
+		assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+		write_text(p, "1\n");
+		(void)snprintf(buf, sizeof(buf), "%s\nconfig interface 'wan'\n"
+			       "\toption device 'pon.46'\n\toption proto 'dhcp'\n"
+			       "\toption auto '0'\n", mgmt);
+		write_text(net, buf);
+		assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	}
+
+	/* IPTV-style bridge port, and a reserved name, are no WAN */
+	write_text(net, "config interface 'wan'\n\toption device 'pon.46'\n\toption proto 'static'\n");
+	assert(!zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/pon.46/brport", root); mkdir_p(p);
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	(void)rmdir(p);
+	write_text(net, "config interface 'iptv'\n\toption device 'pon.46'\n\toption proto 'dhcp'\n");
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+
+	/* A wan on bare pon (what an adoption bridges) does not block */
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/pon/carrier", root);
+	write_text(p, "1\n");
+	write_text(net, "config interface 'wan'\n\toption device 'pon'\n\toption proto 'dhcp'\n");
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+
+	/* PPPoE WAN on a PON VLAN: the pppoe-<iface> netdev carries the state */
+	write_text(net, "config interface 'wan'\n\toption device 'pon.35'\n\toption proto 'pppoe'\n");
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/pppoe-wan/carrier", root);
+	write_text(p, "1\n");
+	assert(!zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	write_text(p, "0\n");
+
+	(void)unlink(net);
+	(void)unlink(zm);
+	write_text(zt, "config mesh 'global'\n\toption enabled '0'\n\toption role 'auto'\n");
+	printf("[PASS] T10: ISP-WAN guard ignores the FTTR management VLAN, blocks a routed PON WAN\n");
+}
+
 int main(void)
 {
 	char root[96];
@@ -1002,6 +1105,7 @@ int main(void)
 	test_t7_cascade_yield_and_stp(root);
 	test_t8_l2br_from_state_file(root);
 	test_t9_unbind_restore(root);
+	test_t10_isp_wan_guard_mgmt_vlan(root);
 
 	printf("[PASS] All ZWRT + FTTR Scheme A counter-proof tests passed!\n");
 	return 0;

@@ -442,6 +442,39 @@ function ensure_zmeshd(want_en, wait_ready, sync_ssid) {
 	return ready;
 }
 
+/*
+ * The local FTTR unbind leaves an agent as a standalone controller
+ * (role=controller, onboard_state=standalone) and records unbound_role=agent.
+ * Lifting the unbind (rejoin, Mesh off->on) must make it an agent again, or
+ * zmesh-agent keeps yielding to the "local controller" and zero-touch
+ * adoption never runs. Units unbound before unbound_role existed: Lite
+ * edition only (a Full unit may be the user's main router).
+ */
+function unbound_as_agent() {
+	const c = cursor();
+	c.load('zmesh');
+	const r = c.get('zmesh', 'global', 'unbound_role');
+	if (r != null)
+		return r == 'agent';
+	const ed = c.get('zmesh', 'global', 'edition_applied') || c.get('zmesh', 'global', 'edition');
+	return ed == 'lite' && c.get('zmesh', 'global', 'role') == 'controller';
+}
+
+/* Back to agent after an unbind; zmeshd restarted as agent (or left off), zmesh-agent started */
+function restore_agent_role() {
+	const c = cursor();
+	c.load('zmesh');
+	c.set('zmesh', 'global', 'role', 'agent');
+	c.set('zmesh', 'global', 'onboard_state', 'unconfigured');
+	c.delete('zmesh', 'global', 'controller_id');
+	c.delete('zmesh', 'global', 'unbound_role');
+	c.commit('zmesh');
+	if (c.get('zmesh', 'global', 'enabled') == '1')
+		ensure_zmeshd(true, false, null);
+	/* zmeshd.init stopped it while this unit was a controller */
+	system('/etc/init.d/zmesh-agent start >/dev/null 2>&1');
+}
+
 function zmesh_call_ready(args) {
 	let r = call_ctl(args);
 	if (r.daemon_online)
@@ -2645,7 +2678,7 @@ const methods = {
 			const p = (type(req.args?.payload) == 'object') ? req.args.payload : {};
 			const want_en = !!p.enabled;
 			const arch = (p.arch_mode in VALID_ARCH_MODES) ? p.arch_mode : 'zmesh_hybrid';
-			const role = canonical_role(p.role || 'controller');
+			let role = canonical_role(p.role || 'controller');
 			const sc = (p.smart_connect != null) ? !!p.smart_connect : false;
 			const sfx = (p.essid_suffix != null && length(trim('' + p.essid_suffix)) > 0)
 				? trim('' + p.essid_suffix) : '-5G';
@@ -2746,6 +2779,14 @@ const methods = {
 
 			/* Only an off->on switch lifts an FTTR unbind (see clear_user_disabled) */
 			const was_en = (uci.get('zmesh', 'global', 'enabled') == '1');
+			/*
+			 * Off->on on an unbound agent is a rejoin: agent again whatever
+			 * role the form still shows (the unbind wrote controller); a
+			 * later save with Mesh on keeps the chosen role
+			 */
+			const rejoin = want_en && !was_en && user_disabled_set() && unbound_as_agent();
+			if (rejoin)
+				role = 'agent';
 			uci.set('zmesh', 'global', 'enabled', want_en ? '1' : '0');
 			uci.set('zmesh', 'global', 'arch_mode', arch);
 			uci.set('zmesh', 'global', 'role', role);
@@ -2831,6 +2872,8 @@ const methods = {
 				}
 			}
 
+			if (rejoin)
+				uci.delete('zmesh', 'global', 'unbound_role');
 			uci.commit('zmesh');
 			if (want_en) {
 				if (!was_en)
@@ -2838,7 +2881,12 @@ const methods = {
 				sync_local_wifi(true);
 			}
 			const running = ensure_zmeshd(want_en, want_en, ssid);
-			return { ok: true, enabled: want_en, service_running: running };
+			if (rejoin) {
+				/* zmeshd.init stopped it while this unit was a controller */
+				system('/etc/init.d/zmesh-agent start >/dev/null 2>&1');
+				kick_zmesh_agent();
+			}
+			return { ok: true, enabled: want_en, service_running: running, role: role };
 		}
 	},
 
@@ -3212,15 +3260,19 @@ const methods = {
 	/*
 	 * Lift an FTTR unbind on explicit request (the "rejoin" button on the
 	 * overview). Not gated on Mesh being enabled: an unbound slave has Mesh
-	 * off. zmesh-agent may still yield for other reasons (local controller,
-	 * auto_adopt_fttr=0, an ISP WAN on pon).
+	 * off. An unbound agent becomes an agent again (restore_agent_role).
+	 * zmesh-agent may still yield for other reasons (auto_adopt_fttr=0, an
+	 * ISP WAN on pon).
 	 */
 	rejoin: {
 		call: function() {
 			const was = user_disabled_set();
+			const as_agent = was && unbound_as_agent();
 			clear_user_disabled();
+			if (as_agent)
+				restore_agent_role();
 			kick_zmesh_agent();
-			return { ok: true, was_unbound: was };
+			return { ok: true, was_unbound: was, role_restored: as_agent };
 		}
 	},
 
@@ -3258,6 +3310,8 @@ const methods = {
 					uci.set('zmesh', 'global', 'role', 'controller');
 					uci.set('zmesh', 'global', 'onboard_state', 'standalone');
 					uci.delete('zmesh', 'global', 'controller_id');
+					/* A rejoin makes it an agent again (unbound_as_agent) */
+					uci.set('zmesh', 'global', 'unbound_role', 'agent');
 					uci.commit('zmesh');
 					if (uci.get('zmesh', 'global', 'enabled') == '1')
 						ensure_zmeshd(true, false, null);

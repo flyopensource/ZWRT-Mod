@@ -456,18 +456,20 @@ static void state_save(void);
 /*
  * Free a slot for a new MAC when the table is full (own design): the
  * oldest slot that never registered (REPORT_CAP only), else the oldest
- * registered one that is offline. Online slaves are never dropped.
+ * registered one that is offline. Online slaves are never dropped, nor a
+ * slave with a send under way (its reply may be what is being parsed).
  */
 static bool slave_evict(void)
 {
 	struct rp_slave *s, *v = NULL;
 
 	list_for_each_entry(s, &slaves, list)
-		if (!s->registered && (!v || s->first_seen < v->first_seen))
+		if (!s->registered && !s->active &&
+		    (!v || s->first_seen < v->first_seen))
 			v = s;
 	if (!v)
 		list_for_each_entry(s, &slaves, list)
-			if ((!s->online || slave_silent(s)) &&
+			if ((!s->online || slave_silent(s)) && !s->active &&
 			    (!v || s->first_seen < v->first_seen))
 				v = s;
 	if (!v)
@@ -589,6 +591,12 @@ static void out_done(struct rp_out *o, bool ok)
 		}
 	if (ok) {
 		stat_out_ok++;
+		if (s->pending_ip.s_addr) {
+			/* The slave answers at its address: the other claim was not it. */
+			rp_log(LOG_NOTICE, "slave %s still at its address, other claim dropped", mac);
+			s->pending_ip.s_addr = 0;
+			jset(&s->pending_br0, NULL);
+		}
 		if (s->out_fail)
 			rp_log(LOG_INFO, "sending to %s works again after %d failed sends", mac,
 			       s->out_fail);
@@ -1745,6 +1753,17 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 			json_object_object_foreach(p, k0, val0)
 				json_object_object_add(copy, k0, json_object_get(val0));
 			jset(&s->pending_br0, copy);
+			/*
+			 * Settle the claim soon: the next send to the current
+			 * address keeps it (success) or moves it (failure). The
+			 * registration push, rate-limited as below.
+			 */
+			if (!s->reg_timer.pending) {
+				time_t el = time(NULL) - s->last_push;
+
+				uloop_timeout_set(&s->reg_timer, (el < 0 || el >= 10) ? 300 :
+						  (int)(10 - el) * 1000 + 300);
+			}
 			s = NULL;
 		}
 		if (s) {
@@ -2309,8 +2328,11 @@ static void conn_reply(struct rp_conn *c, json_object *resp)
 	uint8_t *nb;
 
 	rp_log_json("tx", NULL, js);
-	/* A peer that sends but never reads gets no more answers. */
-	if (c->wlen - c->woff + jl + 5 > RP_MAX_WBUF) {
+	/*
+	 * A peer that sends but does not read gets no more answers. wbuf is
+	 * freed only once fully sent, so count all of it.
+	 */
+	if (c->wlen + jl + 5 > RP_MAX_WBUF) {
 		rp_log(LOG_INFO, "peer does not read its answers, dropping one");
 		return;
 	}

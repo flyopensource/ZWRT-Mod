@@ -22,6 +22,9 @@ msgstr "无线与组网"
 msgid "Nodes"
 msgstr "节点管理"
 
+msgid "Stock FTTR Slaves"
+msgstr "原厂从光猫"
+
 msgid "Advanced Settings"
 msgstr "高级设置"
 

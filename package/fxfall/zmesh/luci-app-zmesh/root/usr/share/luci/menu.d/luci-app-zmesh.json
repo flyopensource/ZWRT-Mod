@@ -34,6 +34,17 @@
 			"path": "zmesh/nodes"
 		}
 	},
+	"admin/network/zmesh/roompon": {
+		"title": "Stock FTTR Slaves",
+		"order": 35,
+		"action": {
+			"type": "view",
+			"path": "zmesh/roompon"
+		},
+		"depends": {
+			"uci": { "zmesh": { "roompon": true }, "zte_fttr": true }
+		}
+	},
 	"admin/network/zmesh/advanced": {
 		"title": "Advanced Settings",
 		"order": 40,

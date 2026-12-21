@@ -1,0 +1,61 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: no sysfs unbind for the NPU and WOE drivers
+
+The Wi-Fi/WOE/TCF exports (zte_woe_tcf_*, zte_wifi_vport_*, the BA and
+reorder helpers) look up the primary eth under rcu_read_lock(), drop the
+lock and then keep using eth, including mutex_lock(&eth->np_ind_lock) and
+its MMIO. eth is the devm netdev_priv() of zx279133-eth, and the MMIO is
+devm mapped too, so a sysfs unbind of the device would free both under a
+running caller. get_device() would not keep either alive.
+
+zx279133-eth has no .remove, and mt76 pins npu.ko through its symbol
+references, so sysfs unbind is the reachable way. Set
+suppress_bind_attrs on zx279133-eth and zx279133-woe. Removing the
+module (rmmod of the Wi-Fi drivers, then of npu) still runs the platform
+unregister; that path stays root-only and is not changed here.
+
+Also sleep instead of spinning in zte_woe_tcf_wait_empty(): it already
+takes the np_ind_lock mutex on every poll, so it runs in process
+context, and its callers are the mt76 exit and SER paths.
+
+Compile check only; not run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -2325,6 +2325,12 @@ static struct platform_driver zx279133_eth_driver = {
+ 	.driver = {
+ 		.name = "zx279133-eth",
+ 		.of_match_table = zx279133_eth_of_match,
++		/*
++		 * No .remove: the Wi-Fi/WOE/TCF exports read the eth pointer
++		 * under RCU and keep using it (and its MMIO) afterwards, so a
++		 * sysfs unbind would free it under them.
++		 */
++		.suppress_bind_attrs = true,
+ 	},
+ };
+ static struct platform_driver * const zx279133_npu_drivers[] = {
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -452,7 +452,8 @@ int zte_woe_tcf_wait_empty(unsigned int timeout_ms)
+ 			return ret;
+ 		if (!polls)
+ 			break;
+-		udelay(100);
++		/* process context: np_ind_lock above is a mutex */
++		usleep_range(100, 200);
+ 	} while (polls--);
+ 
+ 	return -EBUSY;
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -5052,5 +5052,7 @@ struct platform_driver zx279133_woe_driver = {
+ 	.driver = {
+ 		.name = "zx279133-woe",
+ 		.of_match_table = zx279133_woe_of_match,
++		/* mt76 holds WOE rings and slabs from here: no sysfs unbind */
++		.suppress_bind_attrs = true,
+ 	},
+ };

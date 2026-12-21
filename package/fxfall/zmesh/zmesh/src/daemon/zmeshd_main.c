@@ -1925,6 +1925,10 @@ static void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *h
 	host->get_node_cred = host_get_node_cred;
 	host->is_node_unbound = host_is_node_unbound;
 
+	/*
+	 * role=auto is no controller here either: see broadcast_autocfg_renew.
+	 * TP-Link TPDS and the ZTE ACD answers stay off on such a unit.
+	 */
 	host->is_controller = (st->role == ZMESH_ROLE_CONTROLLER);
 	host->ssid_hidden = st->ssid_hidden;
 	host->wifi5_compat = st->wifi5_compat;
@@ -4034,6 +4038,16 @@ static const char *err_to_str(zmesh_err_t rc)
 	}
 }
 
+/*
+ * role=auto: nothing resolves it to controller or agent, and the 1905
+ * registrar parts (AP-Autoconfig Search / WSC M1 answers, topology and
+ * telemetry polling, 11v arbitration, the module host's is_controller)
+ * only run on role=controller. Such a unit takes over its own Wi-Fi like
+ * a controller (init script, sync-local-wifi) and keeps the 11k / FT
+ * upkeep of its own radios, but configures no agent. So it sends no
+ * Renew either: agents would pin it as their controller and send M1s
+ * nobody answers.
+ */
 static bool broadcast_autocfg_renew(struct zmeshd_state *st)
 {
 	static const uint8_t bands[2] = { ZMESH_1905_BAND_24G, ZMESH_1905_BAND_5G };
@@ -4042,7 +4056,7 @@ static bool broadcast_autocfg_renew(struct zmeshd_state *st)
 	size_t i;
 	bool ok = false;
 
-	if (!st || st->role == ZMESH_ROLE_AGENT || st->net.l2_fd < 0)
+	if (!st || st->role != ZMESH_ROLE_CONTROLLER || st->net.l2_fd < 0)
 		return false;
 	for (i = 0U; i < 2U; ++i) {
 		if (zmesh_1905_build_autocfg_renew(txbuf, sizeof(txbuf), &txlen,
@@ -5185,7 +5199,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	if (st->role != ZMESH_ROLE_AGENT &&
+	if (st->role == ZMESH_ROLE_CONTROLLER &&
 	    (st->intent.passphrase[0] != '\0' || strcmp(st->intent.ssid, "ZMesh") != 0))
 		(void)broadcast_autocfg_renew(st);
 

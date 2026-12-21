@@ -219,6 +219,32 @@ static void test_sync_rpc_key_check(void)
 	printf("[PASS] sync RPC: short or malformed keys refused\n");
 }
 
+/* role=auto configures no agent: no Renew, no module controller role */
+static void test_role_auto(void)
+{
+	struct zmeshd_state *st = new_state("Home", "pass-2g-1234");
+	struct zmesh_mod_host_api host;
+	uint16_t mid;
+
+	st->net.l2_fd = open("/dev/null", O_WRONLY);
+	assert(st->net.l2_fd >= 0);
+	st->role = ZMESH_ROLE_AUTO;
+	mid = st->mid_seq;
+	(void)broadcast_autocfg_renew(st);
+	assert(st->mid_seq == mid);
+	build_host_api(st, &host);
+	assert(!host.is_controller);
+	st->role = ZMESH_ROLE_CONTROLLER;
+	(void)broadcast_autocfg_renew(st);
+	assert(st->mid_seq == (uint16_t)(mid + 2U));
+	build_host_api(st, &host);
+	assert(host.is_controller);
+	(void)close(st->net.l2_fd);
+	st->net.l2_fd = -1;
+	zmeshd_state_free(st);
+	printf("[PASS] role=auto: no Renew, not a controller to modules\n");
+}
+
 int main(void)
 {
 	(void)snprintf(g_conf, sizeof(g_conf), "/tmp/zmesh-band-rules.%d.json", (int)getpid());
@@ -226,6 +252,7 @@ int main(void)
 	test_sync_rpc_reresolves();
 	test_wsc_marks();
 	test_sync_rpc_key_check();
+	test_role_auto();
 	(void)unlink(g_conf);
 	printf("test_band_rules: all passed\n");
 	return 0;

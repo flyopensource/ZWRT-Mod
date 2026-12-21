@@ -146,6 +146,11 @@ zmesh-ctl roam AA:BB:CC:11:22:33 68:DB:54:AA:11:25
   - `sync-local-wifi` 不动这个 AP，sync RPC 返回错误。
   - 访客/IoT 不填密码是有意的开放网络；填了但长度不对时不建这个 AP。
   - 密码留空、加密不是 none 的未配置默认 profile 不在此列，行为不变。
+- `role=auto`（LuCI 里的“自动检测”）目前没有任何检测逻辑，不会自己变成控制器或子节点：
+  - 本机 Wi-Fi 按控制器处理：接管、关 zmesh-agent。
+  - zmeshd 不当注册方：不回 AP-Autoconfig Search 和 WSC M1，不查拓扑，不做 11v 仲裁，不发 Renew，TP-Link TPDS 和 ZTE ACD 应答也关着。
+  - 本机射频的 11k/FT 照常维护。
+  - 要配置子节点请用 `controller`。
 - 由 `91-zmesh-edition`（full）或 `90-zmesh-migrate` 经 uci 开启、仍是默认配置（SSID `ZMesh`、无密码）的控制器带 `import_local_wifi=1`，首次启动会把用户现有 AP 的 SSID/密码导入配置，开启 Mesh 不改 SSID。包默认配置不导入，zmesh-agent 照常自动入网。
 
 ---

@@ -1155,6 +1155,17 @@ def zscp_tests(restart_with):
     post_json(br0_msg(Z1_IP, Z1_MAC), ip=Z1_IP)
     check(t_before >= 2 and slave_entry(Z1_MAC17).get("since", 0) >= t_before,
           "BR0 alone keeps the registration")
+    # Another LAN host reporting Z1's MAC does not take the online slave over
+    att = "127.0.0.9"
+    post_json(cap_msg(Z1_MAC17, SLAVE_HANDLED), compress="stock", ip=att)
+    post_json(br0_msg(att, Z1_MAC), ip=att)
+    e = slave_entry(Z1_MAC17)
+    check(e.get("ip") == Z1_IP and e.get("online"),
+          "BR0 for an online slave from another address is held: ip %s" % e.get("ip"))
+    # A BR0_Address other than the source address is not used to send to
+    post_json(br0_msg("192.0.2.1", Z1_MAC), ip=Z1_IP)
+    check(slave_entry(Z1_MAC17).get("ip") == Z1_IP,
+          "BR0_Address other than the source: the source is used")
 
     stall_test()
 

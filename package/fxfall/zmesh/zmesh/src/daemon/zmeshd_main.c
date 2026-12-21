@@ -4179,20 +4179,24 @@ static bool wpa_key_ok(const char *k)
 ZMESH_NOINLINE
 static void rpc_handle_sync(struct zmeshd_state *st, const char *req, char *resp, size_t resp_sz)
 {
-	char ssid[33] = "", psk[65] = "", enc[32] = "";
+	char ssid[33] = "", psk[65] = "", enc[32] = "", kchk[66] = "";
 	struct zmesh_mod_host_api host;
 	struct zmesh_action_ir sync_act;
 	size_t i, sent = 0U;
 
-	/* A key hostapd refuses would leave the agents' APs down or open */
-	if (json_get_str(req, "passphrase", psk, sizeof(psk)) && psk[0] && !wpa_key_ok(psk)) {
-		zmesh_wipe_secret(psk, sizeof(psk));
+	/*
+	 * A key hostapd refuses would leave the agents' APs down or open.
+	 * kchk holds one character more than a key may have, so an over-long
+	 * one is not checked as its first 64 characters.
+	 */
+	if (json_get_str(req, "passphrase", kchk, sizeof(kchk)) && kchk[0] && !wpa_key_ok(kchk)) {
+		zmesh_wipe_secret(kchk, sizeof(kchk));
 		(void)snprintf(resp, resp_sz,
 			       "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,"
 			       "\"message\":\"passphrase must be 8..63 characters or 64 hex digits\"}}\n");
 		return;
 	}
-	psk[0] = '\0';
+	zmesh_wipe_secret(kchk, sizeof(kchk));
 
 	if (json_get_str(req, "ssid", ssid, sizeof(ssid)) && ssid[0])
 		(void)snprintf(st->intent.ssid, sizeof(st->intent.ssid), "%s", ssid);

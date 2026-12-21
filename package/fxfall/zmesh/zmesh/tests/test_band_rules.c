@@ -210,6 +210,11 @@ static void test_sync_rpc_key_check(void)
 	rpc_handle_sync(st, "{\"passphrase\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg\"}",
 			resp, sizeof(resp));
 	assert(strstr(resp, "\"error\""));
+	/* 70 hex digits: too long, not taken as its first 64 */
+	rpc_handle_sync(st, "{\"passphrase\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef012345\"}",
+			resp, sizeof(resp));
+	assert(strstr(resp, "\"error\""));
+	assert(strcmp(st->intent.passphrase, "pass-2g-1234") == 0);
 	rpc_handle_sync(st, "{\"passphrase\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF\"}",
 			resp, sizeof(resp));
 	assert(strstr(resp, "\"ok\":true"));

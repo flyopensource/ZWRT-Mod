@@ -444,6 +444,52 @@ static struct tp_peer_ctx *tp_find_or_alloc_peer(const uint8_t al_mac[6],
 	return p;
 }
 
+/*
+ * Sub 0x68 carries the CAP's AL MAC. A TP-Link RE puts its controller's AL
+ * there; a CAP (or any zmeshd, which emits the same CAP tail) puts its own.
+ * A sender whose 0x68 equals its own AL / source MAC is a controller, never
+ * an RE to adopt. zte-meshd made the same split with is_zwrt.
+ */
+static bool tp_sub68_is_self(const uint8_t *v, size_t l,
+			     const uint8_t al_mac[6], const uint8_t src_mac[6])
+{
+	if (!v || l < 12U || memcmp(v, TPDS_OUI, 3U) != 0 || v[3] != 0x68U ||
+	    tp_rd_be16(v + 4U) < 6U)
+		return false;
+	return (al_mac && memcmp(v + 6U, al_mac, 6U) == 0) ||
+	       (src_mac && memcmp(v + 6U, src_mac, 6U) == 0);
+}
+
+static bool tp_index_is_cap_announce(const struct zmesh_tlv_index *tlvs,
+				     const uint8_t src_mac[6])
+{
+	const struct zmesh_tlv_span *al;
+	const uint8_t *al_mac = src_mac;
+	uint16_t i;
+
+	if (!tlvs)
+		return false;
+	al = zmesh_tlv_find(tlvs, ZMESH_TLV_AL_MAC);
+	if (al && al->len >= 6U)
+		al_mac = al->val;
+	for (i = 0U; i < tlvs->count; ++i) {
+		const struct zmesh_tlv_span *t = &tlvs->items[i];
+
+		if (t->type == ZMESH_TLV_VENDOR_SPECIFIC &&
+		    tp_sub68_is_self(t->val, t->len, al_mac, src_mac))
+			return true;
+	}
+	return false;
+}
+
+static void tp_drop_peer(const uint8_t al_mac[6], const uint8_t src_mac[6])
+{
+	struct tp_peer_ctx *p;
+
+	while ((p = tp_find_peer(al_mac, src_mac)) != NULL)
+		memset(p, 0, sizeof(*p));
+}
+
 static struct zmesh_node_ir *tp_sync_node_ir(const struct zmesh_mod_host_api *host,
 					     const struct tp_peer_ctx *peer)
 {
@@ -3541,6 +3587,9 @@ static int tplink_match(const struct zmesh_rx_frame *rx)
 {
 	if (!rx || rx->ethertype != ZMESH_ETH_P_1905)
 		return 0;
+	/* Another controller's CAP announce (e.g. a peer zmeshd), not an RE */
+	if (tp_index_is_cap_announce(rx->tlvs, rx->src_mac))
+		return 0;
 	if (rx->tlvs && zmesh_tlv_find_vendor(rx->tlvs, TPDS_OUI))
 		return 95;
 	if (rx->has_oui && memcmp(rx->oui, TPDS_OUI, 3U) == 0)
@@ -3676,6 +3725,8 @@ static int tp_process_tlvs(const struct zmesh_mod_host_api *host,
 	const uint8_t *wsc_ptr = NULL;
 	size_t wsc_len = 0U;
 	const uint8_t *ruid_ptr = NULL;
+	const uint8_t *sub68 = NULL;
+	size_t sub68_len = 0U;
 	uint8_t search_band = ZMESH_1905_BAND_5G;
 	size_t p = 0U;
 	struct tp_peer_ctx *peer;
@@ -3716,12 +3767,31 @@ static int tp_process_tlvs(const struct zmesh_mod_host_api *host,
 			   memcmp(v, TPDS_OUI, 3U) == 0) {
 			/* Note: sub=0x68 carries CAP's AL-MAC, never the RE's AL-MAC */
 			has_tp_oui = true;
+			if (v[3] == 0x68U) {
+				sub68 = v;
+				sub68_len = l;
+			}
 		}
 		p += 3U + (size_t)l;
 	}
 
 	if (memcmp(orig_al, host->local_al_mac, 6U) == 0)
 		return was_decrypted ? 1 : 0;
+
+	/*
+	 * Sender announces itself as CAP (its own AL in 0x68): another
+	 * controller or a zmeshd, never an RE. Do not adopt it, and forget a
+	 * peer adopted earlier, so its zmesh-agent's Search / WSC M1 reach the
+	 * standard 1905 registrar instead of the TP-Link engine.
+	 */
+	if (tp_sub68_is_self(sub68, sub68_len, orig_al, src_mac)) {
+		struct tp_wsc_sess *ws = tp_wsc_find_by_src(src_mac, now_ms);
+
+		if (ws)
+			tp_wsc_clear_sess(ws);
+		tp_drop_peer(orig_al, src_mac);
+		return was_decrypted ? 1 : 0;
+	}
 
 	/* Decide if this CMDU belongs to TP-Link module */
 	peer = tp_find_peer(orig_al, src_mac);
@@ -3879,6 +3949,9 @@ static int tplink_on_rx_cmdu(const struct zmesh_mod_host_api *host,
 
 	if (!host || !src_mac || !tlv_buf || tlv_len == 0U)
 		return 0;
+	/* CAP / registrar role only: a zmeshd in agent role is not a TP CAP */
+	if (!host->is_controller)
+		return 0;
 	if (memcmp(src_mac, host->local_al_mac, 6U) == 0)
 		return 0;
 
@@ -3935,7 +4008,12 @@ static void tplink_on_tick(const struct zmesh_mod_host_api *host,
 	size_t i;
 	bool has_active_tp = false;
 
-	if (!host)
+	/*
+	 * CAP discovery, bh_info_inform and RE polling are controller duties.
+	 * An agent-role zmeshd (e.g. on a Lite FTTR slave) sending them makes
+	 * its controller adopt it as a TP-Link RE.
+	 */
+	if (!host || !host->is_controller)
 		return;
 	now_ms = tp_now_ms(host);
 

@@ -414,8 +414,16 @@ bool zmesh_fttr_should_yield(const struct zmesh_fttr_adopt_ctx *fc,
 			(void)snprintf(reason_out, reason_sz, "local zmesh user_disabled=1");
 		return true;
 	}
+	/*
+	 * enabled=0 is also the normal state of an agent: a Lite unit waiting
+	 * for a controller and an adopted FTTR slave both carry enabled=0
+	 * role=agent (zmeshd off, zmesh-agent resident). Only a controller
+	 * switched off yields here.
+	 */
 	if (read_uci_option(fc, "/etc/config/zmesh", "enabled", en, sizeof(en)) &&
-	    strcmp(en, "0") == 0) {
+	    strcmp(en, "0") == 0 &&
+	    !(read_uci_option(fc, "/etc/config/zmesh", "role", role, sizeof(role)) &&
+	      strcmp(role, "agent") == 0)) {
 		if (reason_out && reason_sz > 0U)
 			(void)snprintf(reason_out, reason_sz, "local zmesh enabled=0");
 		return true;

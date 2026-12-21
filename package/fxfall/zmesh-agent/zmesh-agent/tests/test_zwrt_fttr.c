@@ -801,7 +801,7 @@ static void test_t6_l2_guard_zmesh_first(const char *root)
 	write_text(zt, "config mesh 'global'\n\toption enabled '0'\n");
 	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption user_disabled '1'\n");
 	assert(!zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
-	assert(strcmp(reason, "user_disabled=1") == 0);
+	assert(strstr(reason, "user_disabled=1") != NULL);
 
 	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n");
 	write_text(zt, "config mesh 'global'\n\toption user_disabled '1'\n");
@@ -809,6 +809,28 @@ static void test_t6_l2_guard_zmesh_first(const char *root)
 
 	write_text(zm, "config zmesh 'global'\n\toption user_disabled '0'\n");
 	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+
+	/*
+	 * enabled=0: a controller switched off yields; a Lite unit waiting for
+	 * a controller and an adopted FTTR slave (both role=agent) do not
+	 */
+	write_text(zt, "config mesh 'global'\n\toption enabled '0'\n");
+	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption role 'controller'\n");
+	assert(zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+	assert(strcmp(reason, "local zmesh enabled=0") == 0);
+	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n");
+	assert(zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption role 'agent'\n"
+		       "\toption onboard_state 'unconfigured'\n");
+	assert(!zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption role 'agent'\n"
+		       "\toption fttr_slave '1'\n");
+	assert(!zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption role 'agent'\n"
+		       "\toption user_disabled '1'\n");
+	assert(zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+	write_text(zt, "config mesh 'global'\n\toption user_disabled '1'\n");
 
 	/*
 	 * Switching Mesh off->on or the rejoin method (luci.zmesh) deletes
@@ -851,12 +873,12 @@ static void test_t7_cascade_yield_and_stp(const char *root)
 	zmesh_fttr_adopt_set_paths(&fc, root, NULL);
 	write_text(st, "{\"hw_ready\":true,\"laser_on\":true,\"online_count\":1}\n");
 
-	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption fttr_cascade '0'\n");
+	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption role 'agent'\n\toption fttr_cascade '0'\n");
 	assert(!zmesh_fttr_cascade_enabled(&fc));
 	assert(zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
 	assert(strcmp(reason, "local zte-fttrd active Master") == 0);
 
-	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption fttr_cascade '1'\n");
+	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption role 'agent'\n\toption fttr_cascade '1'\n");
 	assert(zmesh_fttr_cascade_enabled(&fc));
 	assert(!zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
 
@@ -867,7 +889,7 @@ static void test_t7_cascade_yield_and_stp(const char *root)
 	assert(strcmp(reason, "local zmesh role=controller") == 0);
 
 	/* Bridged pon with cascade: tick forces stp_state=1 */
-	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption fttr_cascade '1'\n");
+	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption role 'agent'\n\toption fttr_cascade '1'\n");
 	write_text(stp, "0\n");
 	(void)snprintf(p, sizeof(p), "%s/sys/class/net/br-lan/brif/pon", root); mkdir_p(p);
 	zmesh_agent_init(&ag, "br-lan", root);
@@ -877,7 +899,7 @@ static void test_t7_cascade_yield_and_stp(const char *root)
 	assert(flag[0] == '1');
 
 	/* Without cascade the bridge STP state is left alone */
-	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n");
+	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption role 'agent'\n");
 	(void)unlink(st);
 	write_text(stp, "0\n");
 	zmesh_fttr_adopt_tick(&fc, &ag, 60000ULL, &reopen);

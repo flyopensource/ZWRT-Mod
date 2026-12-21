@@ -14,7 +14,7 @@ const mod = new Function('view', 'dom', 'form', 'poll', 'rpc', 'ui', 'L', 'E', '
 // The declared calls live in module scope; reach them through the view's code paths
 // by calling resultBody, and through a re-eval that exposes the vars.
 new Function('view', 'dom', 'form', 'poll', 'rpc', 'ui', 'L', 'E', '_',
-	src.replace(/return view\.extend\(/, 'globalThis.__x = { callClients, callStatus, callRadio, callUpgrade }; return view.extend('))(view, {}, {}, {}, rpc, ui, L, E, s => s);
+	src.replace(/return view\.extend\(/, 'globalThis.__x = { callClients, callStatus, callRadio, callUpgrade, uplinkRow }; return view.extend('))(view, {}, {}, {}, rpc, ui, L, E, s => s);
 const exp = globalThis.__x;
 seen.length = 0;
 exp.callStatus();
@@ -37,5 +37,11 @@ const body2 = flat(mod.resultBody({ ok: false, via: 'mf', partial: true, error: 
 check(body2.includes('MF 只返回了部分终端列表。'), 'resultBody shows partial (no fallback)');
 const body3 = flat(mod.resultBody({ ok: true, via: 'mf', response: {} }));
 check(!body3.includes('部分终端列表'), 'no partial note on a full answer');
+const up = flat(exp.uplinkRow({ reason: 'RECEIVE_OPTICAL_POWER', power: '-23.10',
+	threshold: '-22.00-0.00', time: 1, count: 2 }));
+check(up.includes('收光功率') && up.includes('-23.10 dBm') && up.includes('-22.00-0.00') &&
+	up.includes('共 2 次'), 'uplinkRow: RX reason, power, alarm range, count');
+const up2 = flat(exp.uplinkRow({ reason: 'ODD', count: 1 }));
+check(up2.includes('ODD') && !up2.includes('共'), 'uplinkRow: unknown reason shown raw, no count for 1');
 console.log(fails + ' failure(s)');
 process.exit(fails ? 1 : 0);

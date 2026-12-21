@@ -70,6 +70,7 @@
 #define RP_MAX_SLAVES		32
 #define RP_CONN_IDLE_MS		15000
 #define RP_MAX_ALARMS		32	/* alarm history per slave */
+#define RP_MAX_UPLINK_PON	4	/* uplink_pon reasons per slave */
 #define RP_MAX_PERF		40	/* perf samples per slave (field ids) */
 #define RP_MAX_RAW_EVENT	4096
 #define RP_MAX_PUSHES		16
@@ -160,6 +161,7 @@ struct rp_slave {
 	json_object *sfu_info;	/* FSUList of MF GET_SFU_INFO or ZSCP GET_FSU_INFO */
 	json_object *alarms;	/* history: event 30 and 12 bodies, newest last */
 	json_object *alarms_active; /* ZSCP alarm name -> raised entry */
+	json_object *uplink_pon; /* event 30 AP_UPLINK_PON_EXCEPTION: reason -> last */
 	json_object *perf;	/* event 44: field id -> last sample */
 	json_object *upgrade;
 	json_object *events;	/* id -> last raw body */
@@ -459,6 +461,7 @@ static struct rp_slave *slave_get(const char *mac_str)
 	s->sta = json_object_new_object();
 	s->alarms = json_object_new_array();
 	s->alarms_active = json_object_new_object();
+	s->uplink_pon = json_object_new_object();
 	s->perf = json_object_new_object();
 	s->events = json_object_new_object();
 	s->first_seen = time(NULL);
@@ -1869,6 +1872,73 @@ static void zscp_alarm(struct rp_slave *s, json_object *o)
 	json_object_object_add(s->alarms_active, key, json_object_get(o));
 }
 
+/*
+ * MF alarm (event 30, ID_FTTR_MF_ALARM_S_TO_M). The stock G1615 sends one
+ * name on it: AP_UPLINK_PON_EXCEPTION from cspd's optical power monitor
+ * (OpticalTx/RxpwerControl in sub_2B948), through fttr_trans_mf_alarm and
+ * mf_agent's fttr_alarm_json_create_optical. cJSON_Print text
+ * {"eventName","eventType":"ALARM","timeInterval":"0","parameters":
+ * {"reason":"TRANSMIT_OPTICAL_POWER"|"RECEIVE_OPTICAL_POWER","power":"%.2f",
+ * "threshold":"<low alarm>-<high alarm>"},"sn"}, all values strings, each
+ * from a 64-byte field of cspd's record. One raise per excursion from the
+ * normal state, at most one per hour per slave (cspd's MF window).
+ *
+ * There is no AP_UPLINK_PON_EXCEPTION_CLEAR anywhere in the stock slave, so
+ * this is kept as "last exception seen" per reason, not in alarms_active
+ * (it would never go away). Active and clear stay with the FSU twin that
+ * cspd sends at the same time on event 12 (zscp_alarm). Stock limit: cspd
+ * lets one ZSCP alarm through per 24 h, raise and _CLEAR sharing the same
+ * timestamp, so a FSU _CLEAR within 24 h of the raise is dropped on the
+ * slave and the FSU active entry normally stays.
+ * No clear from polled power either: threshold is always the alarm pair
+ * while a warn threshold may have fired, and resume has hysteresis.
+ * The stock AV5 master only forwards it to the cloud and sends no ack;
+ * neither do we.
+ */
+static void mf_alarm(struct rp_slave *s, json_object *o)
+{
+	const char *name = jstr(o, "eventName"), *v;
+	json_object *p, *e, *old, *c;
+	char reason[64], power[64], thr[64], key[64];
+	int count = 1;
+	char *k;
+
+	if (!name || strcmp(name, "AP_UPLINK_PON_EXCEPTION"))
+		return;
+	if (!json_object_object_get_ex(o, "parameters", &p) ||
+	    !json_object_is_type(p, json_type_object))
+		return;
+	v = jstr(p, "reason");
+	if (!v || !*v)
+		return;
+	snprintf(reason, sizeof(reason), "%s", v);
+	v = jstr(p, "power");
+	snprintf(power, sizeof(power), "%s", v ? v : "");
+	v = jstr(p, "threshold");
+	snprintf(thr, sizeof(thr), "%s", v ? v : "");
+	snprintf(key, sizeof(key), "%s", reason);
+	for (k = key; *k; k++)
+		if (*k >= 'a' && *k <= 'z')
+			*k -= 'a' - 'A';
+	rp_log(LOG_WARNING, "slave %s uplink PON exception: %s power %s dBm (threshold %s)",
+	       s->mac_str, reason, power, thr);
+	if (json_object_object_get_ex(s->uplink_pon, key, &old)) {
+		if (json_object_object_get_ex(old, "count", &c))
+			count = json_object_get_int(c) + 1;
+	} else if (json_object_object_length(s->uplink_pon) >= RP_MAX_UPLINK_PON) {
+		rp_log(LOG_DEBUG, "slave %s uplink PON reason %s not kept: table full",
+		       s->mac_str, key);
+		return;
+	}
+	e = json_object_new_object();
+	json_object_object_add(e, "reason", json_object_new_string(reason));
+	json_object_object_add(e, "power", json_object_new_string(power));
+	json_object_object_add(e, "threshold", json_object_new_string(thr));
+	json_object_object_add(e, "time", json_object_new_int64((int64_t)time(NULL)));
+	json_object_object_add(e, "count", json_object_new_int(count));
+	json_object_object_add(s->uplink_pon, key, e);
+}
+
 /* ZSCP performance data answer (event 44): kept per field id, raw. */
 static void zscp_perf(struct rp_slave *s, const uint8_t *b, size_t len)
 {
@@ -1985,6 +2055,8 @@ static void handle_binary(const uint8_t *p, size_t len, struct in_addr peer,
 				    json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN));
 			if (ev.event == RP_EV_ZSCP_ALARM)
 				zscp_alarm(s, o);
+			else
+				mf_alarm(s, o);
 			json_object_object_add(o, "event", json_object_new_int((int)ev.event));
 			json_object_object_add(o, "time", json_object_new_int64((int64_t)time(NULL)));
 			slave_notify(s, "slave.alarm", o);
@@ -2750,6 +2822,7 @@ static void add_slave_summary(struct rp_slave *s)
 	blobmsg_add_u8(&bb, "mf", slave_supports(s, RP_EV_MF_CMDREQ));
 	blobmsg_add_u8(&bb, "zscp", slave_supports(s, RP_EV_ZSCP_OPEREQ));
 	blobmsg_add_u32(&bb, "alarms_active", (uint32_t)json_object_object_length(s->alarms_active));
+	blobmsg_add_u32(&bb, "uplink_pon", (uint32_t)json_object_object_length(s->uplink_pon));
 }
 
 enum { A_MAC, A_CMD, A_PARAMS, A_PATH, A_AUTOREBOOT, A_EVENT, A_HEX, A_STATE,
@@ -2873,6 +2946,7 @@ static int u_info(struct ubus_context *ctx, struct ubus_object *obj,
 	}
 	blobmsg_add_json_element(&bb, "alarms_active", act);
 	json_object_put(act);
+	blobmsg_add_json_element(&bb, "uplink_pon", s->uplink_pon);
 	blobmsg_add_json_element(&bb, "perf", s->perf);
 	if (s->upgrade)
 		blobmsg_add_json_element(&bb, "upgrade", s->upgrade);
@@ -3805,6 +3879,7 @@ static void slave_free(struct rp_slave *s)
 	jset(&s->sfu_info, NULL);
 	jset(&s->alarms, NULL);
 	jset(&s->alarms_active, NULL);
+	jset(&s->uplink_pon, NULL);
 	jset(&s->perf, NULL);
 	jset(&s->upgrade, NULL);
 	jset(&s->events, NULL);

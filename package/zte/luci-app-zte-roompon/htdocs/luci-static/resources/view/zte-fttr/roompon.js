@@ -105,6 +105,20 @@ function badge(state, yes, no, unknown) {
 	}, state === true ? yes : state === false ? no : unknown);
 }
 
+var UPLINK_REASONS = { TRANSMIT_OPTICAL_POWER: '发光功率', RECEIVE_OPTICAL_POWER: '收光功率' };
+
+/* One event-30 AP_UPLINK_PON_EXCEPTION entry: { reason, power, threshold, time, count }. */
+function uplinkRow(u) {
+	u = u || {};
+	return E('tr', { 'class': 'tr' }, [
+		E('td', { 'class': 'td left', 'style': 'width:30%' },
+			UPLINK_REASONS[u.reason] || u.reason || '-'),
+		E('td', { 'class': 'td left' }, (u.power ? u.power + ' dBm' : '-') +
+			' · 告警范围 ' + (u.threshold || '-') + ' dBm · ' + fmtTime(u.time) +
+			(u.count > 1 ? ' · 共 ' + u.count + ' 次' : ''))
+	]);
+}
+
 function errText(err) {
 	if (err && err.message)
 		return err.message;
@@ -230,6 +244,8 @@ return view.extend({
 				]);
 			});
 			var active = info.alarms_active || [];
+			var uplinkPon = info.uplink_pon || {};
+			var uplinkKeys = Object.keys(uplinkPon);
 			var history = (info.alarms || []).slice(-10).reverse();
 			var perf = info.perf || {};
 			var perfKeys = Object.keys(perf);
@@ -269,6 +285,15 @@ return view.extend({
 						E('td', { 'class': 'td left' }, JSON.stringify(a.parameters || {}))
 					]);
 				})) : E('p', {}, '无'),
+				uplinkKeys.length ? E('h4', {}, '上行光口异常（最近一次）') : '',
+				uplinkKeys.length ? E('p', {}, [
+					'原厂从光猫只上报、不发恢复，这里仅供参考；阈值是告警阈值范围。 ',
+					btn('查询当前光功率', function() { self.showResult('上行光路', callPonInfo(mac)); },
+						!any, null)
+				]) : '',
+				uplinkKeys.length ? E('table', { 'class': 'table' }, uplinkKeys.map(function(k) {
+					return uplinkRow(uplinkPon[k]);
+				})) : '',
 				history.length ? E('details', {}, [
 					E('summary', {}, '告警记录（MF 与 ZSCP，最近 ' + history.length + ' 条）'),
 					E('table', { 'class': 'table' }, history.map(function(a) {
@@ -549,6 +574,7 @@ return view.extend({
 				E('td', { 'class': 'td' }, [
 					badge(!!s.online, '在线', '离线'),
 					s.alarms_active ? [ ' ', badge(null, '', '', s.alarms_active + ' 告警') ] : '',
+					s.uplink_pon ? [ ' ', badge(null, '', '', '上行光口异常') ] : '',
 					E('br'),
 					s.registered ? '注册 ' + fmtAge(s.since) : '未注册', E('br'),
 					s.last_seen != null ? '上次通信 ' + fmtAge(s.last_seen) + '前' : '', E('br'),

@@ -1,0 +1,42 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: hold np_ind_lock while mcode_restore rewrites PPU code
+
+zx279133_ppu_mcode_restore() unhooks zfp-mcast-route, takes the 4-Bulk
+DDR miss chain out and restores the tunnel RX hash words without
+np_ind_lock. The TCF/WOE_SCH helpers called from mt76 use the same
+indirect access and only take np_ind_lock; they still see
+hardware_prepared set during restore (it is cleared after np_restore()).
+Hold np_ind_lock over those three blocks, as
+zx279133_np_mcast_route_set_locked() and zfp-6in4 do. The FTTR block
+before them stays outside: fttr_up_lock nests outside np_ind_lock, and
+ppu_sqm_hooks_set() takes np_ind_lock itself.
+
+Compile check only; not run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -11595,6 +11595,14 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+ 		}
+ 		zx279133_pps_agclk_put(eth, fttr_gate);
+ 	}
++	/*
++	 * The rest rewrites PPU instruction RAM through the same indirect
++	 * registers as the TCF/WOE_SCH helpers, which only take np_ind_lock
++	 * (and still see hardware_prepared set here). Hold it, as
++	 * zx279133_np_mcast_route_set_locked() and zfp-6in4 do. Taken after
++	 * the fttr block above: fttr_up_lock nests outside np_ind_lock.
++	 */
++	mutex_lock(&eth->np_ind_lock);
+ 	if (eth->mroute_hooked || eth->mroute_loaded) {
+ 		u32 gate = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
+ 
+@@ -11650,6 +11658,7 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+ 				ZX279133_PPU_TUN_CLASS_WORDS);
+ 		zx279133_pps_agclk_put(eth, gate);
+ 	}
++	mutex_unlock(&eth->np_ind_lock);
+ 	WRITE_ONCE(eth->ppu_tun_ext_active, false);
+ 	WRITE_ONCE(eth->ppu_tun_classify_active, false);
+ 	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));

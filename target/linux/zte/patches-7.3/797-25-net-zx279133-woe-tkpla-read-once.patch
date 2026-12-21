@@ -1,0 +1,171 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: woe: collect TKPLA before the rings go off, use every record once
+
+A reload of mt7996e on a G100P put 1632 WOE1 TX buffers into the BP ring a
+second time. The free count then wrapped (912 instead of 15664 free entries),
+the same buffer could carry two frames at once, and only a reboot cleared it.
+
+The Wi-Fi drivers call woe_enable(i, 0) for the bands and woe_ser_reset_tx(i)
+after that. With the TX rings off, WOE restarts the shared TKPLA_WRP and the
+token read index of the bands at 0. woe_ser_reset_tx() of the first band then
+drained TKPLA from the old software index (2464) to the end of the ring: 1632
+records of the previous lap. That gave 1632 idle tokens a buffer. When the
+second band compared its token index (2464) with the restarted one (0), it took
+every token from there to the end of the ring as in flight, and "reclaimed"
+the 1632 buffers although they were free.
+
+It depends on the traffic, not on timing: it needs fewer than 4096 tokens used
+since the last reset, and more before it. With more tokens used, the old
+records name tokens that the comparison does not touch.
+
+- woe_enable(i, 0): drain TKPLA and read the token index of every port before
+  the ring goes off, then follow the restarted TKPLA_WRP. Stock np.ko has the
+  same order: _woe_ser_reset_tx() and woe_power_down() call
+  woe_update_token_bufferaddr_map_from_tkplaRing() before they disable any
+  ring.
+- Clear buf_cnt of each record once it is used, so a drain with a wrong index
+  counts tkpla_err and never returns a buffer.
+- Buffers WOE took after the last drain used to be lost at a reset, because
+  the restarted indexes hid them. They are reclaimed now.
+
+This is one place for mt7996e and mt7915e, unload and L1 SER: all four turn
+the ring off before they clear its pointers. ZX279132 is not affected.
+
+A host model running the driver functions gives the bp_wr values of the four
+bench reloads (9199, 13295, 12342) before this change, and no duplicate and no
+lost buffer after it. Not run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -992,6 +992,14 @@
+ 		smp_wmb();
+ 		WRITE_ONCE(p->token_pa_valid[idx], 1U);
+ next_entry:
++		/*
++		 * Take each record once. WOE restarts WRP at 0 when the TX
++		 * rings go off; a drain that still holds the old rdp would
++		 * walk the records of the previous lap up to the ring end, and
++		 * buffers that are already back in the BP ring would be
++		 * returned again. The writel() of RDP below orders this.
++		 */
++		WRITE_ONCE(ring[rdp].buf_cnt, 0U);
+ 		drained++;
+ 		if (++rdp >= ZTE_WOE_TKPLA_DEPTH)
+ 			rdp = 0;
+@@ -1011,6 +1019,25 @@
+ 		;
+ }
+ 
++/* Follow a TKPLA_WRP that the hardware has restarted; drain the ring first */
++static void zte_woe_133_resync_tkpla(struct zte_woe_dev *w)
++{
++	unsigned long flags;
++	u32 raw_wrp;
++
++	if (zte_woe_is_132(w) || !w->tkpla_initialized)
++		return;
++
++	spin_lock_irqsave(&w->tkpla_lock, flags);
++	raw_wrp = readl(w->base + ZX133_WOE_TKPLA_WRP);
++	if (likely(raw_wrp < ZTE_WOE_TKPLA_DEPTH)) {
++		w->tkpla_rdp = raw_wrp;
++		writel(raw_wrp, w->base + ZX133_WOE_TKPLA_WRP_UPD);
++		writel(raw_wrp, w->base + ZX133_WOE_TKPLA_RDP);
++	}
++	spin_unlock_irqrestore(&w->tkpla_lock, flags);
++}
++
+ static void zte_woe_133_tkpla_tasklet_fn(struct tasklet_struct *t)
+ {
+ 	struct zte_woe_dev *w = from_tasklet(w, t, tkpla_tasklet);
+@@ -1295,6 +1322,27 @@
+ 	}
+ }
+ 
++/*
++ * Take over what WOE has reported so far, for every port: the TKPLA ring is
++ * shared, and TKPLA_WRP and TOK_RD restart at 0 once the TX rings are off.
++ */
++static void zte_woe_133_tx_collect(struct zte_woe_dev *w)
++{
++	unsigned long flags;
++	u32 i;
++
++	zte_woe_133_drain_tkpla_all(w);
++	for (i = 0; i < w->soc->num_ports; i++) {
++		struct zte_woe_port_ctx *p = &w->ports[i];
++
++		if (!READ_ONCE(p->initialized) || !p->bp_133_seeded)
++			continue;
++		spin_lock_irqsave(&p->tx_lock, flags);
++		zte_woe_sync_tok_in_flight_locked(w, p);
++		spin_unlock_irqrestore(&p->tx_lock, flags);
++	}
++}
++
+ static void zte_woe_rx_recycle_tasklet_fn(struct tasklet_struct *t)
+ {
+ 	struct zte_woe_port_ctx *p = from_tasklet(p, t, rx_recycle_tasklet);
+@@ -2973,15 +3021,24 @@
+ 		unsigned long hflags;
+ 		u32 v;
+ 		bool any_still_on = false;
++		bool tx_running = false;
+ 		unsigned int i;
+ 
+ 		if (enable && w->tcf_pending && !READ_ONCE(w->tcf_active))
+ 			zte_woe_133_tcf_activate_locked(w);
+ 
++		/* as np.ko _woe_ser_reset_tx(): TKPLA first, then the ring */
++		if (!enable)
++			zte_woe_133_tx_collect(w);
++
+ 		WRITE_ONCE(p->enabled, !!enable);
+ 		for (i = 0; i < w->soc->num_ports; i++) {
+-			if (READ_ONCE(w->ports[i].enabled))
+-				any_still_on = true;
++			if (!READ_ONCE(w->ports[i].enabled))
++				continue;
++			any_still_on = true;
++			if (!(readl(w->base + ZX133_WOE_TX_SER_MODE) &
++			      BIT(zte_woe_133_ring(i))))
++				tx_running = true;
+ 		}
+ 
+ 		spin_lock_irqsave(&w->hw_reg_lock, hflags);
+@@ -3037,7 +3094,12 @@
+ 			val &= ~(ZTE_WOE_CTRL_ENABLE | ZTE_WOE_CTRL_TX_EN |
+ 				 ZTE_WOE_CTRL_RX_EN);
+ 		writel(val, w->base + ZX133_WOE_CTRL);
++		(void)readl(w->base + ZX133_WOE_CTRL);
+ 		spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
++
++		/* a port that still sends has records we may not skip */
++		if (!enable && !tx_running)
++			zte_woe_133_resync_tkpla(w);
+ 	}
+ 	mutex_unlock(&w->lock);
+ 
+@@ -3332,19 +3394,7 @@
+ 	 * resync software w->tkpla_rdp after releasing tx_lock so the next
+ 	 * band's drain does not replay stale historical TKPLA entries.
+ 	 */
+-	if (!zte_woe_is_132(w) && w->tkpla_initialized) {
+-		unsigned long tflags;
+-		u32 raw_wrp;
+-
+-		spin_lock_irqsave(&w->tkpla_lock, tflags);
+-		raw_wrp = readl(w->base + ZX133_WOE_TKPLA_WRP);
+-		if (likely(raw_wrp < ZTE_WOE_TKPLA_DEPTH)) {
+-			w->tkpla_rdp = raw_wrp;
+-			writel(raw_wrp, w->base + ZX133_WOE_TKPLA_WRP_UPD);
+-			writel(raw_wrp, w->base + ZX133_WOE_TKPLA_RDP);
+-		}
+-		spin_unlock_irqrestore(&w->tkpla_lock, tflags);
+-	}
++	zte_woe_133_resync_tkpla(w);
+ 
+ 	return 0;
+ }

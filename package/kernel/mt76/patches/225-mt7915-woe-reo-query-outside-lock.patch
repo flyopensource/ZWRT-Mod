@@ -1,0 +1,71 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] mt7915: woe: sample the HW reorder state before reo->lock
+
+- mt7915_woe_reo_scan_sta() ran up to 8 zte_woe_ba_query() calls per
+  station under spin_lock_bh(&reo->lock). Each query reads the NPU reorder
+  IND registers with two readl_poll_timeout_atomic(1 us, 1000 us), so a
+  hardware that does not answer kept BH off and reo->lock (also taken by
+  the flag 9/11 trap path in softirq) held for up to 16 ms per station.
+- Take the samples before the lock, for every TID with a BA session that
+  is not in SW reorder, and run the verdict under the lock on them. A TID
+  whose session changed since its sample (other mt76_rx_tid) is skipped
+  until the next scan, so a stale sample never judges a new session.
+- The queries in reo_finish() and reo_to_hw() (one per state change) stay
+  under the lock.
+
+Compile check only (-Werror, no warnings); not run on a device.
+--- a/mt7915/zte_woe.c
++++ b/mt7915/zte_woe.c
+@@ -2994,8 +2994,9 @@ static void mt7915_woe_reo_scan_sta(struct mt7915_zte_woe_ctx *ctx,
+ 	struct mt7915_dev *dev = ctx->dev;
+ 	unsigned long now = mt7915_woe_reo_now();
+ 	unsigned long win = msecs_to_jiffies(zte_woe_desync_ms);
+-	u8 moved = 0, stuck = 0;
+-	int vport, ret[8];
++	struct mt76_rx_tid *aggr_at[8] = {};
++	u8 moved = 0, stuck = 0, sampled = 0;
++	int vport, ret[8], qret[8];
+ 	u32 air[8] = {};
+ 	u16 cur[8] = {};
+ 	u8 tid, t;
+@@ -3004,6 +3005,27 @@ static void mt7915_woe_reo_scan_sta(struct mt7915_zte_woe_ctx *ctx,
+ 	if (vport < 16)
+ 		return;
+ 
++	/*
++	 * zte_woe_ba_query() polls the NPU reorder IND registers with
++	 * readl_poll_timeout_atomic() (up to 2 x 1 ms when the hardware does
++	 * not answer). Take the samples before reo->lock, so that neither
++	 * the lock (the flag 9/11 trap path takes it in softirq) nor BH is
++	 * held across up to 8 queries; the verdict below runs under the lock
++	 * on these samples. A TID whose BA session changed since its sample
++	 * (other mt76_rx_tid) is left for the next scan.
++	 */
++	for (tid = 0; tid < 8U; tid++) {
++		qret[tid] = -ENOENT;
++		aggr_at[tid] = rcu_dereference(wcid->aggr[tid]);
++		if (!aggr_at[tid] ||
++		    (!READ_ONCE(zte_woe_reorder_heal) && !zte_woe_desync_ms) ||
++		    test_bit(tid, &wcid->zte_sw_reorder))
++			continue;
++		qret[tid] = zte_woe_ba_query(wcid->idx, (u8)vport, tid, NULL,
++					     &cur[tid]);
++		sampled |= BIT(tid);
++	}
++
+ 	spin_lock_bh(&reo->lock);
+ 	for (tid = 0; tid < 8U; tid++) {
+ 		struct mt7915_woe_reo_tid *st = &reo->tid[wcid->idx * 8U + tid];
+@@ -3023,8 +3045,10 @@ static void mt7915_woe_reo_scan_sta(struct mt7915_zte_woe_ctx *ctx,
+ 		/* diagnostics-only baseline: no BAID polling, no WTBL reads */
+ 		if (!READ_ONCE(zte_woe_reorder_heal) && !zte_woe_desync_ms)
+ 			continue;
+-		ret[tid] = zte_woe_ba_query(wcid->idx, (u8)vport, tid, NULL,
+-					    &cur[tid]);
++		if (!(sampled & BIT(tid)) ||
++		    rcu_access_pointer(wcid->aggr[tid]) != aggr_at[tid])
++			continue;
++		ret[tid] = qret[tid];
+ 		if (ret[tid] == -ENOENT) {
+ 			/* BA session without BAID: frames would go unordered */
+ 			if (ctx->reorder_ready && READ_ONCE(zte_woe_reorder_heal)) {

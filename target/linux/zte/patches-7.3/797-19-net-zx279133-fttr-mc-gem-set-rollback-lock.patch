@@ -1,0 +1,97 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: fttr: set and roll back fttr_mc_gem under datapath_lock
+
+fttr_mc_gem_store() saved the old value, wrote the new one, called
+zx279133_fttr_mc_gem_sync() and put the old value back when that failed.
+Only the sync in the middle held datapath_lock. With two writers, one of
+them failing, the rollback could overwrite the value the other had just
+programmed, and a bring-up could pick up a value that was about to be
+rolled back. fttr_mc_gem then no longer matched fttr_mcgem_active until
+the next write.
+
+Do all of it in zx279133_fttr_mc_gem_set() under datapath_lock, which
+the sync needs anyway and the bring-up holds. No new lock and no new
+lock order.
+
+The race was reported and fixed with a separate mutex in
+vhu231/ZWRT-Mod PR 7.
+
+Compile check only; not run on a device.
+
+Co-authored-by: danbao <4090783+danbao@users.noreply.github.com>
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-fttr.c
++++ b/drivers/net/ethernet/zte/zx279133-fttr.c
+@@ -1750,7 +1750,7 @@ static ssize_t fttr_mc_gem_store(struct device *dev,
+ 				 const char *buf, size_t count)
+ {
+ 	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
+-	u16 gem, prev;
++	u16 gem;
+ 	int ret;
+ 
+ 	if (!capable(CAP_NET_ADMIN))
+@@ -1762,11 +1762,7 @@ static ssize_t fttr_mc_gem_store(struct device *dev,
+ 		return ret;
+ 	if (gem && gem != ZX279133_ZX201_FTTR_MC_GEM && gem != 0x0fffU)
+ 		return -EINVAL;
+-	prev = READ_ONCE(eth->fttr_mc_gem);
+-	WRITE_ONCE(eth->fttr_mc_gem, gem);
+-	ret = zx279133_fttr_mc_gem_sync(eth);
+-	if (ret)
+-		WRITE_ONCE(eth->fttr_mc_gem, prev);
++	ret = zx279133_fttr_mc_gem_set(eth, gem);
+ 	return ret ? ret : count;
+ }
+ static DEVICE_ATTR_RW(fttr_mc_gem);
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -8815,7 +8815,7 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
+ 				return ret;
+ 		}
+ 		WRITE_ONCE(eth->fttr_hp_loaded, hp_ok);
+-		/* Inert until zx279133_fttr_mc_gem_sync() hooks PC 11325. */
++		/* Inert until zx279133_fttr_mc_gem_sync_locked() hooks PC 11325. */
+ 		eth->fttr_mcgem_loaded = false;
+ 		eth->fttr_mcgem_active = 0;
+ 		if (!zx279133_ppu_check_idle_range(fw, ZFP_FTTR_MCGEM_PC,
+@@ -9173,15 +9173,23 @@ static int zx279133_fttr_mc_gem_sync_locked(struct zx279133_eth *eth)
+ 	return ret;
+ }
+ 
+-int zx279133_fttr_mc_gem_sync(struct zx279133_eth *eth)
++/*
++ * Change the multicast GEM and put the old one back if the PPU did not take
++ * it. All under datapath_lock: neither a second writer nor a bring-up may see
++ * a value that is about to be rolled back.
++ */
++int zx279133_fttr_mc_gem_set(struct zx279133_eth *eth, u16 gem)
+ {
+ 	int ret = 0;
++	u16 prev;
+ 
+-	if (!eth->companion_fttr)
+-		return 0;
+ 	mutex_lock(&eth->datapath_lock);
+-	if (eth->hardware_prepared)
++	prev = eth->fttr_mc_gem;
++	WRITE_ONCE(eth->fttr_mc_gem, gem);
++	if (eth->companion_fttr && eth->hardware_prepared)
+ 		ret = zx279133_fttr_mc_gem_sync_locked(eth);
++	if (ret)
++		WRITE_ONCE(eth->fttr_mc_gem, prev);
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;
+ }
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -2267,7 +2267,7 @@ bool zx279133_pon_rx_is_echo(struct zx279133_eth *eth,
+ 			     const struct sk_buff *skb);
+ u16 zx279133_fttr_rx_no_gem(struct zx279133_eth *eth, const u8 *sa, u16 vid);
+ int zx279133_fttr_up_hw_sync(struct zx279133_eth *eth);
+-int zx279133_fttr_mc_gem_sync(struct zx279133_eth *eth);
++int zx279133_fttr_mc_gem_set(struct zx279133_eth *eth, u16 gem);
+ int zx279133_np_mcast_route_set_locked(struct zx279133_eth *eth, const u8 *mac);
+ void zx279133_fttr_flush_onu(struct zx279133_eth *eth, u8 onu_id);
+ u32 zx279133_fttr_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,

@@ -1,0 +1,64 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: read the reorder diag table with one lock hold per BAID
+
+zx279133_np_reorder_diag_snap(), behind the zx279133_reorder debugfs
+file, held wifi_reorder_lock with BH off over the indirect reads of all
+the BAIDs it dumps. Each BAID needs up to four polls of 1 ms, so with an
+engine that does not answer one read of the file could keep BH off for
+up to 128 ms (32 BAIDs), and zx279133_np_reorder_bar_ssn_sync() got
+-EBUSY for the whole time.
+
+Take the lock and the gate for one BAID at a time, with a
+cond_resched() in between, as zx279133_wifi_reo_read() already does for
+the zx279133_wifi_reorder file. The reorder state is checked again after
+each lock; a BAID that can no longer be read shows e=-19. The only
+caller is the debugfs show function, which may sleep.
+
+Taken from vhu231/ZWRT-Mod PR 7 and changed to check max_baids again and
+to report the BAIDs that were not read.
+
+Compile check only; not run on a device.
+
+Co-authored-by: danbao <4090783+danbao@users.noreply.github.com>
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -7843,16 +7843,35 @@ void zx279133_np_reorder_diag_snap(struct zx279133_eth *eth,
+ 			mask |= BIT_ULL(b);
+ 	}
+ 	snap->read_mask = mask;
++	zx279133_reorder_gate_exit(eth, saved_gate);
++	spin_unlock_bh(&eth->wifi_reorder_lock);
++
++	/*
++	 * Each BAID takes up to four 1 ms polls when the indirect engine does
++	 * not answer. Drop the lock (and BH) between BAIDs, so NAPI and the BA
++	 * work are not held off for the whole table.
++	 */
+ 	for (b = 0; b < cap; b++) {
+ 		if (!(mask & BIT_ULL(b)))
+ 			continue;
++		cond_resched();
++		spin_lock_bh(&eth->wifi_reorder_lock);
++		if (!READ_ONCE(eth->hardware_prepared) ||
++		    !eth->wifi_reorder_enabled ||
++		    b >= eth->wifi_reorder_max_baids) {
++			spin_unlock_bh(&eth->wifi_reorder_lock);
++			snap->hw[b].t0_err = -ENODEV;
++			snap->hw[b].t4_err = -ENODEV;
++			continue;
++		}
++		saved_gate = zx279133_reorder_gate_enter(eth);
+ 		snap->hw[b].t0_err = (s8)__zx279133_np_reorder_ind_read_atomic(
+ 			eth, 0U, (u16)b, &snap->hw[b].t0_d0, &snap->hw[b].t0_d1);
+ 		snap->hw[b].t4_err = (s8)__zx279133_np_reorder_ind_read_atomic(
+ 			eth, 4U, (u16)b, &snap->hw[b].t4_d0, &snap->hw[b].t4_d1);
++		zx279133_reorder_gate_exit(eth, saved_gate);
++		spin_unlock_bh(&eth->wifi_reorder_lock);
+ 	}
+-	zx279133_reorder_gate_exit(eth, saved_gate);
+-	spin_unlock_bh(&eth->wifi_reorder_lock);
+ }
+ #endif
+ 

@@ -1919,6 +1919,32 @@ static void host_prune_node_clients(void *host_ctx, const uint8_t node_al[6],
 	}
 }
 
+static void host_drop_client(void *host_ctx, const uint8_t node_al[6],
+			     const uint8_t sta_mac[6], uint8_t source_mask)
+{
+	struct zmeshd_state *st = (struct zmeshd_state *)host_ctx;
+	int idx;
+	uint8_t c;
+
+	if (!st || !node_al || !sta_mac)
+		return;
+	idx = find_node_idx(st, node_al);
+	if (idx < 0)
+		return;
+	for (c = 0U; c < st->node_client_cnt[idx]; ++c) {
+		struct zmesh_remote_sta *sta = &st->node_clients[idx][c];
+
+		if (memcmp(sta->info.mac, sta_mac, 6U) != 0)
+			continue;
+		if ((sta->source_mask & source_mask) == 0U)
+			return;
+		st->node_client_cnt[idx]--;
+		memmove(sta, sta + 1,
+			(size_t)(st->node_client_cnt[idx] - c) * sizeof(*sta));
+		return;
+	}
+}
+
 static uint16_t host_next_mid(void *host_ctx)
 {
 	struct zmeshd_state *st = (struct zmeshd_state *)host_ctx;
@@ -1957,6 +1983,7 @@ static void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *h
 	host->find_node = host_find_node;
 	host->report_client = host_report_client;
 	host->prune_node_clients = host_prune_node_clients;
+	host->drop_client = host_drop_client;
 	host->next_mid = host_next_mid;
 	host->get_node_cred = host_get_node_cred;
 	host->is_node_unbound = host_is_node_unbound;

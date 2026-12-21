@@ -39,6 +39,7 @@ extern "C" {
  *     mgmt_only                        v3
  *     fttr_master                      v3
  *     mesh_enabled                     v3
+ *     drop_client                      v3
  *
  * validate_desc() refuses every other version: zmeshd reads the v3 ops out
  * of the module, and a v3 module reads the v3 host fields.
@@ -210,6 +211,12 @@ struct zmesh_mod_host_api {
 	bool           mgmt_only;
 	bool           fttr_master;
 	bool           mesh_enabled;
+	/*
+	 * v3: the station left the node: forget it there if one of source_mask
+	 * reported it. No roam, nothing is sent.
+	 */
+	void (*drop_client)(void *host_ctx, const uint8_t node_al[6],
+			    const uint8_t sta_mac[6], uint8_t source_mask);
 };
 
 /*

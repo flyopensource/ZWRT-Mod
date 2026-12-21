@@ -37,7 +37,7 @@ static struct zmesh_mod_host_api host;
 static struct zmesh_node_ir nodes[8];
 static size_t n_nodes;
 static bool admit = true;
-static int n_clients;
+static int n_clients, n_drops, n_prunes;
 
 static uint64_t now_ms(void)
 {
@@ -82,6 +82,20 @@ static void h_client(void *ctx, const uint8_t al[6], const struct zmesh_client_i
 	(void)ctx; (void)al;
 	if (c->source_bit == ZMESH_CLI_SRC_OEM_WIFI && c->signal_dbm == -55)
 		n_clients++;
+}
+
+static void h_drop(void *ctx, const uint8_t al[6], const uint8_t sta[6], uint8_t mask)
+{
+	(void)ctx; (void)al;
+	if ((mask & ZMESH_CLI_SRC_OEM_WIFI) && sta[0] == 0xa1)
+		n_drops++;
+}
+
+static void h_prune(void *ctx, const uint8_t al[6], uint8_t mask, uint64_t min_seen)
+{
+	(void)ctx; (void)al;
+	if ((mask & ZMESH_CLI_SRC_OEM_WIFI) && min_seen == UINT64_MAX)
+		n_prunes++;
 }
 
 /* one zmeshd loop round: module fds polled, then dispatched */
@@ -193,6 +207,10 @@ static const char STA[] =
 	"{\"rpcMethod\":\"Post\",\"parameter\":{\"CmdType\":\"ROOMPON_SLAVE_REPORT_STA_INFO\","
 	"\"MAC\":\"a1a2a3a4a5a6\",\"Ifoffline\":\"false\",\"ParentMac\":\"0011223344aa\","
 	"\"Interface\":\"wlan0\",\"PowerLevel\":\"-55\"}}";
+
+static const char STA_OFF[] =
+	"{\"rpcMethod\":\"Post\",\"parameter\":{\"CmdType\":\"ROOMPON_SLAVE_REPORT_STA_INFO\","
+	"\"MAC\":\"a1a2a3a4a5a6\",\"Ifoffline\":\"true\",\"ParentMac\":\"0011223344aa\"}}";
 
 static const uint8_t SLAVE[6] = { 0x00, 0x11, 0x22, 0x33, 0x44, 0xaa };
 
@@ -406,6 +424,56 @@ static void t_register_and_nodes(void)
 	pump(200);
 }
 
+/*
+ * A station is reported to its node once per STA_INFO, not every tick: a
+ * repeated report takes it from the AP it moved to (zmeshd deauthenticates
+ * it there). It is dropped when it leaves or the slave goes silent.
+ */
+static void t_station_edges(void)
+{
+	int i;
+
+	admit = true;
+	n_clients = n_drops = n_prunes = 0;
+	CHECK(post(STA) == 0);
+	for (i = 0; i < 5; i++)
+		zte_roompon_tick(&host, nodes, n_nodes);
+	CHECK(n_clients == 1 && n_drops == 0);
+	CHECK(post(STA) == 0);
+	zte_roompon_tick(&host, nodes, n_nodes);
+	CHECK(n_clients == 2);
+	CHECK(post(STA_OFF) == 0);
+	for (i = 0; i < 3; i++)
+		zte_roompon_tick(&host, nodes, n_nodes);
+	CHECK(n_clients == 2 && n_drops == 1);
+	/* the node is new to zmeshd: its stations are reported again, once */
+	CHECK(post(STA) == 0);
+	zte_roompon_tick(&host, nodes, n_nodes);
+	n_nodes = 0;
+	n_clients = 0;
+	for (i = 0; i < 3; i++)
+		zte_roompon_tick(&host, nodes, n_nodes);
+	CHECK(n_nodes == 1 && n_clients == 1);
+
+	/* silent slave: its clients go, and do not come back by themselves */
+	write_conf(CONF(",\"offline_timeout\":\"10\""));
+	pump(50);
+	CHECK(post(STA) == 0);
+	zte_roompon_tick(&host, nodes, n_nodes);
+	pump(11500);	/* 10 s is the shortest it takes */
+	n_clients = n_prunes = 0;
+	for (i = 0; i < 3; i++)
+		zte_roompon_tick(&host, nodes, n_nodes);
+	CHECK(n_prunes == 1 && n_clients == 0);
+	call("{\"op\":\"list\"}");
+	CHECK(num("clients") == 0);
+	write_conf(CONF(""));
+	pump(50);
+	CHECK(post(CAP) == 0 && post(BR0) == 0);
+	zte_roompon_tick(&host, nodes, n_nodes);
+	CHECK(n_clients == 0);
+}
+
 static void t_tickets(void)
 {
 	long tk[20];
@@ -519,6 +587,8 @@ int main(void)
 	host.find_or_add_node = h_add;
 	host.peer_admitted = h_admitted;
 	host.report_client = h_client;
+	host.drop_client = h_drop;
+	host.prune_node_clients = h_prune;
 	host.mgmt_only = true;
 	host.now_ms = now_ms();
 
@@ -526,6 +596,7 @@ int main(void)
 	t_flood();
 	t_register_and_nodes();
 	t_state_mode();
+	t_station_edges();
 	t_tickets();
 	t_unbind();
 	zte_roompon_shutdown();

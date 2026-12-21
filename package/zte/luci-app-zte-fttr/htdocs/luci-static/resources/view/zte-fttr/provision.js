@@ -86,12 +86,14 @@ return view.extend({
 				return E('option', { 'value': o[0], 'selected': cur === o[0] ? 'selected' : null }, o[1]);
 			});
 		};
-		var laSel = E('select', { 'class': 'zfttr-select' }, mkOpts([
+		/* An unknown value in uci must not show, and be saved, as "off" */
+		var laSel = E('select', { 'class': 'zfttr-select' }, mkOpts((loidMode === 'invalid' ?
+			[ ['invalid', '（当前设置无效，请重新选择）'] ] : []).concat([
 			['legacy', '关闭（只按 SN 准入，默认）'],
 			['loid', '校验 LOID'],
 			['loid_pw', '校验 LOID 和密码'],
 			['accept_any', '不比对 LOID，读到即放行']
-		], loidMode));
+		]), loidMode));
 		var lpSel = E('select', { 'class': 'zfttr-select' }, mkOpts([
 			['ct_fttr', '电信 FTTR 预设（LOID subGateway，密码 0000000000）'],
 			['custom', '自定义 LOID 与密码']

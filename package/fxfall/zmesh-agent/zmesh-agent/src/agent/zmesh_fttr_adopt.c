@@ -1546,7 +1546,9 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 		/* netifd may only now have put pon into br-lan (after the hook gave up) */
 		(void)zmesh_fttr_sync_l2br(fc);
 		ensure_cascade_stp(fc);
-		if (ag->controller_pinned && has_valid_bridge_ipv4(fc)) {
+		/* A stale pin is from before this adoption: not proof of a path */
+		if (ag->controller_pinned && !ag->controller_pin_stale &&
+		    has_valid_bridge_ipv4(fc)) {
 			(void)unlink(pend);
 			fc->state = ZMESH_FTTR_ST_ADOPTED;
 			/* A later un-bridge must earn a fresh Controller reply */

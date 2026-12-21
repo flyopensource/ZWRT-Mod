@@ -85,6 +85,7 @@ struct zmesh_agent_ctx {
 	bool                                  controller_pinned;
 	bool                                  controller_pin_stale; /* another MAC may take over */
 	uint64_t                              controller_seen_ms;   /* last frame from controller_mac */
+	bool                                  controller_new;       /* took over, no config from it yet */
 	bool                                  configured;
 	bool                                  verbose;
 	char                                  lan_bridge[16];
@@ -179,6 +180,10 @@ zmesh_err_t zmesh_agent_rollback(struct zmesh_agent_ctx *ag, uint32_t tx_id,
 void        zmesh_agent_tick(struct zmesh_agent_ctx *ag, uint64_t now_ms);
 /* Let the next AP-Autoconfig Response/Renew replace the pinned controller */
 void        zmesh_agent_expire_controller_pin(struct zmesh_agent_ctx *ag);
+/* No longer an agent (yield): expire the pin and forget that we are configured */
+void        zmesh_agent_release_controller(struct zmesh_agent_ctx *ag);
+/* Whether to send AP-Autoconfig Search: no config yet, or not from this controller */
+bool        zmesh_agent_needs_search(const struct zmesh_agent_ctx *ag);
 
 /* Dual-mode EasyMesh R2 + ZMesh-Ext v1 wire protocol engine */
 uint32_t    zmesh_agent_local_ext_caps(const struct zmesh_agent_ctx *ag);

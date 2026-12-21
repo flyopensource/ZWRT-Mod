@@ -153,6 +153,13 @@ struct rp_slave {
 	struct in_addr ip;	/* BR0_Address */
 	struct in_addr peer;	/* last TCP peer */
 	struct in_addr local;	/* our address towards it */
+	/*
+	 * BR0_ADDRESS for this MAC from another address while the slave is
+	 * still up at s->peer: taken over only once a send to s->ip fails
+	 * (own design, see slave_held)
+	 */
+	struct in_addr pending_ip;
+	json_object *pending_br0;
 	json_object *cap_slave;
 	json_object *cap_bin;
 	json_object *br0;
@@ -434,6 +441,34 @@ static struct rp_slave *slave_find_ip(struct in_addr ip)
 }
 
 static void slave_reg_cb(struct uloop_timeout *t);
+static void slave_free(struct rp_slave *s);
+static bool slave_silent(const struct rp_slave *s);
+static void state_save(void);
+
+/*
+ * Free a slot for a new MAC when the table is full (own design): the
+ * oldest slot that never registered (REPORT_CAP only), else the oldest
+ * registered one that is offline. Online slaves are never dropped.
+ */
+static bool slave_evict(void)
+{
+	struct rp_slave *s, *v = NULL;
+
+	list_for_each_entry(s, &slaves, list)
+		if (!s->registered && (!v || s->first_seen < v->first_seen))
+			v = s;
+	if (!v)
+		list_for_each_entry(s, &slaves, list)
+			if ((!s->online || slave_silent(s)) &&
+			    (!v || s->first_seen < v->first_seen))
+				v = s;
+	if (!v)
+		return false;
+	rp_log(LOG_NOTICE, "slave table full, dropping %s slave %s",
+	       v->registered ? "offline" : "unregistered", v->mac_str);
+	slave_free(v);
+	return true;
+}
 
 static struct rp_slave *slave_get(const char *mac_str)
 {
@@ -445,7 +480,7 @@ static struct rp_slave *slave_get(const char *mac_str)
 	s = slave_find(mac);
 	if (s)
 		return s;
-	if (n_slaves >= RP_MAX_SLAVES) {
+	if (n_slaves >= RP_MAX_SLAVES && !slave_evict()) {
 		rp_log(LOG_WARNING, "slave table full, ignoring %s", mac_str);
 		return NULL;
 	}
@@ -512,6 +547,19 @@ static bool slave_silent(const struct rp_slave *s)
 	       (!s->last_rx || mono() - s->last_rx > cfg.offline_timeout);
 }
 
+/*
+ * The registration listener has no authentication (as stock), so a
+ * frame naming a slave's MAC from another address must not take over a
+ * slave that is still up (own design). A slave that comes back on a new
+ * address is taken over when a send to the old one fails (out_done).
+ */
+static bool slave_held(const struct rp_slave *s, struct in_addr peer)
+{
+	return s->registered && s->peer.s_addr && peer.s_addr &&
+	       s->peer.s_addr != peer.s_addr && s->ip.s_addr != peer.s_addr &&
+	       s->online && !slave_silent(s);
+}
+
 static void out_done(struct rp_out *o, bool ok)
 {
 	struct rp_slave *s = o->s;
@@ -552,6 +600,22 @@ static void out_done(struct rp_out *o, bool ok)
 		/* Logged once per run of failures (the slave is usually off the fibre). */
 		rp_log(s->out_fail ? LOG_DEBUG : LOG_INFO, "send event %u to %s failed", o->event,
 		       mac);
+		if (s->pending_ip.s_addr) {
+			char ipbuf[INET_ADDRSTRLEN];
+
+			/* The old address is gone: the slave moved (see slave_held). */
+			s->ip = s->peer = s->pending_ip;
+			s->pending_ip.s_addr = 0;
+			if (s->pending_br0) {
+				jset(&s->br0, s->pending_br0);
+				s->pending_br0 = NULL;
+			}
+			s->out_fail = 0;
+			rp_log(LOG_NOTICE, "slave %s moved to %s", mac,
+			       inet_ntop(AF_INET, &s->ip, ipbuf, sizeof(ipbuf)));
+			state_save();
+			uloop_timeout_set(&s->reg_timer, 300);
+		}
 		if (++s->out_fail >= 3 && s->online) {
 			s->online = false;
 			rp_log(LOG_NOTICE, "slave %s offline: %d sends failed", mac, s->out_fail);
@@ -1525,6 +1589,7 @@ static void state_load(void)
 			continue;
 		if (inet_pton(AF_INET, ip, &s->ip) != 1)
 			continue;
+		s->peer = s->ip;
 		if (lo)
 			(void)inet_pton(AF_INET, lo, &s->local);
 		if (json_object_object_get_ex(e, "reg_time", &v)) {
@@ -1619,6 +1684,11 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 
 	if (!strcmp(cmd, "ROOMPON_SLAVE_REPORT_CAP")) {
 		s = slave_get(mac);
+		if (s && slave_held(s, peer)) {
+			rp_log(LOG_WARNING, "REPORT_CAP for %s from %s ignored: slave is up at another address",
+			       s->mac_str, inet_ntop(AF_INET, &peer, ipbuf, sizeof(ipbuf)));
+			s = NULL;
+		}
 		if (s) {
 			/* The slave (re)joins: REPORT_CAP, then BR0_ADDRESS. */
 			s->rejoin = true;
@@ -1636,6 +1706,17 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 		json_object *copy, *pp;
 
 		s = slave_get(mac);
+		if (s && slave_held(s, peer)) {
+			/* Kept for the takeover in out_done (see slave_held). */
+			rp_log(LOG_WARNING, "BR0_ADDRESS for %s from %s held: slave is up at another address",
+			       s->mac_str, inet_ntop(AF_INET, &peer, ipbuf, sizeof(ipbuf)));
+			s->pending_ip = peer;
+			copy = json_object_new_object();
+			json_object_object_foreach(p, k0, val0)
+				json_object_object_add(copy, k0, json_object_get(val0));
+			jset(&s->pending_br0, copy);
+			s = NULL;
+		}
 		if (s) {
 			/*
 			 * The G1615 sends REPORT_CAP and BR0_ADDRESS when it joins
@@ -1654,10 +1735,27 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 			if (mac && *mac)
 				read_mac_str(mac, s->mac_str, sizeof(s->mac_str));
 			touch_slave(s, peer, local);
-			if (br0 && inet_pton(AF_INET, br0, &s->ip) != 1)
+			/*
+			 * Talk back to the address the report came from: the stock
+			 * slave connects from its br0 address and listens on
+			 * 0.0.0.0:23002, so BR0_Address is only checked (an
+			 * unauthenticated peer must not point the master's sends
+			 * elsewhere; own design).
+			 */
+			{
+				struct in_addr b;
+
+				if (br0 && (inet_pton(AF_INET, br0, &b) != 1 ||
+					    b.s_addr != peer.s_addr) && peer.s_addr)
+					rp_log(LOG_WARNING, "slave %s reports BR0_Address %s, using its source address",
+					       s->mac_str, br0);
+			}
+			if (peer.s_addr)
 				s->ip = peer;
-			else if (!br0)
-				s->ip = peer;
+			else if (br0)
+				(void)inet_pton(AF_INET, br0, &s->ip);
+			s->pending_ip.s_addr = 0;
+			jset(&s->pending_br0, NULL);
 			copy = json_object_new_object();
 			json_object_object_foreach(p, k, val)
 				json_object_object_add(copy, k, json_object_get(val));
@@ -1710,6 +1808,8 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 			s = slave_find(pm);
 		if (!s)
 			s = slave_find_ip(peer);
+		if (s && slave_held(s, peer))
+			s = NULL;
 		if (s && mac && !rp_mac_parse(mac, sm)) {
 			touch_slave(s, peer, local);
 			rp_mac_fmt17(sm, key);
@@ -2019,6 +2119,10 @@ static void handle_binary(const uint8_t *p, size_t len, struct in_addr peer,
 	if (!s) {
 		/* Events only follow a registration; keep the first sighting. */
 		rp_log(LOG_INFO, "event %u from unknown slave %s", ev.event, mac);
+		return;
+	}
+	if (slave_held(s, peer)) {
+		rp_log(LOG_INFO, "event %u for %s from another address ignored", ev.event, mac);
 		return;
 	}
 	touch_slave(s, peer, local);
@@ -3767,6 +3871,7 @@ static void slave_free(struct rp_slave *s)
 	jset(&s->cap_slave, NULL);
 	jset(&s->cap_bin, NULL);
 	jset(&s->br0, NULL);
+	jset(&s->pending_br0, NULL);
 	jset(&s->sta, NULL);
 	jset(&s->sfu_info, NULL);
 	jset(&s->alarms, NULL);

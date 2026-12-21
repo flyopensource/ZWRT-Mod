@@ -1,0 +1,35 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: wifi: warn when isolation bits cannot act without D-17a
+
+The SDT 0x65 isolate and hairpin-to-CPU bits (r36[24]/[23]) only act
+through the D-17a hook at PC 4766, loaded when the microcode words at
+4766/4875/4878/4886 match. The shipped mcode_intel.bin (one image for all
+boards) matches, checked offline. With any other image, say once that
+same-VAP unicast of an isolated SSID stays in hardware. Only on WOE
+boards: without WOE the Wi-Fi traffic is not in the NPU.
+
+Compile check only; not run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -7379,6 +7379,18 @@ int zx279133_np_wltbl_bssid_write_locked(struct zx279133_eth *eth, u8 vport,
+ 				    ZX279133_WIFI_VPORT_F_HAIRPIN_CPU |
+ 				    ZX279133_WIFI_VPORT_F_MC2UC);
+ 
++		/*
++		 * r36[24]/[23] only act through the D-17a hook (PC 4766). The
++		 * shipped mcode_intel.bin meets its checks on every board, so
++		 * this is a guard for another image: on a WOE board say once
++		 * that client isolation is not enforced in hardware then.
++		 */
++		if ((policy_flags & (ZX279133_WIFI_VPORT_F_ISOLATE |
++				     ZX279133_WIFI_VPORT_F_HAIRPIN_CPU)) &&
++		    eth->has_hw_woe && !eth->ppu_wifi_d17_loaded)
++			dev_warn_once(eth->dev,
++				      "Wi-Fi vport %u: isolate/hairpin-to-CPU set but zfp D-17a is not loaded; same-VAP unicast stays in hardware\n",
++				      vport);
+ 		bnode[3] = BIT(31) | ((u32)(band_idx & 1U) << 30) |
+ 			   BIT(27) | BIT(25) | policy_flags | (u32)bss_idx;
+ 		bnode[2] = (0x3ffU << 21) | (woe_qid_132 << 12) |

@@ -345,12 +345,16 @@ function key_ok(k) {
 }
 
 /*
- * Security modes the Mesh profile carries to the agents as they are (zmeshd
- * parse_encryption_akm: open, WPA2-PSK, SAE, SAE/WPA2 mixed). Anything else
- * (OWE, enterprise wpa/wpa2/wpa3*, sae-compat, WEP, ...) has no faithful
- * form in WSC M2.
+ * Keyed modes the Mesh profile carries to the agents without weakening them:
+ * the strings zmeshd parse_encryption_akm() maps exactly (psk2[+cipher] and
+ * psk-mixed -> WPA2-PSK, sae -> SAE, sae-mixed -> SAE/WPA2). Anything else
+ * falls to its SAE/WPA2-mixed default (sae+ccmp, psk3: an SAE-only AP would
+ * reach the agents as mixed) or has no form in WSC M2 at all (OWE,
+ * enterprise wpa/wpa2/wpa3*, sae-compat, WEP, ...).
  */
-const SEC_KEYED = [ 'psk2', 'psk-mixed', 'sae', 'sae-mixed', 'psk3', 'psk3-mixed' ];
+function sec_keyed(e) {
+	return (e in [ 'psk2', 'psk-mixed', 'sae', 'sae-mixed' ]) || index(e, 'psk2+') == 0;
+}
 
 /*
  * Security for an AP from a requested encryption/key. Never weaker than what
@@ -364,9 +368,9 @@ function normalize_sec(req_enc, req_key, band) {
 	const k = trim('' + (req_key ?? ''));
 	if (e == 'none')
 		return { enc: 'none', key: '' };
-	if (!(split(e, '+')[0] in SEC_KEYED) || !key_ok(k))
+	if (!sec_keyed(e) || !key_ok(k))
 		return null;
-	if (band == '6g' && e != 'sae' && e != 'psk3')
+	if (band == '6g' && e != 'sae')
 		return { enc: 'sae', key: k };
 	return { enc: e, key: k };
 }
@@ -708,7 +712,7 @@ function take_over(psec, t_ssid, sec_cfg) {
 	set_if_diff(psec, 'wnm_sleep_mode', r11v);
 
 	if (r11r && sec_cfg.enc != 'none' && length(sec_cfg.key) >= 8) {
-		const is_sae = (split(sec_cfg.enc, '+')[0] in [ 'sae', 'sae-mixed', 'psk3', 'psk3-mixed' ]);
+		const is_sae = (sec_cfg.enc == 'sae' || sec_cfg.enc == 'sae-mixed');
 		set_if_diff(psec, 'ieee80211r', '1');
 		set_if_diff(psec, 'mobility_domain', mdom);
 		set_if_diff(psec, 'ft_over_ds', '0');

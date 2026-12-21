@@ -29,17 +29,21 @@ copy() {
 	[ -n "$val" ] && uci set "zmesh.global.${2:-$1}=${val}"
 }
 
-# zmeshd, the init script and zmesh-agent only know controller/agent (auto is
-# handled as controller everywhere, and the FTTR yield check wants the literal
-# "controller"), so resolve the legacy roles here:
-#   controller/main/master -> controller   (master = wired main router)
+# Resolve the legacy roles (auto is handled as controller everywhere):
+#   controller/main        -> controller
+#   master                 -> master: wired controller that manages agents
+#                             and keeps the local Wi-Fi unchanged (zmeshd runs
+#                             it as a controller, sync-local-wifi never takes
+#                             over or imports its Wi-Fi, zmesh-agent yields)
 #   agent/slave            -> agent
 #   auto/empty             -> agent once bound or adopted over fibre,
 #                             controller otherwise
 legacy_role() {
 	case "$(zget role)" in
-	controller|main|master)
+	controller|main)
 		echo controller ;;
+	master)
+		echo master ;;
 	agent|slave)
 		echo agent ;;
 	*)

@@ -17,6 +17,7 @@ set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT="$HERE/../files/sync-local-wifi.uc"
 EDITION="$HERE/../files/91-zmesh-edition"
+MIGRATE="$HERE/../files/90-zmesh-migrate"
 UCODE="${UCODE:-ucode}"
 UCODE_LIB="${UCODE_LIB:-}"
 T="$(mktemp -d)"
@@ -119,7 +120,8 @@ check owe "profile ssid" "$(opt "$T/zm.owe" global ssid)" "ZMesh"
 check owe "import flag kept" "$(opt "$T/zm.owe" global import_local_wifi)" "1"
 
 # --- 2. Enterprise / SAE-ext style modes are never turned into sae-mixed
-for enc in wpa3 wpa2 sae-ext sae-compat; do
+# and an SAE-only AP is never imported in a form the agents get as mixed
+for enc in wpa3 wpa2 sae-ext sae-compat psk3 sae+ccmp; do
 	{ radios; cat <<-EOF
 	config wifi-iface 'default_radio0'
 		option device 'radio0'
@@ -362,6 +364,25 @@ zmesh.global.role=controller
 zmesh.global.user_disabled=1"
 check ed-unbound enabled "$(get unbound enabled)" "0"
 check ed-unbound "edition still recorded" "$(get unbound edition_applied)" "full"
+
+# --- 11. 90-zmesh-migrate: a zte-meshd wired controller (master) stays one
+sed -e "s#/etc/config/zte_mesh#$T/zte_mesh.cfg#" "$MIGRATE" > "$T/90"
+: > "$T/zte_mesh.cfg"
+run_migrate() {
+	printf '%s\n' "$2" > "$T/store.$1"
+	UCI_STORE="$T/store.$1" PATH="$T/bin:$PATH" sh "$T/90" || {
+		echo "FAIL migrate $1: exit $?"; fails=$((fails + 1)); }
+}
+run_migrate master "zte_mesh.global.enabled=1
+zte_mesh.global.role=master
+zte_mesh.global.ssid=ZWRT"
+check mig-master role "$(get master role)" "master"
+check mig-master "no Wi-Fi import" "$(get master import_local_wifi)" "<unset>"
+run_migrate main "zte_mesh.global.enabled=1
+zte_mesh.global.role=main
+zte_mesh.global.ssid=ZWRT"
+check mig-main role "$(get main role)" "controller"
+check mig-main "Wi-Fi import" "$(get main import_local_wifi)" "1"
 
 if [ "$fails" -ne 0 ]; then
 	echo "$fails failure(s)"

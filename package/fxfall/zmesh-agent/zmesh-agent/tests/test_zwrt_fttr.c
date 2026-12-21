@@ -866,6 +866,15 @@ static void test_t7_cascade_yield_and_stp(const char *root)
 	assert(zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
 	assert(strcmp(reason, "local zmesh role=controller") == 0);
 
+	/* A wired controller (role=master) yields, with or without a Wi-Fi profile */
+	write_text(zm, "config zmesh 'global'\n\toption enabled '1'\n\toption role 'master'\n"
+		       "\toption fttr_cascade '1'\n");
+	assert(zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+	assert(strcmp(reason, "local zmesh role=master") == 0);
+	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption role 'master'\n"
+		       "\toption fttr_cascade '1'\n");
+	assert(!zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+
 	/* Bridged pon with cascade: tick forces stp_state=1 */
 	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption fttr_cascade '1'\n");
 	write_text(stp, "0\n");

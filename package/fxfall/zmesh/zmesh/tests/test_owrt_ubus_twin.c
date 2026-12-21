@@ -40,6 +40,7 @@ struct mock_ubus_srv {
 	unsigned        hostapd_ubus_calls;
 	unsigned        hostapd_cli_calls;
 	char            last_uci_set_json[1024];
+	char            first_uci_set_json[1024];
 	char            last_cli_json[512];
 };
 
@@ -196,6 +197,9 @@ static void *mock_ubus_thread(void *arg)
 			}
 		} else if (strstr(body, "\"uci\",\"set\"") != NULL) {
 			srv->uci_set_calls++;
+			if (srv->uci_set_calls == 1U)
+				snprintf(srv->first_uci_set_json,
+					 sizeof(srv->first_uci_set_json), "%s", body);
 			snprintf(srv->last_uci_set_json, sizeof(srv->last_uci_set_json), "%s", body);
 			snprintf(resp, sizeof(resp),
 				 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0]}");
@@ -380,7 +384,13 @@ int main(void)
 	assert(henv.last_cli.tx_mbps == 1201U && henv.last_cli.rx_mbps == 867U);
 	printf("[PASS] Stage Z3 Fragmented HTTP ubus Probe: 2 Radios + STA RSSI/Rate Telemetry\n");
 
-	/* 5. Positive + CP-Z3-04 (FG-ZIR-09/10): Shell-safe uci.set + 2PC uci.apply -> uci.confirm */
+	/*
+	 * 5. Positive + CP-Z3-04 (FG-ZIR-09/10): Shell-safe uci.set + 2PC uci.apply -> uci.confirm.
+	 * Dual-band unification off: the 5G section gets the 5G SSID/key/AKM.
+	 */
+	snprintf(hapi.ssid_5g, sizeof(hapi.ssid_5g), "ZMesh-5G\"Lab");
+	snprintf(hapi.passphrase_5g, sizeof(hapi.passphrase_5g), "Key5G-Only-2026");
+	hapi.akm_mask_5g = ZMESH_AKM_PSK2;
 	memset(&act, 0, sizeof(act));
 	act.kind = ZMESH_ACT_WIRELESS_SYNC;
 	hapi.now_ms = zmesh_mono_ms();
@@ -399,8 +409,12 @@ int main(void)
 	pthread_mutex_lock(&srv.lock);
 	assert(srv.uci_set_calls == 2U);
 	assert(srv.uci_apply_calls == 1U);
-	assert(strstr(srv.last_uci_set_json, "ZMesh\\\"Lab;$(reboot)") != NULL);
-	assert(strstr(srv.last_uci_set_json, "\"encryption\":\"sae-mixed\"") != NULL);
+	assert(strstr(srv.first_uci_set_json, "ZMesh\\\"Lab;$(reboot)") != NULL);
+	assert(strstr(srv.first_uci_set_json, "\"encryption\":\"sae-mixed\"") != NULL);
+	assert(strstr(srv.first_uci_set_json, "Key5G-Only-2026") == NULL);
+	assert(strstr(srv.last_uci_set_json, "\"ssid\":\"ZMesh-5G\\\"Lab\"") != NULL);
+	assert(strstr(srv.last_uci_set_json, "\"key\":\"Key5G-Only-2026\"") != NULL);
+	assert(strstr(srv.last_uci_set_json, "\"encryption\":\"psk2+ccmp\"") != NULL);
 	pthread_mutex_unlock(&srv.lock);
 
 	/* Next tick executes uci.confirm({}) to seal 2PC */

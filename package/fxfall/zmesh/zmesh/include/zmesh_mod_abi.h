@@ -11,6 +11,8 @@
 #ifndef ZMESH_MOD_ABI_H
 #define ZMESH_MOD_ABI_H
 
+#include <string.h>
+
 #include "zmesh_ir.h"
 
 #ifdef __cplusplus
@@ -105,7 +107,43 @@ struct zmesh_mod_host_api {
 	uint8_t        acl_policy;    /* 0=off, 1=allow, 2=deny */
 	uint8_t        acl_mac_cnt;
 	const uint8_t (*acl_macs)[6];
+
+	/*
+	 * Own 5G fronthaul when dual-band unification is off (appended, same
+	 * rule as above). Empty ssid_5g: 5G runs ssid/passphrase/akm_mask.
+	 * Read through zmesh_host_band_cred().
+	 */
+	char           ssid_5g[33];
+	char           passphrase_5g[65];
+	uint8_t        akm_mask_5g;
 };
+
+/*
+ * Fronthaul a module pushes to a node radio of band (0=2.4G, 1=5G, 2=6G;
+ * 6G follows 5G). Any out pointer may be NULL.
+ */
+static inline void zmesh_host_band_cred(const struct zmesh_mod_host_api *host,
+					uint8_t band, const char **ssid,
+					const char **passphrase, uint8_t *akm_mask)
+{
+	bool hi = (host && band >= 1U && host->ssid_5g[0] != '\0');
+
+	if (ssid)
+		*ssid = !host ? "" : (hi ? host->ssid_5g : host->ssid);
+	if (passphrase)
+		*passphrase = !host ? "" : (hi ? host->passphrase_5g : host->passphrase);
+	if (akm_mask)
+		*akm_mask = !host ? 0U : (hi ? host->akm_mask_5g : host->akm_mask);
+}
+
+/* True when 5G is pushed with other credentials than 2.4G. */
+static inline bool zmesh_host_5g_differs(const struct zmesh_mod_host_api *host)
+{
+	return host && host->ssid_5g[0] != '\0' &&
+	       (strcmp(host->ssid_5g, host->ssid) != 0 ||
+		strcmp(host->passphrase_5g, host->passphrase) != 0 ||
+		host->akm_mask_5g != host->akm_mask);
+}
 
 struct zmesh_proto_ops {
 	/*

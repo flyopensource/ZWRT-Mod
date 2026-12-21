@@ -15,6 +15,11 @@ json_escape() {
 	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
+# Leading/trailing blanks dropped, as sync-local-wifi does for this unit's AP
+trim_ws() {
+	printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
 generate_json_config() {
 	local role bridge ssid enc mod_dir profile_dir hook_dir
 	local unified psk ssid_5g psk_5g enc_5g sfx band5=''
@@ -40,11 +45,14 @@ generate_json_config() {
 		config_get psk global passphrase ''
 		[ -z "$psk" ] && config_get psk global key ''
 		config_get ssid_5g global ssid_5g ''
+		ssid_5g=$(trim_ws "$ssid_5g")
 		config_get sfx global essid_suffix '-5G'
 		[ -n "$ssid_5g" ] || ssid_5g="${ssid}${sfx}"
 		config_get psk_5g global key_5g ''
+		psk_5g=$(trim_ws "$psk_5g")
 		[ -n "$psk_5g" ] || psk_5g="$psk"
 		config_get enc_5g global encryption_5g ''
+		enc_5g=$(trim_ws "$enc_5g")
 		[ -n "$enc_5g" ] || enc_5g="$enc"
 		band5="
   \"ssid_5g\": \"$(json_escape "$ssid_5g")\",

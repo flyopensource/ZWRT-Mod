@@ -1394,14 +1394,20 @@ static const char *tp_auth_str_from_akm(uint8_t akm_mask, bool compat_psk)
 }
 
 static int tp_fmt_host_band_fields(char *dst, size_t cap,
-				   const struct zmesh_mod_host_api *host,
+				   const struct zmesh_mod_host_api *host, uint8_t band,
 				   bool is_bs, bool bs_en, bool compat_psk)
 {
 	char essid[132], ekey[132];
-	const char *ssid = (host && host->ssid[0] != '\0') ? host->ssid : "ZWRT";
-	const char *key = (host && !(host->akm_mask & 0x04U)) ? host->passphrase : "";
-	bool has_key = (key[0] != '\0');
+	const char *b_ssid = "", *b_key = "";
+	uint8_t b_akm = 0x01U;
+	const char *ssid, *key;
+	bool has_key;
 	int n;
+
+	zmesh_host_band_cred(host, band, &b_ssid, &b_key, &b_akm);
+	ssid = (host && b_ssid[0] != '\0') ? b_ssid : "ZWRT";
+	key = (host && !(b_akm & 0x04U)) ? b_key : "";
+	has_key = (key[0] != '\0');
 
 	zmesh_json_escape(essid, sizeof(essid), ssid);
 	zmesh_json_escape(ekey, sizeof(ekey), key);
@@ -1413,7 +1419,7 @@ static int tp_fmt_host_band_fields(char *dst, size_t cap,
 				     "\"ssid\":\"%s\",\"ssidbrd\":\"1\","
 				     "\"encryption\":\"1\",\"key\":\"%s\",\"auth\":\"%s\",\"cipher\":\"1\"",
 				     bs_en ? "1" : "0", essid, ekey,
-				     tp_auth_str_from_akm(host ? host->akm_mask : 0x01U, compat_psk));
+				     tp_auth_str_from_akm(b_akm, compat_psk));
 		} else {
 			n = snprintf(dst, cap,
 				     "\"bs_enable\":\"%s\",\"wifi_enable\":\"1\","
@@ -1427,7 +1433,7 @@ static int tp_fmt_host_band_fields(char *dst, size_t cap,
 				     "\"enable\":\"1\",\"ssid\":\"%s\",\"ssidbrd\":\"1\","
 				     "\"encryption\":\"1\",\"key\":\"%s\",\"auth\":\"%s\",\"cipher\":\"1\"",
 				     essid, ekey,
-				     tp_auth_str_from_akm(host ? host->akm_mask : 0x01U, compat_psk));
+				     tp_auth_str_from_akm(b_akm, compat_psk));
 		} else {
 			n = snprintf(dst, cap,
 				     "\"enable\":\"1\",\"ssid\":\"%s\",\"ssidbrd\":\"1\","
@@ -1448,10 +1454,16 @@ static int tp_build_wireless_json(const struct zmesh_mod_host_api *host,
 
 	if (!host || !out || out_cap == 0U)
 		return -1;
+	/*
+	 * wlan_bs on (TP smart connect) runs one SSID on both bands; with
+	 * dual-band unification off and a 5G of its own, turn it off so the
+	 * RE keeps wlan_host_5g.
+	 */
 	if (!bands_only)
-		n_bs = tp_fmt_host_band_fields(f_bs, sizeof(f_bs), host, true, true, compat_psk);
-	n_2g = tp_fmt_host_band_fields(f_2g, sizeof(f_2g), host, false, false, compat_psk);
-	n_5g = tp_fmt_host_band_fields(f_5g, sizeof(f_5g), host, false, false, compat_psk);
+		n_bs = tp_fmt_host_band_fields(f_bs, sizeof(f_bs), host, 0U, true,
+					       !zmesh_host_5g_differs(host), compat_psk);
+	n_2g = tp_fmt_host_band_fields(f_2g, sizeof(f_2g), host, 0U, false, false, compat_psk);
+	n_5g = tp_fmt_host_band_fields(f_5g, sizeof(f_5g), host, 1U, false, false, compat_psk);
 
 	if ((!bands_only && (n_bs <= 0 || (size_t)n_bs >= sizeof(f_bs))) ||
 	    n_2g <= 0 || (size_t)n_2g >= sizeof(f_2g) ||

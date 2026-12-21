@@ -277,11 +277,101 @@ static void test_m3_r3_iot_wired_and_mlo_exemptions(void)
 	assert(!zmeshd_roam_can_band_steer_up(e_dual, "aimesh", 20000ULL));
 }
 
+/*
+ * Dual-band unification off, 5G with its own SSID: an unreported 5G radio
+ * only counts as running it on this unit and on nodes whose WSC M2 carried
+ * the 5G credentials. Also checks the host API 5G fields modules read.
+ */
+static void test_m3_r4_per_band_ssid_candidates(void)
+{
+	struct zmeshd_state *st = zmeshd_state_alloc();
+	static const uint8_t al_pb[6]   = { 0x02, 0x5A, 0x4D, 0x40, 0x00, 0x01 };
+	static const uint8_t al_one[6]  = { 0x02, 0x5A, 0x4D, 0x40, 0x00, 0x02 };
+	static const uint8_t al_flat[6] = { 0x02, 0x5A, 0x4D, 0x40, 0x00, 0x03 };
+	static const uint8_t al_oem[6]  = { 0x02, 0x5A, 0x4D, 0x40, 0x00, 0x04 };
+	const uint8_t *als[4] = { al_pb, al_one, al_flat, al_oem };
+	uint8_t rf_pb[2] = { ZMESH_RF_2G, ZMESH_RF_5G };
+	uint8_t rf_one[1] = { ZMESH_RF_5G };
+	uint8_t rf_flat[1] = { ZMESH_RF_2G | ZMESH_RF_5G };
+	struct zmesh_node_ir nd;
+	struct zmesh_radio_ir r5, r2;
+	struct zmesh_mod_host_api host;
+	const char *s = NULL, *k = NULL;
+	uint8_t akm = 0U;
+	int idx[4];
+	size_t i;
+
+	assert(st != NULL);
+	st->roam_cfg.smart_connect = false;
+	(void)snprintf(st->intent.ssid, sizeof(st->intent.ssid), "Home");
+	(void)snprintf(st->intent.passphrase, sizeof(st->intent.passphrase), "pass-2g-123");
+	st->intent.akm_mask = 0x03U;
+	intent_set_band_cred(&st->intent, ZMESH_RF_5G, "Home-5G", "pass-5g-456", 0x02U);
+	assert((st->intent.per_band_mask & ZMESH_RF_5G) != 0U);
+
+	for (i = 0U; i < 4U; ++i) {
+		memset(&nd, 0, sizeof(nd));
+		memcpy(nd.al_mac, als[i], 6U);
+		nd.light_state = -1;
+		idx[i] = upsert_node_idx(st, &nd, NULL);
+		assert(idx[i] >= 0);
+	}
+	wsc_note_band_creds(st, (size_t)idx[0], rf_pb, 2U);
+	wsc_note_band_creds(st, (size_t)idx[1], rf_one, 1U);
+	wsc_note_band_creds(st, (size_t)idx[2], rf_flat, 1U);
+
+	memset(&r5, 0, sizeof(r5));
+	r5.band = 1U;
+	memset(&r2, 0, sizeof(r2));
+	r2.band = 0U;
+
+	/* This unit's own radios run the per-band SSID */
+	assert(strcmp(effective_radio_ssid(st, NULL, &r5), "Home-5G") == 0);
+	assert(strcmp(effective_radio_ssid(st, NULL, &r2), "Home") == 0);
+	/* Per-band agent and a one-band (5G-only) M1 sender */
+	assert(strcmp(effective_radio_ssid(st, &st->nodes[idx[0]], &r5), "Home-5G") == 0);
+	assert(strcmp(effective_radio_ssid(st, &st->nodes[idx[1]], &r5), "Home-5G") == 0);
+	/* Flat M2 (all bands 2.4G) and a node with no WSC: 5G stays out */
+	assert(effective_radio_ssid(st, &st->nodes[idx[2]], &r5)[0] == '\0');
+	assert(effective_radio_ssid(st, &st->nodes[idx[3]], &r5)[0] == '\0');
+	assert(strcmp(effective_radio_ssid(st, &st->nodes[idx[2]], &r2), "Home") == 0);
+	/* A reported SSID always wins */
+	(void)snprintf(r5.ssid, sizeof(r5.ssid), "Other");
+	assert(strcmp(effective_radio_ssid(st, &st->nodes[idx[3]], &r5), "Other") == 0);
+	r5.ssid[0] = '\0';
+
+	/* Flat M2 after a per-band one drops the mark */
+	wsc_note_band_creds(st, (size_t)idx[0], rf_flat, 1U);
+	assert(effective_radio_ssid(st, &st->nodes[idx[0]], &r5)[0] == '\0');
+
+	/* Host API: modules see the 5G credentials */
+	build_host_api(st, &host);
+	assert(zmesh_host_5g_differs(&host));
+	zmesh_host_band_cred(&host, 1U, &s, &k, &akm);
+	assert(strcmp(s, "Home-5G") == 0 && strcmp(k, "pass-5g-456") == 0 && akm == 0x02U);
+	zmesh_host_band_cred(&host, 0U, &s, &k, &akm);
+	assert(strcmp(s, "Home") == 0 && strcmp(k, "pass-2g-123") == 0 && akm == 0x03U);
+
+	/* Unification on (or equal values): everything is the 2.4G SSID */
+	st->roam_cfg.smart_connect = true;
+	assert(strcmp(effective_radio_ssid(st, &st->nodes[idx[3]], &r5), "Home") == 0);
+	st->roam_cfg.smart_connect = false;
+	intent_set_band_cred(&st->intent, ZMESH_RF_5G, NULL, NULL, 0U);
+	assert(strcmp(effective_radio_ssid(st, &st->nodes[idx[3]], &r5), "Home") == 0);
+	build_host_api(st, &host);
+	assert(!zmesh_host_5g_differs(&host) && host.ssid_5g[0] == '\0');
+	zmesh_host_band_cred(&host, 1U, &s, &k, &akm);
+	assert(strcmp(s, "Home") == 0 && strcmp(k, "pass-2g-123") == 0);
+
+	zmeshd_state_free(st);
+}
+
 int main(void)
 {
 	test_m3_r1_rcpi_sanitization_and_1905_telemetry();
 	test_m3_r2_q4_ewma_glitch_immunity_and_adaptive_poll();
 	test_m3_r3_iot_wired_and_mlo_exemptions();
+	test_m3_r4_per_band_ssid_candidates();
 	printf("test_zmesh_roam_m3: ALL M3-R1..R3 POSITIVE & COUNTER-PROOF CHECKS PASSED\n");
 	return 0;
 }

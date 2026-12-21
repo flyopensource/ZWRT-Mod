@@ -975,6 +975,26 @@ static bool wsc_m1_admit(struct zmeshd_state *st, const uint8_t src_mac[6],
 	return false;
 }
 
+/*
+ * OEM queries (ZTE ACD: MAC ACL, AP policy) are answered only for a source
+ * the WSC gate would let in, without enrolling it.
+ */
+static bool host_peer_admitted(void *host_ctx, const uint8_t src_mac[6])
+{
+	struct zmeshd_state *st = (struct zmeshd_state *)host_ctx;
+	char port[IFNAMSIZ] = "";
+	bool have_port;
+	int idx;
+
+	if (!st || !st->wps_gate || zmesh_mono_ms() < st->pair_until_ms)
+		return true;
+	have_port = st->bridge[0] && bridge_port_of_mac(st->bridge, src_mac, port);
+	if (have_port && port_is_trusted(st, port))
+		return true;
+	idx = enrolled_idx(st, src_mac);
+	return idx >= 0 && enrolled_port_ok(st, idx, have_port, port);
+}
+
 static void set_node_cred(struct zmeshd_state *st,
 			  const uint8_t al_mac[6],
 			  const char *host_str,
@@ -1937,6 +1957,7 @@ static void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *h
 	host->acl_policy = st->acl_policy;
 	host->acl_mac_cnt = st->acl_mac_cnt;
 	host->acl_macs = (const uint8_t (*)[6])st->acl_macs;
+	host->peer_admitted = host_peer_admitted;
 }
 
 /* ---- L0 Datapath Callbacks ---- */

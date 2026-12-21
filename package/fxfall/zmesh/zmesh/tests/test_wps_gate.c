@@ -119,9 +119,18 @@ int main(void)
 	enrolled_remove(st, MAC_A);
 	assert(st->enrolled_count == 1U && strcmp(st->enrolled_port[0], "fttr0") == 0);
 
+	/* OEM (ZTE ACD) queries: same rule by frame source, nothing enrolled */
+	assert(host_peer_admitted(st, MAC_C));		/* trusted port */
+	assert(!host_peer_admitted(st, MAC_B));		/* LAN, not enrolled */
+	assert(enrolled_idx(st, MAC_B) < 0);
+	enrolled_add(st, MAC_B, "lan2");
+	assert(host_peer_admitted(st, MAC_B));
+	assert(!host_peer_admitted(st, MAC_X));		/* unplaced, not enrolled */
+
 	/* gate off: everything goes */
 	st->wps_gate = false;
 	assert(wsc_m1_admit(st, MAC_B, MAC_A));
+	assert(host_peer_admitted(st, MAC_X));
 
 	free(st);
 	if (system("rm -rf " TDIR) != 0)

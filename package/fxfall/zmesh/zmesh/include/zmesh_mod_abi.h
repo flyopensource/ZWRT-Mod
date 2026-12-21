@@ -105,6 +105,14 @@ struct zmesh_mod_host_api {
 	uint8_t        acl_policy;    /* 0=off, 1=allow, 2=deny */
 	uint8_t        acl_mac_cnt;
 	const uint8_t (*acl_macs)[6];
+
+	/*
+	 * Whether the host lets src_mac see local policy in OEM query
+	 * answers (ZTE ACD): with the WSC gate, only agents it would admit
+	 * (pairing window, trusted port, enrolled on that port). NULL =
+	 * everyone. Appended after acl_macs.
+	 */
+	bool (*peer_admitted)(void *host_ctx, const uint8_t src_mac[6]);
 };
 
 struct zmesh_proto_ops {

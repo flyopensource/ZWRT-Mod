@@ -1815,7 +1815,8 @@ size_t zmesh_wsc_m2_plan(const struct zmesh_intent_ir *intent, uint8_t peer_rf,
 		}
 	}
 	zmesh_wipe_secret(&cur, sizeof(cur));
-	return n;
+	/* RF Bands with none of 2.4G/5G/6G: the single TLV set up above */
+	return (n != 0U) ? n : 1U;
 }
 
 zmesh_err_t zmesh_wsc_build_m2_cmdu(struct zmesh_wsc_session *sess,

@@ -575,7 +575,9 @@ static void load_conf_band_creds(struct zmeshd_state *st)
 		goto out;
 	}
 	if (!b5.ssid[0]) {
-		(void)json_get_str(buf, "essid_suffix", sfx, sizeof(sfx));
+		/* An empty suffix means the default, as in sync-local-wifi and LuCI */
+		if (!json_get_str(buf, "essid_suffix", sfx, sizeof(sfx)) || !sfx[0])
+			(void)snprintf(sfx, sizeof(sfx), "%s", "-5G");
 		(void)snprintf(b5.ssid, sizeof(b5.ssid), "%s", st->intent.ssid);
 		utf8_trunc(b5.ssid, strlen(sfx) < 32U ? 32U - strlen(sfx) : 0U);
 		n = strlen(b5.ssid);

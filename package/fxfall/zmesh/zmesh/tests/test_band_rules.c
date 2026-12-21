@@ -87,6 +87,12 @@ static void test_conf_rule(void)
 	load_conf_band_creds(st);
 	assert(st->intent.per_band_mask == ZMESH_RF_5G);
 
+	/* An empty suffix is the default one, as sync-local-wifi and LuCI take it */
+	write_conf("{\"ssid_5g\": \"\", \"essid_suffix\": \"\", \"passphrase_5g\": \"\","
+		   " \"encryption_5g\": \"\", \"ssid_6g\": \"\"}");
+	load_conf_band_creds(st);
+	assert(strcmp(st->intent.per_band[1].ssid, "Home-5G") == 0);
+
 	/* Unification on: no per-band block in the JSON */
 	write_conf("{\"smart_connect\": true}");
 	load_conf_band_creds(st);
@@ -191,6 +197,10 @@ static void test_wsc_marks(void)
 
 	/* This unit's own radios */
 	assert(strcmp(effective_radio_ssid(st, NULL, &r6), "Home-6") == 0);
+
+	/* Several RF Bands bits but none of 2.4G/5G/6G: still one TLV */
+	n = zmesh_wsc_m2_plan(&st->intent, 0x18U, ZMESH_EXT_CAP_WSC_PER_BAND, m2i, m2rf);
+	assert(n == 1U && m2rf[0] == 0x18U);
 
 	zmeshd_state_free(st);
 	printf("[PASS] WSC marks: per-band agents, one-TLV agents, 6G with 5G, no WSC\n");

@@ -1,0 +1,393 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: fttr: keep a client's row across a flush so that it is learned again
+
+With upstream hardware forwarding on (fttr_up_hw) the CPU sees a known
+client again only when zfp-fttr-roam finds an SDT 0x0c row with another GEM
+port. Without a row the frame stays in hardware: the SDT 9 host row is often
+still there, or comes back from the Linux bridge, with in-port 56. Nothing
+learns the client then, other slaves cannot reach it (zfp-fttr-hp-miss drops)
+and its downstream goes to all slaves on the broadcast GEM, until it sends a
+broadcast or something for the router. Four ways led there:
+
+ - fttr_flush_onu, which zte-fttrd writes when a slave goes offline, is
+   quarantined or rebooted, deleted the rows of its clients.
+ - ZTE_NPU_CTL_IOC_MESH_ROAM deleted the row of the client that moved.
+ - A row that did not fit into the ZCAM was tried again by the next learn
+   only.
+ - The RX tunnel path takes a frame before fttr0 learns from it, so a client
+   that moved and has only tunnel traffic was punted for ever and its row
+   stayed at the old slave.
+
+While upstream is in hardware and zfp-fttr-roam is loaded:
+
+ - fttr_flush_onu for one slave keeps the VID 0 entries (those have the rows)
+   and marks them gone. "all", fttr0 down and fttr_enable=0 delete as before.
+ - While the slave of such an entry is not in fttr_onu_mask, the row has GEM
+   port 0x00ff, which no ONU has. Nothing is sent to a quarantined slave, a
+   frame from the client on any slave is a mismatch and is learned, and the
+   real GEM port is back as soon as zte-fttrd reports the slave in service.
+   fttr0 transmit uses the broadcast GEM for it, as after a flush before.
+ - Traffic to a gone client, or a bridge entry, does not refresh it: it ages
+   out 300 s after it was last used.
+ - A roam flush of one client keeps the row if the client is still behind
+   fttr0, by the port in the request or, without one, by the bridge. On
+   another port it is deleted as before. "All backhaul" deletes all.
+
+In both modes the 30 s ageing pass retries rows that did not fit, and the RX
+tunnel path learns the source of a frame from UNI 56 before it takes it.
+
+Client isolation does not depend on the rows: zfp-fttr-hp drops every
+56 -> 56 frame while it is on.
+
+Not run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-fttr.c
++++ b/drivers/net/ethernet/zte/zx279133-fttr.c
+@@ -43,6 +43,8 @@ static_assert(ZX279133_FTTR_ZCAM_WORDS == 4U);
+ #define ZX279133_FTTR_FDB_MAX		1024U
+ #define ZX279133_FTTR_ZCAM_RETRY	(10 * HZ)
+ #define ZX279133_FTTR_FDB_AGE		(300 * HZ)
++/* No ONU has it: OMCI uses the ONU-ID, data 0x0100 + ONU-ID */
++#define ZX279133_FTTR_GONE_GEM		0x00ffU
+ #define ZX279133_FTTR_CB_MAGIC_MASK	0xfffff000U
+ #define ZX279133_FTTR_CB_MAGIC		0x702f5000U
+ 
+@@ -68,6 +70,7 @@ struct zx279133_fttr_fdb_entry {
+ 	u8 onu_id;
+ 	bool hw_dirty;
+ 	bool hw_failed;		/* ZCAM programming failed, retry after hw_retry */
++	bool gone;		/* kept when its slave was flushed, not heard since */
+ 	unsigned long updated;
+ 	unsigned long hw_retry;
+ 	struct zx279133_fttr_zcam_row zrow;
+@@ -112,6 +115,38 @@ static inline u32 zx279133_fttr_fdb_hash(const u8 *mac, u16 vid)
+ 			    0) & (ARRAY_SIZE(((struct zx279133_eth *)0)->fttr_fdb_ht) - 1U);
+ }
+ 
++/*
++ * With upstream in hardware the CPU sees a known client again only when
++ * zfp-fttr-roam finds a row with another GEM port; without a row the frame
++ * stays in hardware and nothing learns the client. A flush of one slave or
++ * one client keeps the entry and its row then.
++ */
++static bool zx279133_fttr_flush_keeps_rows(struct zx279133_eth *eth)
++{
++	return READ_ONCE(eth->fttr_up_hw_active) &&
++	       READ_ONCE(eth->fttr_roam_loaded);
++}
++
++/*
++ * Kept by zx279133_fttr_flush_onu() and the slave is still out of service
++ * (offline, quarantined): send nothing to it and let the entry age, whatever
++ * is sent to the client.
++ */
++static bool zx279133_fttr_entry_gone(struct zx279133_eth *eth,
++				     const struct zx279133_fttr_fdb_entry *e)
++{
++	return READ_ONCE(e->gone) &&
++	       !(READ_ONCE(eth->fttr_onu_reg_mask) &
++		 BIT(READ_ONCE(e->onu_id) & 0x1fU));
++}
++
++static u16 zx279133_fttr_row_gem(struct zx279133_eth *eth,
++				 const struct zx279133_fttr_fdb_entry *e)
++{
++	return zx279133_fttr_entry_gone(eth, e) ? ZX279133_FTTR_GONE_GEM :
++						  e->gemport;
++}
++
+ static void zx279133_fttr_refresh_onu_mask_locked(struct zx279133_eth *eth)
+ {
+ 	struct zx279133_fttr_fdb_entry *e;
+@@ -123,6 +158,8 @@ static void zx279133_fttr_refresh_onu_mask_locked(struct zx279133_eth *eth)
+ 		hlist_for_each_entry(e, &eth->fttr_fdb_ht[bkt], hnode) {
+ 			u8 onu = e->onu_id & 0x1fU;
+ 
++			if (e->gone)
++				continue;
+ 			mask |= BIT(onu);
+ 			gems[onu] = e->gemport;
+ 		}
+@@ -330,7 +367,7 @@ void zx279133_fttr_hw_sync_locked(struct zx279133_eth *eth)
+ 				}
+ 				ether_addr_copy(mac, e->addr);
+ 				vid = e->vid;
+-				gem = e->gemport;
++				gem = zx279133_fttr_row_gem(eth, e);
+ 				need_prog = true;
+ 				break;
+ 			}
+@@ -367,11 +404,15 @@ void zx279133_fttr_hw_sync_locked(struct zx279133_eth *eth)
+ 					if (!ret) {
+ 						e->zrow = new_row;
+ 						e->hw_gemport = gem;
+-						e->hw_dirty = (e->gemport != gem);
++						e->hw_dirty =
++							zx279133_fttr_row_gem(eth, e) != gem;
+ 						WRITE_ONCE(e->hw_failed, false);
+ 						new_row.words = 0;
+ 					} else {
+-						/* Retried by the next learn after hw_retry */
++						/*
++						 * Retried after hw_retry, by the next learn
++						 * or by zx279133_fttr_fdb_l2_sync()
++						 */
+ 						e->hw_dirty = false;
+ 						WRITE_ONCE(e->hw_retry, jiffies +
+ 							   ZX279133_FTTR_ZCAM_RETRY);
+@@ -509,6 +550,7 @@ static void zx279133_fttr_learn_one(struct zx279133_eth *eth, const u8 *sa,
+ 	hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
+ 		if (e->vid == vid && ether_addr_equal(e->addr, sa)) {
+ 			if (READ_ONCE(e->gemport) == gemport &&
++			    likely(!READ_ONCE(e->gone)) &&
+ 			    likely(!READ_ONCE(e->hw_failed) ||
+ 				   time_before(jiffies,
+ 					       READ_ONCE(e->hw_retry)))) {
+@@ -542,6 +584,7 @@ static void zx279133_fttr_learn_one(struct zx279133_eth *eth, const u8 *sa,
+ 
+ 			e->gemport = gemport;
+ 			e->onu_id = (u8)((gemport - 0x0100U) & 0x1fU);
++			WRITE_ONCE(e->gone, false);
+ 			WRITE_ONCE(e->updated, jiffies);
+ 			/* one retry per interval while the ZCAM is full */
+ 			WRITE_ONCE(e->hw_retry, jiffies + ZX279133_FTTR_ZCAM_RETRY);
+@@ -765,6 +808,8 @@ u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid)
+ 	rcu_read_lock();
+ 	hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
+ 		if (e->vid == vid && ether_addr_equal(e->addr, da)) {
++			if (unlikely(zx279133_fttr_entry_gone(eth, e)))
++				break;
+ 			gem = READ_ONCE(e->gemport);
+ 			WRITE_ONCE(e->updated, jiffies);
+ 			rcu_read_unlock();
+@@ -775,6 +820,8 @@ u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid)
+ 		h = zx279133_fttr_fdb_hash(da, 0);
+ 		hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
+ 			if (e->vid == 0 && ether_addr_equal(e->addr, da)) {
++				if (unlikely(zx279133_fttr_entry_gone(eth, e)))
++					break;
+ 				gem = READ_ONCE(e->gemport);
+ 				WRITE_ONCE(e->updated, jiffies);
+ 				break;
+@@ -800,7 +847,8 @@ void zx279133_fttr_touch_mac(struct zx279133_eth *eth, const u8 *mac)
+ 	rcu_read_lock();
+ 	hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
+ 		if (e->vid == 0 && ether_addr_equal(e->addr, mac)) {
+-			if (time_after(now, READ_ONCE(e->updated) + HZ))
++			if (time_after(now, READ_ONCE(e->updated) + HZ) &&
++			    !zx279133_fttr_entry_gone(eth, e))
+ 				WRITE_ONCE(e->updated, now);
+ 			break;
+ 		}
+@@ -1015,7 +1063,9 @@ static bool zx279133_fttr_br_has_mac_rcu(struct net_device *fndev,
+ /*
+  * Pure-L2 / PPPoE keepalive and periodic aging for fttr_fdb_ht: refresh
+  * entries still live on fttr0 in Linux br-lan FDB and age out stale entries
+- * (reclaiming their SDT 0x0c ZCAM rows via fttr_zcam_work).
++ * (reclaiming their SDT 0x0c ZCAM rows via fttr_zcam_work). Also retries the
++ * rows that did not fit: a client whose upstream is in hardware may not be
++ * learned again.
+  */
+ void zx279133_fttr_fdb_l2_sync(struct zx279133_eth *eth)
+ {
+@@ -1023,7 +1073,7 @@ void zx279133_fttr_fdb_l2_sync(struct zx279133_eth *eth)
+ 	struct hlist_node *tmp;
+ 	struct net_device *fndev;
+ 	unsigned long now;
+-	bool need_gc = false, removed = false;
++	bool need_work = false, removed = false;
+ 	unsigned int bkt;
+ 
+ 	if (!eth || !eth->companion_fttr || !READ_ONCE(eth->fttr_enabled) ||
+@@ -1037,9 +1087,16 @@ void zx279133_fttr_fdb_l2_sync(struct zx279133_eth *eth)
+ 	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
+ 		hlist_for_each_entry_safe(e, tmp, &eth->fttr_fdb_ht[bkt], hnode) {
+ 			if (!time_after(now, READ_ONCE(e->updated) +
+-					ZX279133_FTTR_FDB_AGE))
++					ZX279133_FTTR_FDB_AGE)) {
++				if (e->hw_failed &&
++				    time_after_eq(now, e->hw_retry)) {
++					e->hw_dirty = true;
++					need_work = true;
++				}
+ 				continue;
+-			if (zx279133_fttr_br_has_mac_rcu(fndev, e->addr, e->vid)) {
++			}
++			if (!zx279133_fttr_entry_gone(eth, e) &&
++			    zx279133_fttr_br_has_mac_rcu(fndev, e->addr, e->vid)) {
+ 				WRITE_ONCE(e->updated, now);
+ 				continue;
+ 			}
+@@ -1052,7 +1109,7 @@ void zx279133_fttr_fdb_l2_sync(struct zx279133_eth *eth)
+ 					continue;
+ 				list_add_tail(&old->gc_node,
+ 					      &eth->fttr_zcam_gc);
+-				need_gc = true;
++				need_work = true;
+ 				e->zrow.words = 0;
+ 			}
+ 			hlist_del_rcu(&e->hnode);
+@@ -1071,7 +1128,7 @@ void zx279133_fttr_fdb_l2_sync(struct zx279133_eth *eth)
+ 	rcu_read_unlock();
+ 	spin_unlock_bh(&eth->fttr_fdb_lock);
+ 
+-	if (need_gc && !READ_ONCE(eth->fttr_stopping))
++	if (need_work && !READ_ONCE(eth->fttr_stopping))
+ 		schedule_work(&eth->fttr_zcam_work);
+ }
+ 
+@@ -1190,11 +1247,18 @@ static int zx279133_fttr_switchdev_event(struct notifier_block *nb,
+  * Targeted slave-ONU / downlink LOS eviction (#136): removes ONLY the target
+  * slave ONU's FTTR MAC->GEM entries and schedules SDT 0x0c ZCAM GC. NEVER
+  * invokes global zx279133_flow_offload_flush() on WAN/LAN/Wi-Fi flows.
++ *
++ * With zx279133_fttr_flush_keeps_rows() the VID 0 entries, the ones with a
++ * row, stay and are marked gone instead: once the slave is out of
++ * fttr_onu_mask their rows point at a GEM port that no ONU has, so the
++ * client is learned from its first frame on whichever slave it comes back,
++ * and they age out if it does not.
+  */
+ void zx279133_fttr_flush_onu(struct zx279133_eth *eth, u8 onu_id)
+ {
+ 	struct zx279133_fttr_fdb_entry *e;
+ 	struct hlist_node *tmp;
++	bool keep = onu_id != 0xffU && zx279133_fttr_flush_keeps_rows(eth);
+ 	bool need_gc = false;
+ 	unsigned int bkt;
+ 
+@@ -1202,6 +1266,12 @@ void zx279133_fttr_flush_onu(struct zx279133_eth *eth, u8 onu_id)
+ 	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
+ 		hlist_for_each_entry_safe(e, tmp, &eth->fttr_fdb_ht[bkt], hnode) {
+ 			if (onu_id == 0xffU || e->onu_id == onu_id) {
++				if (keep && !e->vid) {
++					WRITE_ONCE(e->gone, true);
++					e->hw_dirty = true;
++					need_gc = true;
++					continue;
++				}
+ 				if (e->zrow.words) {
+ 					struct zx279133_fttr_zcam_row *old;
+ 
+@@ -1232,20 +1302,41 @@ void zx279133_fttr_flush_onu(struct zx279133_eth *eth, u8 onu_id)
+ /*
+  * Synchronous <1ms roaming flush called from zte_nppt_mesh_roam_flush() with
+  * np->access ALREADY HELD (#183: np->access -> eth->datapath_lock).
++ *
++ * A client that is still behind a slave keeps its row when
++ * zx279133_fttr_flush_keeps_rows(): the row is right already, or its next
++ * frame shows the new GEM port. @new_ifindex is the port it is on now, 0 if
++ * not known: then only a bridge entry on another port tells that it left
++ * (the bridge learning it there later evicts it as well).
+  */
+ u32 zx279133_fttr_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
+-				 u16 vid, bool all_backhaul)
++				 u16 vid, int new_ifindex, bool all_backhaul)
+ {
+ 	struct zx279133_fttr_zcam_row *gc, *tmp_gc;
+ 	struct zx279133_fttr_fdb_entry *e;
+ 	struct hlist_node *tmp;
+ 	LIST_HEAD(reap_list);
++	bool keep = false;
+ 	unsigned int bkt;
+ 	u32 flushed = 0;
+ 
+ 	if (!eth || !eth->companion_fttr)
+ 		return 0;
+ 
++	if (!all_backhaul && zx279133_fttr_flush_keeps_rows(eth)) {
++		struct net_device *fndev, *port_dev;
++
++		rcu_read_lock();
++		fndev = rcu_dereference(eth->companion_fttr_ndev);
++		port_dev = fndev && new_ifindex > 0 ?
++			   dev_get_by_index_rcu(dev_net(fndev), new_ifindex) :
++			   zx279133_fttr_br_port_rcu(fndev, mac, vid);
++		keep = fndev && (port_dev ?
++				 zx279133_fttr_is_fttr_dev(port_dev, fndev) :
++				 new_ifindex <= 0);
++		rcu_read_unlock();
++	}
++
+ 	spin_lock_bh(&eth->fttr_fdb_lock);
+ 	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
+ 		hlist_for_each_entry_safe(e, tmp, &eth->fttr_fdb_ht[bkt], hnode) {
+@@ -1254,6 +1345,8 @@ u32 zx279133_fttr_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
+ 					continue;
+ 				if (vid && e->vid && e->vid != vid)
+ 					continue;
++				if (keep && !e->vid)
++					continue;
+ 			}
+ 			if (e->zrow.words) {
+ 				struct zx279133_fttr_zcam_row *old;
+@@ -1863,6 +1956,9 @@ static ssize_t fttr_onu_mask_store(struct device *dev,
+ 				   const char *buf, size_t count)
+ {
+ 	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
++	struct zx279133_fttr_fdb_entry *e;
++	bool dirty = false;
++	unsigned int bkt;
+ 	u32 mask = 0;
+ 
+ 	if (!capable(CAP_NET_ADMIN))
+@@ -1872,6 +1968,17 @@ static ssize_t fttr_onu_mask_store(struct device *dev,
+ 	if (kstrtou32(buf, 0, &mask))
+ 		return -EINVAL;
+ 	WRITE_ONCE(eth->fttr_onu_reg_mask, mask);
++	/* The rows of flushed slaves depend on it, zx279133_fttr_row_gem() */
++	spin_lock_bh(&eth->fttr_fdb_lock);
++	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++)
++		hlist_for_each_entry(e, &eth->fttr_fdb_ht[bkt], hnode)
++			if (e->gone) {
++				e->hw_dirty = true;
++				dirty = true;
++			}
++	spin_unlock_bh(&eth->fttr_fdb_lock);
++	if (dirty && !READ_ONCE(eth->fttr_stopping))
++		schedule_work(&eth->fttr_zcam_work);
+ 	return count;
+ }
+ static DEVICE_ATTR_RW(fttr_onu_mask);
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1185,6 +1185,16 @@ static bool zx279133_idm_rx_try_tun(struct zx279133_eth *eth,
+ 		     SKB_DATA_ALIGN(sizeof(struct skb_shared_info))))
+ 		goto fallback;
+ 
++	/*
++	 * This frame does not reach zx279133_fttr_learn_rx() below. A client
++	 * that moved to another slave may send nothing else, and zfp-fttr-roam
++	 * punts its frames until the new GEM port is learned.
++	 */
++	if (rx_ndev == rcu_access_pointer(eth->companion_fttr_ndev))
++		zx279133_fttr_learn_rx(eth, (const u8 *)data + ETH_ALEN, 0,
++				       (le32_to_cpu(READ_ONCE(desc->metadata[0])) >> 16) &
++				       0x0fffU);
++
+ 	/* Safe point of no return: commit 2B L3 header (10B DSA) and decrement TTL. */
+ 	if (l3_offset != ETH_HLEN)
+ 		put_unaligned_be16(meta0_hi, l3_ptr);
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -5373,7 +5373,7 @@ int zte_nppt_mesh_roam_flush(struct zte_nppt *np,
+ 	fdb_cnt += zx279133_wifi_roam_flush_mac(eth, req->sta_mac,
+ 						(int)req->new_ifindex, all_bh);
+ 	fdb_cnt += zx279133_fttr_roam_flush_mac(eth, req->sta_mac, req->vid,
+-						all_bh);
++						(int)req->new_ifindex, all_bh);
+ 	mutex_unlock(&np->access);
+ 	req->flushed_fdb = fdb_cnt;
+ 	return 0;
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -2277,7 +2277,7 @@ int zx279133_fttr_mc_gem_set(struct zx279133_eth *eth, u16 gem);
+ int zx279133_np_mcast_route_set_locked(struct zx279133_eth *eth, const u8 *mac);
+ void zx279133_fttr_flush_onu(struct zx279133_eth *eth, u8 onu_id);
+ u32 zx279133_fttr_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
+-				 u16 vid, bool all_backhaul);
++				 u16 vid, int new_ifindex, bool all_backhaul);
+ void zx279133_fttr_hw_sync_locked(struct zx279133_eth *eth);
+ void zx279133_fttr_hw_clear_locked(struct zx279133_eth *eth);
+ void zx279133_fttr_skb_mark_ingress(struct sk_buff *skb, u16 gemport);

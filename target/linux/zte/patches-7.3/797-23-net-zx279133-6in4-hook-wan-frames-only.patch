@@ -1,0 +1,70 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: zfp-6in4: send only WAN frames from PC 591 to the program
+
+While a 6in4 rule is in hardware, the hook at PC 591 sends every frame of
+that path to zfp-6in4, and a frame that is not 6in4 goes back through stock
+PC 2977: "r11.17 (WAN port) -> 592, else -> 43". Stock has only the WAN port
+on the path of PC 591, so that is right there. With direct ports
+(multi_port_mode) the LAN ports, Wi-Fi and UNI 56/57 start at PC 561 too, so
+they pass PC 591 without r11.17 and came back at PC 43, the path of the
+RTL8372N boards. That path forwards on SDT 9 at PC 107..120 and never gets
+to zfp-l2b (PC 607): no l2_br_mask check between two bridges and no egress
+VLAN tag handling, for all known unicast from LAN ports, for as long as a
+6in4 rule was armed.
+
+Take the hook at PC 591 only with r11.17 set, the condition PC 2977 tests,
+and go on to PC 592 otherwise. PC 42 is behind "r11.17 -> 591" at PC 41, so
+each hook now sends only frames that PC 2977 returns to where they came from.
+All WAN roles have the flag (PON, Ethernet, USB and Wi-Fi: attribute
+0x148e0000). Outer 6in4 frames that arrive on a port without it, such as an
+Ethernet WAN port that is in an L2 bridge, are left to the software sit
+device.
+
+A jump to PC 592 at PC 2977 would do too, but PC 2977 is also the way back
+to PC 43 for frames from PC 42, so it needs proof that no port of such a
+board starts on that path.
+
+Off by default (nf_flow_table.hw_6in4, fnoffload.tun_6in4_offload). Not run
+on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-6in4.c
++++ b/drivers/net/ethernet/zte/zx279133-6in4.c
+@@ -42,11 +42,12 @@
+  * Every hook site and every stock word the program copies or enters is
+  * compared with the stock image before arming; a mismatch refuses the rule.
+  *
+- * Not checked in the PPU: which port the outer frame came in on (the
+- * in-port value of a PON, USB or GE WAN is not pinned down without a bench;
+- * with the egress rules above a frame from the LAN ends up where the
+- * software sit path would send it) and the outer header checksum (no
+- * hardware checksum-valid flag is known in this microcode).
++ * Not checked in the PPU: which port the outer frame came in on, apart from
++ * the WAN port flag at PC 591 (the in-port value of a PON, USB or GE WAN is
++ * not pinned down without a bench; with the egress rules above a frame from
++ * the LAN ends up where the software sit path would send it) and the outer
++ * header checksum (no hardware checksum-valid flag is known in this
++ * microcode).
+  */
+ 
+ #include <linux/delay.h>
+@@ -252,7 +253,17 @@ static_assert(ZFP_6IN4_IN_OFF == 11540U - ZFP_6IN4_PC &&
+ #define ZFP_6IN4_PC42_STOCK	ZFP_6IN4_BR(2838U, 43U, 0x3120U)
+ #define ZFP_6IN4_PC42_HOOK	ZFP_6IN4_BR(ZFP_6IN4_PC, 43U, 0x0520U)
+ #define ZFP_6IN4_PC591_STOCK	ZFP_6IN4_BR(2838U, 592U, 0x3120U)
+-#define ZFP_6IN4_PC591_HOOK	ZFP_6IN4_BR(ZFP_6IN4_PC, 592U, 0x0520U)
++/*
++ * WAN frames (r11.17) only. A program miss goes back through stock PC 2977,
++ * "r11.17 -> 592, else 43", and 43 is the path of a frame that came by PC 42.
++ * With direct ports (multi_port_mode) LAN, Wi-Fi and UNI 56/57 frames pass
++ * PC 591 as well, without r11.17: sent to the program they would come back at
++ * 43 and skip zfp-l2b, with its bridge isolation and VLAN tags. Stock tests
++ * r11.9 (EoGRE) here; the driver never sets it, and the program tests it.
++ */
++#define ZFP_6IN4_PC591_HOOK	ZFP_6IN4_BR(ZFP_6IN4_PC, 592U, 0x3220U)
++/* The same condition as in the stock word at PC 2977 */
++static_assert(ZFP_6IN4_BR(592U, 2978U, 0x3220U) == 0x010805d101283220ULL);
+ #define ZFP_6IN4_PC288_STOCK	0x029061078000e021ULL
+ #define ZFP_6IN4_PC288_HOOK	ZFP_6IN4_JMP(ZFP_6IN4_PC + ZFP_6IN4_UP_OFF, 288U)
+ #define ZFP_6IN4_PC5718_TNL	ZFP_6IN4_JMP(806U, ZFP_TNL_DISP_PC + 2U)

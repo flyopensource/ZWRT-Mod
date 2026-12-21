@@ -43,8 +43,10 @@ generate_json_config() {
 	config_get role global role 'controller'
 	config_get bridge global bridge 'br-lan'
 	config_get ssid global ssid 'ZMesh'
+	ssid=$(trim_ws "$ssid")
 	config_get psk global passphrase ''
 	[ -z "$psk" ] && config_get psk global key ''
+	psk=$(trim_ws "$psk")
 	config_get enc global encryption 'sae-mixed'
 	config_get ssid_5g global ssid_5g ''
 	config_get psk_5g global passphrase_5g ''
@@ -371,6 +373,7 @@ check_wifi_keys() {
 	config_get enc global encryption 'sae-mixed'
 	config_get psk global passphrase ''
 	[ -z "$psk" ] && config_get psk global key ''
+	psk=$(trim_ws "$psk")
 	config_get_bool unified global smart_connect 0
 	set -- "2.4G" "$enc" "$psk"
 	if [ "$unified" -eq 0 ]; then
@@ -529,8 +532,10 @@ start_service() {
 	fi
 	config_get bridge global bridge 'br-lan'
 	config_get ssid global ssid 'ZMesh'
+	ssid=$(trim_ws "$ssid")
 	config_get psk global passphrase ''
 	[ -z "$psk" ] && config_get psk global key ''
+	psk=$(trim_ws "$psk")
 	config_get enc global encryption 'sae-mixed'
 	config_get udp_port global udp_port '0'
 	config_get ubus_user global ubus_user 'root'

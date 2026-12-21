@@ -267,11 +267,19 @@ uci set zmesh.global.guest_key='guest-pass-1'
 uci commit zmesh
 [ "$(cli_signature | md5sum)" != "$(cat "$CLI_SIG")" ] &&
 	ok "cli signature: Guest -> restart" || bad "cli signature missed Guest"
+write_cli_signature
+uci set zmesh.global.hidden='1'
+uci commit zmesh
+[ "$(cli_signature | md5sum)" != "$(cat "$CLI_SIG")" ] &&
+	ok "cli signature: hidden -> restart" || bad "cli signature missed hidden"
+write_cli_signature
+uci add_list zmesh.global.acl_mac='02:00:00:00:00:01'
+uci commit zmesh
+[ "$(cli_signature | md5sum)" != "$(cat "$CLI_SIG")" ] &&
+	ok "cli signature: acl_mac -> restart" || bad "cli signature missed acl_mac"
 uci set zmesh.global.iot_enabled='1'
 uci set zmesh.global.iot_ssid='Home-IoT'
-uci set zmesh.global.hidden='1'
 uci set zmesh.global.acl_mode='deny'
-uci add_list zmesh.global.acl_mac='02:00:00:00:00:01'
 uci add_list zmesh.global.acl_mac='not-a-mac'
 uci add_list zmesh.global.acl_mac='02:00:00:00:00:02'
 uci commit zmesh

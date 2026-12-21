@@ -113,6 +113,70 @@ function pillWithTitle(tone, text, title) {
 	return E('span', attrs, text);
 }
 
+/*
+ * PON optical master switch. Prefer what zte-ponctl reports (same rule as
+ * zte-pond.init: only an explicit 0/false/no/off/disabled is off, unset or
+ * empty means on); fall back to the cached UCI value with the same rule.
+ */
+function masterSwitchOn(st) {
+	var ms = st && st.master_switch;
+	if (ms && typeof ms.enabled === 'boolean')
+		return ms.enabled;
+	var v = uci.get('pon', 'main', 'enabled');
+	if (v == null)
+		return true;
+	return !/^(0|false|no|off|disabled)$/i.test(String(v).trim());
+}
+
+function masterSwitchRaw(st) {
+	var ms = st && st.master_switch;
+	if (ms && typeof ms.raw === 'string')
+		return ms.set ? ms.raw : _('unset');
+	var v = uci.get('pon', 'main', 'enabled');
+	return (v == null) ? _('unset') : String(v);
+}
+
+function snSourceLabel(src) {
+	switch (src) {
+	case 'uci': return _('UCI');
+	case 'factory': return _('factory');
+	case 'mac-derived': return _('derived from MAC');
+	case 'vendor-only': return _('vendor ID only, no MAC');
+	default: return src || '';
+	}
+}
+
+/* Reasons the PON laser is dark or the ONU cannot pass O3 (raw values). */
+function noLightReasons(st, masterOn) {
+	var drv = st.driver || {};
+	var sni = st.sn_info || null;
+	var aux = st.aux_bob || null;
+	var out = [];
+
+	if (!masterOn) {
+		if (api.flagOn(drv.tx_enabled))
+			out.push(_('PON optical master switch is set off (pon.main.enabled=%s) but not applied yet; the TX laser is still on.').format(masterSwitchRaw(st)));
+		else
+			out.push(_('PON optical master switch is off (pon.main.enabled=%s): the TX laser is kept dark and zte-pond is not started. Turn it on under PON Access → Parameters and click Save & Apply.').format(masterSwitchRaw(st)));
+		return out;
+	}
+	if (!drv.present) {
+		out.push(_('PON driver is not loaded (/dev/zte-pon missing); there is no optical link.'));
+		return out;
+	}
+	if (sni && sni.invalid) {
+		out.push(_('The %s SN "%s" is not a valid PON SN (4 letters/digits + 8 hex, or 16 hex). The driver does not accept it and keeps SN "%s"; OMCI uses the %s SN "%s". The OLT will not recognise this ONU (stuck at O3).').format(
+			snSourceLabel(sni.rejected_from), sni.rejected, sni.driver || '-',
+			snSourceLabel(sni.source), sni.omci || '-'));
+	}
+	if (aux && aux.dual_bob && aux.tx_synced === false) {
+		out.push(_('Aux GPON BoB TX is not synced (aux_txp_synced=0, reg 0x6e=%s): the I2C write to the GN25L95 failed, the GPON laser may stay off and the ONU stays at O3.').format(aux.reg_0x6e || '-'));
+	}
+	if (!api.flagOn(drv.tx_enabled) && drv.init_stage !== 'disabled')
+		out.push(_('Master switch is on but the TX laser is off (init_stage=%s). Use Apply or Re-init to bring it up.').format(drv.init_stage || '-'));
+	return out;
+}
+
 function isValidVidNum(v) {
 	var n = Number(v);
 	return isFinite(n) && Math.floor(n) === n && n >= 1 && n <= 4094;
@@ -448,11 +512,16 @@ return view.extend({
 		var pond = st.pond || null;
 		var slave = st.fttr_slave || {};
 
-		var ponEnabled = uci.get('pon', 'main', 'enabled') === '1';
+		var ponEnabled = masterSwitchOn(st);
 		var txOn = api.flagOn(drv.tx_enabled);
 		var drvInit = api.flagOn(drv.initialized);
 		var serdesInactive = !drv.present || !drvInit || drv.init_stage === 'disabled';
 		var masterOff = !ponEnabled && !txOn;
+		var sni = st.sn_info || null;
+		var aux = st.aux_bob || null;
+		var reasons = noLightReasons(st, ponEnabled);
+		var snText = drv.sn || fac.sn || (sni && sni.omci) || '';
+		var snSrc = sni ? snSourceLabel(sni.source) : '';
 		var tone = (masterOff || (drv.present && serdesInactive)) ? 'muted' : api.stateTone(drv);
 		var headline = !drv.present
 			? _('Driver Unavailable')
@@ -511,8 +580,18 @@ return view.extend({
 							api.pill(txOn ? 'ok' : 'muted', txOn ? _('TX Laser ON') : _('TX Laser OFF')),
 							slave.enabled ? api.pill(slave.joined ? 'ok' : 'warn', slave.joined ? _('FTTR Slave: Joined') : _('FTTR Slave: Waiting')) : '',
 							modelBadge ? api.pill('muted', modelBadge) : '',
-							(drv.sn || fac.sn) ? E('span', { 'class': 'zpon-mono' }, 'SN: ' + (drv.sn || fac.sn)) : ''
-						])
+							snText ? E('span', { 'class': 'zpon-mono' }, 'SN: ' + snText + (snSrc ? ' (' + snSrc + ')' : '')) : '',
+							(sni && sni.invalid) ? pillWithTitle('err', _('SN Invalid'), sni.rejected) : '',
+							(aux && aux.dual_bob)
+								? (aux.tx_synced === null || aux.tx_synced === undefined
+									? pillWithTitle('muted', _('Aux BoB TX: n/a'), _('debugfs status not readable'))
+									: pillWithTitle(aux.tx_synced ? 'ok' : 'err',
+										aux.tx_synced ? _('Aux BoB TX Synced') : _('Aux BoB TX Not Synced'),
+										'aux_txp_synced=' + (aux.tx_synced ? '1' : '0') + (aux.reg_0x6e ? ' reg_0x6e=' + aux.reg_0x6e : '')))
+								: ''
+						]),
+						reasons.length ? E('div', { 'class': 'zpon-card-sub', 'style': 'margin-top:6px;color:var(--zpon-warn);' },
+							reasons.map(function(r) { return E('div', {}, r); })) : ''
 					])
 				]),
 				E('div', { 'class': 'zpon-actions' }, [
@@ -594,7 +673,7 @@ return view.extend({
 	buildOpticalCard: function(st) {
 		var drv = st.driver || {};
 		var opt = st.optical || {};
-		var ponEnabled = uci.get('pon', 'main', 'enabled') === '1';
+		var ponEnabled = masterSwitchOn(st);
 		var drvInit = api.flagOn(drv.initialized);
 		var txOn = api.flagOn(drv.tx_enabled);
 		var serdesInactive = !drv.present || !drvInit || drv.init_stage === 'disabled';

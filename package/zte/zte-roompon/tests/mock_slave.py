@@ -673,6 +673,91 @@ def main():
                                 "DeviceId_MAC": "A1A2A3A4A5A6", "sn": "ZTEGFAKE0001"}))
     check(active() == [], "EVENT type goes to history only")
 
+    # 8c. MF event 30 AP_UPLINK_PON_EXCEPTION (cspd via mf_agent, cJSON_Print):
+    # last exception per reason, never active, history kept, no ack
+    def ap_pon(reason, power, thr="-22.00-0.00", name="AP_UPLINK_PON_EXCEPTION"):
+        return {"eventName": name, "eventType": "ALARM", "timeInterval": "0",
+                "parameters": {"reason": reason, "power": power, "threshold": thr},
+                "sn": "ZTEGFAKE0001"}
+
+    def uinfo():
+        time.sleep(0.5)
+        return ubus("info", {"mac": SLAVE_MAC17})
+
+    nhist = len(uinfo()[1].get("alarms", []))
+    # same connection kept open: stock master writes nothing back for event 30
+    c = connect_master(SLAVE_IP)
+    c.sendall(frame(2, bytes.fromhex(SLAVE_MAC) + struct.pack(">I", 30) +
+                    cjson_print(ap_pon("RECEIVE_OPTICAL_POWER", "-23.10"))))
+    c.settimeout(1.0)
+    try:
+        back = c.recv(64)
+    except socket.timeout:
+        back = b""
+    c.close()
+    check(back == b"", "no ack is sent for event 30: %r" % back[:16])
+    rc, info, _ = uinfo()
+    up = info.get("uplink_pon", {})
+    hist = info.get("alarms", [])
+    check(rc == 0 and hist and hist[-1].get("event") == 30 and
+          hist[-1].get("eventName") == "AP_UPLINK_PON_EXCEPTION" and
+          hist[-1].get("parameters", {}).get("power") == "-23.10" and
+          len(hist) == min(nhist + 1, 32),
+          "event 30 AP_UPLINK_PON_EXCEPTION goes to history raw")
+    r = up.get("RECEIVE_OPTICAL_POWER", {})
+    check(r.get("power") == "-23.10" and r.get("threshold") == "-22.00-0.00" and
+          r.get("reason") == "RECEIVE_OPTICAL_POWER" and r.get("count") == 1 and r.get("time"),
+          "uplink_pon.RECEIVE_OPTICAL_POWER keeps power, threshold, time, count 1: %s" % up)
+    check(info.get("alarms_active") == [], "AP_UPLINK_PON_EXCEPTION is not active (stock has no clear)")
+    check(slave_entry(SLAVE_MAC17).get("uplink_pon") == 1, "list shows uplink_pon 1")
+    send_event(30, cjson_print(ap_pon("TRANSMIT_OPTICAL_POWER", "-4.50", "-4.00-0.00")))
+    send_event(30, cjson_print(ap_pon("RECEIVE_OPTICAL_POWER", "-40.00")))
+    rc, info, _ = uinfo()
+    up = info.get("uplink_pon", {})
+    check(len(up) == 2 and up.get("RECEIVE_OPTICAL_POWER", {}).get("count") == 2 and
+          up["RECEIVE_OPTICAL_POWER"].get("power") == "-40.00" and
+          up.get("TRANSMIT_OPTICAL_POWER", {}).get("count") == 1 and
+          up["TRANSMIT_OPTICAL_POWER"].get("threshold") == "-4.00-0.00",
+          "TX and RX are two keys, repeat counts up and keeps the newest power")
+    check(slave_entry(SLAVE_MAC17).get("uplink_pon") == 2, "list shows uplink_pon 2")
+    long = "R" * 300
+    send_event(30, cjson_print(ap_pon(long, "P" * 300, "T" * 300)))
+    rc, info, _ = uinfo()
+    up = info.get("uplink_pon", {})
+    lk = [k for k in up if k.startswith("RRR")]
+    check(rc == 0 and len(lk) == 1 and len(lk[0]) == 63 and
+          len(up[lk[0]]["power"]) == 63 and len(up[lk[0]]["threshold"]) == 63,
+          "300-char reason, power, threshold cut to 63, daemon still answers")
+    send_event(30, cjson_print(ap_pon("lower_case", "-1.00")))
+    send_event(30, cjson_print(ap_pon("FIFTH_REASON", "-1.00")))
+    rc, info, _ = uinfo()
+    up = info.get("uplink_pon", {})
+    check(len(up) == 4 and "LOWER_CASE" in up and up["LOWER_CASE"]["reason"] == "lower_case" and
+          "FIFTH_REASON" not in up, "other reasons keyed uppercased, at most 4 kept")
+    before = dict(up)
+    send_event(30, cjson_print(ap_pon("RECEIVE_OPTICAL_POWER", "-30.00",
+                                      name="ONT_UPLINK_PON_EXCEPTION")))
+    send_event(30, cjson_print({"eventName": "AP_UPLINK_PON_EXCEPTION", "eventType": "ALARM",
+                                "timeInterval": "0", "sn": "ZTEGFAKE0001"}))
+    send_event(30, cjson_print({"eventName": "AP_UPLINK_PON_EXCEPTION", "eventType": "ALARM",
+                                "parameters": "not-an-object", "sn": "ZTEGFAKE0001"}))
+    rc, info, _ = uinfo()
+    hist = info.get("alarms", [])
+    check(rc == 0 and info.get("uplink_pon") == before and
+          [h.get("eventName") for h in hist[-3:]] == ["ONT_UPLINK_PON_EXCEPTION",
+                                                     "AP_UPLINK_PON_EXCEPTION",
+                                                     "AP_UPLINK_PON_EXCEPTION"],
+          "unknown MF alarm name and bodies without parameters go to history only")
+    # the FSU twin on event 12 is the only raise/clear; it leaves uplink_pon alone
+    send_event(12, cjson_print(pon("RECEIVE_OPTICAL_POWER", "-40.00")))
+    rc, info, _ = uinfo()
+    check(len(info.get("alarms_active", [])) == 1 and info.get("uplink_pon") == before,
+          "FSU twin raise is active, uplink_pon unchanged")
+    send_event(12, cjson_print(pon("RECEIVE_OPTICAL_POWER", "-18.00", clear=True)))
+    rc, info, _ = uinfo()
+    check(info.get("alarms_active") == [] and info.get("uplink_pon") == before,
+          "FSU twin _CLEAR clears the active entry, uplink_pon kept")
+
     # 9. perf: event 44 request (BE32 field), answer kept per field
     rc, out, evs = call(srv, "perf", SLAVE_MAC17, {"field": 19})
     check(evs and evs[0][1] == 44 and evs[0][2] == struct.pack(">I", 19),

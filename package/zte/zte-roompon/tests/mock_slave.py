@@ -249,7 +249,10 @@ class SlaveServer(threading.Thread):
     def run(self):
         while True:
             self.running.wait()
-            c, _ = self.ls.accept()
+            try:
+                c, _ = self.ls.accept()
+            except OSError:
+                return      # listening socket shut down by the test
             c.settimeout(5)
             try:
                 t, p = recv_frame(c)
@@ -1166,6 +1169,7 @@ def zscp_tests(restart_with):
     post_json(br0_msg("192.0.2.1", Z1_MAC), ip=Z1_IP)
     check(slave_entry(Z1_MAC17).get("ip") == Z1_IP,
           "BR0_Address other than the source: the source is used")
+    takeover_tests()
 
     stall_test()
 
@@ -1198,6 +1202,53 @@ def http_get(ip, path):
         data += c
     s.close()
     return data
+
+
+def takeover_tests():
+    """A BR0 claim for an online slave from another address is held: the
+    next send to the slave's address decides (fake MACs and addresses)."""
+    def fake(ip, mac):
+        z = ZscpSlave(ip, mac)
+        srv = SlaveServer(ip, z, mac)
+        srv.start()
+        register(ip, mac, ":".join(mac[i:i + 2] for i in range(0, 12, 2)).lower(), NO_MF)
+        srv.wait(4)
+        return srv
+
+    def stop(srv):
+        # shutdown, not only close: close does not wake the accept() thread,
+        # which keeps the socket listening
+        srv.running.clear()
+        try:
+            srv.ls.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        srv.ls.close()
+
+    # old address dead: the claim takes over
+    m1, m1_17 = "0011223344A1", "00:11:22:33:44:a1"
+    s6 = fake("127.0.0.10", m1)
+    post_json(br0_msg("127.0.0.11", m1), ip="127.0.0.11")
+    check(slave_entry(m1_17).get("ip") == "127.0.0.10", "claim from another address held")
+    stop(s6)
+    ubus("resync", {"mac": m1_17})
+    time.sleep(1.5)
+    check(slave_entry(m1_17).get("ip") == "127.0.0.11",
+          "old address dead: the held claim takes over: %s" % slave_entry(m1_17).get("ip"))
+    ubus("forget", {"mac": m1_17})
+
+    # old address alive: the claim is dropped, a later failure does not move it
+    m2, m2_17 = "0011223344A2", "00:11:22:33:44:a2"
+    s7 = fake("127.0.0.12", m2)
+    post_json(br0_msg("127.0.0.13", m2), ip="127.0.0.13")
+    ubus("resync", {"mac": m2_17})
+    time.sleep(1.5)
+    stop(s7)
+    ubus("resync", {"mac": m2_17})
+    time.sleep(1.5)
+    check(slave_entry(m2_17).get("ip") == "127.0.0.12",
+          "old address alive: the claim is dropped: %s" % slave_entry(m2_17).get("ip"))
+    ubus("forget", {"mac": m2_17})
 
 
 def force_upgrade_test(s2):

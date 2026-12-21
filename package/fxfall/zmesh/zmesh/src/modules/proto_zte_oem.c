@@ -6,7 +6,9 @@
  *
  * As controller it also answers the ZTE ACD vendor queries of stock ZTE
  * EasyMesh agents (G1615 multiapd): an agent that gets no reply goes back
- * to AP-Autoconfig Search every ~30 s.
+ * to AP-Autoconfig Search. Layouts follow the stock server and client in
+ * the G1615 multiapd (source/acd/vendor_wlan_func.c, vendor_message.c,
+ * acd_client.c).
  */
 #include "zmesh_1905.h"
 #include "zmesh_mod_abi.h"
@@ -20,21 +22,61 @@
 static const uint8_t ZTE_OUI[3] = { 0x00, 0x19, 0xC6 };
 static uint16_t g_zte_mid = 200U;
 
-/* ZTE ACD vendor query: OUI | 0x01 | band (0/1/2) | msgtype (0/1/2) | sub-TLVs */
-#define ZTE_ACD_VER        0x01U
-#define ZTE_ACD_HDR_LEN    6U
-#define ZTE_ACD_MAX_ACL    64U	/* stock ACD ACL limit (0x1B = 64) */
-#define ZTE_ACD_TLV_MAX    0x3CAU
-#define ZTE_ACD_ACL_TLVS   4U
-#define ZTE_ACD_ACL_ENTRY  (4U + 3U + 17U + 9U)
+/*
+ * ACD vendor message: TLV 0x0B value = OUI(3) | 0x01 | band | msgtype |
+ * sub-TLVs (type u8, length be16, value). band: 0 = 2.4G, 1 = 5G (stock
+ * IEEE1905_BCARD_MAX is 2). msgtype 0 = band config, 1 = per-SSID config
+ * (one query per SSID index), 2 = MAC ACL.
+ */
+#define ZTE_ACD_VER          0x01U
+#define ZTE_ACD_HDR_LEN      6U
+#define ZTE_ACD_BANDS        2U
+#define ZTE_ACD_SSID_MAX     4U      /* stock SSID index 0..3 */
+#define ZTE_ACD_MAX_HOP      4U
+#define ZTE_ACD_ACL_LIMIT    64U     /* stock agent default ("ACL Limit") */
+#define ZTE_ACD_TLV_FILL     0x3CAU  /* stock server stops filling a TLV past this */
+#define ZTE_ACD_TLV_VMAX     0x3FFU  /* stock client drops longer vendor TLVs */
+#define ZTE_ACD_RSP_TLVS     4U      /* stock client reads at most 4 per CMDU */
+#define ZTE_ACD_MAC_STR      17U
+#define ZTE_ACD_ACL_ENTRY    (4U + 3U + ZTE_ACD_MAC_STR + 9U)
 
-/* Reply buffers: static to keep the rx path stack small (single-threaded) */
-static uint8_t g_acd_vpay[ZTE_ACD_TLV_MAX];
-static uint8_t g_acd_tlvs[ZTE_ACD_ACL_TLVS * (3U + ZTE_ACD_TLV_MAX)];
+/* sub-TLV types */
+#define ZTE_ACD_T_BEACON     0x07U
+#define ZTE_ACD_T_SSID_IDX   0x0BU
+#define ZTE_ACD_T_SSID_EN    0x0CU
+#define ZTE_ACD_T_HIDE       0x0DU
+#define ZTE_ACD_T_ACL_POL    0x11U
+#define ZTE_ACD_T_ACL_IDX    0x14U
+#define ZTE_ACD_T_ACL_NAME   0x15U
+#define ZTE_ACD_T_ACL_MAC    0x16U
+#define ZTE_ACD_T_MAX_HOP    0x19U
+#define ZTE_ACD_T_ACL_LIMIT  0x1BU
+#define ZTE_ACD_T_BAND_NUM   0x1CU
+#define ZTE_ACD_T_BSS_NUM    0x1DU
+
+/* Parsed query; every field validated against the stock client layout */
+struct zte_acd_query {
+	uint8_t  band;
+	uint8_t  msgtype;
+	uint8_t  ssid_idx;     /* msgtype 1; stock default 0 */
+	uint32_t bss_num;      /* agent BSS count on this band */
+	uint32_t acl_limit;    /* msgtype 2 */
+};
+
+/* Reply buffer: static to keep the rx path stack small (single-threaded) */
+static uint8_t g_acd_rsp[ZTE_ACD_RSP_TLVS * (3U + ZTE_ACD_TLV_VMAX)];
+static uint64_t g_acd_acl_warn_ms;
+static uint64_t g_acd_drop_warn_ms;
 
 static uint16_t zte_rd_be16(const uint8_t *p)
 {
 	return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static uint32_t zte_rd_be32(const uint8_t *p)
+{
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+	       ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
 static void zte_wr_be16(uint8_t *p, uint16_t v)
@@ -51,197 +93,317 @@ static void zte_wr_be32(uint8_t *p, uint32_t v)
 	p[3] = (uint8_t)(v & 0xFFU);
 }
 
-static size_t zte_put_sub_u32(uint8_t *p, uint8_t type, uint32_t v)
+/*
+ * Validate and read an ACD query (vendor TLV value v[0..l)). Returns false
+ * on anything the stock client would not send: wrong header, a sub-TLV
+ * running past the value, or a known sub-TLV of the wrong length. Unknown
+ * sub-TLVs are skipped, as the stock server does.
+ */
+static bool zte_acd_parse_query(const uint8_t *v, size_t l, struct zte_acd_query *q)
+{
+	size_t p = ZTE_ACD_HDR_LEN;
+
+	if (!v || !q || l < ZTE_ACD_HDR_LEN || l > ZTE_ACD_TLV_VMAX ||
+	    memcmp(v, ZTE_OUI, 3U) != 0 || v[3] != ZTE_ACD_VER ||
+	    v[4] >= ZTE_ACD_BANDS || v[5] > 0x02U)
+		return false;
+	memset(q, 0, sizeof(*q));
+	q->band = v[4];
+	q->msgtype = v[5];
+	q->bss_num = ZTE_ACD_SSID_MAX;     /* stock server default */
+	q->acl_limit = ZTE_ACD_ACL_LIMIT;
+
+	while (p < l) {
+		uint8_t t;
+		uint16_t sl;
+		const uint8_t *sv;
+
+		if (l - p < 3U)
+			return false;
+		t = v[p];
+		sl = zte_rd_be16(v + p + 1U);
+		if ((size_t)sl > l - p - 3U)
+			return false;
+		sv = v + p + 3U;
+		/* sub-TLVs of another msgtype are skipped like unknown ones */
+		if (t == ZTE_ACD_T_SSID_IDX && q->msgtype == 0x01U) {
+			if (sl != 1U)
+				return false;
+			q->ssid_idx = sv[0];
+		} else if (t == ZTE_ACD_T_BSS_NUM && q->msgtype != 0x00U) {
+			if (sl != 1U)
+				return false;
+			q->bss_num = sv[0];
+		} else if (t == ZTE_ACD_T_ACL_LIMIT && q->msgtype == 0x02U) {
+			if (sl != 4U)
+				return false;
+			q->acl_limit = zte_rd_be32(sv);
+		} else if (t == ZTE_ACD_T_BAND_NUM && q->msgtype == 0x02U) {
+			if (sl != 4U)
+				return false;
+		}
+		p += 3U + (size_t)sl;
+	}
+	return true;
+}
+
+static size_t zte_put_sub(uint8_t *p, uint8_t type, const void *val, uint16_t len)
 {
 	p[0] = type;
-	zte_wr_be16(p + 1, 4U);
-	zte_wr_be32(p + 3, v);
-	return 7U;
+	zte_wr_be16(p + 1, len);
+	if (len)
+		memcpy(p + 3, val, len);
+	return 3U + (size_t)len;
 }
 
 static size_t zte_put_sub_u8(uint8_t *p, uint8_t type, uint8_t v)
 {
-	p[0] = type;
-	zte_wr_be16(p + 1, 1U);
-	p[3] = v;
-	return 4U;
+	return zte_put_sub(p, type, &v, 1U);
 }
 
-static bool zte_put_tlv(uint8_t *buf, size_t cap, size_t *off,
-			const uint8_t *val, size_t len)
+static size_t zte_put_sub_u32(uint8_t *p, uint8_t type, uint32_t v)
 {
-	if (len > 0xFFFFU || *off + 3U + len > cap)
-		return false;
-	buf[*off] = ZMESH_TLV_VENDOR_SPECIFIC;
-	zte_wr_be16(buf + *off + 1U, (uint16_t)len);
-	memcpy(buf + *off + 3U, val, len);
-	*off += 3U + len;
-	return true;
+	uint8_t b[4];
+
+	zte_wr_be32(b, v);
+	return zte_put_sub(p, type, b, 4U);
+}
+
+/* Start a vendor TLV at rsp+off with the query header; returns value offset */
+static size_t zte_acd_tlv_open(size_t off, const uint8_t hdr6[ZTE_ACD_HDR_LEN])
+{
+	g_acd_rsp[off] = ZMESH_TLV_VENDOR_SPECIFIC;
+	memcpy(g_acd_rsp + off + 3U, hdr6, ZTE_ACD_HDR_LEN);
+	return off + 3U + ZTE_ACD_HDR_LEN;
+}
+
+static void zte_acd_tlv_close(size_t off, size_t end)
+{
+	zte_wr_be16(g_acd_rsp + off + 1U, (uint16_t)(end - off - 3U));
 }
 
 /*
- * Fronthaul SSID ordinals the agent knows of. The ACD "SSID index" is the
- * ordinal of the WSC TLV in the M2 we sent for that band (G1615 sub_5DFAC,
- * AV5 server sub_58690). zmeshd sends one fronthaul BSS per M2, so only
- * index 0 exists.
+ * msgtype 0, stock acdsGetBandConf: 0x05 TxPower, 0x07 beacon interval,
+ * 0x19 max hop, 0x55 STA bind. TxPower is left out: it would override the
+ * agent's own radio power with a value zmeshd does not manage, and the
+ * agent only applies it when present. 0x55 is left out too: the stock
+ * client (acdcSetBandConf) records "controller supports STA bind" when it
+ * is present and clears that flag when it is absent, and zmeshd has no
+ * STA bind.
  */
-static unsigned int zte_acd_fh_count(const struct zmesh_mod_host_api *host)
+static size_t zte_acd_build_band(const struct zmesh_host_fronthaul *fh,
+				 const uint8_t hdr6[ZTE_ACD_HDR_LEN])
 {
-	return host->ssid[0] ? 1U : 0U;
+	size_t e = zte_acd_tlv_open(0U, hdr6);
+	uint16_t bint = fh->beacon_int_ms;
+
+	if (bint < 20U || bint > 1000U)
+		bint = 100U;
+	e += zte_put_sub_u32(g_acd_rsp + e, ZTE_ACD_T_BEACON, bint);
+	e += zte_put_sub_u32(g_acd_rsp + e, ZTE_ACD_T_MAX_HOP, ZTE_ACD_MAX_HOP);
+	zte_acd_tlv_close(0U, e);
+	return e;
 }
 
 /*
- * msgtype 2 (ACL), stock layout (AV5 acdsGetAclConf sub_65A60): repeated
- * {0x14 SSID index (1), 0x15 name (str), 0x16 MAC (6)} split over at most
- * 4 vendor TLVs of at most 0x3CA bytes, each starting with the query's
- * 6-byte header. The G1615 (acdcSetAclConf sub_648B0) replaces the band's
- * ACL with this list, so an empty reply clears it; that is also what a
- * stock master with no ACL sends. Entries go to every fronthaul SSID
- * index, up to the stock limit of 64.
+ * msgtype 1, stock acdsGetSSIDConf: 0x0B index, 0x0C enable, 0x11 ACL
+ * policy, 0x0D hide (19 bytes). The index is the ordinal of the WSC TLV in
+ * the M2 of that band (zmeshd wsc_m2_per_band() sends them from the same
+ * table). An index we did not hand out gets the header alone, which the
+ * stock client logs as "Your Controller dont have this SSID" and leaves the
+ * SSID as it is; an explicit enable = 0 would switch it off.
+ */
+static size_t zte_acd_build_ssid(const struct zmesh_host_fronthaul *fh,
+				 const struct zte_acd_query *q,
+				 const uint8_t hdr6[ZTE_ACD_HDR_LEN])
+{
+	const struct zmesh_host_band *hb = &fh->band[q->band];
+	size_t e = zte_acd_tlv_open(0U, hdr6);
+
+	if (q->bss_num != 0U && q->ssid_idx < ZTE_ACD_SSID_MAX &&
+	    q->ssid_idx < hb->bss_count && hb->bss_count <= ZMESH_HOST_BSS_MAX) {
+		const struct zmesh_host_bss *b = &hb->bss[q->ssid_idx];
+
+		e += zte_put_sub_u8(g_acd_rsp + e, ZTE_ACD_T_SSID_IDX, q->ssid_idx);
+		e += zte_put_sub_u8(g_acd_rsp + e, ZTE_ACD_T_SSID_EN, 1U);
+		e += zte_put_sub_u32(g_acd_rsp + e, ZTE_ACD_T_ACL_POL,
+				     (b->acl_policy <= ZMESH_HOST_ACL_DENY) ?
+				     b->acl_policy : ZMESH_HOST_ACL_OFF);
+		e += zte_put_sub_u8(g_acd_rsp + e, ZTE_ACD_T_HIDE, b->hidden ? 1U : 0U);
+	}
+	zte_acd_tlv_close(0U, e);
+	return e;
+}
+
+/*
+ * msgtype 2, stock acdsGetAclConf: repeated {0x14 SSID index, 0x15 name,
+ * 0x16 MAC} over at most 4 vendor TLVs, a TLV being closed once it passes
+ * 0x3CA bytes, at most the agent's 0x1B limit entries. The agent replaces
+ * the band's ACL with this list (stock acdcSetAclConf), so the list cannot
+ * be paged over several replies; what does not fit is reported instead.
  */
 static size_t zte_acd_build_acl(const struct zmesh_mod_host_api *host,
-				const uint8_t hdr6[ZTE_ACD_HDR_LEN])
+				const struct zte_acd_query *q,
+				const uint8_t hdr6[ZTE_ACD_HDR_LEN],
+				const uint8_t src_mac[6])
 {
-	unsigned int nslots = zte_acd_fh_count(host);
-	unsigned int entries = 0U, ntlv = 0U, si, mi;
-	size_t voff = ZTE_ACD_HDR_LEN, roff = 0U;
-	uint8_t *vpay = g_acd_vpay;
+	const struct zmesh_host_fronthaul *fh = host->fronthaul;
+	const struct zmesh_host_band *hb = &fh->band[q->band];
+	size_t toff = 0U, e = zte_acd_tlv_open(0U, hdr6);
+	unsigned int ntlv = 1U, sent = 0U, want = 0U, si, mi;
+	unsigned int nslot = hb->bss_count;
 
-	memcpy(vpay, hdr6, ZTE_ACD_HDR_LEN);
-	if (host->acl_policy != 0U && host->acl_macs) {
-		for (si = 0U; si < nslots; si++) {
-			for (mi = 0U; mi < host->acl_mac_cnt; mi++) {
-				const uint8_t *m = host->acl_macs[mi];
-				char name[18];
+	if (nslot > ZMESH_HOST_BSS_MAX)
+		nslot = ZMESH_HOST_BSS_MAX;
+	if (nslot > q->bss_num)
+		nslot = (unsigned int)q->bss_num;
+	for (si = 0U; si < nslot; si++) {
+		const struct zmesh_host_bss *b = &hb->bss[si];
+		unsigned int cnt = fh->acl_cnt;
 
-				if (entries >= ZTE_ACD_MAX_ACL)
-					goto done;
-				if (voff + ZTE_ACD_ACL_ENTRY > ZTE_ACD_TLV_MAX) {
-					if (ntlv + 1U >= ZTE_ACD_ACL_TLVS ||
-					    !zte_put_tlv(g_acd_tlvs, sizeof(g_acd_tlvs), &roff,
-							 vpay, voff))
-						goto done;
-					ntlv++;
-					voff = ZTE_ACD_HDR_LEN;
-				}
-				zmesh_format_mac(m, name);
-				vpay[voff++] = 0x14U;
-				zte_wr_be16(vpay + voff, 1U);
-				voff += 2U;
-				vpay[voff++] = (uint8_t)si;
-				vpay[voff++] = 0x15U;
-				zte_wr_be16(vpay + voff, 17U);
-				voff += 2U;
-				memcpy(vpay + voff, name, 17U);
-				voff += 17U;
-				vpay[voff++] = 0x16U;
-				zte_wr_be16(vpay + voff, 6U);
-				voff += 2U;
-				memcpy(vpay + voff, m, 6U);
-				voff += 6U;
-				entries++;
-			}
-		}
-	}
-done:
-	if (!zte_put_tlv(g_acd_tlvs, sizeof(g_acd_tlvs), &roff, vpay, voff))
-		return 0U;
-	return roff;
-}
+		if (b->acl_policy == ZMESH_HOST_ACL_OFF)
+			continue;
+		if (cnt > ZMESH_HOST_ACL_MAX)
+			cnt = ZMESH_HOST_ACL_MAX;
+		want += (fh->acl_cfg_cnt > cnt) ? fh->acl_cfg_cnt : cnt;
+		for (mi = 0U; mi < cnt; mi++) {
+			const uint8_t *m = fh->acl_macs[mi];
+			char name[ZTE_ACD_MAC_STR + 1U];
 
-static size_t zte_acd_build_reply(const struct zmesh_mod_host_api *host,
-				  const uint8_t *v, size_t l)
-{
-	uint8_t *vpay = g_acd_vpay;
-	size_t voff = ZTE_ACD_HDR_LEN, roff = 0U;
-	uint8_t qtype = v[5];
-
-	if (qtype == 0x02U)
-		return zte_acd_build_acl(host, v);
-
-	memcpy(vpay, v, ZTE_ACD_HDR_LEN);
-	if (qtype == 0x00U) {
-		uint16_t bint = host->beacon_int_ms;
-
-		if (bint < 20U || bint > 1000U)
-			bint = 100U;
-		/* 0x07 beacon interval, 0x19 max hop count */
-		voff += zte_put_sub_u32(vpay + voff, 0x07U, bint);
-		voff += zte_put_sub_u32(vpay + voff, 0x19U, 4U);
-	} else {
-		uint8_t ssid_idx = 0U;
-		bool exists;
-		size_t s = ZTE_ACD_HDR_LEN;
-
-		while (s + 3U <= l) {
-			uint16_t sl = zte_rd_be16(v + s + 1U);
-
-			if (s + 3U + sl > l)
+			if (sent >= q->acl_limit)
 				break;
-			if (v[s] == 0x0BU && sl >= 1U)
-				ssid_idx = v[s + 3U];
-			s += 3U + sl;
+			if (e - toff - 3U > ZTE_ACD_TLV_FILL) {
+				if (ntlv >= ZTE_ACD_RSP_TLVS)
+					break;
+				zte_acd_tlv_close(toff, e);
+				toff = e;
+				e = zte_acd_tlv_open(toff, hdr6);
+				ntlv++;
+			}
+			zmesh_format_mac(m, name);
+			e += zte_put_sub_u8(g_acd_rsp + e, ZTE_ACD_T_ACL_IDX, (uint8_t)si);
+			e += zte_put_sub(g_acd_rsp + e, ZTE_ACD_T_ACL_NAME, name,
+					 (uint16_t)ZTE_ACD_MAC_STR);
+			e += zte_put_sub(g_acd_rsp + e, ZTE_ACD_T_ACL_MAC, m, 6U);
+			sent++;
 		}
-		exists = (ssid_idx < zte_acd_fh_count(host));
-		/* 0x0B SSID index, 0x0C enable */
-		voff += zte_put_sub_u8(vpay + voff, 0x0BU, ssid_idx);
-		voff += zte_put_sub_u8(vpay + voff, 0x0CU, exists ? 1U : 0U);
-		/* 0x46 WLANCfg.ForceWiFi5 */
-		voff += zte_put_sub_u32(vpay + voff, 0x46U, host->wifi5_compat ? 1U : 0U);
-		/*
-		 * 0x11 ACL policy (0 off, 1 allow, 2 deny). Off while the list
-		 * is empty, as on a stock master (macfilter only with a list):
-		 * an allow policy with the empty list of msgtype 2 would lock
-		 * every client out of the agent.
-		 */
-		voff += zte_put_sub_u32(vpay + voff, 0x11U,
-					(host->acl_mac_cnt && host->acl_macs) ?
-					(uint32_t)host->acl_policy : 0U);
-		/* 0x0D hide SSID */
-		voff += zte_put_sub_u8(vpay + voff, 0x0DU,
-				       (exists && host->ssid_hidden) ? 1U : 0U);
 	}
-	if (!zte_put_tlv(g_acd_tlvs, sizeof(g_acd_tlvs), &roff, vpay, voff))
-		return 0U;
-	return roff;
+	zte_acd_tlv_close(toff, e);
+
+	if (want > sent) {
+		uint64_t now = host->now_ms;
+
+		if (g_acd_acl_warn_ms == 0U || now < g_acd_acl_warn_ms ||
+		    now - g_acd_acl_warn_ms >= 60000U) {
+			char who[18];
+
+			g_acd_acl_warn_ms = now ? now : 1U;
+			zmesh_format_mac(src_mac, who);
+			fprintf(stderr,
+				"zte_oem: ACD ACL to %s band %u: %u of %u entries sent "
+				"(agent limit %u, reply room %u TLVs); the rest are not "
+				"applied on that agent\n",
+				who, (unsigned)q->band, sent, want,
+				(unsigned)q->acl_limit, (unsigned)ZTE_ACD_RSP_TLVS);
+		}
+	}
+	return e;
 }
 
 /*
- * Answer every ACD query TLV of the CMDU, then let the frame continue to
- * the normal IR path (returns 0) so the node stays fresh in the table.
+ * Answer the first ACD query TLV of a vendor CMDU from a known, bound node
+ * that the host's WSC gate admits,
+ * echoing its MID (the stock client drops replies with another MID). One
+ * reply per CMDU at most. The frame then continues to the normal IR path
+ * (returns 0) so the node stays fresh in the table.
  */
 static int zte_oem_on_rx_cmdu(const struct zmesh_mod_host_api *host,
 			      const uint8_t src_mac[6], uint16_t msg_type,
 			      uint16_t mid, uint8_t flags,
 			      const uint8_t *tlv_buf, size_t tlv_len)
 {
-	size_t p = 0U;
+	struct zte_acd_query q;
+	size_t p = 0U, rlen = 0U;
+	const uint8_t *qv = NULL;
+	int rc;
 
 	(void)flags;
-	if (!host || !host->is_controller || !host->send_cmdu_frag ||
-	    msg_type != ZMESH_CMDU_VENDOR_SPECIFIC || !tlv_buf)
-		return 0;
-	/* The answer carries the MAC ACL: only for agents the host admits. */
-	if (host->peer_admitted && !host->peer_admitted(host->host_ctx, src_mac))
+	if (!host || !host->is_controller || !host->fronthaul || !host->send_cmdu_frag ||
+	    msg_type != ZMESH_CMDU_VENDOR_SPECIFIC || !tlv_buf || !src_mac)
 		return 0;
 
-	while (p + 3U <= tlv_len) {
-		uint8_t t = tlv_buf[p];
-		uint16_t l = zte_rd_be16(tlv_buf + p + 1U);
-		const uint8_t *v = tlv_buf + p + 3U;
+	while (p < tlv_len) {
+		uint8_t t;
+		uint16_t l;
 
-		if (t == ZMESH_TLV_EOM || p + 3U + l > tlv_len)
+		if (tlv_len - p < 3U)
+			return 0;
+		t = tlv_buf[p];
+		l = zte_rd_be16(tlv_buf + p + 1U);
+		if ((size_t)l > tlv_len - p - 3U)
+			return 0;
+		if (t == ZMESH_TLV_EOM)
 			break;
-		if (t == ZMESH_TLV_VENDOR_SPECIFIC && l >= ZTE_ACD_HDR_LEN &&
-		    memcmp(v, ZTE_OUI, 3U) == 0 && v[3] == ZTE_ACD_VER && v[5] <= 0x02U) {
-			size_t rlen = zte_acd_build_reply(host, v, l);
-
-			if (rlen > 0U)
-				(void)host->send_cmdu_frag(host->host_ctx, src_mac,
-							   ZMESH_CMDU_VENDOR_SPECIFIC, mid,
-							   0U, g_acd_tlvs, rlen);
+		if (t == ZMESH_TLV_VENDOR_SPECIFIC && l >= 4U &&
+		    memcmp(tlv_buf + p + 3U, ZTE_OUI, 3U) == 0 &&
+		    tlv_buf[p + 6U] == ZTE_ACD_VER) {
+			if (!zte_acd_parse_query(tlv_buf + p + 3U, l, &q))
+				return 0;
+			qv = tlv_buf + p + 3U;
+			break;
 		}
-		p += 3U + l;
+		p += 3U + (size_t)l;
+	}
+	if (!qv)
+		return 0;
+	/*
+	 * Only nodes we track (keyed by AL MAC = 1905 source), have not
+	 * unbound and the WSC gate admits; the ACL reply lists client MACs.
+	 */
+	{
+		const char *why = NULL;
+
+		if (!host->find_node || !host->find_node(host->host_ctx, src_mac))
+			why = "unknown node";
+		else if (host->is_node_unbound &&
+			 host->is_node_unbound(host->host_ctx, src_mac))
+			why = "unbound";
+		else if (host->peer_admitted &&
+			 !host->peer_admitted(host->host_ctx, src_mac))
+			why = "not admitted by the WSC gate";
+		if (why) {
+			uint64_t now = host->now_ms;
+
+			if (g_acd_drop_warn_ms == 0U || now < g_acd_drop_warn_ms ||
+			    now - g_acd_drop_warn_ms >= 60000U) {
+				char who[18];
+
+				g_acd_drop_warn_ms = now ? now : 1U;
+				zmesh_format_mac(src_mac, who);
+				fprintf(stderr, "zte_oem: ACD query type %u band %u from %s "
+					"not answered: %s\n", (unsigned)q.msgtype,
+					(unsigned)q.band, who, why);
+			}
+			return 0;
+		}
+	}
+
+	if (q.msgtype == 0x00U)
+		rlen = zte_acd_build_band(host->fronthaul, qv);
+	else if (q.msgtype == 0x01U)
+		rlen = zte_acd_build_ssid(host->fronthaul, &q, qv);
+	else
+		rlen = zte_acd_build_acl(host, &q, qv, src_mac);
+	if (rlen == 0U)
+		return 0;
+	rc = host->send_cmdu_frag(host->host_ctx, src_mac, ZMESH_CMDU_VENDOR_SPECIFIC,
+				  mid, 0U, g_acd_rsp, rlen);
+	if (rc != 0) {
+		char who[18];
+
+		zmesh_format_mac(src_mac, who);
+		fprintf(stderr, "zte_oem: ACD reply type %u band %u to %s failed (%d)\n",
+			(unsigned)q.msgtype, (unsigned)q.band, who, rc);
 	}
 	return 0;
 }
@@ -397,7 +559,7 @@ static const struct zmesh_mod_desc g_zte_oem_desc = {
 	.kind        = ZMESH_MOD_KIND_PROTOCOL,
 	.id          = "zte_oem",
 	.name        = "ZTE OEM 1905 Extensions",
-	.version     = "1.0.0",
+	.version     = "1.1.0",
 	.vendor      = "ZTE",
 	.ethertype   = ZMESH_ETH_P_1905,
 	.oui         = { 0x00, 0x19, 0xC6 },

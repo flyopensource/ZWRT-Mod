@@ -37,6 +37,8 @@ generate_json_config() {
 	local roam_hysteresis roam_cooldown roam_auto_steer roam_force fast_roam_offload
 	local fttr_master wps_gate_1905 fttr_auto_enroll
 	local ssid_5gh psk_5gh enc_5gh
+	local hidden wifi5_compat beacon_interval zte_acd
+	local guest_enabled guest_ssid guest_key iot_enabled iot_ssid iot_key acl_mode
 
 	config_get role global role 'controller'
 	config_get bridge global bridge 'br-lan'
@@ -61,11 +63,11 @@ generate_json_config() {
 	# all bands. Off: 5G gets its own, resolved like sync-local-wifi does for
 	# this unit's radios (ssid_5g, else ssid + essid_suffix; key_5g and
 	# encryption_5g fall back to the 2.4G ones), so agents match the master.
+	config_get sfx global essid_suffix '-5G'
 	config_get_bool unified global smart_connect 0
 	smart_connect=$unified
 	if [ "$unified" -eq 0 ]; then
 		ssid_5g=$(trim_ws "$ssid_5g")
-		config_get sfx global essid_suffix '-5G'
 		[ -n "$ssid_5g" ] || ssid_5g="${ssid}${sfx}"
 		psk_5g=$(trim_ws "$psk_5g")
 		[ -n "$psk_5g" ] || psk_5g="$psk"
@@ -109,6 +111,48 @@ generate_json_config() {
 	fttr_master=$(fttr_master)
 	config_get_bool wps_gate_1905 global wps_gate_1905 1
 	config_get_bool fttr_auto_enroll global fttr_auto_enroll 1
+
+	# Fronthaul handed to stock ZTE agents: BSS list of the per-band M2 and
+	# the ACD answers, as sync-local-wifi sets up this unit's radios
+	config_get_bool hidden global hidden 0
+	config_get_bool wifi5_compat global wifi5_compat 0
+	# Stock ZTE agents: M2 Manufacturer = theirs, so they run ACD queries
+	config_get_bool zte_acd global zte_acd 0
+	config_get beacon_interval global beacon_interval '100'
+	case "$beacon_interval" in ''|*[!0-9]*) beacon_interval=100 ;; esac
+	config_get_bool guest_enabled global guest_enabled 0
+	config_get guest_ssid global guest_ssid ''
+	guest_ssid=$(trim_ws "$guest_ssid")
+	config_get guest_key global guest_key ''
+	[ -n "$guest_key" ] || config_get guest_key global guest_passphrase ''
+	guest_key=$(trim_ws "$guest_key")
+	[ "$guest_enabled" -eq 1 ] || guest_ssid=""
+	config_get_bool iot_enabled global iot_enabled 0
+	config_get iot_ssid global iot_ssid ''
+	iot_ssid=$(trim_ws "$iot_ssid")
+	config_get iot_key global iot_key ''
+	[ -n "$iot_key" ] || config_get iot_key global iot_passphrase ''
+	iot_key=$(trim_ws "$iot_key")
+	[ "$iot_enabled" -eq 1 ] || iot_ssid=""
+	config_get acl_mode global acl_mode 'disabled'
+
+	local acl_macs_json="" acl_mac_count=0
+	_zmesh_append_acl() {
+		local _m="$1"
+		case "$_m" in
+			""|*[!0-9A-Fa-f:-]*) return 0 ;;
+		esac
+		acl_mac_count=$((acl_mac_count + 1))
+		if [ -n "$acl_macs_json" ]; then
+			acl_macs_json="${acl_macs_json}, \"$_m\""
+		else
+			acl_macs_json="\"$_m\""
+		fi
+	}
+	config_list_foreach global acl_mac _zmesh_append_acl
+	if [ "$acl_mac_count" -gt 64 ]; then
+		logger -t zmeshd "acl_mac has $acl_mac_count entries: stock ZTE mesh agents take at most 64, the rest are not applied on them"
+	fi
 
 	# WSC M1 gate: ports whose peers may enroll without a pairing window
 	local trusted_ports_json=""
@@ -166,6 +210,17 @@ generate_json_config() {
   "fttr_master": $fttr_master,
   "wps_gate_1905": $wps_gate_1905,
   "trusted_ports": [$trusted_ports_json],
+  "essid_suffix": "$(json_escape "$sfx")",
+  "hidden": $hidden,
+  "wifi5_compat": $wifi5_compat,
+  "zte_acd": $zte_acd,
+  "beacon_interval": $beacon_interval,
+  "guest_ssid": "$(json_escape "$guest_ssid")",
+  "guest_key": "$(json_escape "$guest_key")",
+  "iot_ssid": "$(json_escape "$iot_ssid")",
+  "iot_key": "$(json_escape "$iot_key")",
+  "acl_mode": "$(json_escape "$acl_mode")",
+  "acl_macs": [$acl_macs_json],
   "mod_dir": "$(json_escape "$mod_dir")",
   "profile_dir": "$(json_escape "$profile_dir")",
   "hook_dir": "$(json_escape "$hook_dir")"
@@ -289,10 +344,6 @@ start_mgmt_only() {
 	write_cli_signature
 }
 
-append_acl_mac() {
-	procd_append_param command --acl-mac "$1"
-}
-
 print_node_mac() {
 	local mac
 	config_get mac "$1" "$2"
@@ -308,13 +359,15 @@ print_list_item() {
 
 # Options that need a zmeshd restart on reload: those it only takes on its
 # command line (the SIGHUP of a reload re-reads the JSON only), and the
-# fronthaul profile, since only a start sends the AP-Autoconfig Renew that
-# makes agents fetch the new SSID/key
+# fronthaul profile (SSIDs, keys, Guest, IoT, ACL), since only a start sends
+# the AP-Autoconfig Renew that makes agents fetch it again
 cli_signature() {
 	local opt val
 	for opt in role bridge ssid passphrase key encryption udp_port ubus_user \
 		   ubus_pass mod_dir profile_dir hook_dir hidden wifi5_compat \
-		   beacon_interval acl_mode wps_gate_1905 fttr_auto_enroll \
+		   beacon_interval acl_mode zte_acd guest_enabled guest_ssid \
+		   guest_key guest_passphrase iot_enabled iot_ssid iot_key \
+		   iot_passphrase wps_gate_1905 fttr_auto_enroll \
 		   smart_connect essid_suffix ssid_5g passphrase_5g key_5g encryption_5g \
 		   ssid_5gh passphrase_5gh key_5gh encryption_5gh; do
 		config_get val global "$opt" ''
@@ -397,7 +450,6 @@ restore_local_wifi_if_disabled() {
 
 start_service() {
 	local enabled fttr_slave role bridge ssid psk enc udp_port mod_dir profile_dir hook_dir ubus_user ubus_pass
-	local hidden wifi5_compat beacon_interval acl_mode
 	seed_enroll_file
 	config_load zmesh
 	generate_roompon_conf
@@ -429,10 +481,6 @@ start_service() {
 	config_get mod_dir global mod_dir '/usr/lib/zmesh/modules'
 	config_get profile_dir global profile_dir '/usr/share/zmesh/profiles'
 	config_get hook_dir global hook_dir '/usr/libexec/zmesh/hooks.d/roam.d'
-	config_get_bool hidden global hidden 0
-	config_get_bool wifi5_compat global wifi5_compat 0
-	config_get beacon_interval global beacon_interval '100'
-	config_get acl_mode global acl_mode 'disabled'
 	generate_json_config
 	if [ "$role" != "agent" ]; then
 		if [ -n "$psk" ] || [ "$ssid" != "ZMesh" ]; then
@@ -453,13 +501,9 @@ start_service() {
 		--profile-dir "$profile_dir" \
 		--hook-dir "$hook_dir"
 	[ -n "$ubus_user" ] && procd_append_param command --ubus-user "$ubus_user"
-	[ "$hidden" -eq 1 ] && procd_append_param command --hidden
-	[ "$wifi5_compat" -eq 1 ] && procd_append_param command --wifi5-compat
-	procd_append_param command --beacon-interval "$beacon_interval"
-	procd_append_param command --acl-mode "$acl_mode"
-	config_list_foreach global acl_mac append_acl_mac
-	# WSC gate (wps_gate_1905, trusted_ports, fttr0) and the enrolled file
-	# (/etc/zmesh/enrolled) come from the JSON
+	# The fronthaul for stock ZTE agents (hidden, ACL, Guest, IoT, zte_acd)
+	# and the WSC gate (wps_gate_1905, trusted_ports, fttr0; the enrolled
+	# file is /etc/zmesh/enrolled) come from the JSON
 	procd_set_param respawn 3600 5 5
 	procd_set_param file /etc/config/zmesh
 	procd_set_param stdout 1

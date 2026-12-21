@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * test_zte_oem_acd.c — ZTE ACD vendor replies of proto_zte_oem.c against the
- * layouts of the stock G1615 V3.0.6P2N3 multiapd (acdsGetSSIDConf sub_65498,
- * acdsGetAclConf sub_65A60, acdcSetAclConf sub_648B0).
+ * test_zte_oem_acd.c — ZTE ACD vendor query responder (proto_zte_oem.c)
+ *
+ * Drives the module through its descriptor with a capturing host. Reply
+ * layouts are the stock G1615 multiapd server ones (acdsGetBandConf,
+ * acdsGetSSIDConf, acdsGetAclConf); queries are what its client builds
+ * (acdcBuildFreqBandQry, acdcGetSSIDConf, acdcGetAclConf).
  */
 #include "zmesh_1905.h"
 #include "zmeshd_ir.h"
@@ -12,285 +15,488 @@
 #include <stdlib.h>
 #include <string.h>
 
-struct cap_tx {
-	uint8_t  dst[6];
-	uint16_t msg_type;
-	uint16_t mid;
-	uint8_t  tlv[4096];
-	size_t   len;
+const struct zmesh_mod_desc *zmesh_mod_zte_oem_desc(void);
+
+static const uint8_t AGENT[6]   = { 0x02, 0x00, 0x00, 0x00, 0x16, 0x15 };
+static const uint8_t STRANGER[6] = { 0x02, 0x00, 0x00, 0x00, 0x99, 0x99 };
+
+struct cap_host {
+	unsigned int sends;
+	uint8_t      dst[6];
+	uint16_t     msg_type;
+	uint16_t     mid;
+	uint8_t      buf[8192];
+	size_t       len;
+	bool         unbound;
+	bool         denied;
+	int          send_rc;
+	struct zmesh_node_ir node;
 };
 
-static struct cap_tx g_tx[4];
-static unsigned int g_ntx;
-
-static int cap_send_cmdu_frag(void *host_ctx, const uint8_t dst_mac[6],
-			      uint16_t msg_type, uint16_t mid, uint8_t flags,
-			      const uint8_t *tlv_buf, size_t tlv_len)
+static int cap_send(void *ctx, const uint8_t dst[6], uint16_t msg_type, uint16_t mid,
+		    uint8_t flags, const uint8_t *tlv, size_t len)
 {
-	(void)host_ctx;
+	struct cap_host *c = ctx;
+
 	(void)flags;
-	if (g_ntx < 4U && tlv_len <= sizeof(g_tx[0].tlv)) {
-		memcpy(g_tx[g_ntx].dst, dst_mac, 6U);
-		g_tx[g_ntx].msg_type = msg_type;
-		g_tx[g_ntx].mid = mid;
-		memcpy(g_tx[g_ntx].tlv, tlv_buf, tlv_len);
-		g_tx[g_ntx].len = tlv_len;
+	assert(len <= sizeof(c->buf));
+	c->sends++;
+	memcpy(c->dst, dst, 6U);
+	c->msg_type = msg_type;
+	c->mid = mid;
+	memcpy(c->buf, tlv, len);
+	c->len = len;
+	return c->send_rc;
+}
+
+static struct zmesh_node_ir *cap_find(void *ctx, const uint8_t al[6])
+{
+	struct cap_host *c = ctx;
+
+	return memcmp(al, AGENT, 6U) == 0 ? &c->node : NULL;
+}
+
+static bool cap_unbound(void *ctx, const uint8_t al[6])
+{
+	struct cap_host *c = ctx;
+
+	(void)al;
+	return c->unbound;
+}
+
+static bool cap_admitted(void *ctx, const uint8_t mac[6])
+{
+	struct cap_host *c = ctx;
+
+	(void)mac;
+	return !c->denied;
+}
+
+static struct zmesh_host_fronthaul g_fh;
+static struct cap_host g_cap;
+static struct zmesh_mod_host_api g_host;
+static const struct zmesh_proto_ops *g_ops;
+
+static void bss(struct zmesh_host_bss *b, const char *ssid, uint8_t kind,
+		bool hidden, uint8_t acl)
+{
+	memset(b, 0, sizeof(*b));
+	(void)snprintf(b->ssid, sizeof(b->ssid), "%s", ssid);
+	b->kind = kind;
+	b->hidden = hidden;
+	b->acl_policy = acl;
+}
+
+static void setup(unsigned int nacl)
+{
+	unsigned int i;
+
+	memset(&g_fh, 0, sizeof(g_fh));
+	memset(&g_cap, 0, sizeof(g_cap));
+	memset(&g_host, 0, sizeof(g_host));
+	g_fh.beacon_int_ms = 200U;
+	/* 2.4G: primary, guest, iot; 5G: primary, guest (sync-local-wifi layout) */
+	bss(&g_fh.band[0].bss[0], "Home", ZMESH_HOST_BSS_PRIMARY, true,
+	    nacl ? ZMESH_HOST_ACL_ALLOW : ZMESH_HOST_ACL_OFF);
+	bss(&g_fh.band[0].bss[1], "Guest", ZMESH_HOST_BSS_GUEST, false, ZMESH_HOST_ACL_OFF);
+	bss(&g_fh.band[0].bss[2], "IoT", ZMESH_HOST_BSS_IOT, false, ZMESH_HOST_ACL_OFF);
+	g_fh.band[0].bss_count = 3U;
+	bss(&g_fh.band[1].bss[0], "Home-5G", ZMESH_HOST_BSS_PRIMARY, true,
+	    nacl ? ZMESH_HOST_ACL_ALLOW : ZMESH_HOST_ACL_OFF);
+	bss(&g_fh.band[1].bss[1], "Guest", ZMESH_HOST_BSS_GUEST, false, ZMESH_HOST_ACL_OFF);
+	g_fh.band[1].bss_count = 2U;
+	for (i = 0U; i < nacl && i < ZMESH_HOST_ACL_MAX; ++i) {
+		uint8_t m[6] = { 0x02, 0x10, 0x00, 0x00, (uint8_t)(i >> 8), (uint8_t)i };
+
+		memcpy(g_fh.acl_macs[g_fh.acl_cnt++], m, 6U);
 	}
-	g_ntx++;
-	return 0;
+	g_fh.acl_cfg_cnt = (uint16_t)nacl;
+
+	g_cap.send_rc = 0;
+	g_host.host_ctx = &g_cap;
+	g_host.send_cmdu_frag = cap_send;
+	g_host.find_node = cap_find;
+	g_host.is_node_unbound = cap_unbound;
+	g_host.peer_admitted = cap_admitted;
+	g_host.is_controller = true;
+	g_host.fronthaul = &g_fh;
+	g_host.now_ms = 1000U;
 }
 
-static const uint8_t PEER[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x99 };
-static uint8_t g_acl[70][6];
-
-static uint16_t rd16(const uint8_t *p)
+/* Exact-size heap copy so ASan sees any read past the CMDU */
+static int feed(const uint8_t *src, const uint8_t *tlvs, size_t len, uint16_t mid)
 {
-	return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
-}
-
-static uint32_t rd32(const uint8_t *p)
-{
-	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-	       ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-}
-
-static bool deny_peer(void *host_ctx, const uint8_t src_mac[6])
-{
-	(void)host_ctx;
-	assert(memcmp(src_mac, PEER, 6U) == 0);
-	return false;
-}
-
-static bool admit_peer(void *host_ctx, const uint8_t src_mac[6])
-{
-	(void)host_ctx;
-	return memcmp(src_mac, PEER, 6U) == 0;
-}
-
-static void setup(struct zmesh_mod_host_api *host)
-{
-	memset(host, 0, sizeof(*host));
-	(void)snprintf(host->ssid, sizeof(host->ssid), "home");
-	host->send_cmdu_frag = cap_send_cmdu_frag;
-	host->is_controller = true;
-	host->beacon_int_ms = 100U;
-	host->acl_macs = (const uint8_t (*)[6])g_acl;
-}
-
-static int send_query(const struct zmesh_mod_host_api *host, uint8_t band,
-		      uint8_t msgtype, const uint8_t *sub, size_t sublen)
-{
-	const struct zmesh_mod_desc *d = zmesh_mod_zte_oem_desc();
-	uint8_t tlv[256];
-	size_t o = 0U;
+	uint8_t *b = malloc(len ? len : 1U);
 	int rc;
 
-	tlv[o++] = ZMESH_TLV_VENDOR_SPECIFIC;
-	tlv[o++] = 0U;
-	tlv[o++] = (uint8_t)(6U + sublen);
-	tlv[o++] = 0x00U; tlv[o++] = 0x19U; tlv[o++] = 0xC6U;
-	tlv[o++] = 0x01U; tlv[o++] = band; tlv[o++] = msgtype;
-	if (sublen > 0U)
-		memcpy(tlv + o, sub, sublen);
-	o += sublen;
-	tlv[o++] = 0U; tlv[o++] = 0U; tlv[o++] = 0U;
-
-	assert(d && d->proto_ops && d->proto_ops->on_rx_cmdu);
-	g_ntx = 0U;
-	memset(g_tx, 0, sizeof(g_tx));
-	rc = d->proto_ops->on_rx_cmdu(host, PEER, ZMESH_CMDU_VENDOR_SPECIFIC, 0x1234U,
-				      ZMESH_1905_FLAG_LAST_FRAG, tlv, o);
-	/* The frame always continues to the normal IR path */
-	assert(rc == 0);
-	return (int)g_ntx;
+	assert(b);
+	if (len)
+		memcpy(b, tlvs, len);
+	rc = g_ops->on_rx_cmdu(&g_host, src, ZMESH_CMDU_VENDOR_SPECIFIC, mid, 0x80U, b, len);
+	free(b);
+	return rc;
 }
 
-/* Find sub-TLV st in a vendor payload (after the 6 B header). */
-static const uint8_t *find_sub(const uint8_t *v, size_t l, uint8_t st, uint16_t *sl)
+/* CMDU TLV stream holding one ACD query: vendor TLV + EOM */
+static size_t mk_query(uint8_t *out, uint8_t band, uint8_t type,
+		       const uint8_t *sub, size_t sub_len)
 {
-	size_t s = 6U;
+	size_t vl = 6U + sub_len, o = 0U;
 
-	while (s + 3U <= l) {
-		uint16_t n = rd16(v + s + 1U);
-		if (s + 3U + n > l)
-			return NULL;
-		if (v[s] == st) {
+	out[o++] = ZMESH_TLV_VENDOR_SPECIFIC;
+	out[o++] = (uint8_t)(vl >> 8);
+	out[o++] = (uint8_t)vl;
+	out[o++] = 0x00; out[o++] = 0x19; out[o++] = 0xC6;
+	out[o++] = 0x01; out[o++] = band; out[o++] = type;
+	if (sub_len)
+		memcpy(out + o, sub, sub_len);
+	o += sub_len;
+	out[o++] = 0x00; out[o++] = 0x00; out[o++] = 0x00;
+	return o;
+}
+
+static const uint8_t *sub_find(const uint8_t *v, size_t l, uint8_t t, uint16_t *sl)
+{
+	size_t p = 6U;
+
+	while (p + 3U <= l) {
+		uint16_t n = (uint16_t)((v[p + 1] << 8) | v[p + 2]);
+
+		assert(p + 3U + n <= l);
+		if (v[p] == t) {
 			*sl = n;
-			return v + s + 3U;
+			return v + p + 3U;
 		}
-		s += 3U + n;
+		p += 3U + n;
 	}
 	return NULL;
 }
 
-static void test_ssid_conf(void)
+static uint32_t be32(const uint8_t *p)
 {
-	struct zmesh_mod_host_api host;
-	const uint8_t q0[] = { 0x0B, 0, 1, 0, 0x1D, 0, 1, 3 };
-	const uint8_t q1[] = { 0x0B, 0, 1, 1 };
-	const uint8_t *v, *x;
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+/* Check reply framing; returns the number of vendor TLVs */
+static unsigned int check_reply(uint8_t band, uint8_t type, uint16_t mid)
+{
+	size_t p = 0U;
+	unsigned int n = 0U;
+
+	assert(g_cap.sends == 1U);
+	assert(memcmp(g_cap.dst, AGENT, 6U) == 0);
+	assert(g_cap.msg_type == ZMESH_CMDU_VENDOR_SPECIFIC);
+	assert(g_cap.mid == mid);
+	while (p < g_cap.len) {
+		uint16_t l;
+
+		assert(p + 3U <= g_cap.len);
+		l = (uint16_t)((g_cap.buf[p + 1] << 8) | g_cap.buf[p + 2]);
+		assert(g_cap.buf[p] == ZMESH_TLV_VENDOR_SPECIFIC);
+		assert(l >= 6U && l <= 0x3FFU);
+		assert(p + 3U + l <= g_cap.len);
+		assert(memcmp(g_cap.buf + p + 3U, "\x00\x19\xC6\x01", 4U) == 0);
+		assert(g_cap.buf[p + 7U] == band && g_cap.buf[p + 8U] == type);
+		n++;
+		p += 3U + l;
+	}
+	assert(n >= 1U && n <= 4U);
+	return n;
+}
+
+static void test_abi(void)
+{
+	struct zmeshd_ir_ctx ctx;
+	struct zmesh_mod_desc d = *zmesh_mod_zte_oem_desc();
+
+	assert(ZMESH_MOD_ABI_VERSION == 3U);
+	assert(d.abi_version == ZMESH_MOD_ABI_VERSION);
+	zmeshd_ir_init(&ctx);
+	d.abi_version = 1U;
+	assert(zmeshd_ir_register_builtin(&ctx, &d) == ZMESH_ERR_ABI_MISMATCH);
+	d.abi_version = 2U;
+	assert(zmeshd_ir_register_builtin(&ctx, &d) == ZMESH_ERR_ABI_MISMATCH);
+	d.abi_version = ZMESH_MOD_ABI_VERSION;
+	assert(zmeshd_ir_register_builtin(&ctx, &d) == ZMESH_OK);
+	zmeshd_ir_destroy(&ctx);
+	printf("[PASS] ABI v3: v1 and v2 descriptors refused, v3 accepted\n");
+}
+
+static void test_band(void)
+{
+	uint8_t q[64];
+	size_t n;
 	uint16_t sl;
-	size_t vl;
+	const uint8_t *v;
 
-	setup(&host);
-	host.ssid_hidden = true;
-	host.acl_policy = 2U;	/* deny, but no list yet */
-	assert(send_query(&host, 0U, 1U, q0, sizeof(q0)) == 1);
-	assert(g_tx[0].msg_type == ZMESH_CMDU_VENDOR_SPECIFIC && g_tx[0].mid == 0x1234U);
-	assert(memcmp(g_tx[0].dst, PEER, 6U) == 0);
-	assert(g_tx[0].len > 9U && g_tx[0].tlv[0] == ZMESH_TLV_VENDOR_SPECIFIC);
-	v = g_tx[0].tlv + 3;
-	vl = rd16(g_tx[0].tlv + 1);
-	assert(g_tx[0].len == 3U + vl);
-	assert(memcmp(v, "\x00\x19\xC6\x01\x00\x01", 6U) == 0);
-	x = find_sub(v, vl, 0x0BU, &sl);
-	assert(x && sl == 1U && x[0] == 0U);
-	x = find_sub(v, vl, 0x0CU, &sl);
-	assert(x && sl == 1U && x[0] == 1U);
-	x = find_sub(v, vl, 0x0DU, &sl);
-	assert(x && sl == 1U && x[0] == 1U);
-	x = find_sub(v, vl, 0x46U, &sl);
-	assert(x && sl == 4U && rd32(x) == 0U);
-	x = find_sub(v, vl, 0x11U, &sl);
-	assert(x && sl == 4U && rd32(x) == 0U);	/* off while the list is empty */
+	setup(0U);
+	n = mk_query(q, 1U, 0U, NULL, 0U);
+	assert(feed(AGENT, q, n, 0x1234U) == 0);
+	assert(check_reply(1U, 0U, 0x1234U) == 1U);
+	v = g_cap.buf + 3U;
+	assert(((g_cap.buf[1] << 8) | g_cap.buf[2]) == 6 + 7 + 7);
+	assert((v = sub_find(g_cap.buf + 3U, g_cap.len - 3U, 0x07U, &sl)) && sl == 4U && be32(v) == 200U);
+	assert((v = sub_find(g_cap.buf + 3U, g_cap.len - 3U, 0x19U, &sl)) && sl == 4U && be32(v) == 4U);
+	assert(!sub_find(g_cap.buf + 3U, g_cap.len - 3U, 0x05U, &sl));
+	assert(!sub_find(g_cap.buf + 3U, g_cap.len - 3U, 0x55U, &sl));
+	printf("[PASS] msgtype 0: beacon + max hop, band/MID echoed\n");
+}
 
-	/* With a list the policy goes out */
-	host.acl_mac_cnt = 1U;
-	memcpy(g_acl[0], "\x02\x11\x22\x33\x44\x55", 6U);
-	host.wifi5_compat = true;
-	assert(send_query(&host, 0U, 1U, q0, sizeof(q0)) == 1);
-	v = g_tx[0].tlv + 3;
-	vl = rd16(g_tx[0].tlv + 1);
-	x = find_sub(v, vl, 0x11U, &sl);
-	assert(x && rd32(x) == 2U);
-	x = find_sub(v, vl, 0x46U, &sl);
-	assert(x && rd32(x) == 1U);
+static void ssid_q(uint8_t band, uint8_t idx, uint8_t bssn, uint16_t mid)
+{
+	uint8_t sub[8] = { 0x0B, 0x00, 0x01, idx, 0x1D, 0x00, 0x01, bssn };
+	uint8_t q[64];
+	size_t n = mk_query(q, band, 1U, sub, sizeof(sub));
 
-	/* zmeshd sends one fronthaul BSS per M2: index 1 does not exist */
-	assert(send_query(&host, 1U, 1U, q1, sizeof(q1)) == 1);
-	v = g_tx[0].tlv + 3;
-	vl = rd16(g_tx[0].tlv + 1);
-	assert(memcmp(v, "\x00\x19\xC6\x01\x01\x01", 6U) == 0);
-	x = find_sub(v, vl, 0x0BU, &sl);
-	assert(x && x[0] == 1U);
-	x = find_sub(v, vl, 0x0CU, &sl);
-	assert(x && x[0] == 0U);
-	x = find_sub(v, vl, 0x0DU, &sl);
-	assert(x && x[0] == 0U);
+	g_cap.sends = 0U;
+	assert(feed(AGENT, q, n, mid) == 0);
+	(void)check_reply(band, 1U, mid);
+}
 
-	/* Not a controller: no answer */
-	host.is_controller = false;
-	assert(send_query(&host, 0U, 1U, q0, sizeof(q0)) == 0);
+static void expect_ssid(uint8_t idx, uint32_t pol, uint8_t hide)
+{
+	const uint8_t *v = g_cap.buf + 3U;
+	size_t l = g_cap.len - 3U;
+	const uint8_t *x;
+	uint16_t sl;
 
-	/* A source the host does not admit (WSC gate): no answer */
-	host.is_controller = true;
-	host.peer_admitted = deny_peer;
-	assert(send_query(&host, 0U, 1U, q0, sizeof(q0)) == 0);
-	host.peer_admitted = admit_peer;
-	assert(send_query(&host, 0U, 1U, q0, sizeof(q0)) == 1);
-	host.peer_admitted = NULL;
+	assert(((g_cap.buf[1] << 8) | g_cap.buf[2]) == 6 + 19);
+	assert((x = sub_find(v, l, 0x0BU, &sl)) && sl == 1U && x[0] == idx);
+	assert((x = sub_find(v, l, 0x0CU, &sl)) && sl == 1U && x[0] == 1U);
+	assert((x = sub_find(v, l, 0x11U, &sl)) && sl == 4U && be32(x) == pol);
+	assert((x = sub_find(v, l, 0x0DU, &sl)) && sl == 1U && x[0] == hide);
+	assert(!sub_find(v, l, 0x46U, &sl));
+	/* stock order: 0B 0C 11 0D */
+	assert(v[6] == 0x0B && v[10] == 0x0C && v[14] == 0x11 && v[21] == 0x0D);
+}
 
-	/* Other OEM vendor TLVs (version 2 telemetry) are not ACD queries */
-	host.is_controller = true;
+static void test_ssid(void)
+{
+	setup(3U);
+	ssid_q(0U, 0U, 3U, 1U);
+	expect_ssid(0U, ZMESH_HOST_ACL_ALLOW, 1U);
+	ssid_q(0U, 1U, 3U, 2U);
+	expect_ssid(1U, 0U, 0U);
+	ssid_q(0U, 2U, 3U, 3U);
+	expect_ssid(2U, 0U, 0U);
+	ssid_q(1U, 0U, 2U, 4U);
+	expect_ssid(0U, ZMESH_HOST_ACL_ALLOW, 1U);
+	ssid_q(1U, 1U, 2U, 5U);
+	expect_ssid(1U, 0U, 0U);
+	/* IoT is 2.4G only: index 2 on 5G is not ours -> header only */
+	ssid_q(1U, 2U, 3U, 6U);
+	assert(g_cap.len == 3U + 6U);
+	ssid_q(0U, 3U, 4U, 7U);
+	assert(g_cap.len == 3U + 6U);
+	ssid_q(0U, 0U, 0U, 8U);
+	assert(g_cap.len == 3U + 6U);
+	/* ACL policy is off while the list is empty */
+	setup(0U);
+	ssid_q(0U, 0U, 1U, 9U);
+	expect_ssid(0U, 0U, 1U);
+	printf("[PASS] msgtype 1: per-band SSID index incl. Guest/IoT, unknown index -> header only\n");
+}
+
+static unsigned int acl_q(uint8_t band, uint32_t limit, uint8_t bssn, uint16_t mid)
+{
+	uint8_t sub[18] = { 0x1B, 0x00, 0x04, 0, 0, 0, 0,
+			    0x1C, 0x00, 0x04, 0, 0, 0, 2,
+			    0x1D, 0x00, 0x01, bssn };
+	uint8_t q[64];
+	size_t n, p = 0U;
+	unsigned int entries = 0U, ntlv;
+
+	sub[3] = (uint8_t)(limit >> 24); sub[4] = (uint8_t)(limit >> 16);
+	sub[5] = (uint8_t)(limit >> 8);  sub[6] = (uint8_t)limit;
+	n = mk_query(q, band, 2U, sub, sizeof(sub));
+	g_cap.sends = 0U;
+	assert(feed(AGENT, q, n, mid) == 0);
+	ntlv = check_reply(band, 2U, mid);
+	while (p < g_cap.len) {
+		uint16_t l = (uint16_t)((g_cap.buf[p + 1] << 8) | g_cap.buf[p + 2]);
+		const uint8_t *v = g_cap.buf + p + 3U;
+		size_t s = 6U;
+
+		assert(l - 6U <= 0x3CAU + 33U);
+		while (s < l) {
+			assert(v[s] == 0x14 && v[s + 1] == 0 && v[s + 2] == 1 && v[s + 3] == 0);
+			assert(v[s + 4] == 0x15 && v[s + 5] == 0 && v[s + 6] == 17);
+			assert(v[s + 24] == 0x16 && v[s + 25] == 0 && v[s + 26] == 6);
+			assert(v[s + 27] == 0x02 && v[s + 28] == 0x10);
+			s += 33U;
+			entries++;
+		}
+		assert(s == l);
+		p += 3U + l;
+	}
+	(void)ntlv;
+	return entries;
+}
+
+static void test_acl(void)
+{
+	setup(10U);
+	assert(acl_q(0U, 64U, 3U, 0x40U) == 10U);
+	assert(acl_q(1U, 64U, 2U, 0x41U) == 10U);
+	/* stock agent limit 64: 100 configured -> 64 sent (and logged) */
+	setup(100U);
+	assert(acl_q(0U, 64U, 3U, 0x42U) == 64U);
+	/* agent limit above 64: bounded by 4 TLVs of <= 0x3CA */
+	setup(200U);
 	{
-		const struct zmesh_mod_desc *d = zmesh_mod_zte_oem_desc();
-		const uint8_t t2[] = { ZMESH_TLV_VENDOR_SPECIFIC, 0, 6,
-				       0x00, 0x19, 0xC6, 0x02, 0x00, 0x01, 0, 0, 0 };
-		g_ntx = 0U;
-		assert(d->proto_ops->on_rx_cmdu(&host, PEER, ZMESH_CMDU_VENDOR_SPECIFIC,
-						1U, 0x80U, t2, sizeof(t2)) == 0);
-		assert(g_ntx == 0U);
+		unsigned int e = acl_q(0U, 1000U, 3U, 0x43U);
+
+		assert(e > 64U && e < 200U);
 	}
+	/* host already truncated at ZMESH_HOST_ACL_MAX */
+	setup(300U);
+	assert(g_fh.acl_cnt == ZMESH_HOST_ACL_MAX && g_fh.acl_cfg_cnt == 300U);
+	/* ACL off: empty list clears the agent ACL */
+	setup(0U);
+	assert(acl_q(0U, 64U, 3U, 0x44U) == 0U);
+	assert(g_cap.len == 3U + 6U);
+	/* agent reports no BSS: nothing to attach entries to */
+	setup(5U);
+	assert(acl_q(0U, 64U, 0U, 0x45U) == 0U);
+	/* limit 0 */
+	setup(5U);
+	assert(acl_q(0U, 0U, 3U, 0x46U) == 0U);
+	printf("[PASS] msgtype 2: stock ACL layout, agent limit honoured, <= 4 TLVs\n");
 }
 
-static void test_basic_conf(void)
+static void expect_silent(const uint8_t *src, const uint8_t *t, size_t n)
 {
-	struct zmesh_mod_host_api host;
-	const uint8_t *v, *x;
-	uint16_t sl;
-	size_t vl;
-
-	setup(&host);
-	assert(send_query(&host, 2U, 0U, NULL, 0U) == 1);
-	v = g_tx[0].tlv + 3;
-	vl = rd16(g_tx[0].tlv + 1);
-	assert(memcmp(v, "\x00\x19\xC6\x01\x02\x00", 6U) == 0);
-	x = find_sub(v, vl, 0x07U, &sl);
-	assert(x && sl == 4U && rd32(x) == 100U);
-	x = find_sub(v, vl, 0x19U, &sl);
-	assert(x && sl == 4U && rd32(x) == 4U);
-
-	host.beacon_int_ms = 200U;
-	assert(send_query(&host, 0U, 0U, NULL, 0U) == 1);
-	v = g_tx[0].tlv + 3;
-	vl = rd16(g_tx[0].tlv + 1);
-	x = find_sub(v, vl, 0x07U, &sl);
-	assert(x && rd32(x) == 200U);
+	g_cap.sends = 0U;
+	assert(feed(src, t, n, 7U) == 0);
+	assert(g_cap.sends == 0U);
 }
 
-static void test_acl_conf(void)
+static void test_reject(void)
 {
-	struct zmesh_mod_host_api host;
-	const uint8_t q[] = { 0x1B, 0, 4, 0, 0, 0, 64, 0x1C, 0, 4, 0, 0, 0, 2, 0x1D, 0, 1, 3 };
-	const uint8_t want0[] = { 0x14, 0, 1, 0, 0x15, 0, 17 };
-	unsigned int ntlv = 0U, entries = 0U, i;
-	const uint8_t *e;
-	size_t s, n;
+	uint8_t q[128], s1[8] = { 0x0B, 0x00, 0x01, 0, 0x1D, 0x00, 0x01, 3 };
+	size_t n, cut;
 
-	setup(&host);
+	setup(5U);
+	/* version 02 ZTE TLV (topology/autoconfig traffic) */
+	n = mk_query(q, 0U, 0U, NULL, 0U);
+	q[6] = 0x02;
+	expect_silent(AGENT, q, n);
+	/* band 2 (60G) and msgtype 3 */
+	n = mk_query(q, 2U, 0U, NULL, 0U);
+	expect_silent(AGENT, q, n);
+	n = mk_query(q, 0U, 3U, NULL, 0U);
+	expect_silent(AGENT, q, n);
+	/* 0x0B of length 2, 0x1D of length 0 */
+	{
+		uint8_t bad1[9] = { 0x0B, 0x00, 0x02, 0, 0, 0x1D, 0x00, 0x01, 3 };
+		uint8_t bad2[7] = { 0x0B, 0x00, 0x01, 0, 0x1D, 0x00, 0x00 };
+		uint8_t bad3[7] = { 0x1B, 0x00, 0x02, 0, 64, 0, 0 };
 
-	/* No list: header only, as a stock master with no ACL */
-	host.acl_policy = 2U;
-	assert(send_query(&host, 0U, 2U, q, sizeof(q)) == 1);
-	assert(g_tx[0].len == 9U && rd16(g_tx[0].tlv + 1) == 6U);
-	assert(memcmp(g_tx[0].tlv + 3, "\x00\x19\xC6\x01\x00\x02", 6U) == 0);
-
-	/* Two MACs on the one fronthaul ordinal: two entries */
-	host.acl_mac_cnt = 2U;
-	memcpy(g_acl[0], "\x02\x11\x22\x33\x44\x55", 6U);
-	memcpy(g_acl[1], "\x02\xaa\xbb\xcc\xdd\xee", 6U);
-	assert(send_query(&host, 0U, 2U, q, sizeof(q)) == 1);
-	assert(g_tx[0].len == 9U + 2U * 33U);
-	e = g_tx[0].tlv + 9;
-	assert(memcmp(e, want0, sizeof(want0)) == 0);
-	assert(memcmp(e + 7, "02:11:22:33:44:55", 17U) == 0);
-	assert(memcmp(e + 24, "\x16\x00\x06\x02\x11\x22\x33\x44\x55", 9U) == 0);
-	assert(e[33 + 3] == 0U);
-	assert(memcmp(e + 33 + 27, "\x02\xaa\xbb\xcc\xdd\xee", 6U) == 0);
-
-	/* ACL off: header only */
-	host.acl_policy = 0U;
-	assert(send_query(&host, 0U, 2U, q, sizeof(q)) == 1);
-	assert(g_tx[0].len == 9U);
-
-	/* 70 MACs > 64: capped, split in TLVs <= 0x3CA of whole entries */
-	host.acl_policy = 1U;
-	host.acl_mac_cnt = 70U;
-	for (i = 0U; i < 70U; i++) {
-		uint8_t m[6] = { 0x02, 0, 0, 0, 0, (uint8_t)i };
-		memcpy(g_acl[i], m, 6U);
+		n = mk_query(q, 0U, 1U, bad1, sizeof(bad1));
+		expect_silent(AGENT, q, n);
+		n = mk_query(q, 0U, 1U, bad2, sizeof(bad2));
+		expect_silent(AGENT, q, n);
+		n = mk_query(q, 0U, 2U, bad3, 5U);
+		expect_silent(AGENT, q, n);
 	}
-	assert(send_query(&host, 0U, 2U, q, sizeof(q)) == 1);
-	n = g_tx[0].len;
-	for (s = 0U; s + 3U <= n; ) {
-		uint16_t l = rd16(g_tx[0].tlv + s + 1);
-		assert(g_tx[0].tlv[s] == ZMESH_TLV_VENDOR_SPECIFIC && l <= 0x3CAU);
-		assert(memcmp(g_tx[0].tlv + s + 3, "\x00\x19\xC6\x01\x00\x02", 6U) == 0);
-		assert((l - 6U) % 33U == 0U);
-		entries += (l - 6U) / 33U;
-		ntlv++;
-		s += 3U + l;
+	/* sub-TLV running past the vendor TLV */
+	n = mk_query(q, 0U, 1U, s1, sizeof(s1));
+	q[3 + 6 + 2] = 0x09;
+	expect_silent(AGENT, q, n);
+	/* every prefix of a valid query, outer length kept (TLV overruns CMDU) */
+	n = mk_query(q, 0U, 1U, s1, sizeof(s1));
+	for (cut = 0U; cut < n - 3U; ++cut)
+		expect_silent(AGENT, q, cut);
+	/* every prefix with the vendor TLV length fixed up to the cut */
+	for (cut = 4U; cut < 6U + sizeof(s1); ++cut) {
+		uint8_t t[64];
+		size_t m = mk_query(t, 0U, 1U, s1, sizeof(s1));
+
+		(void)m;
+		t[1] = (uint8_t)(cut >> 8);
+		t[2] = (uint8_t)cut;
+		g_cap.sends = 0U;
+		assert(feed(AGENT, t, 3U + cut, 7U) == 0);
+		/* only complete sub-TLV boundaries may answer */
+		if (g_cap.sends)
+			assert(cut == 6U || cut == 10U || cut == 14U);
 	}
-	assert(s == n);
-	assert(ntlv >= 2U && ntlv <= 4U);
-	assert(entries == 64U);
+	/* unknown sender, unbound node, agent role, no fronthaul, send failure */
+	n = mk_query(q, 0U, 0U, NULL, 0U);
+	expect_silent(STRANGER, q, n);
+	g_cap.unbound = true;
+	expect_silent(AGENT, q, n);
+	g_cap.unbound = false;
+	g_cap.denied = true;
+	expect_silent(AGENT, q, n);
+	g_cap.denied = false;
+	g_host.is_controller = false;
+	expect_silent(AGENT, q, n);
+	g_host.is_controller = true;
+	g_host.fronthaul = NULL;
+	expect_silent(AGENT, q, n);
+	g_host.fronthaul = &g_fh;
+	g_cap.send_rc = -5;
+	g_cap.sends = 0U;
+	assert(feed(AGENT, q, n, 9U) == 0);
+	assert(g_cap.sends == 1U);
+	g_cap.send_rc = 0;
+	/* two queries in one CMDU: one reply (first) only */
+	{
+		uint8_t two[64];
+		size_t a = mk_query(two, 0U, 0U, NULL, 0U) - 3U;
+		size_t b = mk_query(two + a, 1U, 0U, NULL, 0U);
+
+		g_cap.sends = 0U;
+		assert(feed(AGENT, two, a + b, 11U) == 0);
+		assert(g_cap.sends == 1U && g_cap.buf[7] == 0U);
+	}
+	/* non-vendor CMDU type */
+	g_cap.sends = 0U;
+	assert(g_ops->on_rx_cmdu(&g_host, AGENT, 0x0007U, 1U, 0x80U, q, n) == 0);
+	assert(g_cap.sends == 0U);
+	printf("[PASS] malformed / foreign / unauthorised queries get no reply\n");
+}
+
+static void test_random(void)
+{
+	unsigned int i, seed = 0x5eedU;
+
+	setup(70U);
+	for (i = 0U; i < 20000U; ++i) {
+		uint8_t q[96];
+		size_t n, k;
+
+		seed = seed * 1103515245U + 12345U;
+		n = mk_query(q, (uint8_t)((seed >> 8) & 1U), (uint8_t)((seed >> 12) % 3U), NULL, 0U);
+		n = 3U + (seed >> 16) % 80U;
+		for (k = 9U; k < n && k < sizeof(q); ++k) {
+			seed = seed * 1103515245U + 12345U;
+			q[k] = (uint8_t)(seed >> 16);
+		}
+		if ((seed & 3U) == 0U) {
+			q[1] = (uint8_t)((n - 3U) >> 8);
+			q[2] = (uint8_t)(n - 3U);
+		}
+		g_cap.sends = 0U;
+		(void)feed(AGENT, q, n, (uint16_t)i);
+		assert(g_cap.sends <= 1U);
+	}
+	printf("[PASS] 20000 random queries: no crash, at most one reply each\n");
 }
 
 int main(void)
 {
-	test_basic_conf();
-	test_ssid_conf();
-	test_acl_conf();
-	printf("test_zte_oem_acd: all passed\n");
+	const struct zmesh_mod_desc *d = zmesh_mod_zte_oem_desc();
+
+	assert(d && d->proto_ops && d->proto_ops->on_rx_cmdu);
+	g_ops = d->proto_ops;
+	test_abi();
+	test_band();
+	test_ssid();
+	test_acl();
+	test_reject();
+	test_random();
+	printf("ALL ZTE ACD TESTS PASSED\n");
 	return 0;
 }

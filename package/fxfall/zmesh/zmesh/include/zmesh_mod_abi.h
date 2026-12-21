@@ -21,12 +21,34 @@ extern "C" {
 #endif
 
 /*
- * 2 (ZWRT-Mod): zmesh_proto_ops grew ipc_call / fill_pollfds / on_pollfds,
- * which zmeshd reads out of the module, and zmesh_mod_host_api grew the
- * controller AP policy, peer_admitted and daemon state fields after the
- * split-band set: an ABI-1 module has none of them.
+ * One ABI for upstream's modules and the ZWRT-Mod additions.
+ *
+ * v2 (upstream): struct zmesh_mod_host_api gained bridge_if, is_agent_role,
+ *   the split-band 5G/5GH credentials, is_controller, the fronthaul table
+ *   pointer and peer_admitted.
+ * v3 (ZWRT-Mod): appended only, so everything v2 has keeps its offset:
+ *
+ *   zmesh_mod_host_api                      zmesh_proto_ops
+ *     local_al_mac .. is_node_unbound  v1     match_frame .. exec_action  v1
+ *     bridge_if .. akm_mask_5gh        v2     ipc_call                    v3
+ *     is_controller                    v2     fill_pollfds                v3
+ *     fronthaul                        v2     on_pollfds                  v3
+ *     peer_admitted                    v2
+ *     run_dir                          v3
+ *     conf_gen                         v3
+ *     mgmt_only                        v3
+ *     fttr_master                      v3
+ *     mesh_enabled                     v3
+ *
+ * validate_desc() refuses every other version: zmeshd reads the v3 ops out
+ * of the module, and a v3 module reads the v3 host fields.
+ *
+ * Layout rule: new members of zmesh_mod_host_api, zmesh_proto_ops and the
+ * structs they point to are appended at the end, never inserted or
+ * reordered, and every such change bumps this version. zmeshd_ir.c locks
+ * the LP64 offsets.
  */
-#define ZMESH_MOD_ABI_VERSION   2U
+#define ZMESH_MOD_ABI_VERSION   3U
 #define ZMESH_MOD_ENTRY_SYMBOL  "zmesh_mod_get_desc"
 
 typedef enum {
@@ -67,6 +89,51 @@ struct zmesh_tx_frame {
 	uint8_t  dst_mac[6];
 	uint8_t  buf[1536];
 	size_t   len;
+};
+
+/*
+ * Local fronthaul as the controller hands it to agents, per radio band
+ * (0 = 2.4G, 1 = 5G, 2 = 6G). bss[] is in the order of the WSC TLVs of the
+ * M2 for that band, so bss[i] is what an agent knows as SSID index i.
+ */
+#define ZMESH_HOST_BANDS         3U
+#define ZMESH_HOST_BSS_MAX       4U
+#define ZMESH_HOST_ACL_MAX       256U
+
+#define ZMESH_HOST_BSS_PRIMARY   0U
+#define ZMESH_HOST_BSS_GUEST     1U
+#define ZMESH_HOST_BSS_IOT       2U
+
+#define ZMESH_HOST_ACL_OFF       0U
+#define ZMESH_HOST_ACL_ALLOW     1U
+#define ZMESH_HOST_ACL_DENY      2U
+
+struct zmesh_host_bss {
+	char     ssid[33];
+	char     passphrase[65];
+	uint8_t  akm_mask;       /* ZMESH_AKM_* */
+	uint8_t  kind;           /* ZMESH_HOST_BSS_* */
+	bool     hidden;
+	uint8_t  acl_policy;     /* ZMESH_HOST_ACL_*, OFF while acl_cnt == 0 */
+};
+
+struct zmesh_host_band {
+	uint8_t               bss_count;
+	struct zmesh_host_bss bss[ZMESH_HOST_BSS_MAX];
+};
+
+struct zmesh_host_fronthaul {
+	struct zmesh_host_band band[ZMESH_HOST_BANDS];
+	bool     wifi5_compat;
+	uint16_t beacon_int_ms;
+	/*
+	 * MAC ACL of the primary BSS. acl_cfg_cnt is the number of entries
+	 * configured; acl_cnt (<= ZMESH_HOST_ACL_MAX) the number held here.
+	 * acl_cfg_cnt > acl_cnt means the host already dropped entries.
+	 */
+	uint16_t acl_cnt;
+	uint16_t acl_cfg_cnt;
+	uint8_t  acl_macs[ZMESH_HOST_ACL_MAX][6];
 };
 
 /*
@@ -118,29 +185,20 @@ struct zmesh_mod_host_api {
 	char     passphrase_5gh[65];
 	uint8_t  akm_mask_5gh;
 
+	/* OEM policy answers (zte_oem ACD) */
+	bool                               is_controller;
+	const struct zmesh_host_fronthaul *fronthaul;  /* NULL: not known */
 	/*
-	 * Local controller AP policy, for modules that mirror it to OEM agents
-	 * (ZTE ACD replies). Appended after the fields above.
-	 */
-	bool           is_controller;
-	bool           ssid_hidden;
-	bool           wifi5_compat;
-	uint16_t       beacon_int_ms;
-	uint8_t        acl_policy;    /* 0=off, 1=allow, 2=deny */
-	uint8_t        acl_mac_cnt;
-	const uint8_t (*acl_macs)[6];
-
-	/*
-	 * Whether the host lets src_mac see local policy in OEM query
-	 * answers (ZTE ACD) and manage stock slaves (RoomPON): with the WSC
-	 * gate, only agents it would admit (pairing window, enrolled, or
-	 * learned on a trusted port). NULL = everyone.
+	 * Whether the host would admit src_mac as an agent now (with the 1905
+	 * WSC gate: pairing window, enrolled, or on a trusted port), for
+	 * modules that answer OEM policy queries (ZTE ACD) or manage stock
+	 * slaves (RoomPON). NULL: no gate, everyone.
 	 */
 	bool (*peer_admitted)(void *host_ctx, const uint8_t src_mac[6]);
 
 	/*
-	 * Daemon state for modules that keep their own config and state files
-	 * (appended after peer_admitted). run_dir: zmeshd runtime directory
+	 * v3: daemon state for modules that keep their own config and state
+	 * files (RoomPON). run_dir: zmeshd runtime directory
 	 * (mode 0700). conf_gen: bumped on every config reload (SIGHUP), so a
 	 * module rereads its own file only when it may have changed.
 	 * mgmt_only: Mesh is off and zmeshd runs only for module management
@@ -234,7 +292,7 @@ struct zmesh_proto_ops {
 				   const struct zmesh_action_ir *act);
 
 	/*
-	 * ABI 2, all optional. ipc_call: module RPC (zmesh.mod.call). req is
+	 * v3, all optional. ipc_call: module RPC (zmesh.mod.call). req is
 	 * the whole JSON-RPC request text; the module writes one JSON value
 	 * (the "result") into resp, NUL-terminated, and returns its length,
 	 * or a negative zmesh_err_t. It runs in the zmeshd loop: no blocking.

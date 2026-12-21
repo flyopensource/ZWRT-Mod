@@ -39,7 +39,12 @@ export PATH
 
 # Stand-ins for /lib/functions.sh, reading the sandbox through uci
 config_load() { :; }
-config_list_foreach() { :; }
+config_list_foreach() {
+	local __cl
+	for __cl in $(uci -q get "zmesh.$1.$2"); do
+		"$3" "$__cl"
+	done
+}
 config_get() {
 	local __cg
 	__cg=$(uci -q get "zmesh.$2.$3")
@@ -241,6 +246,48 @@ uci commit zmesh
 	ok "cli signature: passphrase change -> restart" || bad "cli signature missed --psk"
 [ "$(stat -c %a "$CLI_SIG")" = "600" ] && ok "cli signature file 600" ||
 	bad "cli signature mode $(stat -c %a "$CLI_SIG")"
+
+# 10. Fronthaul for stock ZTE agents: defaults, then every key set
+fresh_config
+generate_json_config
+grep -q '"zte_acd": 0,' "$CONF_JSON" && grep -q '"hidden": 0,' "$CONF_JSON" &&
+grep -q '"guest_ssid": ""' "$CONF_JSON" && grep -q '"iot_ssid": ""' "$CONF_JSON" &&
+grep -q '"acl_mode": "disabled"' "$CONF_JSON" && grep -q '"acl_macs": \[\]' "$CONF_JSON" &&
+	ok "fronthaul defaults: zte_acd off, no Guest/IoT, no ACL" ||
+	bad "fronthaul defaults: $(cat "$CONF_JSON")"
+write_cli_signature
+uci set zmesh.global.zte_acd='1'
+uci commit zmesh
+[ "$(cli_signature | md5sum)" != "$(cat "$CLI_SIG")" ] &&
+	ok "cli signature: zte_acd -> restart" || bad "cli signature missed zte_acd"
+write_cli_signature
+uci set zmesh.global.guest_enabled='1'
+uci set zmesh.global.guest_ssid=' Home "Guest" '
+uci set zmesh.global.guest_key='guest-pass-1'
+uci commit zmesh
+[ "$(cli_signature | md5sum)" != "$(cat "$CLI_SIG")" ] &&
+	ok "cli signature: Guest -> restart" || bad "cli signature missed Guest"
+uci set zmesh.global.iot_enabled='1'
+uci set zmesh.global.iot_ssid='Home-IoT'
+uci set zmesh.global.hidden='1'
+uci set zmesh.global.acl_mode='deny'
+uci add_list zmesh.global.acl_mac='02:00:00:00:00:01'
+uci add_list zmesh.global.acl_mac='not-a-mac'
+uci add_list zmesh.global.acl_mac='02:00:00:00:00:02'
+uci commit zmesh
+generate_json_config
+grep -q '"zte_acd": 1,' "$CONF_JSON" && grep -q '"hidden": 1,' "$CONF_JSON" &&
+grep -qF '"guest_ssid": "Home \"Guest\""' "$CONF_JSON" &&
+grep -q '"guest_key": "guest-pass-1"' "$CONF_JSON" &&
+grep -q '"iot_ssid": "Home-IoT"' "$CONF_JSON" &&
+grep -q '"acl_mode": "deny"' "$CONF_JSON" &&
+grep -q '"acl_macs": \["02:00:00:00:00:01", "02:00:00:00:00:02"\]' "$CONF_JSON" &&
+	ok "init writes Guest, IoT, hidden, ACL and zte_acd" ||
+	bad "fronthaul JSON: $(cat "$CONF_JSON")"
+if command -v python3 >/dev/null 2>&1; then
+	python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$CONF_JSON" 2>/dev/null &&
+		ok "config JSON parses" || bad "config JSON does not parse"
+fi
 
 [ "$fail" -eq 0 ] && echo "test_band_creds: all passed" || echo "test_band_creds: $fail failure(s)"
 exit "$fail"

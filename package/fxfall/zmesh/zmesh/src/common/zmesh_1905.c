@@ -1678,15 +1678,17 @@ zmesh_err_t zmesh_wsc_parse_m1_tlv(const uint8_t *wsc_val, size_t wsc_len,
 }
 
 /*
- * Append one WSC M2 TLV for @intent to @w, built in place (no large stack
- * buffer). Each call draws a fresh Registrar DH key pair and nonce, so the
- * enrollee checks every TLV on its own against its M1.
+ * Build one WSC M2 attribute blob for @intent into m2[0..m2_cap) with
+ * RF Bands @rf_bands. Every call draws a fresh Registrar DH key pair,
+ * nonce and IV, so several M2s answering the same M1 each verify on
+ * their own against it. Uses sess->scratch; m2 must not overlap it.
+ * @manufacturer: Manufacturer attribute, NULL or "" for "ZWRT".
  */
-static zmesh_err_t wsc_put_m2_tlv(struct zmesh_cmdu_writer *w,
-				  struct zmesh_wsc_session *sess,
-				  const uint8_t ruid[6],
-				  const struct zmesh_intent_ir *intent,
-				  uint8_t rf_bands)
+static zmesh_err_t wsc_build_m2_attrs(struct zmesh_wsc_session *sess,
+				      const uint8_t ruid[6],
+				      const struct zmesh_intent_ir *intent,
+				      uint8_t rf_bands, const char *manufacturer,
+				      uint8_t *m2, size_t m2_cap, size_t *m2_len)
 {
 	static const uint8_t wfa_map_ext[6] = { 0x00, 0x37, 0x2A, 0x06, 0x01, 0x20 };
 	static const uint8_t wfa_ver2_ext[6] = { 0x00, 0x37, 0x2A, 0x00, 0x01, 0x20 };
@@ -1697,19 +1699,18 @@ static zmesh_err_t wsc_put_m2_tlv(struct zmesh_cmdu_writer *w,
 	uint8_t kwa[ZMESH_HASH256_BYTES];
 	uint8_t auth_tag[ZMESH_HASH256_BYTES];
 	struct zmesh_span spans[2];
-	uint8_t *plain, *enc, *m2;
-	size_t plain_off = 0U, enc_len = 0U, m2_off = 0U, m2_cap;
+	uint8_t *plain, *enc;
+	size_t plain_off = 0U, enc_len = 0U, m2_off = 0U, mlen;
 	size_t slen, plen;
 	uint16_t auth_type, encr_type, auth_flags_m2;
 	const char *m2_pass;
 	bool peer_has_sae;
 
-	if (!w || w->overflow || w->len + 3U + 3U >= w->cap)
-		return ZMESH_ERR_NOSPC;
-	m2 = w->buf + w->len + 3U;
-	m2_cap = w->cap - w->len - 3U - 3U; /* keep room for the EOM TLV */
-	if (m2_cap > 768U)
-		m2_cap = 768U;
+	if (!sess || !sess->active || !ruid || !intent || !m2 || !m2_len)
+		return ZMESH_ERR_INVAL;
+	if (!manufacturer || manufacturer[0] == '\0')
+		manufacturer = "ZWRT";
+	mlen = strnlen(manufacturer, 64U);	/* WSC Manufacturer: at most 64 bytes */
 
 	/* Generate Registrar DH keypair + nonce, derive AuthKey & KeyWrapKey */
 	zmesh_rng_bytes(sess->dh_priv, sizeof(sess->dh_priv));
@@ -1783,7 +1784,7 @@ static zmesh_err_t wsc_put_m2_tlv(struct zmesh_cmdu_writer *w,
 	    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_ENCR_TYPE_FLAGS, 0x0009U) ||
 	    !wsc_put_u8(m2, m2_cap, &m2_off, WSC_ATTR_CONN_TYPE_FLAGS, 0x01U) ||
 	    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_CONFIG_METHODS, 0x0108U) ||
-	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_MANUFACTURER, "ZWRT", 4U) ||
+	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_MANUFACTURER, manufacturer, (uint16_t)mlen) ||
 	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_MODEL_NAME, "ZWRT", 4U) ||
 	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_MODEL_NUMBER, "1.0", 3U) ||
 	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_SERIAL_NUMBER, "ZWRT0001", 8U) ||
@@ -1808,10 +1809,32 @@ static zmesh_err_t wsc_put_m2_tlv(struct zmesh_cmdu_writer *w,
 		return ZMESH_ERR_NOSPC;
 	zmesh_wipe_secret(auth_tag, sizeof(auth_tag));
 
-	/* TLV header in front of the attributes built in place */
-	w->buf[w->len] = ZMESH_TLV_WSC;
-	put_be16(w->buf + w->len + 1U, (uint16_t)m2_off);
-	w->len += 3U + m2_off;
+	*m2_len = m2_off;
+	return ZMESH_OK;
+}
+
+/* One WSC M2 TLV at buf[*off], built in place; leaves room for the EOM TLV */
+static zmesh_err_t wsc_put_m2_tlv(struct zmesh_wsc_session *sess,
+				  const uint8_t ruid[6],
+				  const struct zmesh_intent_ir *intent,
+				  uint8_t rf_bands, const char *manufacturer,
+				  uint8_t *buf, size_t cap, size_t *off)
+{
+	size_t room, m2_len = 0U;
+	zmesh_err_t rc;
+
+	if (*off + 3U + 3U >= cap)
+		return ZMESH_ERR_NOSPC;
+	room = cap - *off - 3U - 3U;
+	if (room > 768U)
+		room = 768U;
+	rc = wsc_build_m2_attrs(sess, ruid, intent, rf_bands, manufacturer,
+				buf + *off + 3U, room, &m2_len);
+	if (rc != ZMESH_OK)
+		return rc;
+	buf[*off] = ZMESH_TLV_WSC;
+	put_be16(buf + *off + 1U, (uint16_t)m2_len);
+	*off += 3U + m2_len;
 	return ZMESH_OK;
 }
 
@@ -1834,7 +1857,10 @@ zmesh_err_t zmesh_wsc_build_m2_multi_cmdu(struct zmesh_wsc_session *sess,
 	zmesh_cmdu_init(&w, buf, cap, ZMESH_CMDU_AP_AUTOCFG_WSC, mid, ZMESH_1905_FLAG_LAST_FRAG);
 	(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AP_RADIO_ID, ruid, 6U);
 	for (i = 0U; i < n; ++i) {
-		rc = wsc_put_m2_tlv(&w, sess, ruid, &intents[i], rf_bands[i]);
+		if (w.overflow)
+			return ZMESH_ERR_NOSPC;
+		rc = wsc_put_m2_tlv(sess, ruid, &intents[i], rf_bands[i], NULL,
+				    w.buf, w.cap, &w.len);
 		if (rc != ZMESH_OK)
 			return rc;
 	}
@@ -1886,6 +1912,38 @@ zmesh_err_t zmesh_wsc_build_m2_cmdu(struct zmesh_wsc_session *sess,
 					   opt_ext, buf, cap, out_len);
 	zmesh_wipe_secret(&one, sizeof(one));
 	return rc;
+}
+
+zmesh_err_t zmesh_wsc_build_m2_tlvs(struct zmesh_wsc_session *sess,
+				    const uint8_t ruid[6],
+				    const struct zmesh_intent_ir *intents, size_t n,
+				    uint8_t rf_bands, const char *manufacturer,
+				    uint8_t *buf, size_t cap, size_t *out_len)
+{
+	size_t off = 0U, i;
+	zmesh_err_t rc;
+
+	if (!sess || !sess->active || !ruid || !intents || n == 0U || !buf || !out_len)
+		return ZMESH_ERR_INVAL;
+	*out_len = 0U;
+	if (cap < 3U + 6U + 3U)
+		return ZMESH_ERR_NOSPC;
+	buf[off++] = ZMESH_TLV_AP_RADIO_ID;
+	put_be16(buf + off, 6U);
+	off += 2U;
+	memcpy(buf + off, ruid, 6U);
+	off += 6U;
+	for (i = 0U; i < n; ++i) {
+		rc = wsc_put_m2_tlv(sess, ruid, &intents[i], rf_bands, manufacturer,
+				    buf, cap, &off);
+		if (rc != ZMESH_OK)
+			return rc;
+	}
+	buf[off++] = ZMESH_TLV_EOM;
+	buf[off++] = 0x00U;
+	buf[off++] = 0x00U;
+	*out_len = off;
+	return ZMESH_OK;
 }
 
 zmesh_err_t zmesh_wsc_parse_m2_tlv(struct zmesh_wsc_session *sess,

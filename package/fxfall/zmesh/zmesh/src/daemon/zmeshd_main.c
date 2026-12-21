@@ -2745,14 +2745,19 @@ static void spawn_local_wifi_sync_nonblocking(const struct zmeshd_state *st)
 		return;
 	if (access("/usr/libexec/zmesh/sync-local-wifi", X_OK) != 0)
 		return;
+	/* Forked twice: init reaps the script, only the short child is left here */
 	pid = fork();
 	if (pid == 0) {
 		char *av[2] = { "/usr/libexec/zmesh/sync-local-wifi", NULL };
 		char *ev[2] = { "PATH=/usr/sbin:/sbin:/usr/bin:/bin", NULL };
 		(void)setsid();
+		if (fork() != 0)
+			_exit(0);
 		execve(av[0], av, ev);
 		_exit(127);
 	}
+	while (pid > 0 && waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+		;
 }
 
 ZMESH_NOINLINE

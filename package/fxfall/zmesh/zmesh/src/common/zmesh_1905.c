@@ -1701,6 +1701,7 @@ static zmesh_err_t wsc_put_m2_tlv(struct zmesh_cmdu_writer *w,
 	size_t plain_off = 0U, enc_len = 0U, m2_off = 0U, m2_cap;
 	size_t slen, plen;
 	uint16_t auth_type, encr_type, auth_flags_m2;
+	const char *m2_pass;
 	bool peer_has_sae;
 
 	if (!w || w->overflow || w->len + 3U + 3U >= w->cap)
@@ -1726,8 +1727,13 @@ static zmesh_err_t wsc_put_m2_tlv(struct zmesh_cmdu_writer *w,
 	enc   = sess->scratch + 256U;
 	memset(sess->scratch, 0, sizeof(sess->scratch));
 
+	/*
+	 * The intent is already flattened for this TLV's band; an open band
+	 * never carries a passphrase (as #386)
+	 */
+	m2_pass = ((intent->akm_mask & ZMESH_AKM_OPEN) != 0U) ? "" : intent->passphrase;
 	slen = strnlen(intent->ssid, 32U);
-	plen = strnlen(intent->passphrase, 64U);
+	plen = strnlen(m2_pass, 64U);
 	/* Negotiate SAE against peer M1 AuthTypeFlags (E6-033: OEM R1 agents reject 0x0040/0x0060) */
 	peer_has_sae = (sess->peer_auth_flags == 0U) || ((sess->peer_auth_flags & 0x0040U) != 0U);
 	if (plen == 0U || (intent->akm_mask & ZMESH_AKM_OPEN) != 0U) {
@@ -1749,7 +1755,7 @@ static zmesh_err_t wsc_put_m2_tlv(struct zmesh_cmdu_writer *w,
 	if (!wsc_put_attr(plain, 240U, &plain_off, WSC_ATTR_SSID, intent->ssid, (uint16_t)slen) ||
 	    !wsc_put_u16(plain, 240U, &plain_off, WSC_ATTR_AUTH_TYPE, auth_type) ||
 	    !wsc_put_u16(plain, 240U, &plain_off, WSC_ATTR_ENCR_TYPE, encr_type) ||
-	    !wsc_put_attr(plain, 240U, &plain_off, WSC_ATTR_NETWORK_KEY, intent->passphrase, (uint16_t)plen) ||
+	    !wsc_put_attr(plain, 240U, &plain_off, WSC_ATTR_NETWORK_KEY, m2_pass, (uint16_t)plen) ||
 	    !wsc_put_attr(plain, 240U, &plain_off, WSC_ATTR_MAC_ADDR, sess->enrollee_mac, 6U) ||
 	    !wsc_put_attr(plain, 240U, &plain_off, WSC_ATTR_VENDOR_EXT, wfa_map_ext, sizeof(wfa_map_ext)))
 		return ZMESH_ERR_NOSPC;

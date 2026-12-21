@@ -1177,6 +1177,14 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 		case 2177:
 			tagh_copy_ascii(val, vlen, out->vssn,
 					sizeof(out->vssn), false);
+			/* Some factory tags omit the trailing zero nibble. */
+			if (vlen == 7 && strlen(out->vssn) == 7 &&
+			    strspn(out->vssn, "0123456789abcdefABCDEF") == 7 &&
+			    !access("/proc/device-tree/soc/bdinfo@0/"
+				    "zte,vssn-pad-trailing-zero", F_OK)) {
+				out->vssn[7] = '0';
+				out->vssn[8] = '\0';
+			}
 			break;
 		case 2178:
 			/* GPONPWD (GPON PLOAM password; fallback when 2179 REG_ID is empty). */

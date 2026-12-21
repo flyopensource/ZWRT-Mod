@@ -2,14 +2,14 @@
 
 - **适用机型**：CMDC DCMG150（Combo PON + FTTR 下行 + MT7916 Wi-Fi 6 网关）
 - **Target Profile**：`cmdc_dcmg150`
-- **硬件规格**：`ZX279133`（双核 A53 @ 1 GHz）、512 MiB DDR、256 MiB 并行 Denali NAND（Toshiba `TC58BVG1S3HTA00`，128 KiB 擦除块 / 2 KiB 页 / 64 B OOB，ECC step 512 / 4 bit）、Combo PON（GPON / XG-PON，双 BOSA）+ 1× 2.5G (`Motorcomm YT8821` @ MDIO1 PHY5，挂 `ZX279201A` 伴随桥) + 3× 1G + FTTR 下行 mini-OLT (`UX3326C`) + 16-bit 面板移位 LED + MT7916 Wi-Fi 6
+- **硬件规格**：`ZX279133`（双核 A53 @ 1 GHz）、512 MiB DDR、256 MiB 并行 Denali NAND（Toshiba `TC58BVG1S3HTA00`，128 KiB 擦除块 / 2 KiB 页 / 64 B OOB，ECC step 512 / 4 bit）、Combo PON（GPON / XG-PON，双 BOSA）+ 1× 2.5G (`Motorcomm YT8821` @ MDIO1 PHY5，挂 `ZX279201A` 伴随桥) + 3× 1G + FTTR 下行 mini-OLT (`UX3326C`) + 独立 GPIO 面板灯（见第九节） + MT7916 Wi-Fi 6
 - **引导特点**：**`zxboot-ubi` 零环境变量修改方案**。原厂 `zxboot` 读取 `others+0x400000` 的 `ZXICVID`（SOFT VID）拼出 `#conf@<id>` 选中纯 FIT 配置节点。本机实测 `ZXIC SOFT VID: 0x02080002`（U-Boot 同时打印 `the phy_id is 0x2080002`），FIT 内已生成 `conf@02080002` / `conf@2080002` 及 `conf@133` 回退节点。
 
 > [!IMPORTANT]
-> **当前主线构建状态（`IMAGES :=`）**：为保障刷机安全，`cmdc_dcmg150.mk` 当前默认**仅编译产出 `initramfs.itb` 内存引导包**，暂缓默认产出 `squashfs-sysupgrade.bin`，待真机完整持久化升级、回退与 `zwrt-ppu-selftest` 报告确认后放开。下述持久化步骤供本地取消 `IMAGES :=` 验证时参考。
+> **当前主线构建状态（`IMAGES :=`）**：为保障刷机安全，`cmdc_dcmg150.mk` 当前默认**仅编译产出 `initramfs.itb` 内存引导包**，暂缓默认产出 `squashfs-sysupgrade.bin`，待真机完整持久化升级、回退与 `zwrt-ppu-selftest` 报告确认后放开。本版 DTS 同时将内核槽和 UBI 标为只读。旧布局用户请先阅读第四节，不要跨布局升级。
 
 > [!NOTE]
-> DCMG150 的 2.5G 与 FTTR 硬件按 **ZTE G7615AV5** 同构：`Motorcomm YT8821`（C45，PHY ID `0x4f51ea19`）位于 MDIO1 PHY5，挂在 `ZX279201A` 伴随桥的 RJ45 XMAC3（2500BASE-X），伴随桥经 SSP0 接入 SoC、innerport XMAC0 走 10GBASE-R；下行 FTTR 由 `UX3326C`（gpio0.9/0.10，`zte-fttrd`）驱动。早期"直连 XMAC0/XPCS0、无伴随桥"的假设已被原厂 U-Boot 日志（`zx279201 outerphy_name:[phy_YT8821] ... outerphy_address:[5]`）推翻，本 profile 已按伴随桥方案修正。GPON 上行 BOSA 为 `ZX279511`（主 `i2c-pon` 总线 0x51），`UX3326C` 只负责 FTTR 下行。
+> 本版 DTS 参考 **ZTE G7615AV5** 描述 2.5G 和 FTTR 硬件：`Motorcomm YT8821`（C45，PHY ID `0x4f51ea19`）位于 MDIO1 PHY5，挂在 `ZX279201A` 伴随桥的 RJ45 XMAC3（2500BASE-X），伴随桥经 SSP0 接入 SoC、innerport XMAC0 走 10GBASE-R；下行 FTTR 由 `UX3326C`（gpio0.9/0.10，`zte-fttrd`）驱动。早期"直连 XMAC0/XPCS0、无伴随桥"的假设已被原厂 U-Boot 日志（`zx279201 outerphy_name:[phy_YT8821] ... outerphy_address:[5]`）推翻，本 profile 已按伴随桥方案修正。GPON 上行 BOSA 为 `ZX279511`（主 `i2c-pon` 总线 0x51），`UX3326C` 只负责 FTTR 下行。
 
 ---
 
@@ -18,9 +18,8 @@
 | 用途 | 文件名 |
 | :--- | :--- |
 | **1. 内存引导包**（放进 TFTP 目录） | `zwrt-zte-zx279133-cmdc_dcmg150-initramfs.itb` |
-| **2. 正式持久化包**（在内存版中刷入） | `zwrt-zte-zx279133-cmdc_dcmg150-squashfs-sysupgrade.bin` |
 
-> 早期分支的产物前缀为 `immortalwrt-`，与 `zwrt-` 内容等价，按实际文件名替换即可。
+> 请核对构建来源、目标机型和校验和。不能仅凭文件名前缀判断不同分支的镜像或分区布局是否兼容。
 
 ---
 
@@ -50,42 +49,49 @@ bootm 0x88000000
 
 *(注：`bootm 0x88000000` 命中 FIT 默认配置节点，各节点内核/设备树完全相同，任意 SOFT VID 的机器均可引导；若需显式指定，可按开机日志中的 `ZXIC SOFT VID` 拼 `#conf@%08x`，本机为 `bootm 0x88000000#conf@02080002`。)*
 
-### 第 2 步：备份原厂只读与校准分区
+### 第 2 步　核对分区并保存备份
 
-进入内存版（`http://192.168.1.1`，`root` 无密码）后，先用 `cat /proc/mtd` 核对分区，并备份 `boot`、`others`、`parameter tags`、`security_plugin`、`GN25L95_datas`。
+进入内存版后用 `cat /proc/mtd` 核对分区。核对物理偏移时还需查看对应的 DTS 和 `/sys/class/mtd/mtd*/offset`（如有）。确认 `kernel1`、`ubiconcat0`、`ubiconcat1` 和 `ubi` 的 MTD 标志没有写权限。若实际结果不同，请停止操作并记录内核日志。
 
-> [!WARNING]
-> 本批 NAND 已发现坏块 `1536` / `1537`（落在原厂 `plugin_data` 内，已被回收进 UBI）。UBI 会自动标记并跳过坏块，但刷机前仍建议完整备份，且**不要**手工擦除这两个块。
+一台样机的 NAND 坏块 1536 和 1537 位于原厂 `plugin_data` 范围。坏块位置因设备而异。请保留坏块标记，在任何持久化实验前按原厂物理范围完整备份，核对备份和恢复入口。不要将 `initramfs.itb` 用作升级包。
 
-### 第 3 步：刷入正式持久化固件
+## 四、185 MiB 分区布局和兼容性
 
-通过 LuCI（**系统 → 备份与升级**，取消勾选"保留配置"）或命令行刷写：
+两种布局都使用原厂 `kernel0` 所在的 32 MiB 作为第一段，`kernel1` 仍位于 `0x02200000`。第二段均为 153 MiB，物理范围相差 16 MiB。下表的结束地址不包含在区间中。
 
-```bash
-sysupgrade -n /tmp/zwrt-zte-zx279133-cmdc_dcmg150-squashfs-sysupgrade.bin
-```
+| 布局 | 第二段开始 | 第二段结束 | 涉及的原厂数据 |
+| --- | --- | --- | --- |
+| 旧版 | `0x04c00000` | `0x0e500000` | 包含 usercfg、middleware、wlan，保留 security_plugin |
+| 本版 | `0x05c00000` | `0x0f500000` | 包含 phoneapp0/1、osgi0/1、plugin_data、security_plugin，保留 usercfg、middleware、wlan |
 
-升级脚本自动写入 `kernel1`（`32 MiB @ 0x02200000`，DCMG150 专属 zxboot 头布局）并建立 `185 MiB` 跨段拼接 UBI（`ubiconcat0` `32M @ 0x00200000` + `ubiconcat1` `153M @ 0x04c00000`）。重启后串口出现 `search kernel0 image failed` 属正常现象，原厂 `zxboot` 会自动从 `kernel1` 启动正式系统。
+**不支持跨布局直接升级。** 本版将 `security_plugin` 纳入第二段，今后若写入会破坏该区原厂数据。曾在旧布局写入 UBI 的设备也不会因切换 DTS 而恢复原厂 `wlan`。板名、总容量和镜像检查结果都不足以证明物理布局匹配。旧版系统无法识别本版新增的只读约束。请勿强制刷入或混用两版的内核及 UBI。
 
----
-
-## 四、防变砖红线（严禁擦除的只读分区）
+当前仅提供 RAM 版。`IMAGES :=` 控制产物，DTS 的 `read-only` 约束相应 MTD 分区。两者均不能替代备份。开放持久化前还需验证布局识别、旧版拒绝或迁移、再次升级和写入后的原厂恢复。
 
 | 分区名 | 起始偏移 | 大小 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `boot` | `0x00000000` | `2 MiB` | 原厂 U-Boot（RO） |
+| `ubiconcat0` | `0x00200000` | 32 MiB | 第一段，原厂 kernel0（RO） |
+| `kernel1` | `0x02200000` | 32 MiB | 内核槽（RO） |
 | `others` | `0x04200000` | `6 MiB` | 原样保留，含 `ZXICVID` SOFT VID `0x02080002`（决定 `zxboot` 配置节点）与尾部 `PerformanceTest` profile 字符串（RO） |
 | `parameter tags` | `0x04800000` | `4 MiB` | MAC / SN / 出厂参数、原厂 MT7916 EEPROM 备份 `MT7916_EEPROM_bak.bin`（RO） |
-| `security_plugin` | `0x0e500000` | `16 MiB` | 原厂安全插件（RO） |
-| `GN25L95_datas` | `0x0f500000` | `1 MiB` | 光模块校准数据 `GN25L95_datas/ZX279511.ini`（GPON）+ `GN28L95_datas/UX3361.ini`（XG-PON）（RO） |
-| `caldata` | `0x0f600000` | `256 KiB` | 原厂分区表未列出的尾部空白区，存放 MT7916 EEPROM，`sysupgrade` 写入（RW） |
-| *(未描述)* | `0x0f640000` | `9.75 MiB` | 尾部剩余空间，保持原样，不要写入 |
+| `usercfg` | `0x04c00000` | 8 MiB | 原厂配置（RO） |
+| `middleware` | `0x05400000` | 4 MiB | 原厂中间件（RO） |
+| `wlan` | `0x05800000` | 4 MiB | 原厂无线校准（RO） |
+| `ubiconcat1` | `0x05c00000` | 153 MiB | 第二段，包含原厂安全插件（RO） |
+| `GN25L95_datas` | `0x0f500000` | 1 MiB | 光模块校准数据（RO） |
+| 未映射 | `0x0f600000` | 10 MiB | 保持原样，不创建可写 caldata |
 
 原厂 `whole` 分区是全片别名，不是可用 MTD 描述；U-Boot `mtdparts` 中的名字与 Linux DTS 并不一一对应，**严禁跨机型套用擦写命令**。
 
 ---
 
-## 五、GPON 光模块校准数据说明
+## 五、GPON 序列号与光模块校准数据
+
+样机的工厂 tag 512 为条码，tag 2176 为四字符厂商标识。DTS 通过 `/soc/bdinfo@0/zte,vssn-pad-trailing-zero` 声明短 VSSN 格式。只有 tag 2177 恰好是七个十六进制字符时，工具才在右侧补一个 0。例如合成值 `aB12ef3` 补为 `aB12ef30`。合法的十二字符 tag 512 仍优先。已有工厂缓存不会自动改写，验证时请区分首次解析和缓存命中。不要公开实际 SN 或原始工厂参数。
+
+> [!NOTE]
+> 一台 V1 样机上，GPIO0.7/0.8 接 GPON ZX279511，GPIO0.9/0.10 接 XG-PON UX3361 及下行 UX3326。两条总线上均有地址 `0x51`。请按引脚及芯片特征核对目标，不能只看总线序号或地址。本次未更改 PON 路由或校准写入流程。下文中的注册状态和校准回显来自既有记录，不能证明新批次的光路已通过验收。
 
 DCMG150 是双 BOSA Combo PON：GPON 上行 BOSA 只有 `ZX279511`（GN25L95 类，1310 nm TX / 1490 nm RX），位于主 `i2c-pon` 总线 `0x51`；`UX3326C` 只负责 FTTR 下行，由 `zte-fttrd` 用 `bob_ux3326.bin` 校准，与 GPON 上行无关。原厂 GPON 注册成功路径（`UpModeInfo=0x10008`、`up_mode=0x8`）在 U-Boot 阶段就把 `ZX279511` 判为 MCU 模式、写整表校准。
 
@@ -112,6 +118,8 @@ DCMG150 是双 BOSA Combo PON：GPON 上行 BOSA 只有 `ZX279511`（GN25L95 类
 
 ## 六、2.5G 口排障要点
 
+本版用主 SoC GPIO1.6 复位 ZX279201 伴随芯片，低有效，保持一秒，释放后再等一秒。该时序在样机实验版中可用，尚未测得最短等待时间。请分别检查 SPI 读通路、伴随芯片内部链路和外部网线协商。内部 2500BASE-X 锁定不能证明铜口已经协商到 2.5 Gbit/s。
+
 若刷机后 2.5G 口不亮 / 无链路，按以下顺序核对：
 
 1. 确认加载的是本 profile 的 DTS：`cat /proc/device-tree/model` 应为 `CMDC DCMG150`。
@@ -124,26 +132,27 @@ DCMG150 是双 BOSA Combo PON：GPON 上行 BOSA 只有 `ZX279511`（GN25L95 类
 
 ## 七、Wi-Fi 6（mt76）校准数据说明
 
-本 profile 默认使用开源 `mt76`（`kmod-mt7915e` + `kmod-mt7916-firmware` + `wpad-openssl`）。DCMG150 没有独立的 `wlan` MTD：原厂 `wlan` 分区（`0x05800000`，4 MiB）被折叠进 `ubiconcat1`，原厂 EEPROM 另有一份 `MT7916_EEPROM_bak.bin` 备份在只读的 `parameter tags` 分区。`zte-wlan-caldata` 由 firmware hotplug（`11-mt7916-caldata`）在 mt76 请求 EEPROM 时**只读触发**：先查 `wlan` MTD，找不到则全 MTD 扫描，按 MT7916 EEPROM magic / JFFS2 节点校验并从 `caldata`/`parameter tags` 提取本机校准数据，生成：
+本 profile 使用开源 `mt76`。原厂 `wlan` 位于 `0x05800000`，大小 4 MiB。本版为该范围单独保留只读分区。请在改动分区前保存原厂无线校准及 `parameter tags` 中的本机备份。
 
-- `/lib/firmware/mt7916_eeprom.bin`（4 KiB，mt76 使用）
-- `/lib/firmware/mediatek/mt7916_eeprom.bin`
-- `/lib/firmware/MT7916_EEPROM.bin`（完整 EEPROM）
+启动时，`86_zte_wlan_caldata` 检测到 MT7916 后，尝试将 4 KiB EEPROM 准备到 `/tmp/zte-wlan/mt7916_eeprom.bin`，并通过 `/lib/firmware/mediatek/mt7916_eeprom.bin` 提供给驱动。未指定输入文件时，`zte-wlan-caldata` 按以下 MTD 名称顺序查找可用数据。
 
-为彻底摆脱 `-n` 与 UBI 覆盖问题，固件使用原厂分区表未列出的尾部区域作为 `caldata`（`256 KiB @ 0x0f600000`）：
+1. `wlan`
+2. `wlan_ext`
+3. `usercfg`
+4. `caldata`
+5. `parameter tags`
 
-- 该区域在所有原厂分区之外，U-Boot 与 sysupgrade 都不会读取或擦写；`others` 保持原厂完整 6 MiB，**回刷原厂固件时所有原厂分区不变**；
-- `sysupgrade` 前把当前可用的 4 KiB EEPROM 写入 `/dev/mtd` 的 `caldata` 分区；
-- 提取时优先从 `wlan` MTD 读取，缺失时全 MTD 扫描命中 `caldata` 或 `parameter tags` 的 `MT7916_EEPROM_bak.bin`；
-- 由于 `caldata` 不属于 UBI/kernel/boot，`sysupgrade -n` 不会擦除它。
+提取器支持 JFFS2 中的 `MT7916_EEPROM_bak.bin`。分区存在不代表其中有有效 EEPROM。当前 `platform.sh` 没有在升级前将 EEPROM 自动保存到 `caldata` 的步骤，`sysupgrade -n` 也不提供此保证。
 
-若 `iw dev` 为空且内核日志出现 `eeprom load fail`，检查 `dmesg | grep zte-wlan-caldata` 与 `/tmp/zte-wlan/` 下的提取文件。
+可用 `dmesg | grep zte-wlan-caldata` 核对实际来源，用 `wc -c /tmp/zte-wlan/mt7916_eeprom.bin` 检查长度。若 debugfs 可用，再逐个比较两个 PHY 的 `mt76/eeprom` 与上述文件。不要仅凭一条 `eeprom load fail` 日志判定最终使用了哪份校准。反馈时请脱敏 MAC，不要附上原始 EEPROM。
 
 ---
 
 ## 八、FTTR 下行（mini-OLT）说明
 
-DCMG150 配备与 G7615AV5 同构的 FTTR 下行光：`ZX279201A` 伴随桥的 mini-OLT（`zte,miniolt-enable`），`UX3326C` BOSA 位于 gpio0.9/0.10 的 `i2c-gpon-bob` 总线、由 ZX279201 GPIO6 复位。固件默认装入 `zte-fttrd` + `luci-app-zte-fttr`，由 `zte-fttrd` 用 `bob_ux3326.bin` 完成 `UX3326C` 校准并接管 FTTR 通道（DTS 中 `port@2` 设为 `disabled`，由 fttrd 按需启用）。注意 `UX3326C` 是 FTTR 下行激光，**不是**第二颗 GPON 上行 BOSA；GPON 校准路径不会写入它。
+本版 DTS 将 UX3326C 下行光模块接到 GPIO0.9/0.10 总线，指定 ZX279201 GPIO6 复位，`port@2` 默认禁用。软件包包含 `zte-fttrd` 和 `luci-app-zte-fttr`。一台 V1 样机的原厂资料另指向主 SoC GPIO1.10，复位接线仍需确认。两者都不同于复位 ZX279201 本身的主 SoC GPIO1.6。
+
+该样机的原厂 `GN28L95_datas/UX3326.ini` 与 `parameter tags` 内的备份一致。实验版关闭 FTTR 时，热启动读回的 40 项均与原厂表相同，断电重启后只有 14 项相同。这里只比较静态值，无法据此判断复位是否正确或校准是否完成。本次未更换运行时校准源，也未验证下行终端转发。
 
 ---
 
@@ -156,11 +165,8 @@ DCMG150 配备与 G7615AV5 同构的 FTTR 下行光：`ZX279201A` 伴随桥的 m
 
    若 PWM 驱动占用这些引脚，strict pinmux 会拒绝 PON 的 MUX/I2C GPIO 请求（`-EINVAL`，曾导致"驱动未就绪"、`/dev/zte-pon` 不存在）。因此本 DTS 直接 `&pwm { status = "disabled"; }`，与已验证的原厂 combo-PON 板 G7715V5 一致。**影响**：CPU 无 DVFS/动态调压，固定在 1 GHz（功能正常、无性能问题），`pwm` 相关 sysfs 节点不可用。这是保留 GPON 光路的必要取舍。
 
-2. **面板指示灯熄灭（wlan / pon / los / net / fttr）**：原厂 DCMG150 使用移位寄存器面板灯（`zte,zx279133-led-sr`，data/clock/latch = gpio1.7/10/11）。但 `gpio1.7`（LED data）与 ZWRT 的 GPON 发射使能 `gpon-txp-gpios`（TX-ENABLE）物理复用同一引脚，两者无法同时拥有：
-   - 启用 `panel_leds` 会让 LED 驱动占用 gpio1.7，`gpon-txp` 申请失败（`-EBUSY`），GPON 激光熄灭（在 505c296 之后每一版固件上复现）；
-   - 优先保证发光，故本 DTS 将 `panel_leds` 设为 `status="disabled"`，把 gpio1.7 交还 `gpon-txp-gpios`——这正是 505c296 上实测出光（O5、TX +2.49 dBm）的配置。
+2. **面板灯与按键**。DCMG150 V1 样机逐灯测试确认电源、注册、上网、电话、无线、USB、LAN2 至 LAN4 和下行共十盏灯可由独立 GPIO 控制。GPIO1.7 仍用于 GPON 发射使能。灯位验证只确认控制关系，实际业务状态请另查接口或光口统计。
 
-   **影响**：面板 PON/LOS/WLAN/NET/FTTR 指示灯全程熄灭；**电源灯与网口 LED 不受影响**（由硬件 / PHY 直接驱动，不走移位寄存器）。实时状态请以 LuCI / `zte-ponctl status` 为准。要同时点亮面板灯并保留发光，需要硬件层把 TX-EN 与 LED data 分离到不同 GPIO（或加隔离电路），无法通过软件解决。
+   红色光信号灯对应的 GPIO2.2 在当前 DTS 中用于上行发射控制，暂不分配给 LED。LAN1 插线后会亮，但未观察到它跟随 GPIO4.2 的亮度写入变化，控制方式待确认。
 
-> [!NOTE]
-> 上述两项均为"优先保证 GPON 发光"的已知取舍，不影响 PON 注册、2.5G / FTTR / Wi-Fi 等核心功能。若后续有硬件改版或需要牺牲发光换取面板灯，可在 DTS 中分别恢复 `&pwm`/`panel_leds`（并相应移除冲突的 GPIO 占用），但需重新实机验证光路。
+   WLAN 键使用 GPIO2.3 和 KEY_WLAN。短按 WLAN、RESET 均已在隔离默认动作的内存版中观察到按下和释放事件。默认动作及长按行为尚未验证。

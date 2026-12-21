@@ -489,6 +489,11 @@ function sync_local_wifi(force) {
 		system(force ? '/usr/libexec/zmesh/sync-local-wifi --force >/dev/null 2>&1' : '/usr/libexec/zmesh/sync-local-wifi >/dev/null 2>&1');
 }
 
+/* Default per-band Wi-Fi names on the local APs (unbind), then reload Wi-Fi */
+function wifi_default_names() {
+	system('W=/usr/libexec/zmesh/wifi-default-names; [ -x "$W" ] || exit 0; "$W" >/dev/null 2>&1; /sbin/wifi reload >/dev/null 2>&1 &');
+}
+
 function ensure_zmeshd(want_en, wait_ready, sync_ssid) {
 	if (!want_en) {
 		/*
@@ -3910,8 +3915,12 @@ const methods = {
 					return { ok: true, result: r.result };
 				}
 				/* Not an adopted FTTR slave (handled above): back to a
-				 * standalone controller
+				 * standalone controller. An agent leaves the controller's
+				 * Wi-Fi names behind: default names, security kept (as the
+				 * FTTR unbind), before zmeshd syncs the profile.
 				 */
+				if (g.role == 'agent' || g.role == 'slave')
+					wifi_default_names();
 				if (!uci.get('zmesh', 'global'))
 					uci.set('zmesh', 'global', 'zmesh');
 				uci.set('zmesh', 'global', 'role', 'controller');

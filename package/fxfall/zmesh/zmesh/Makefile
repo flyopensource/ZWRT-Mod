@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zmesh
 PKG_VERSION:=1.1.0
-PKG_RELEASE:=14
+PKG_RELEASE:=15
 PKG_LICENSE:=GPL-2.0-only
 PKG_FILE_DEPENDS:=$(CURDIR)/include $(CURDIR)/src $(CURDIR)/files
 
@@ -291,6 +291,7 @@ define Package/zmeshd/install
 	$(SED) 's/@ZMESH_EDITION@/$(call qstrip,$(CONFIG_ZMESH_EDITION))/' \
 		$(1)/etc/uci-defaults/91-zmesh-edition
 	$(INSTALL_BIN) ./files/sync-local-wifi.uc $(1)/usr/libexec/zmesh/sync-local-wifi
+	$(INSTALL_BIN) ./files/wifi-default-names.uc $(1)/usr/libexec/zmesh/wifi-default-names
 	$(INSTALL_BIN) ./files/10-bridge-fdb.sh $(1)/usr/libexec/zmesh/hooks.d/roam.d/10-bridge-fdb.sh
 	$(INSTALL_DATA) ./files/zmeshd.keep $(1)/lib/upgrade/keep.d/zmeshd
 ifeq ($(CONFIG_ZMESH_ZTE_ROOMPON),y)

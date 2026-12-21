@@ -1179,6 +1179,9 @@ static __attribute__((noinline)) void ensure_cascade_stp(const struct zmesh_fttr
 	(void)run_sh_cmd(g_stp_sh);
 }
 
+/* Wireless as it was before the unbind restored its backup */
+#define ZMESH_UNBIND_PRE "/tmp/zmesh-unbind-pre"
+
 bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
 			      char *buf, size_t cap)
 {
@@ -1199,6 +1202,7 @@ bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
 	 *    192.168.1.1 + DHCP server if LAN would otherwise remain DHCP-only slave.
 	 * 4. Commit dhcp/network first, then zmesh with user_disabled=1 LAST (prevents
 	 *    procd zmesh reload trigger from racing mid-unbind while ensuring agent yields).
+	 *    Then default Wi-Fi names, with the security from before the restore.
 	 * 5. Detach <pon> from <bridge> and run dnsmasq/network/zmeshd reload in a
 	 *    1s-deferred background subshell so LuCI HTTP RPC returns cleanly first.
 	 */
@@ -1206,6 +1210,9 @@ bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
 		"BR='%s'; PON='%s';"
 		"rm -f /etc/zte-mesh-net-pending;"
 		"HAD_BAK=0;"
+		/* Live Wi-Fi security, kept for wifi-default-names below */
+		"rm -rf " ZMESH_UNBIND_PRE "; mkdir -m 700 " ZMESH_UNBIND_PRE " && "
+		"  cp -f /etc/config/wireless " ZMESH_UNBIND_PRE "/wireless 2>/dev/null;"
 		"if [ -d /etc/zmesh-adopt-backup ]; then "
 		"  for f in network dhcp firewall wireless zmesh zte_mesh; do "
 		"    [ -f \"/etc/zmesh-adopt-backup/$f\" ] && "
@@ -1249,6 +1256,10 @@ bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
 		"  uci set zte_mesh.global.user_disabled='1'; "
 		"  uci commit zte_mesh 2>/dev/null || true; "
 		"fi;"
+		/* Default Wi-Fi names, security as before the backup restore */
+		"W=/usr/libexec/zmesh/wifi-default-names;"
+		"[ -x $W ] && $W --keep-from " ZMESH_UNBIND_PRE ";"
+		"rm -rf " ZMESH_UNBIND_PRE ";"
 		"ip link set \"$PON\" nomaster 2>/dev/null || brctl delif \"$BR\" \"$PON\" 2>/dev/null || true;"
 		/* After nomaster: nothing re-asserts L2BR Y for an unbridged pon */
 		"P=/sys/module/npu_pon/parameters/l2br_gpon_untagged;"
@@ -1264,7 +1275,7 @@ bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
 
 bool zmesh_fttr_unbind(struct zmesh_fttr_adopt_ctx *fc)
 {
-	static char g_unbind_sh[3072];
+	static char g_unbind_sh[3584];
 
 	if (!fc)
 		return false;

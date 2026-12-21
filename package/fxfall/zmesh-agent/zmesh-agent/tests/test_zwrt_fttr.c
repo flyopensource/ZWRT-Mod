@@ -509,10 +509,54 @@ static void test_t2b_per_band_m2(const char *root)
 		assert(zmesh_ext_parse_intent(body, sizeof(body) - 3U, &ei) == ZMESH_OK);
 		assert(strcmp(ei.ssid, "Home-2G") == 0 && ei.per_band_mask == 0U);
 	}
+
+	/*
+	 * Rejoin after an FTTR unbind: wifi-default-names left the default
+	 * names with the controller's keys. The per-band M2 must still apply
+	 * (names differ, no idempotent skip) and bring both names back.
+	 */
+	write_text(p,
+		"config wifi-device 'radio0'\n\toption band '2g'\n\toption channel '1'\n\n"
+		"config wifi-iface 'default_radio0'\n\toption device 'radio0'\n"
+		"\toption network 'lan'\n\toption mode 'ap'\n\toption ssid 'ZWRT-2G'\n"
+		"\toption encryption 'sae-mixed'\n\toption key 'pass-2g-1234'\n\n"
+		"config wifi-device 'radio1'\n\toption band '5g'\n\toption channel '36'\n\n"
+		"config wifi-iface 'default_radio1'\n\toption device 'radio1'\n"
+		"\toption network 'lan'\n\toption mode 'ap'\n\toption ssid 'ZWRT-5G'\n"
+		"\toption encryption 'sae'\n\toption key 'pass-5g-5678'\n");
+	assert(zmesh_agent_refresh_telemetry(&ag) == ZMESH_OK);
+	assert(zmesh_1905_build_autocfg_resp(tx, sizeof(tx), &tx_len, 14U,
+					     ZMESH_1905_BAND_5G, NULL) == ZMESH_OK);
+	ag.wsc_inflight_until_ms = 0ULL;
+	assert(zmesh_agent_handle_cmdu(&ag, ctrl, tx, tx_len, reply, sizeof(reply),
+				       &rep_len) == ZMESH_OK);
+	wsc = m2_wsc(reply, rep_len, &tlvs);
+	assert(wsc && zmesh_wsc_parse_m1_tlv(wsc->val, wsc->len, &reg) == ZMESH_OK);
+	i2.band_mask = 0x01U;
+	assert(zmesh_wsc_build_m2_cmdu(&reg, ctrl, &i2, 15U, NULL, m2a, sizeof(m2a), &la) == ZMESH_OK);
+	assert(zmesh_wsc_build_m2_cmdu(&reg, ctrl, &i5, 15U, NULL, m2b, sizeof(m2b), &lb) == ZMESH_OK);
+	wa = m2_wsc(m2a, la, &ta);
+	wb = m2_wsc(m2b, lb, &tb);
+	assert(wa && wb);
+	zmesh_cmdu_init(&w, both, sizeof(both), ZMESH_CMDU_AP_AUTOCFG_WSC, 15U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AP_RADIO_ID, ctrl, 6U) == ZMESH_OK);
+	assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_WSC, wa->val, wa->len) == ZMESH_OK);
+	assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_WSC, wb->val, wb->len) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &lboth) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(&ag, ctrl, both, lboth, reply, sizeof(reply),
+				       &rep_len) == ZMESH_OK);
+	assert(ag.current_intent.per_band_mask == 0x02U);
+	(void)zmesh_agent_confirm_2pc(&ag, ag.pending_tx_id, log_buf, sizeof(log_buf));
+	assert(file_contains(p, "option ssid 'Home-2G'") && file_contains(p, "option ssid 'Home-5G'"));
+	assert(!file_contains(p, "ZWRT-2G") && !file_contains(p, "ZWRT-5G"));
+	assert(file_contains(p, "option key 'pass-2g-1234'") && file_contains(p, "option key 'pass-5g-5678'"));
+	assert(!file_contains(p, "option encryption 'none'"));
+
 	zmesh_wsc_session_clear(&reg);
 	(void)snprintf(p, sizeof(p), "%s/work", root);
 	zmesh_zwrt_set_work_dir(p);
-	printf("[PASS] T2b: per-band WSC M2 (2.4G/5G names kept apart, one 2PC tx), legacy M2, ext tail\n");
+	printf("[PASS] T2b: per-band WSC M2 (2.4G/5G names kept apart, one 2PC tx), legacy M2, ext tail, rejoin from default names\n");
 }
 
 static void test_t3_l1_isp_pon_rejection_and_l2_guards(const char *root)
@@ -971,7 +1015,7 @@ static void test_t8_l2br_from_state_file(const char *root)
 static void test_t9_unbind_restore(const char *root)
 {
 	static struct zmesh_fttr_adopt_ctx fc;
-	static char sh[3072];
+	static char sh[3584];
 	char p[256];
 	const char *ud, *cm, *nm;
 
@@ -1001,12 +1045,25 @@ static void test_t9_unbind_restore(const char *root)
 	cm = strstr(nm, "echo N >");
 	assert(cm != NULL && strstr(nm, "l2br_gpon_untagged") != NULL);
 
+	/*
+	 * Default Wi-Fi names: live security saved before the backup restore,
+	 * names after user_disabled is committed and before any reload.
+	 */
+	cm = strstr(sh, "cp -f /etc/config/wireless /tmp/zmesh-unbind-pre/wireless");
+	assert(cm != NULL && cm < strstr(sh, "/etc/zmesh-adopt-backup"));
+	cm = strstr(sh, "$W --keep-from /tmp/zmesh-unbind-pre");
+	assert(cm != NULL && strstr(sh, "W=/usr/libexec/zmesh/wifi-default-names;") < cm);
+	assert(ud < cm && cm < nm);
+	assert(strstr(cm, "rm -rf /tmp/zmesh-unbind-pre;") != NULL);
+	assert(strstr(sh, "/etc/init.d/dnsmasq restart") > cm);
+	assert(strstr(cm, "/sbin/wifi reload") != NULL);
+
 	/* A bridge name that is no safe ifname falls back to br-lan */
 	zmesh_fttr_adopt_init(&fc, "br-lan;reboot", true, false, false);
 	zmesh_fttr_adopt_set_paths(&fc, root, NULL);
 	assert(zmesh_fttr_unbind_script(&fc, sh, sizeof(sh)));
 	assert(strstr(sh, "reboot") == NULL);
-	printf("[PASS] T9: FTTR unbind script (rescue IP, WAN auto, user_disabled before un-bridging, L2BR N) verified\n");
+	printf("[PASS] T9: FTTR unbind script (rescue IP, WAN auto, user_disabled before un-bridging, L2BR N, default Wi-Fi names) verified\n");
 }
 
 /*
@@ -1115,7 +1172,7 @@ static void test_t11_fttr_hardening_and_slave_yield_fix(const char *root)
 {
 	struct zmesh_fttr_adopt_ctx fc;
 	struct zmesh_fttr_l1_info l1;
-	char p[256], reason[96], script[3072], tok[64];
+	char p[256], reason[96], script[3584], tok[64];
 	char sock[96];
 	pid_t pid;
 

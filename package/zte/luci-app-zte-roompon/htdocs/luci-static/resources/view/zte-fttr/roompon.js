@@ -326,7 +326,7 @@ return view.extend({
 						!st.allow_mf_set ? '需先在设置中允许修改从光猫设置' : null)
 				] : E('p', {}, '该从光猫未声明支持 MF 或 ZSCP 指令。')),
 				E('h4', {}, 'WAN 指示灯'),
-				E('p', {}, '默认跟随主光猫的 WAN 状态自动下发（状态未知时不下发）；这里可手动下发一次。'),
+				E('p', {}, '从光猫与主光猫连通时（注册、重新加入）自动点亮，与主光猫的 WAN 状态无关；从光猫断开上联时自己熄灭。这里可手动下发一次。'),
 				E('div', {}, [
 					btn('点亮', function() { self.doWanled(s, true); }), ' ',
 					btn('熄灭', function() { self.doWanled(s, false); })
@@ -485,7 +485,6 @@ return view.extend({
 	},
 
 	renderStatus: function(st) {
-		var wan = st.wan_state === 'up' ? true : st.wan_state === 'down' ? false : null;
 		return E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, '状态'),
 			E('table', { 'class': 'table' }, [
@@ -500,9 +499,9 @@ return view.extend({
 					E('td', { 'class': 'td left' }, (st.slaves || 0) + ' / ' + (st.sessions || 0))
 				]),
 				E('tr', { 'class': 'tr' }, [
-					E('td', { 'class': 'td left' }, 'WAN 状态（同步到从光猫 WAN 灯）'),
-					E('td', { 'class': 'td left' }, [ badge(wan, '已连接', '未连接', '未知'),
-						st.wan_interface ? ' ' + st.wan_interface : '' ])
+					E('td', { 'class': 'td left' }, '从光猫 WAN 灯'),
+					E('td', { 'class': 'td left' }, badge(st.push_wanled !== false,
+						'连通即点亮', '不自动下发'))
 				]),
 				E('tr', { 'class': 'tr' }, [
 					E('td', { 'class': 'td left' }, 'Mesh 开关（下发给从光猫）'),
@@ -618,10 +617,6 @@ return view.extend({
 			'这么久没收到从光猫的任何报文就显示离线；留空按刷新间隔计算（3 × 刷新间隔 + 应答超时），0 表示不判定。');
 		o.datatype = 'range(0,86400)';
 		o.placeholder = '自动';
-
-		o = s.option(form.Value, 'wan_interface', 'WAN 接口',
-			'用于同步从光猫的 WAN 灯。auto：取第一个已连接且有默认路由的接口（不含 lan、loopback、fttr*）；有上行接口但都没有默认路由时按断开处理。');
-		o.placeholder = 'auto';
 
 		o = s.option(form.ListValue, 'mesh_enable', '下发的 Mesh 开关');
 		o.value('auto', '跟随本机 Mesh 组网设置');

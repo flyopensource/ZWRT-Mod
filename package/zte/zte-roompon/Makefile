@@ -49,7 +49,7 @@ define Package/zte-roompon/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zte-roompond $(1)/usr/sbin/zte-roompond
 	$(INSTALL_CONF) ./files/zte_roompon.config $(1)/etc/config/zte_roompon
 	$(INSTALL_BIN) ./files/zte-roompon.init $(1)/etc/init.d/zte-roompon
-	$(INSTALL_BIN) ./files/95_zte-roompon-wan $(1)/etc/uci-defaults/95_zte-roompon-wan
+	$(INSTALL_BIN) ./files/95_zte-roompon-migrate $(1)/etc/uci-defaults/95_zte-roompon-migrate
 endef
 
 $(eval $(call BuildPackage,zte-roompon))

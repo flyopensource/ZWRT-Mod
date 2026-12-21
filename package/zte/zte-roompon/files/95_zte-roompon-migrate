@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Settings kept from older versions. Idempotent.
+#  - wan_interface: the slaves' WAN LED no longer follows a WAN interface
+#    (it is on while the slave is registered), drop the option.
+#  - mf_timeout '10' was the old default; 6 s keeps MF plus the ZSCP
+#    fallback inside LuCI's rpc wait. Any other value stays.
+
+changed=
+
+if uci -q get zte_roompon.global.wan_interface >/dev/null; then
+	uci -q delete zte_roompon.global.wan_interface
+	changed=1
+fi
+
+if [ "$(uci -q get zte_roompon.global.mf_timeout)" = "10" ]; then
+	uci -q set zte_roompon.global.mf_timeout='6'
+	changed=1
+fi
+
+[ -n "$changed" ] && uci -q commit zte_roompon
+
+exit 0

@@ -1,0 +1,131 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: 6in4: fix the outer header loads and the PC 288 egress
+
+Two faults in the zfp-6in4 microcode (763, 797-15), found by decoding every
+word against the stock image. The program is experimental, off by default
+and never written to the PPU while off, so nothing in use changes.
+
+1. The four 4-byte loads of the outer IPv4 header (PC 11460, 11461, 11465,
+   11466) had the destination register one hex digit too low: they decode
+   as LD r0[8+:32] and r0[6+:32], not LD r4 and r3 (stock PC 2839 is
+   0x0701000018500523 for r4, stock PC 2846 0x0700c00028120520 for r3).
+   The checks of version/IHL, fragment, tot_len and both endpoints then
+   read what PC 11450 (meta+40) and 11457 (protocol) left in r4 and r3:
+   a valid outer header is not recognised and the frame goes back to the
+   stock path. Encode them with a macro checked against stock PC 2846.
+
+2. 797-15 gave the direction and decap rules to both egress entries, but
+   the one after PC 288 did not look at r10[26] (decapped at ingress). A
+   decapped frame on a downstream entry went on to 289 with its old
+   ethertype 0x0800, and one on an upstream entry was encapsulated again
+   with the mark still set, which stock tests later at PC 390 and 938.
+   Use the rules of the entry after PC 5718 here too, in the spare words
+   11552..11563 of the 6in4 range (11448..11575).
+
+Checked with a bit-level run of the program for valid and invalid outer
+headers and for all direction/decap/entry combinations; not run on a
+device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-6in4.c
++++ b/drivers/net/ethernet/zte/zx279133-6in4.c
+@@ -2,7 +2,7 @@
+ /*
+  * zfp-6in4: on-demand PPU program for 6in4/6rd (sit) hardware forwarding.
+  *
+- * Zone E2A PC 11448..11551 (ledger range 11448..11575). Armed only while
++ * Zone E2A PC 11448..11563 (ledger range 11448..11575). Armed only while
+  * fnoffload holds at least one 6in4 rule; the last rule takes the hooks out
+  * and returns the range to IDLE.
+  *
+@@ -31,7 +31,8 @@
+  * decapped at ingress (proto 41 sent from the LAN to the tunnel endpoints:
+  * the stock-free sit path would decapsulate and route it into the tunnel
+  * again, so it goes back into the tunnel instead of out as native IPv6), with
+- * its r10[26] mark cleared. The encap inserts 20 bytes the
++ * its r10[26] mark cleared. Both rules hold on both egress
++ * entries. The encap inserts 20 bytes the
+  * way the stock 4in6 encap inserts 40 (3080..3094), writes the outer header
+  * from the WANID SDT 0x14 template and SDT 0x15 destination, and fills in
+  * tot_len and the header checksum with the stock VXLAN-WAN incremental
+@@ -99,6 +100,11 @@ static_assert(ZFP_6IN4_CBR(0, 2977U, 3U, 0U, 8U, 1U, 41U) ==
+ 	      0x0290125080006020ULL);			/* stock mtk PC 571 */
+ static_assert(ZFP_6IN4_MOV(10U, 19U, 44U, 17U, 1U) == 0x0502a76440000520ULL &&
+ 	      ZFP_6IN4_MOV(15U, 0U, 38U, 0U, 6U) == 0x0503c13000000525ULL);
++/* LD "dst <- bytes at L3 window + off", unconditional (stock PC 2846 form) */
++#define ZFP_6IN4_LD_L3(dst, off, bytes) \
++	(0x0700000028000520ULL | ((u64)((dst) & 0x1fU) << 46) | \
++	 ((u64)((off) & 0x7fU) << 17) | ((u64)((bytes) - 1U) & 7ULL))
++static_assert(ZFP_6IN4_LD_L3(3U, 9U, 1U) == 0x0700c00028120520ULL); /* PC 2846 */
+ /* r38[24+:5] is the WANID (stock PC 3104); bit 4 set = downstream entry */
+ #define ZFP_6IN4_WANID_DOWN_BIT		28U
+ #define ZFP_6IN4_IN_OFF			92U	/* 11540: outer header checks */
+@@ -129,13 +135,13 @@ static const u64 zfp_6in4_prog[ZFP_6IN4_WORDS] = {
+ 	0x0700c00028120520ULL, /* 11457: copy 2846: LD r3 <- L3+9 (protocol) */
+ 	0x0000000000000000ULL, /* 11458: NOP */
+ 	0x02905c18000c2527ULL, /* 11459: if protocol != 41 -> 2977 */
+-	0x0700100028000523ULL, /* 11460: LD r4 <- L3+0 (ver/ihl/tos/tot_len) */
+-	0x07000c0028080523ULL, /* 11461: LD r3 <- L3+4 (id/flags/frag) */
++	ZFP_6IN4_LD_L3(4U, 0U, 4U), /* 11460: LD r4 <- L3+0 (ver/ihl/tos/tot_len) */
++	ZFP_6IN4_LD_L3(3U, 4U, 4U), /* 11461: LD r3 <- L3+4 (id/flags/frag) */
+ 	0x0000000000000000ULL, /* 11462: NOP */
+ 	0x02905c26001424a7ULL, /* 11463: if ver/ihl != 0x45 -> 2977 */
+ 	ZFP_6IN4_JMP(ZFP_6IN4_AT(ZFP_6IN4_IN_OFF), 11464U), /* 11464: -> fragment and tot_len checks */
+-	0x0700100028180523ULL, /* 11465: LD r4 <- L3+12 (saddr) */
+-	0x07000c0028200523ULL, /* 11466: LD r3 <- L3+16 (daddr) */
++	ZFP_6IN4_LD_L3(4U, 12U, 4U), /* 11465: LD r4 <- L3+12 (saddr) */
++	ZFP_6IN4_LD_L3(3U, 16U, 4U), /* 11466: LD r3 <- L3+16 (daddr) */
+ 	0x0000000000000000ULL, /* 11467: NOP */
+ 	0, /* 11468: if saddr[31:16] != remote -> 2977 (filled at arm) */
+ 	0, /* 11469: if saddr[15:0] != remote -> 2977 (filled at arm) */
+@@ -221,9 +227,21 @@ static const u64 zfp_6in4_prog[ZFP_6IN4_WORDS] = {
+ 	ZFP_6IN4_MOV(10U, 26U, 38U, ZFP_6IN4_WANID_DOWN_BIT, 1U), /* 11547: r10[26] <- downstream (clear for an upstream entry) */
+ 	0x0000000000000000ULL, /* 11548: NOP (RAW guard) */
+ 	ZFP_6IN4_BR(11484U, 11482U, 0x2b40U), /* 11549: downstream -> decap fixup, upstream -> 11482 (encap again) */
+-	/* 11550: egress from 11493 (after PC 288), mode 3 */
+-	ZFP_6IN4_CBR(0, 289U, 38U, ZFP_6IN4_WANID_DOWN_BIT, 1U, 0U, 1U), /* 11550: downstream entry: no encap, -> 289 */
+-	ZFP_6IN4_JMP(11496U, 11551U), /* 11551: upstream entry -> encap */
++	/* 11550: egress from 11493 (after PC 288), mode 3; same rules as 11544 */
++	ZFP_6IN4_BR(11553U, 11551U, 0x2b40U), /* 11550: if r10.26 (decapped at ingress) -> 11553 */
++	ZFP_6IN4_CBR(0, 289U, 38U, ZFP_6IN4_WANID_DOWN_BIT, 1U, 0U, 1U), /* 11551: downstream entry, not decapped: -> 289 unchanged */
++	ZFP_6IN4_JMP(11496U, 11552U), /* 11552: upstream entry -> encap */
++	ZFP_6IN4_MOV(10U, 26U, 38U, ZFP_6IN4_WANID_DOWN_BIT, 1U), /* 11553: r10[26] <- downstream (clear for an upstream entry) */
++	0x0000000000000000ULL, /* 11554: NOP (RAW guard) */
++	ZFP_6IN4_BR(11556U, 11496U, 0x2b40U), /* 11555: downstream -> decap fixup, upstream -> encap again */
++	0x050180a400000527ULL, /* 11556: decap: r6[0+:8] = r20[16..], as 11484 */
++	0x0100c10dba00052fULL, /* 11557: r3[15:0] <- 0x86dd */
++	0x0000000000000000ULL, /* 11558: NOP */
++	0x0400001800000189ULL, /* 11559: ST16 [L2+12] <- r3 (ethertype) */
++	ZFP_6IN4_JMP(289U, 11560U), /* 11560: -> 289 */
++	0x0000000000000000ULL, /* 11561: pad */
++	0x0000000000000000ULL, /* 11562: pad */
++	0x0000000000000000ULL, /* 11563: pad */
+ };
+ static_assert(ZFP_6IN4_IN_OFF == 11540U - ZFP_6IN4_PC &&
+ 	      ZFP_6IN4_EG5718_OFF == 11544U - ZFP_6IN4_PC &&
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -46,7 +46,7 @@
+  *      plan: 11336..11351 reserve (746 took none), 11352..11383 mcast,
+  *      11384..11447 fttr-olt-hw (zfp-fttr-l2hp @ 11384..11391, zfp-fttr-hp
+  *      @ 11392..11403: UNI 56 hairpin, client isolation, FTTR priority
+- *      queue), 11448..11575 tunnel-hw (zfp-6in4 @ 11448..11551, experimental,
++ *      queue), 11448..11575 tunnel-hw (zfp-6in4 @ 11448..11563, experimental,
+  *      default off), 11576..11607 wired-wan-hw (zfp-l2b-ut-ovf @ 11576..11579),
+  *      11608..11671 av5-wifi-mesh (D-21 isolated, zfp-l2b-wifi-iso @
+  *      11608..11627, experimental, default off), 11672..11799 reserve,
+@@ -182,11 +182,11 @@
+ #define ZFP_MCAST_ROUTE_PC			(ZFP_FTTR_MCGEM_PC + ZFP_FTTR_MCGEM_WORDS)
+ #define ZFP_MCAST_ROUTE_WORDS			24U
+ /*
+- * zfp-6in4 (Zone E2A ledger 11448..11575, program 11448..11551): experimental,
++ * zfp-6in4 (Zone E2A ledger 11448..11575, program 11448..11563): experimental,
+  * default off; written to the PPU only while a 6in4 rule is offloaded.
+  */
+ #define ZFP_6IN4_PC				11448U
+-#define ZFP_6IN4_WORDS				104U
++#define ZFP_6IN4_WORDS				116U
+ #define ZFP_6IN4_RANGE_WORDS			128U
+ /* FTTR GEM CPU tail, entered from the zfp-rss RX hash exits at PC 8891/8903 */
+ #define ZFP_FTTR_GEM_TAIL_PC			11328U

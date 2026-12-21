@@ -825,8 +825,7 @@ static void omci_auth_reply(struct fttr_ctx *ctx, struct fttr_onu *onu,
 		}
 		/* From here on everything goes to this ME, refusals included */
 		onu->auth_me = onu->auth_try_me;
-		memcpy(onu->auth_loid, buf, FTTR_LOID_LEN);
-		onu->auth_loid_ok = fttr_loid_check(buf, onu->loid);
+		onu->auth_loid_ok = fttr_loid_check(buf, onu->auth_loid, onu->loid);
 		if (ctx->cfg.loid_mode == FTTR_LOID_PW) {
 			omci_prov_enter(ctx, onu, OMCI_PROV_AUTH_PW);
 			return;
@@ -836,13 +835,15 @@ static void omci_auth_reply(struct fttr_ctx *ctx, struct fttr_onu *onu,
 	case OMCI_PROV_AUTH_PW:
 		rc = strict ? fttr_loid_parse_get(c, (uint16_t)(fttr_loid_mask(onu->auth_me) >> 1),
 						  buf, FTTR_LOID_PW_LEN) : -1;
-		onu->auth_pw_ok = rc == 1 && fttr_loid_pw_equal(buf, ctx->cfg.loid_pw);
 		/* Kept as reported: logged with the decision, shown in ubus status */
 		onu->auth_pw_got = rc == 1;
 		if (rc == 1) {
 			memcpy(onu->auth_pw, buf, FTTR_LOID_PW_LEN);
 			fttr_printable_part(onu->auth_pw, FTTR_LOID_PW_LEN, onu->loid_pw);
+			/* Compared as the LOID is: padding and stale bytes dropped */
+			(void)fttr_loid_field_norm(buf, FTTR_LOID_PW_LEN, buf);
 		}
+		onu->auth_pw_ok = rc == 1 && fttr_loid_pw_equal(buf, ctx->cfg.loid_pw);
 		fttr_secure_zero(buf, sizeof(buf));
 		omci_auth_decide(ctx, onu);
 		return;

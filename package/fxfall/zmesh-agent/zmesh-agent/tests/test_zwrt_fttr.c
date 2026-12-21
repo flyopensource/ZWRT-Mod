@@ -801,11 +801,12 @@ static void test_t6_l2_guard_zmesh_first(const char *root)
 	write_text(zt, "config mesh 'global'\n\toption enabled '0'\n");
 	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption user_disabled '1'\n");
 	assert(!zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
-	assert(strstr(reason, "user_disabled=1") != NULL);
+	assert(strcmp(reason, "local zmesh user_disabled=1") == 0);
 
-	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n");
+	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption role 'agent'\n");
 	write_text(zt, "config mesh 'global'\n\toption user_disabled '1'\n");
 	assert(!zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	assert(strcmp(reason, "user_disabled=1") == 0);
 
 	write_text(zm, "config zmesh 'global'\n\toption user_disabled '0'\n");
 	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));

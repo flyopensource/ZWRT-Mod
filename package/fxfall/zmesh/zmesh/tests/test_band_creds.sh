@@ -64,16 +64,15 @@ migrate() { sh "$T/migrate"; }
 RUN_DIR=$T/run
 CONF_JSON=$T/run/zmeshd.json
 
-# Start zmeshd the way start_service does (secrets of 2.4G on argv as today)
+# Start zmeshd the way start_service does: the passphrase only in the JSON
 status_of() {
-	local ssid psk enc i
+	local ssid enc i
 	config_get ssid global ssid 'ZMesh'
-	config_get psk global passphrase ''
 	config_get enc global encryption 'sae-mixed'
 	rm -f "$T/s.sock"
 	"$ZMESHD" --sock "$T/s.sock" --config "$CONF_JSON" --bridge lo \
 		--role controller --ssid "$ssid" --encryption "$enc" \
-		${psk:+--psk "$psk"} --mod-dir "$MOD_DIR" \
+		--mod-dir "$MOD_DIR" \
 		--profile-dir "$HERE/src/profiles" >"$T/zmeshd.log" 2>&1 &
 	PID=$!
 	i=0
@@ -124,6 +123,8 @@ grep -q '"ssid_5g": "Home-Net_5G"' "$CONF_JSON" &&
 grep -q '"passphrase_5g": "pass-5g-5678"' "$CONF_JSON" &&
 grep -q '"encryption_5g": "sae"' "$CONF_JSON" &&
 	ok "init writes the 5G values" || bad "init JSON: $(cat "$CONF_JSON")"
+grep -q '"passphrase": "pass-2g-1234"' "$CONF_JSON" &&
+	ok "init writes the 2.4G passphrase" || bad "init JSON passphrase: $(cat "$CONF_JSON")"
 s=$(status_of)
 [ "$(printf "%s\n" "$s" | json_field ssid)" = "Home-Net" ] &&
 [ "$(printf "%s\n" "$s" | json_field ssid_5g)" = "Home-Net_5G" ] &&
@@ -196,7 +197,7 @@ generate_json_config
 rm -f "$T/s.sock"
 "$ZMESHD" --sock "$T/s.sock" --config "$CONF_JSON" --bridge lo \
 	--role controller --ssid Home-Net --encryption sae-mixed \
-	--psk pass-2g-1234 --mod-dir "$MOD_DIR" \
+	--mod-dir "$MOD_DIR" \
 	--profile-dir "$HERE/src/profiles" >"$T/zmeshd-hup.log" 2>&1 &
 PID=$!
 i=0

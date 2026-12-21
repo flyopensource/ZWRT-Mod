@@ -1,0 +1,401 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] mt7996: woe: turn the WOE rings off around the SER pointer clear, read the RX indexes before the MCU resets the DMA
+
+- ser_reset cleared the WOE TX/RX pointers with the rings still enabled. WOE
+  then keeps the ring position it had latched. On MT7916 (same WOE block, same
+  np.ko sequence) this left WOE TX dead after every L1 SER: the first TX DMAD
+  goes to the old slot, the chip restarts at 0, finds a stale DMA_DONE and
+  never moves. Turn each band off around the clear, as stock _woe_ser_reset_tx
+  and woe_rx_ring_ser_part1/2 do, one band at a time so that the npu driver
+  never sees WOE fully off. Bind the RXDMAD_C ring while it is off.
+- ser_reset read the ring 8/9 DMA_IDX after the MCU had said RESET_DONE. If the
+  index is 0 by then, [0..head) goes back to the slab: the slots from the real
+  position to the end of the ring are lost, and when the ring had wrapped past
+  the tail, slots the RRO had used are returned a second time. Read it in
+  ser_enter, before DMA_STOPPED. Stock mt7993_ser_1_0_v1 does so for all RX
+  rings (hwifi_ser_update_rx_ring_didx, then ser_ack_event(1)).
+- RXDMAD_C entries the RRO had filled and WOE had not taken were dropped with
+  their slab slots at every SER; the slab is persistent, so they stayed lost
+  until a reboot. Return them, using the WOE read index from ser_enter.
+- The SER wait looked at woe_get_ser_tx_ready(), which on ZX279133 reads the
+  pointer-clear register and is never true (TCF mode skipped it). Wait for the
+  TX ring indexes to stand still. The unload path uses the same helper.
+- debugfs zte_woe: DMA_IDX before and after the last SER, RXDMAD_C rd/wr.
+
+Buffers the RRO holds for reordering at the SER are still lost. Not tested on
+a device.
+--- a/mt7996/zte_woe.c
++++ b/mt7996/zte_woe.c
+@@ -47,7 +47,7 @@
+ #define MT7996_ZTE_WOE_CPU_TXD_MAX_LEN	128U
+ #define MT7996_ZTE_WOE_BATCH_MAX	128U
+ #define MT7996_ZTE_WOE_PUNT_Q_MAX	1024U
+-#define MT7996_ZTE_WOE_SER_READY_LOOPS	500U	/* 500 x 100 us = 50 ms */
++#define MT7996_ZTE_WOE_SER_SETTLE_MS	50U
+ #define MT7996_ZTE_WOE_RX_SLOTS		8192U	/* WOE1 has no RX: give WOE0 all */
+ #define MT7996_ZTE_WOE_WCID_MAX		1024U
+ #define MT7996_ZTE_WOE_STA_KEEPALIVE	(HZ / 4)
+@@ -98,6 +98,12 @@
+ 	u8 rx_magic;		/* expected magic_cnt at rx_wr */
+ 	u16 rx_token;		/* refill token counter (echoed, not used) */
+ 
++	/* RX ring indexes taken by ser_enter, used by ser_reset */
++	u32 ser_didx[2];	/* ring 8/9 DMA_IDX, raw */
++	u32 ser_didx_late[2];	/* the same in ser_reset, debugfs only */
++	u32 ser_rxc_rd;		/* WOE RXDMAD_C read index, U32_MAX unknown */
++	u32 ser_rxc_wr;		/* first RXDMAD_C entry the RRO did not fill */
++
+ 	/* punted frames, delivered inside the RXDMAD_C NAPI */
+ 	struct sk_buff_head punt_q;
+ 	spinlock_t sg_lock;
+@@ -750,12 +756,18 @@
+ 	spin_unlock_bh(&q->lock);
+ }
+ 
++static u32 mt7996_woe_refill_didx(struct mt76_queue *q)
++{
++	return q && q->regs ? readl(&q->regs->dma_idx) : U32_MAX;
++}
++
+ /*
+  * Return only unconsumed Ring 8/9 slab PAs [didx..head) back to WOE0 rx_slab
+  * after RRO RX is quiesced. Entries in [tail..didx) were already consumed by
+  * MT7993 RRO and are either recycled or sitting in IDM FREE_RING2's 32-entry
+  * coalescing FIFO; never double-recycle them or blind-reset slot_in_pool[].
+  *
++ * @raw is DMA_IDX as read while it was valid: see mt7996_zte_woe_ser_enter().
+  * With didx unknown (no regs, all-ones read or out of range) the split is
+  * unknown, so nothing is returned, as mt7915 does at unload (219): the ring
+  * is only emptied and a rate-limited warning gives the number of slab slots
+@@ -764,20 +776,17 @@
+  * the generic mt76 cleanup would walk the slab slots.
+  */
+ static void mt7996_woe_recycle_refill_ring(struct mt76_dev *mdev,
+-					   struct mt76_queue *q)
++					   struct mt76_queue *q, u32 raw)
+ {
++	u32 didx = raw & GENMASK(11, 0);
+ 	u32 pas[64];
+-	u32 raw = U32_MAX, didx = U32_MAX, n = 0, kept = 0;
++	u32 n = 0, kept = 0;
+ 
+ 	if (!q || !q->ndesc || !q->entry)
+ 		return;
+ 
+ 	spin_lock_bh(&q->lock);
+-	if (q->regs) {
+-		raw = readl(&q->regs->dma_idx);
+-		didx = raw & GENMASK(11, 0);
+-	}
+-	if (unlikely(!q->regs || raw == U32_MAX || didx >= (u32)q->ndesc)) {
++	if (unlikely(raw == U32_MAX || didx >= (u32)q->ndesc)) {
+ 		while (q->queued > 0) {
+ 			if (q->entry[q->tail].dma_addr[0])
+ 				kept++;
+@@ -957,7 +966,8 @@
+ 		ctx->rx_wr = 0;
+ 		ctx->rx_magic = 0;
+ 	} else if (q == ctx->refill_q || q == ctx->refill_q1) {
+-		mt7996_woe_recycle_refill_ring(mdev, q);
++		mt7996_woe_recycle_refill_ring(mdev, q,
++					       mt7996_woe_refill_didx(q));
+ 	}
+ 	zte_woe_rx_slab_poll_recycle(MT7996_ZTE_WOE_RX_WOE_ID);
+ 
+@@ -1299,6 +1309,10 @@
+ 		   atomic_read(&ctx->st_hdr_off),
+ 		   atomic_read(&ctx->st_hdr_fix),
+ 		   atomic_read(&ctx->st_hdr_bad));
++	seq_printf(s, "last ser: didx8=%#x->%#x didx9=%#x->%#x rxdmad_c rd=%d wr=%u\n",
++		   ctx->ser_didx[0], ctx->ser_didx_late[0],
++		   ctx->ser_didx[1], ctx->ser_didx_late[1],
++		   (int)ctx->ser_rxc_rd, ctx->ser_rxc_wr);
+ 	return 0;
+ }
+ 
+@@ -1309,6 +1323,54 @@
+ 					    mt7996_zte_woe_debugfs_show);
+ }
+ 
++/*
++ * Wait until WOE stopped moving after woe_set_ser_mode(1): RX counters
++ * balanced and both TX ring indexes standing still. woe_get_ser_tx_ready() is
++ * no help on ZX279133: it reads 0x4750, the pointer-clear register, so it never
++ * becomes true. Stock woe_tx_ring_ser() compares the ring counters too.
++ */
++static void mt7996_woe_ser_settle(struct mt7996_dev *dev, u32 woe_id)
++{
++	struct zte_woe_tx_stall_snap snap;
++	u32 wr = U32_MAX, rd = U32_MAX, loop;
++	bool rx = false, tx = false;
++
++	for (loop = 0; loop < MT7996_ZTE_WOE_SER_SETTLE_MS; loop++) {
++		usleep_range(1000, 1200);
++		rx = woe_get_ser_rx_ready(woe_id);
++		(void)zte_woe_get_tx_stall_snapshot(woe_id, &snap);
++		tx = snap.woe_dmad_wr == wr && snap.cpu_dmad_rd == rd;
++		wr = snap.woe_dmad_wr;
++		rd = snap.cpu_dmad_rd;
++		if (rx && tx)
++			return;
++	}
++	dev_warn(dev->mt76.dev, "ZTE WOE%u: still busy at SER (tx=%u rx=%u)\n",
++		 woe_id, !tx, !rx);
++}
++
++/*
++ * Assert SER on all bands before waiting for any (stock order), with
++ * WOE_CTRL still enabled so that TX/RX/TCF/IDM_WOE_BP can drain.
++ */
++static void mt7996_woe_ser_quiesce(struct mt7996_dev *dev,
++				   struct mt7996_zte_woe_ctx *ctx)
++{
++	u32 i;
++
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		if (!ctx->bands[i].configured)
++			continue;
++		WRITE_ONCE(ctx->bands[i].enabled, false);
++		woe_set_ser_mode(i, 1U);
++	}
++	if (zte_woe_tcf_wait_empty(10U))
++		dev_warn(dev->mt76.dev, "ZTE WOE: TCF queues non-empty at SER\n");
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++)
++		if (ctx->bands[i].configured)
++			mt7996_woe_ser_settle(dev, i);
++}
++
+ void mt7996_zte_woe_exit(struct mt7996_dev *dev)
+ {
+ 	struct mt7996_zte_woe_ctx *ctx = READ_ONCE(dev->mt76.woe);
+@@ -1328,41 +1390,8 @@
+ 		ctx->trap_cb_registered = false;
+ 	}
+ 
+-	/*
+-	 * Paired-band SER teardown (OEM / Heroicus order):
+-	 * 1) Assert SER on ALL active bands BEFORE woe_enable(i, 0) so WOE_CTRL
+-	 *    stays enabled while hardware drains TX/RX/TCF/IDM_WOE_BP pipelines.
+-	 */
+-	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+-		struct mt7996_woe_band *b = &ctx->bands[i];
+-
+-		if (!b->configured)
+-			continue;
+-		WRITE_ONCE(b->enabled, false);
+-		woe_set_ser_mode(i, 1U);
+-	}
+-	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+-		struct mt7996_woe_band *b = &ctx->bands[i];
+-		u32 loop;
+-
+-		if (!b->configured)
+-			continue;
+-		for (loop = 0; loop < MT7996_ZTE_WOE_SER_READY_LOOPS; loop++) {
+-			if ((woe_get_ser_tx_ready(i) ||
+-			     zte_woe_tcf_is_active()) &&
+-			    woe_get_ser_rx_ready(i))
+-				break;
+-			udelay(100);
+-		}
+-		if (loop == MT7996_ZTE_WOE_SER_READY_LOOPS)
+-			dev_warn(dev->mt76.dev,
+-				 "ZTE WOE%u: exit SER idle timeout (tx=%u rx=%u)\n",
+-				 i, woe_get_ser_tx_ready(i),
+-				 woe_get_ser_rx_ready(i));
+-	}
+-	if (zte_woe_tcf_wait_empty(10U))
+-		dev_warn(dev->mt76.dev,
+-			 "ZTE WOE: TCF queues non-empty on exit SER\n");
++	/* 1) Paired-band SER teardown (OEM / Heroicus order) */
++	mt7996_woe_ser_quiesce(dev, ctx);
+ 
+ 	/* 2) Disable WOE rings/IRQs & unregister ops once drained */
+ 	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+@@ -1398,8 +1427,10 @@
+ 	mt7996_woe_sg_reset(ctx);
+ 	skb_queue_purge(&ctx->punt_q);
+ 	/* Recycle only unconsumed Ring 8/9 descriptors; keep WOE0 slab persistent */
+-	mt7996_woe_recycle_refill_ring(&dev->mt76, ctx->refill_q);
+-	mt7996_woe_recycle_refill_ring(&dev->mt76, ctx->refill_q1);
++	mt7996_woe_recycle_refill_ring(&dev->mt76, ctx->refill_q,
++				       mt7996_woe_refill_didx(ctx->refill_q));
++	mt7996_woe_recycle_refill_ring(&dev->mt76, ctx->refill_q1,
++				       mt7996_woe_refill_didx(ctx->refill_q1));
+ 	if (ctx->rxc_q)
+ 		ctx->rxc_q->flags &= ~MT_QFLAG_ZTE_WOE_RX;
+ 	if (ctx->refill_q)
+@@ -1642,42 +1673,92 @@
+ 		zte_wltbl_sta_update(wcid, (u8)vport, sta->addr, valid);
+ }
+ 
+-/* SER L1 recovery hooks */
+-void mt7996_zte_woe_ser_enter(struct mt7996_dev *dev)
++/*
++ * Note which RXDMAD_C entries the RRO engine filled and WOE has not taken:
++ * [ser_rxc_rd..ser_rxc_wr). Called with the NAPI off and WOE RX held.
++ */
++static void mt7996_woe_rxc_snapshot(struct mt7996_zte_woe_ctx *ctx)
+ {
+-	struct mt7996_zte_woe_ctx *ctx = mt7996_woe_ctx(&dev->mt76);
+-	u32 i;
++	struct mt76_queue *q = ctx->rxc_q;
++	u32 rd, wr = ctx->rx_wr, didx;
++	u8 magic = ctx->rx_magic;
+ 
+-	if (!ctx)
++	ctx->ser_rxc_rd = U32_MAX;
++	ctx->ser_rxc_wr = wr;
++	if (!q || !q->ndesc)
+ 		return;
+-	WRITE_ONCE(ctx->ser_in_progress, true);
+-	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+-		if (!ctx->bands[i].configured)
+-			continue;
+-		WRITE_ONCE(ctx->bands[i].enabled, false);
+-		woe_set_ser_mode(i, 1U);
++
++	didx = le16_to_cpu(READ_ONCE(ctx->dev->wed_rro.emi_rings_dma.ptr->ring[0].idx));
++	dma_rmb();
++	while (didx < q->ndesc && wr != didx &&
++	       mt7996_woe_rxc_magic(q, wr) == magic) {
++		if (++wr >= q->ndesc) {
++			wr = 0;
++			magic = (magic + 1U) % MT_DMA_MAGIC_CNT;
++		}
+ 	}
+-	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+-		u32 loop;
++	ctx->ser_rxc_wr = wr;
++
++	/* trust the WOE index only once it reads the same twice */
++	rd = zte_woe_get_rx_rd_idx(MT7996_ZTE_WOE_RX_WOE_ID);
++	udelay(100);
++	if (rd < q->ndesc &&
++	    zte_woe_get_rx_rd_idx(MT7996_ZTE_WOE_RX_WOE_ID) == rd)
++		ctx->ser_rxc_rd = rd;
++}
+ 
+-		if (!ctx->bands[i].configured)
+-			continue;
+-		for (loop = 0; loop < MT7996_ZTE_WOE_SER_READY_LOOPS; loop++) {
+-			if ((woe_get_ser_tx_ready(i) ||
+-			     zte_woe_tcf_is_active()) &&
+-			    woe_get_ser_rx_ready(i))
+-				break;
+-			udelay(100);
++/*
++ * Give the slots of those entries back. Nobody else does: the ring restarts at
++ * 0 and the slab keeps its free list over an SER.
++ */
++static void mt7996_woe_recycle_rxc_ring(struct mt7996_zte_woe_ctx *ctx)
++{
++	struct mt76_queue *q = ctx->rxc_q;
++	struct mt76_rro_rxdmad_c *dmad;
++	u32 pas[64], n = 0, rd = ctx->ser_rxc_rd;
++
++	if (!q || !q->ndesc)
++		return;
++	if (rd >= q->ndesc) {
++		dev_warn(ctx->dev->mt76.dev,
++			 "ZTE WOE: RXDMAD_C read index unknown at SER, slab slots up to %u not returned\n",
++			 ctx->ser_rxc_wr);
++		return;
++	}
++	dmad = (struct mt76_rro_rxdmad_c *)q->desc;
++	while (rd != ctx->ser_rxc_wr) {
++		pas[n++] = le32_to_cpu(READ_ONCE(dmad[rd].data0));
++		if (++rd >= q->ndesc)
++			rd = 0;
++		if (n == ARRAY_SIZE(pas) || rd == ctx->ser_rxc_wr) {
++			zte_woe_rx_slab_recycle_batch(MT7996_ZTE_WOE_RX_WOE_ID,
++						      pas, n);
++			n = 0;
+ 		}
+-		if (loop == MT7996_ZTE_WOE_SER_READY_LOOPS)
+-			dev_warn(dev->mt76.dev,
+-				 "ZTE WOE%u: SER idle timeout (tx=%u rx=%u)\n",
+-				 i, woe_get_ser_tx_ready(i),
+-				 woe_get_ser_rx_ready(i));
+ 	}
+-	if (zte_woe_tcf_wait_empty(10U))
+-		dev_warn(dev->mt76.dev,
+-			 "ZTE WOE: TCF queues non-empty on SER enter\n");
++}
++
++/*
++ * SER L1 recovery hooks, called with the NAPIs off.
++ *
++ * ser_enter() runs before the MCU gets DMA_STOPPED, ser_reset() after it said
++ * RESET_DONE. In between the MCU resets the DMA and DMA_IDX cannot be relied on,
++ * so every index that tells used RX buffers from unused ones is read here. Stock
++ * mt7993_ser_1_0_v1() has the same order: hwifi_ser_update_rx_ring_didx(), then
++ * ser_ack_event(1). Debugfs shows DMA_IDX before and after.
++ */
++void mt7996_zte_woe_ser_enter(struct mt7996_dev *dev)
++{
++	struct mt7996_zte_woe_ctx *ctx = mt7996_woe_ctx(&dev->mt76);
++
++	if (!ctx)
++		return;
++	WRITE_ONCE(ctx->ser_in_progress, true);
++	mt7996_woe_ser_quiesce(dev, ctx);
++	/* RXDMAD_C first: its entries use refill buffers before DMA_IDX */
++	mt7996_woe_rxc_snapshot(ctx);
++	ctx->ser_didx[0] = mt7996_woe_refill_didx(ctx->refill_q);
++	ctx->ser_didx[1] = mt7996_woe_refill_didx(ctx->refill_q1);
+ }
+ 
+ void mt7996_zte_woe_ser_reset(struct mt7996_dev *dev)
+@@ -1703,23 +1784,45 @@
+ 
+ 		if (!b->configured)
+ 			continue;
++		/*
++		 * The rings must be off while their pointers are cleared, as
++		 * in np.ko _woe_ser_reset_tx() and woe_rx_ring_ser_part1().
++		 * Otherwise WOE keeps the position it latched: the first TX
++		 * DMAD goes to the old slot, the chip finds a stale DMA_DONE
++		 * in slot 0 and never moves, and RX walks once around the
++		 * RXDMAD_C ring over stale entries.
++		 */
++		woe_enable(i, 0U);
+ 		woe_ser_reset_tx(i);
+ 		woe_ser_reset_rx(i);
+ 		spin_lock_irqsave(&b->cpu_tx_lock, flags);
+ 		b->pending_cpu_dmad_wr = 0;
+ 		WRITE_ONCE(b->cpu_dmad_pending, false);
+ 		spin_unlock_irqrestore(&b->cpu_tx_lock, flags);
++		if (i == MT7996_ZTE_WOE_RX_WOE_ID && ctx->rxc_q &&
++		    ctx->rxc_q->ndesc)
++			zte_woe_bind_rx_ring(i, ctx->rxc_q->desc_dma,
++					     ctx->rxc_q->ndesc,
++					     ZTE_WOE_RX_SLAB_SLOT_SIZE);
++		/*
++		 * On again before the next band goes off: the npu driver must
++		 * not see WOE fully off and reprogram the datapath. SER mode
++		 * still holds the traffic.
++		 */
++		if (b->tx_q)
++			woe_enable(i, 1U);
+ 	}
++	ctx->ser_didx_late[0] = mt7996_woe_refill_didx(ctx->refill_q);
++	ctx->ser_didx_late[1] = mt7996_woe_refill_didx(ctx->refill_q1);
+ 	if (ctx->slab_ready) {
+-		mt7996_woe_recycle_refill_ring(&dev->mt76, ctx->refill_q);
+-		mt7996_woe_recycle_refill_ring(&dev->mt76, ctx->refill_q1);
++		mt7996_woe_recycle_rxc_ring(ctx);
++		mt7996_woe_recycle_refill_ring(&dev->mt76, ctx->refill_q,
++					       ctx->ser_didx[0]);
++		mt7996_woe_recycle_refill_ring(&dev->mt76, ctx->refill_q1,
++					       ctx->ser_didx[1]);
+ 	}
+ 	ctx->rx_wr = 0;
+ 	ctx->rx_magic = 0;
+-	if (ctx->rxc_q && ctx->rxc_q->ndesc)
+-		zte_woe_bind_rx_ring(MT7996_ZTE_WOE_RX_WOE_ID,
+-				     ctx->rxc_q->desc_dma, ctx->rxc_q->ndesc,
+-				     ZTE_WOE_RX_SLAB_SLOT_SIZE);
+ }
+ 
+ void mt7996_zte_woe_ser_exit(struct mt7996_dev *dev)

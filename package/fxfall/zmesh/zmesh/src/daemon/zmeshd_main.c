@@ -2103,7 +2103,17 @@ static const char *effective_radio_ssid(const struct zmeshd_state *st,
 		return r->ssid;
 	if (st->roam_cfg.smart_connect && st->intent.ssid[0])
 		return st->intent.ssid;
-	return "";
+	/*
+	 * Dual-band unification off: agents got this band's SSID in the
+	 * per-band WSC M2 (5G = per_band[1], 6G = per_band[2] or the 5G one,
+	 * all bands = ssid when no band has its own), so that is what an
+	 * unreported radio runs.
+	 */
+	if (r->band == 2U && (st->intent.per_band_mask & ZMESH_RF_6G) != 0U)
+		return st->intent.per_band[2].ssid;
+	if (r->band >= 1U && (st->intent.per_band_mask & ZMESH_RF_5G) != 0U)
+		return st->intent.per_band[1].ssid;
+	return st->intent.ssid;
 }
 
 static bool nr_cand_already_listed(const struct zmesh_nr_entry_ir *list,

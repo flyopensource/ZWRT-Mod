@@ -140,13 +140,16 @@ print_list_item() {
 	echo "$1"
 }
 
-# Options zmeshd only takes on its command line (the SIGHUP of a reload
-# re-reads the JSON only): a change of any of them needs a restart
+# Options that need a zmeshd restart on reload: those it only takes on its
+# command line (the SIGHUP of a reload re-reads the JSON only), and the
+# fronthaul profile, since only a start sends the AP-Autoconfig Renew that
+# makes agents fetch the new SSID/key
 cli_signature() {
 	local opt val
 	for opt in role bridge ssid passphrase key encryption udp_port ubus_user \
 		   ubus_pass mod_dir profile_dir hook_dir hidden wifi5_compat \
-		   beacon_interval acl_mode wps_gate_1905 fttr_auto_enroll; do
+		   beacon_interval acl_mode wps_gate_1905 fttr_auto_enroll \
+		   smart_connect essid_suffix ssid_5g key_5g encryption_5g; do
 		config_get val global "$opt" ''
 		echo "$opt=$val"
 	done

@@ -220,14 +220,20 @@ kill "$PID" 2>/dev/null
 wait "$PID" 2>/dev/null
 PID=
 
-# 9. reload_service restarts only for command-line options
+# 9. reload_service: a roaming-only change hot reloads; the Wi-Fi profile
+#    (2.4G or 5G) restarts, so agents get the Renew
 config_list_foreach() { :; }
 CLI_SIG=$T/run/zmeshd.cli
 write_cli_signature
-uci set zmesh.global.ssid_5g='Home-Net-Third'
+uci set zmesh.global.roam_hysteresis='10'
 uci commit zmesh
 [ "$(cli_signature | md5sum)" = "$(cat "$CLI_SIG")" ] &&
-	ok "cli signature: 5G change -> hot reload" || bad "cli signature moved on a JSON-only change"
+	ok "cli signature: roaming change -> hot reload" || bad "cli signature moved on a roaming change"
+uci set zmesh.global.ssid_5g='Home-Net-Third'
+uci commit zmesh
+[ "$(cli_signature | md5sum)" != "$(cat "$CLI_SIG")" ] &&
+	ok "cli signature: 5G change -> restart" || bad "cli signature missed ssid_5g"
+write_cli_signature
 uci set zmesh.global.passphrase='pass-2g-9999'
 uci commit zmesh
 [ "$(cli_signature | md5sum)" != "$(cat "$CLI_SIG")" ] &&

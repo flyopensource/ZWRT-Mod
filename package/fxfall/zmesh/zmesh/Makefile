@@ -194,6 +194,9 @@ TRANS_SRCS := \
 	$(PKG_BUILD_DIR)/src/translator/zmeshd_ir_builtins.c
 DAEMON_SRCS := \
 	$(PKG_BUILD_DIR)/src/daemon/zmeshd_net.c \
+	$(PKG_BUILD_DIR)/src/daemon/zmeshd_datapath.c \
+	$(PKG_BUILD_DIR)/src/daemon/zmeshd_local_hapd.c \
+	$(PKG_BUILD_DIR)/src/daemon/zmeshd_roam.c \
 	$(PKG_BUILD_DIR)/src/daemon/zmeshd_main.c
 
 DYN_MODS := easymesh tplink_tpds zte_oem zml2 zmesh_ext owrt_ubus aimesh

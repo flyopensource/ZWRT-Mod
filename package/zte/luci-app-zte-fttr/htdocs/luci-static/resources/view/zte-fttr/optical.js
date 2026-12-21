@@ -38,7 +38,7 @@ return view.extend({
 				((Number(olt.tx_dbm) - Number(o.onu_rx_dbm)).toFixed(2) + ' dB') : '--';
 			var rxSt = o.online ? api.rxPowerStatus(o.onu_rx_dbm) : null;
 			return E('tr', {}, [
-				E('td', {}, [ String(o.alias || o.sn || '-') ]),
+				E('td', {}, [ String(o.display_name || o.alias || o.sn || '-') ]),
 				E('td', {}, o.online ? (Number(o.distance_m || 0).toFixed(1) + ' m') : '-'),
 				E('td', {}, api.fmtDbm(olt.tx_dbm)),
 				E('td', {}, [
@@ -73,7 +73,7 @@ return view.extend({
 							});
 						};
 						if (!o.blocked) {
-							api.confirmModal('手工隔离从光猫', '确认手工隔离从光猫 [' + (o.alias || o.sn) + ']？该节点发光器将被 PLOAM 关断。', '确认隔离', doToggle);
+							api.confirmModal('手工隔离从光猫', '确认手工隔离从光猫 [' + (o.display_name || o.alias || o.sn) + ']？该节点发光器将被 PLOAM 关断。', '确认隔离', doToggle);
 							return;
 						}
 						doToggle();

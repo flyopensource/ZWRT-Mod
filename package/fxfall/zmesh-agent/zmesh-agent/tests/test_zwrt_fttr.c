@@ -244,11 +244,29 @@ static void test_t2_zwrt_backend_probe_apply_rollback(const char *root)
 	assert(file_contains(p, "option ssid 'ZWRT-2G'"));
 	assert(file_contains(p, "option ssid 'ZWRT-5G'"));
 
-	/* Re-apply + confirm_2pc */
+	/* Re-apply + confirm_2pc + M5-R2 FT-SAE comma-separated r0kh/r1kh & 11r->0 cleanup */
 	intent.tx_id = 43U;
+	intent.mdid  = 0x5A4DU;
 	assert(zmesh_agent_apply_intent(&ag, &intent, log_buf, sizeof(log_buf)) == ZMESH_OK);
 	assert(zmesh_agent_confirm_2pc(&ag, 43U, log_buf, sizeof(log_buf)) == ZMESH_OK);
 	assert(file_contains(p, "option ssid 'MyHome-FTTR'"));
+	assert(file_contains(p, "option ieee80211r '1'"));
+	assert(file_contains(p, "option ft_over_ds '0'"));
+	assert(file_contains(p, "option ft_psk_generate_local '0'"));
+	{
+		char kh[33], r0_line[80];
+		assert(zmesh_derive_ft_kh_key("Pass12345678", 0x5A4DU, "MyHome-FTTR", kh));
+		(void)snprintf(r0_line, sizeof(r0_line), "list r0kh 'ff:ff:ff:ff:ff:ff,*,%s'", kh);
+		assert(file_contains(p, r0_line));
+	}
+	/* Toggle roam_11r -> false: verify ieee80211r='0' and r0kh/r1kh deleted (FG-ZRM-32)! */
+	intent.tx_id = 44U;
+	intent.roam_11r = false;
+	assert(zmesh_agent_apply_intent(&ag, &intent, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(zmesh_agent_confirm_2pc(&ag, 44U, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(file_contains(p, "option ieee80211r '0'"));
+	assert(!file_contains(p, "list r0kh"));
+	assert(!file_contains(p, "list r1kh"));
 
 	/* Counter-proof Bug #12 (ASAN UAF guard): detect_backhaul via brforward -> brif/pon/port_no */
 	{

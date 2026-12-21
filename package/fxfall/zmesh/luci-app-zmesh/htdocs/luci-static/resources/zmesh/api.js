@@ -8,7 +8,7 @@
 
 var SVG_NS = 'http://www.w3.org/2000/svg';
 var XLINK_NS = 'http://www.w3.org/1999/xlink';
-var CSS_ID = 'zmesh-css-v7';
+var CSS_ID = 'zmesh-css-v8';
 var ouiPromise = null;
 var i18nPromise = null;
 
@@ -43,7 +43,7 @@ function ensureI18n() {
 	if (!i18nPromise) {
 		i18nPromise = new Promise(function(resolve) {
 			var script = document.createElement('script');
-			script.src = L.url('admin/translations', lang) + '?zmesh=7&_=' + Date.now();
+			script.src = L.url('admin/translations', lang) + '?zmesh=8&_=' + Date.now();
 			script.onload = function() {
 				try {
 					var links = document.querySelectorAll('.tabs a, #tabmenu a, .nav a');
@@ -228,6 +228,12 @@ var callGetConfig = rpc.declare({
 	expect: { '': {} }
 });
 
+var callGetRoamStatus = rpc.declare({
+	object: 'luci.zmesh',
+	method: 'get_roam_status',
+	expect: { '': {} }
+});
+
 var callGetDiag = rpc.declare({
 	object: 'luci.zmesh',
 	method: 'get_diag',
@@ -294,7 +300,7 @@ function ensureCss() {
 	var link = document.createElement('link');
 	link.id = CSS_ID;
 	link.rel = 'stylesheet';
-	link.href = L.resource('zmesh/zmesh.css') + '?v=1.0.0-r2';
+	link.href = L.resource('zmesh/zmesh.css') + '?v=1.0.0-r3';
 	document.head.appendChild(link);
 }
 
@@ -703,6 +709,8 @@ function renderMeshTopologySvg(nodes, onSelectNode) {
 					} else {
 						linkMeta = (n.backhaul_port ? (n.backhaul_port + (' ' + _('Wired'))) : _('Wired Backhaul')) + (spd ? (' · ' + spd) : '');
 					}
+				} else if (n.backhaul_type === 'fttr') {
+					linkMeta = st.label;
 				} else {
 					linkMeta = st.label + (spd ? (' · ' + spd) : '');
 					if (n.link_rssi_dbm !== null && n.link_rssi_dbm !== undefined && isFinite(Number(n.link_rssi_dbm)))
@@ -1439,6 +1447,7 @@ return baseclass.extend({
 	formatWifiSpeedShort: formatWifiSpeedShort,
 	getDashboard: callGetDashboard,
 	getConfig: callGetConfig,
+	getRoamStatus: callGetRoamStatus,
 	getDiag: callGetDiag,
 	saveQuick: callSaveQuick,
 	saveNodeOverride: callSaveNodeOverride,

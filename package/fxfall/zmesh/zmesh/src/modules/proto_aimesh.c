@@ -429,6 +429,13 @@ void zmesh_aimesh_attach_test_sockets(int udp9999_fd, int udp7788_fd)
 	}
 }
 
+void zmesh_aimesh_get_test_gk(uint8_t gk_out[32])
+{
+	struct aimesh_runtime *am = ensure_runtime();
+	if (am && gk_out)
+		memcpy(gk_out, am->gk, 32U);
+}
+
 int zmesh_aimesh_accept_test_tcp(int stream_fd, const char *peer_ip)
 {
 	struct aimesh_runtime *am = ensure_runtime();
@@ -768,6 +775,10 @@ static void parse_aimesh_radios_from_join(struct zmesh_node_ir *nd,
 	(void)snprintf(r0->htmode, sizeof(r0->htmode), "HE40");
 	if (!b2[0] || !zmesh_parse_mac(b2, r0->bssid)) {
 		memcpy(r0->bssid, nd->al_mac, 6U);
+		r0->bssid_verified = false; /* FG-ZRM-10: guessed BSSID from AL MAC */
+	} else {
+		r0->bssid_verified = ((r0->bssid[0] & 0x01U) == 0U &&
+				      !zmesh_mac_is_zero(r0->bssid));
 	}
 	memcpy(r0->ruid, r0->bssid, 6U);
 
@@ -780,6 +791,10 @@ static void parse_aimesh_radios_from_join(struct zmesh_node_ir *nd,
 	if (!b5[0] || !zmesh_parse_mac(b5, r1->bssid)) {
 		memcpy(r1->bssid, nd->al_mac, 6U);
 		r1->bssid[5] ^= 0x01U;
+		r1->bssid_verified = false; /* FG-ZRM-10: guessed BSSID (bssid[5]^=1) */
+	} else {
+		r1->bssid_verified = ((r1->bssid[0] & 0x01U) == 0U &&
+				      !zmesh_mac_is_zero(r1->bssid));
 	}
 	memcpy(r1->ruid, r1->bssid, 6U);
 }
@@ -1486,12 +1501,19 @@ static zmesh_err_t aimesh_exec_action(const struct zmesh_mod_host_api *host,
 
 	case ZMESH_ACT_STEER: {
 		char smac[18], tbss[18];
+		unsigned blk_sec;
+
+		if (zmesh_mac_is_zero(act->sta_mac) ||
+		    !zmesh_is_verified_unicast_bssid(act->target_bssid))
+			return ZMESH_ERR_INVAL;
+		/* FG-ZRM-16 / M4-R3: Phase-1 Soft -> BLOCK_TIME:0 (zero lockout); Phase-2 Hard -> BLOCK_TIME:3 */
+		blk_sec = ((act->steer_flags & ZMESH_STEER_F_HARD) != 0U) ? 3U : 0U;
 		format_mac_upper(act->sta_mac, smac);
 		format_mac_upper(act->target_bssid, tbss);
 		(void)snprintf(jbuf, jcap,
 			       "{\"RAST\":{\"EID\":3,\"STA\":\"%s\","
-			       "\"TARGET_AP\":\"%s\",\"BLOCK_TIME\":10}}",
-			       smac, tbss);
+			       "\"TARGET_AP\":\"%s\",\"BLOCK_TIME\":%u}}",
+			       smac, tbss, blk_sec);
 		rc = send_udp_req_ntf(am, target, jbuf);
 		if (rc == ZMESH_OK)
 			(void)snprintf(target->tx_status, sizeof(target->tx_status), "steered");

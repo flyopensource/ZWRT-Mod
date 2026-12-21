@@ -2,7 +2,19 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # One-time seamless migration from legacy /etc/config/zte_mesh to /etc/config/zmesh
 [ -f /etc/config/zte_mesh ] || exit 0
-[ "$(uci -q get zmesh.global._migrated_zte_mesh 2>/dev/null || echo 0)" = "1" ] && exit 0
+if [ "$(uci -q get zmesh.global._migrated_zte_mesh 2>/dev/null || echo 0)" = "1" ]; then
+	# Already migrated: only backfill the TP-Link token history added later
+	dirty=0
+	for opt in tp_token_ssid tp_token_hist; do
+		[ -n "$(uci -q get "zmesh.global.${opt}" 2>/dev/null || true)" ] && continue
+		val="$(uci -q get "zte_mesh.global.${opt}" 2>/dev/null || true)"
+		[ -n "$val" ] || continue
+		uci set "zmesh.global.${opt}=${val}"
+		dirty=1
+	done
+	[ "$dirty" -eq 1 ] && uci commit zmesh
+	exit 0
+fi
 
 uci -q get zmesh.global >/dev/null || uci -q set zmesh.global=zmesh
 
@@ -46,7 +58,7 @@ for opt in enabled bridge network blind_plug_wan fttr_cascade oem_direct_pair \
 	   roam_rssi_2g roam_rssi_5g roam_force backhaul_mode backhaul_band \
 	   backhaul_channel fttr_slave tp_al_mac onboard_state controller_id \
 	   mesh_token mesh_key user_disabled auto_adopt_fttr auto_adopt_state \
-	   agent_disabled market_sign; do
+	   agent_disabled market_sign tp_token_ssid tp_token_hist; do
 	copy "$opt"
 done
 

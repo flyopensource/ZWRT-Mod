@@ -15,8 +15,125 @@ return view.extend({
 	topoScrollLeft: 0,
 	topoCustomHeight: '',
 	topoExpanded: false,
+	roamTraceExpanded: false,
 	topoLastResizeAt: 0,
 	topoResizeObserver: null,
+
+	formatFtReason: function(reason) {
+		var r = String(reason || 'none');
+		if (r === 'none' || r === 'forced_on')
+			return _('Homogeneous white-box cluster (FT-SAE active)');
+		if (r === 'disabled_by_config')
+			return _('Disabled by user configuration');
+		if (r === 'boot_grace_hetero')
+			return _('60s boot convergence hold (awaiting heterogeneous child nodes)');
+		if (r === 'mtwifi_sae_unsupported')
+			return _('Auto-avoided: closed-source mtwifi lacks FT-SAE key-holder sync');
+		if (r === 'encryption_open')
+			return _('Open Wi-Fi requires no 802.11r FT key exchange');
+		if (r.indexOf('forced_on_with_hetero:') === 0)
+			return _('Forced ON while heterogeneous node present') + ' (' + r.slice(22) + ')';
+		if (r.indexOf('hetero_proto:') === 0)
+			return _('Auto-avoided for heterogeneous node') + ' (' + r.slice(13) + ')';
+		return r;
+	},
+
+	renderRoamingEngineCard: function(d, container) {
+		var self = this;
+		var re = (d && d.roam_engine) || {};
+		var dp = re.datapath || {};
+		var st = re.steering || {};
+		var cands = Array.isArray(re.nr_candidates) ? re.nr_candidates : [];
+		var evs = Array.isArray(re.recent_events) ? re.recent_events : [];
+		var eff11r = !!re.effective_11r;
+		var mode11r = String(re.roam_11r_mode || 'auto');
+		var mdid = String(re.mdid || '5a4d').toUpperCase();
+		var npuFlushes = Number(dp.npu_roam_flushes || 0);
+		var npuFdb = Number(dp.npu_flushed_fdb || (d.roam_stats && d.roam_stats.flushed_fdb) || 0);
+		var npuFlows = Number(dp.npu_flushed_flows || (d.roam_stats && d.roam_stats.flushed_flows) || 0);
+		var fdbFlushes = Number(dp.fdb_flushes || 0);
+		var rarpSent = Number(dp.rarp_sent || 0);
+		var softBtm = Number(st.soft_btm_sent || 0);
+		var hardBtm = Number(st.hard_btm_sent || 0);
+		var btmOk = Number(st.btm_accepted || 0);
+		var btmRej = Number(st.btm_rejected || 0);
+
+		var ftPill = eff11r ?
+			api.pill('ok', _('802.11r FT Active') + ' · MDID ' + mdid) :
+			api.pill(mode11r === 'auto' ? 'cyan' : 'muted',
+				mode11r === 'auto' ? _('802.11r Auto-Avoidance (11k/v Seamless)') : _('802.11r Disabled'));
+		var kvPill = (re.roam_11k !== false && re.roam_11v !== false) ?
+			api.pill('accent', _('802.11k/v Active') + ' · ' + cands.length + ' ' + _('BSSIDs')) :
+			api.pill('muted', _('802.11k/v Partial'));
+
+		var toggleBtn = E('button', {
+			'type': 'button',
+			'class': 'zmesh-btn zmesh-btn-sm',
+			'click': function() {
+				self.roamTraceExpanded = !self.roamTraceExpanded;
+				self.mountContent(container, d);
+			}
+		}, (self.roamTraceExpanded ? _('Hide Roam Trace') : _('Show Roam Trace')) + ' (' + evs.length + ')');
+
+		var traceBlock = '';
+		if (self.roamTraceExpanded) {
+			traceBlock = evs.length ? E('div', { 'class': 'zmesh-table-wrap', 'style': 'margin-top:10px;' }, [
+				E('table', { 'class': 'zmesh-table' }, [
+					E('thead', {}, E('tr', {}, [
+						E('th', {}, _('Event')),
+						E('th', {}, _('Client MAC')),
+						E('th', {}, _('Source BSSID')),
+						E('th', {}, _('Target BSSID')),
+						E('th', {}, _('Signal'))
+					])),
+					E('tbody', {}, evs.map(function(ev) {
+						var act = String(ev.action || 'roam');
+						var tone = (act === 'btm_reject') ? 'warn' : ((act === 'hard_btm') ? 'accent' : 'ok');
+						var rssiTxt = (ev.rssi_dbm !== undefined && Number(ev.rssi_dbm) > -120) ? (String(ev.rssi_dbm) + ' dBm') : '-';
+						return E('tr', {}, [
+							E('td', {}, api.pill(tone, act)),
+							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, ev.sta_mac || '-'),
+							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, ev.src_bssid || '-'),
+							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, ev.dst_bssid || '-'),
+							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, rssiTxt)
+						]);
+					}))
+				])
+			]) : E('div', { 'class': 'zmesh-sub', 'style': 'margin-top:10px;' }, _('No recent roaming or BTM steering events recorded yet.'));
+		}
+
+		return E('div', { 'class': 'zmesh-card' }, [
+			E('div', { 'class': 'zmesh-head' }, [
+				E('div', {}, [
+					E('h3', { 'class': 'zmesh-title' }, _('Seamless Roaming Engine')),
+					E('div', { 'class': 'zmesh-sub' }, self.formatFtReason(re.ft_block_reason))
+				]),
+				E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;' }, [
+					kvPill,
+					ftPill,
+					toggleBtn
+				])
+			]),
+			E('div', { 'class': 'zmesh-roam-kpis' }, [
+				E('div', { 'class': 'zmesh-roam-kpi' }, [
+					E('div', { 'class': 'zmesh-roam-kpi-label' }, _('802.11k/v Neighbor Pool')),
+					E('div', { 'class': 'zmesh-roam-kpi-val' }, String(cands.length) + ' ' + _('VAPs')),
+					E('div', { 'class': 'zmesh-roam-kpi-note' }, _('Hysteresis') + ' ' + String(re.roam_hysteresis || 8) + ' dB · ' + (re.roam_auto_steer !== false ? _('Auto-Steer ON') : _('Auto-Steer OFF')))
+				]),
+				E('div', { 'class': 'zmesh-roam-kpi' }, [
+					E('div', { 'class': 'zmesh-roam-kpi-label' }, _('L0 <1ms Zero-Blackhole Flush')),
+					E('div', { 'class': 'zmesh-roam-kpi-val' }, 'NPU ' + npuFlushes + ' / FDB ' + fdbFlushes),
+					E('div', { 'class': 'zmesh-roam-kpi-note' }, 'SDT ' + npuFdb + ' · Flow ' + npuFlows + ' · RARP ' + rarpSent)
+				]),
+				E('div', { 'class': 'zmesh-roam-kpi' }, [
+					E('div', { 'class': 'zmesh-roam-kpi-label' }, _('L2 Two-Phase BTM Steering')),
+					E('div', { 'class': 'zmesh-roam-kpi-val' }, _('Soft') + ' ' + softBtm + ' / ' + _('Hard') + ' ' + hardBtm),
+					E('div', { 'class': 'zmesh-roam-kpi-note' }, _('Accepted') + ' ' + btmOk + ' · ' + _('Backoff') + ' ' + btmRej)
+				])
+			]),
+			traceBlock
+		]);
+	},
 
 	estimateTopoOverflow: function(svg, availW) {
 		var natW = Number(svg && svg.getAttribute('data-natural-w')) || 720;
@@ -848,6 +965,7 @@ return view.extend({
 				]);
 			})() : '',
 
+			isEnabled ? self.renderRoamingEngineCard(d, container) : '',
 			isEnabled ? self.renderGlobalClientsCard(d, container) : '',
 
 			(isEnabled && neighbors.length) ? E('div', { 'class': 'zmesh-card' }, [

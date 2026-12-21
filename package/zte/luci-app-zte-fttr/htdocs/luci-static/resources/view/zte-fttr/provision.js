@@ -261,7 +261,7 @@ return view.extend({
 		var wlRows = onus.map(function(o) {
 			return E('tr', {}, [
 				E('td', { 'style': 'font-family:var(--zfttr-mono);' }, [ String(o.sn || '-') ]),
-				E('td', {}, [ String(o.alias || '-') ]),
+				E('td', {}, [ String(o.display_name || o.alias || '-') ]),
 				E('td', {}, o.whitelisted ? api.pill('ok', '已授权') : api.pill('warn', '未授权')),
 				E('td', {}, authText(o)),
 				E('td', {}, [ (o.online && o.onu_id >= 0 && loidMode !== 'legacy') ? E('button', {
@@ -284,7 +284,7 @@ return view.extend({
 					'type': 'button',
 					'class': 'zfttr-btn zfttr-btn-danger',
 					'click': function() {
-						api.confirmModal('移除白名单记录', '确认移除从光猫 [' + (o.alias || o.sn) + '] 的登记与白名单记录？', '确认移除', function() {
+						api.confirmModal('移除白名单记录', '确认移除从光猫 [' + (o.display_name || o.alias || o.sn) + '] 的登记与白名单记录？', '确认移除', function() {
 							return api.deleteOnu({ sn: o.sn }).then(function(res) {
 								if (!res || res.ok !== false) {
 									ui.addTimeLimitedNotification(null, E('p', {}, '已移除白名单记录'), 3000, 'notice');

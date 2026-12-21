@@ -19,21 +19,44 @@ return view.extend({
 	load: function() {
 		api.ensureCss();
 		return api.ensureI18n().then(function() {
-			return Promise.all([ api.getConfig(), api.getDashboard() ]);
+			return Promise.all([ api.getConfig(), api.getDashboard(), api.getRoamStatus() ]);
 		});
 	},
 
 	render: function(res) {
 		var cfg = res[0] || {};
 		var dash = res[1] || {};
+		var roamSt = res[2] || dash.roam_engine || {};
 		var nodes = dash.nodes || [];
 		var protos = dash.protocols || {};
 		var isEnabled = !!cfg.enabled;
 		var isAgent = (isEnabled && dash.role === 'agent');
 		var disAttr = isAgent ? 'disabled' : null;
 
-		var r11 = E('input', { 'type': 'checkbox', 'checked': cfg.ieee80211r !== false ? 'checked' : null, 'disabled': disAttr });
-		var mdIn = E('input', { 'class': 'zmesh-input', 'value': cfg.mobility_domain || '4f57', 'maxlength': '4', 'disabled': disAttr });
+		var cur11rMode = String(cfg.roam_11r_mode || cfg.roam_11r || (cfg.ieee80211r === false ? '0' : 'auto'));
+		if (cur11rMode !== '0' && cur11rMode !== '1')
+			cur11rMode = 'auto';
+		var hasHeteroNodes = !!roamSt.has_hetero_nodes || nodes.some(function(n) {
+			return !n.is_local && api.isOemStockProto(n.proto);
+		});
+		var ftWarnBanner = E('div', {
+			'class': 'zmesh-banner zmesh-banner-warn',
+			'style': (cur11rMode === '1' && hasHeteroNodes) ? 'margin-bottom:10px;' : 'display:none;margin-bottom:10px;'
+		}, [
+			E('span', {}, _('Heterogeneous OEM nodes detected in topology: forcing 802.11r ON without shared R0KH/R1KH keys may cause iOS/Android FT roaming authentication failures. “Smart Homogeneous Auto” is strongly recommended.'))
+		]);
+		var r11Sel = E('select', {
+			'class': 'zmesh-select',
+			'disabled': disAttr,
+			'change': function() {
+				ftWarnBanner.style.display = (this.value === '1' && hasHeteroNodes) ? '' : 'none';
+			}
+		}, [
+			E('option', { 'value': 'auto', 'selected': cur11rMode === 'auto' ? 'selected' : null }, _('Smart Homogeneous Auto (Recommended)')),
+			E('option', { 'value': '0', 'selected': cur11rMode === '0' ? 'selected' : null }, _('Disabled (802.11k/v Compatibility Mode)')),
+			E('option', { 'value': '1', 'selected': cur11rMode === '1' ? 'selected' : null }, _('Force Enabled (Homogeneous White-Box Only)'))
+		]);
+		var mdIn = E('input', { 'class': 'zmesh-input', 'value': cfg.mobility_domain || '5a4d', 'maxlength': '4', 'disabled': disAttr });
 		var ftDsSel = E('select', { 'class': 'zmesh-select', 'disabled': disAttr }, [
 			E('option', { 'value': '0', 'selected': !cfg.ft_over_ds ? 'selected' : null }, _('FT-over-Air (Default)')),
 			E('option', { 'value': '1', 'selected': cfg.ft_over_ds ? 'selected' : null }, 'FT-over-DS')
@@ -41,6 +64,8 @@ return view.extend({
 		var k11 = E('input', { 'type': 'checkbox', 'checked': cfg.ieee80211k !== false ? 'checked' : null, 'disabled': disAttr });
 		var v11 = E('input', { 'type': 'checkbox', 'checked': cfg.ieee80211v !== false ? 'checked' : null, 'disabled': disAttr });
 		var bandSteerChk = E('input', { 'type': 'checkbox', 'checked': cfg.band_steer !== false ? 'checked' : null, 'disabled': disAttr });
+		var roamAutoChk = E('input', { 'type': 'checkbox', 'checked': cfg.roam_auto_steer !== false ? 'checked' : null, 'disabled': disAttr });
+		var roamHystIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '2', 'max': '25', 'value': String(cfg.roam_hysteresis || 8), 'disabled': disAttr });
 		var rssi2gIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '-95', 'max': '-40', 'value': String(cfg.roam_rssi_2g || -78), 'disabled': disAttr });
 		var rssi5gIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '-95', 'max': '-40', 'value': String(cfg.roam_rssi_5g || cfg.rssi_steer_threshold || -74), 'disabled': disAttr });
 		var roamForceChk = E('input', { 'type': 'checkbox', 'checked': cfg.roam_force ? 'checked' : null, 'disabled': disAttr });
@@ -287,12 +312,16 @@ return view.extend({
 			'click': function() {
 				saveAdvBtn.setAttribute('disabled', 'disabled');
 				api.saveAdvanced({
-					ieee80211r: r11.checked,
+					roam_11r_mode: r11Sel.value,
+					roam_11r: r11Sel.value,
+					ieee80211r: r11Sel.value !== '0',
 					mobility_domain: mdIn.value,
 					ft_over_ds: ftDsSel.value === '1',
 					ieee80211k: k11.checked,
 					ieee80211v: v11.checked,
 					band_steer: bandSteerChk.checked,
+					roam_auto_steer: roamAutoChk.checked,
+					roam_hysteresis: Number(roamHystIn.value),
 					roam_rssi_2g: Number(rssi2gIn.value),
 					roam_rssi_5g: Number(rssi5gIn.value),
 					rssi_steer_threshold: Number(rssi5gIn.value),
@@ -454,15 +483,26 @@ return view.extend({
 					E('div', {}, [
 						E('h3', { 'class': 'zmesh-title' }, _('Roaming & Backhaul Policy')),
 						E('div', { 'class': 'zmesh-sub' }, _('Configure 802.11k/v/r roaming, backhaul switching, and new device pairing security'))
-					])
+					]),
+					api.pill(roamSt.effective_11r ? 'ok' : 'cyan',
+						roamSt.effective_11r ? _('Runtime 802.11r: Active') : _('Runtime 802.11r: 11k/v Safe Mode'))
 				]),
+				ftWarnBanner,
 				E('div', { 'class': 'zmesh-form' }, [
-					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11r Fast Transition (FT)')), r11 ]),
+					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11r Fast Transition (FT)')), r11Sel ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Mobility Domain')), mdIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11r Transition Mode')), ftDsSel ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11k Neighbor Reports')), k11 ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11v Weak-Signal Steering')), v11 ]),
+					E('div', { 'class': 'zmesh-row' }, [
+						E('label', {}, _('Active BTM Roam Arbitrator')),
+						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
+							roamAutoChk,
+							(' ' + _('Enable proactive Soft/Hard BTM steering (disabling keeps L0 <1ms flush and L1 802.11k neighbor reports active)'))
+						])
+					]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('5G Band Steering')), bandSteerChk ]),
+					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Anti-Ping-Pong Hysteresis (dB)')), roamHystIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('2.4G Roaming Threshold (dBm)')), rssi2gIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('5G Roaming Threshold (dBm)')), rssi5gIn ]),
 					E('div', { 'class': 'zmesh-row' }, [

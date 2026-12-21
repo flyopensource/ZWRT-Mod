@@ -176,6 +176,7 @@ struct zmesh_device_profile {
 	char            preempt_protect[128];
 	char            quirks[128];
 	char            source_path[160];
+	int8_t          rssi_offset_db;
 };
 
 #ifdef __cplusplus

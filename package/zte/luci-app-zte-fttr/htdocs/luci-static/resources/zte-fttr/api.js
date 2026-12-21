@@ -12,6 +12,94 @@ var callGetDashboard = rpc.declare({
 	expect: { '': {} }
 });
 
+var callZmeshDashboard = rpc.declare({
+	object: 'luci.zmesh',
+	method: 'get_dashboard',
+	expect: { '': {} }
+});
+
+function isGenericOnuName(val) {
+	var s = String(val || '').trim();
+	if (!s)
+		return true;
+	return /^(FTTR-ONU-\d+|ZTE[- ]FTTR[- ](Sub-)?ONU|Mesh Agent|ONU|已登记.*|-)$/i.test(s);
+}
+
+function enrichDashboardWithZmesh(data, zmeshData) {
+	if (!data || !Array.isArray(data.onus) || data.onus.length === 0)
+		return data;
+
+	var zNodes = (zmeshData && Array.isArray(zmeshData.nodes)) ? zmeshData.nodes : [];
+	var remoteNodes = zNodes.filter(function(n) {
+		return n && n.role !== 'controller' && n.role !== 'master';
+	});
+	var fttrNodes = remoteNodes.filter(function(n) {
+		return n.backhaul_type === 'fttr' || n.fttr_merged === true;
+	});
+	var onlineOnus = data.onus.filter(function(o) { return o && o.online; });
+
+	var bySn = {};
+	var byOnuId = {};
+	remoteNodes.forEach(function(n) {
+		var sn = String(n.fttr_sn || n.gpon_sn || n.serial_number || '').trim().toUpperCase();
+		if (sn)
+			bySn[sn] = n;
+		if (n.fttr_onu_id !== undefined && n.fttr_onu_id !== null && n.fttr_onu_id !== '')
+			byOnuId[String(n.fttr_onu_id)] = n;
+	});
+
+	data.onus.forEach(function(o) {
+		if (!o)
+			return;
+		var snUp = String(o.sn || '').trim().toUpperCase();
+		var mn = (snUp && bySn[snUp]) ? bySn[snUp] :
+			((o.onu_id >= 0 && byOnuId[String(o.onu_id)]) ? byOnuId[String(o.onu_id)] : null);
+		if (!mn && o.online && onlineOnus.length === 1 && fttrNodes.length === 1)
+			mn = fttrNodes[0];
+
+		var rawModel = String(o.model || '').trim();
+		var zModel = mn ? String(mn.model || mn.product_name || '').trim() : '';
+		var zCustomAlias = mn ? String(mn.custom_alias || '').trim() : '';
+		var zFallbackName = mn ? String(mn.alias || mn.hostname || mn.name || '').trim() : '';
+
+		if (!isGenericOnuName(zModel)) {
+			if (isGenericOnuName(rawModel) ||
+				(zModel.toUpperCase().indexOf(rawModel.toUpperCase()) >= 0 && zModel.length > rawModel.length)) {
+				o.model = zModel;
+			}
+		} else if (isGenericOnuName(rawModel) && !isGenericOnuName(zFallbackName)) {
+			o.model = zFallbackName;
+		}
+
+		var rawAlias = String(o.alias || '').trim();
+		var hasCustomAlias = rawAlias && !isGenericOnuName(rawAlias) && rawAlias.toUpperCase() !== snUp;
+		var realModel = !isGenericOnuName(o.model) ? String(o.model).trim() : '';
+
+		if (hasCustomAlias) {
+			o.display_name = rawAlias;
+		} else if (zCustomAlias && !isGenericOnuName(zCustomAlias)) {
+			o.display_name = zCustomAlias;
+		} else if (realModel) {
+			o.display_name = realModel;
+		} else if (!isGenericOnuName(zFallbackName)) {
+			o.display_name = zFallbackName;
+		} else {
+			o.display_name = rawAlias || o.sn || 'ONU';
+		}
+	});
+
+	return data;
+}
+
+function getDashboard() {
+	return Promise.all([
+		callGetDashboard(),
+		L.resolveDefault(callZmeshDashboard(), null)
+	]).then(function(res) {
+		return enrichDashboardWithZmesh(res[0], res[1]);
+	});
+}
+
 var callSetGlobal = rpc.declare({
 	object: 'luci.zte_fttr',
 	method: 'set_global',
@@ -308,8 +396,7 @@ function renderTopologySvg(data, selectedSn, onSelectOnu) {
 	}));
 	svg.appendChild(svgEl('g', {}, [
 		svgEl('circle', { cx: 595, cy: midY, r: 28, fill: 'var(--zfttr-surface)', stroke: oltColor, 'stroke-width': 1.8 }),
-		svgEl('text', { x: 595, y: midY - 3, 'text-anchor': 'middle', fill: 'var(--zfttr-text)', 'font-size': 11, 'font-weight': 700 }, [ 'ODN' ]),
-		svgEl('text', { x: 595, y: midY + 12, 'text-anchor': 'middle', fill: 'var(--zfttr-muted)', 'font-size': 10 }, [ '分光器' ])
+		svgEl('text', { x: 595, y: midY + 4, 'text-anchor': 'middle', fill: 'var(--zfttr-text)', 'font-size': 11, 'font-weight': 700 }, [ '分光器' ])
 	]));
 
 	/* 3. Sub-ONU Nodes */
@@ -344,6 +431,8 @@ function renderTopologySvg(data, selectedSn, onSelectOnu) {
 		if (o.online && o.us_rate === '2.488G')
 			distTxt = '2.5G对称 | ' + distTxt;
 		var pwrTxt = o.online ? (distTxt + fmtDbm(o.onu_rx_dbm !== null ? o.onu_rx_dbm : o.olt_rx_dbm)) : (o.blocked ? '已隔离' : '离线');
+		var titleName = o.display_name || o.alias || o.sn || 'ONU';
+		var subLabel = (o.model && o.model !== titleName) ? o.model : (o.sn || 'ONU');
 		var g = svgEl('g', { 'class': 'zfttr-node-box' }, [
 			svgEl('rect', {
 				x: 725, y: cy - 28, width: 235, height: 56, rx: 9,
@@ -351,9 +440,9 @@ function renderTopologySvg(data, selectedSn, onSelectOnu) {
 				'stroke-width': isSel ? 2.8 : 1.8
 			}),
 			svgEl('text', { x: 738, y: cy - 7, fill: 'var(--zfttr-text)', 'font-size': 12.5, 'font-weight': 700 },
-				[ (o.onu_id >= 0 ? ('#' + o.onu_id + ' ') : '') + (o.alias || o.sn) ]),
+				[ (o.onu_id >= 0 ? ('#' + o.onu_id + ' ') : '') + titleName ]),
 			svgEl('text', { x: 738, y: cy + 12, fill: 'var(--zfttr-muted)', 'font-size': 11 },
-				[ (o.model || 'ONU') + ' · ' + pwrTxt ])
+				[ subLabel + ' · ' + pwrTxt ])
 		]);
 		if (typeof onSelectOnu === 'function') {
 			g.addEventListener('click', function() { onSelectOnu(o); });
@@ -414,7 +503,7 @@ function confirmModal(title, message, confirmLabel, onConfirm, onCancel) {
 	ui.showModal(title || '操作确认', [
 		E('div', { 'class': 'zfttr-modal' }, [
 			errEl,
-			E('p', { 'style': 'margin:0 0 14px;white-space:pre-line;line-height:1.55;' }, message || ''),
+			E('p', { 'style': 'margin:0 0 14px;white-space:pre-line;line-height:1.55;' }, [ message || '' ]),
 			E('div', { 'class': 'zfttr-actions button-row', 'style': 'justify-content:flex-end;margin-top:14px;' }, [
 				cancelBtn,
 				okBtn
@@ -425,7 +514,7 @@ function confirmModal(title, message, confirmLabel, onConfirm, onCancel) {
 
 return baseclass.extend({
 	ensureCss: ensureCss,
-	getDashboard: callGetDashboard,
+	getDashboard: getDashboard,
 	setGlobal: callSetGlobal,
 	setLoid: callSetLoid,
 	setReceiver: callSetReceiver,

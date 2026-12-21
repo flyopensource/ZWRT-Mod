@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #define TP_MAX_WSC_SESS     4U
@@ -749,17 +750,212 @@ static void tp_build_identity_token(const struct zmesh_mod_host_api *host,
 	zmesh_wipe_secret(seed, sizeof(seed));
 }
 
+#define TP_MAX_TOKEN_SEEDS  16U
+
+struct tp_token_seed_cache {
+	char    seeds[TP_MAX_TOKEN_SEEDS][33];
+	uint8_t count;
+	char    last_host_ssid[33];
+	time_t  mtime_zmesh;
+	time_t  mtime_zte;
+	bool    has_zmesh;
+	bool    has_zte;
+	bool    loaded;
+};
+
+static struct tp_token_seed_cache g_tp_seeds;
+
+static void tp_seed_add(const char *val)
+{
+	size_t len, i;
+
+	if (!val || g_tp_seeds.count >= TP_MAX_TOKEN_SEEDS)
+		return;
+	while (*val == ' ' || *val == '\t' || *val == '\r' || *val == '\n')
+		val++;
+	len = strlen(val);
+	while (len > 0U && (val[len - 1U] == ' ' || val[len - 1U] == '\t' ||
+			    val[len - 1U] == '\r' || val[len - 1U] == '\n'))
+		len--;
+	if (len == 0U || len > 32U)
+		return;
+	for (i = 0U; i < g_tp_seeds.count; ++i) {
+		if (strlen(g_tp_seeds.seeds[i]) == len &&
+		    memcmp(g_tp_seeds.seeds[i], val, len) == 0)
+			return;
+	}
+	memcpy(g_tp_seeds.seeds[g_tp_seeds.count], val, len);
+	g_tp_seeds.seeds[g_tp_seeds.count][len] = '\0';
+	g_tp_seeds.count++;
+}
+
+static void tp_seed_add_words(const char *val)
+{
+	char tmp[256];
+	char *p;
+
+	if (!val || val[0] == '\0')
+		return;
+	(void)snprintf(tmp, sizeof(tmp), "%s", val);
+	p = tmp;
+	while (*p != '\0') {
+		char *start;
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' ||
+		       *p == ',' || *p == ';')
+			p++;
+		if (*p == '\0')
+			break;
+		start = p;
+		while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' &&
+		       *p != '\n' && *p != ',' && *p != ';')
+			p++;
+		if (*p != '\0') {
+			*p = '\0';
+			p++;
+		}
+		tp_seed_add(start);
+	}
+}
+
+static bool tp_uci_parse_opt_line(const char *line, const char *opt_name,
+				  char *out, size_t out_sz)
+{
+	const char *p = line;
+	size_t olen = strlen(opt_name), vlen;
+	char q = '\0';
+
+	if (!out || out_sz == 0U)
+		return false;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (strncmp(p, "option", 6U) != 0 || (p[6] != ' ' && p[6] != '\t'))
+		return false;
+	p += 6;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (strncmp(p, opt_name, olen) != 0 || (p[olen] != ' ' && p[olen] != '\t'))
+		return false;
+	p += olen;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (*p == '\'' || *p == '"') {
+		q = *p++;
+		vlen = 0U;
+		while (p[vlen] != '\0' && p[vlen] != q && vlen + 1U < out_sz) {
+			out[vlen] = p[vlen];
+			vlen++;
+		}
+	} else {
+		vlen = 0U;
+		while (p[vlen] != '\0' && p[vlen] != '\r' && p[vlen] != '\n' &&
+		       p[vlen] != '#' && vlen + 1U < out_sz) {
+			out[vlen] = p[vlen];
+			vlen++;
+		}
+		while (vlen > 0U && (out[vlen - 1U] == ' ' || out[vlen - 1U] == '\t'))
+			vlen--;
+	}
+	out[vlen] = '\0';
+	return (vlen > 0U);
+}
+
+static void tp_scan_uci_seeds(const char *path,
+			      char *tp_tok, size_t tp_tok_sz,
+			      char *ssid_5g, size_t ssid_5g_sz,
+			      char *tp_hist, size_t tp_hist_sz,
+			      char enr[][33], uint8_t *enr_cnt, uint8_t enr_max)
+{
+	FILE *fp;
+	char line[384], val[256];
+
+	fp = fopen(path, "r");
+	if (!fp)
+		return;
+	while (fgets(line, sizeof(line), fp)) {
+		if (tp_tok && tp_tok[0] == '\0' &&
+		    tp_uci_parse_opt_line(line, "tp_token_ssid", tp_tok, tp_tok_sz)) {
+			continue;
+		} else if (ssid_5g && ssid_5g[0] == '\0' &&
+			   tp_uci_parse_opt_line(line, "ssid_5g", ssid_5g, ssid_5g_sz)) {
+			continue;
+		} else if (tp_hist && tp_hist[0] == '\0' &&
+			   tp_uci_parse_opt_line(line, "tp_token_hist", tp_hist, tp_hist_sz)) {
+			continue;
+		} else if (enr && enr_cnt && *enr_cnt < enr_max &&
+			   tp_uci_parse_opt_line(line, "token_ssid", val, sizeof(val))) {
+			size_t l = strlen(val);
+			if (l > 0U && l <= 32U) {
+				memcpy(enr[*enr_cnt], val, l + 1U);
+				(*enr_cnt)++;
+			}
+		}
+	}
+	fclose(fp);
+}
+
+static void tp_refresh_token_seeds(const struct zmesh_mod_host_api *host)
+{
+	struct stat st_z, st_l;
+	bool has_z = (stat("/etc/config/zmesh", &st_z) == 0);
+	bool has_l = (stat("/etc/config/zte_mesh", &st_l) == 0);
+	const char *hssid = (host && host->ssid[0] != '\0') ? host->ssid : "";
+	const char *env_seeds;
+	char z_tok[33] = "", z_5g[33] = "", z_hist[256] = "";
+	char l_tok[33] = "", l_hist[256] = "";
+	char l_enr[8][33];
+	uint8_t l_enr_cnt = 0U, i;
+
+	if (g_tp_seeds.loaded &&
+	    g_tp_seeds.has_zmesh == has_z &&
+	    g_tp_seeds.has_zte == has_l &&
+	    (!has_z || g_tp_seeds.mtime_zmesh == st_z.st_mtime) &&
+	    (!has_l || g_tp_seeds.mtime_zte == st_l.st_mtime) &&
+	    strcmp(g_tp_seeds.last_host_ssid, hssid) == 0)
+		return;
+
+	memset(&g_tp_seeds, 0, sizeof(g_tp_seeds));
+	g_tp_seeds.loaded = true;
+	g_tp_seeds.has_zmesh = has_z;
+	g_tp_seeds.has_zte = has_l;
+	if (has_z)
+		g_tp_seeds.mtime_zmesh = st_z.st_mtime;
+	if (has_l)
+		g_tp_seeds.mtime_zte = st_l.st_mtime;
+	(void)snprintf(g_tp_seeds.last_host_ssid, sizeof(g_tp_seeds.last_host_ssid),
+		       "%s", hssid);
+
+	env_seeds = getenv("ZMESH_TP_TOKEN_SEEDS");
+	if (env_seeds && env_seeds[0] != '\0')
+		tp_seed_add_words(env_seeds);
+
+	if (has_z)
+		tp_scan_uci_seeds("/etc/config/zmesh", z_tok, sizeof(z_tok),
+				  z_5g, sizeof(z_5g), z_hist, sizeof(z_hist),
+				  NULL, NULL, 0U);
+	if (has_l)
+		tp_scan_uci_seeds("/etc/config/zte_mesh", l_tok, sizeof(l_tok),
+				  NULL, 0U, l_hist, sizeof(l_hist),
+				  l_enr, &l_enr_cnt, 8U);
+
+	/* Priority: explicit migrated tp_token_ssid -> host->ssid -> ssid_5g -> hist -> enrolled -> ZWRT */
+	tp_seed_add(z_tok);
+	tp_seed_add(l_tok);
+	tp_seed_add(hssid);
+	tp_seed_add(z_5g);
+	tp_seed_add_words(z_hist);
+	tp_seed_add_words(l_hist);
+	for (i = 0U; i < l_enr_cnt; ++i)
+		tp_seed_add(l_enr[i]);
+	tp_seed_add("ZWRT");
+}
+
 static const char *tp_pick_token_seed(const struct zmesh_mod_host_api *host,
 				      uint8_t idx)
 {
-	const char *pool[2];
-	uint8_t n = 0U;
-
-	if (host && host->ssid[0] != '\0')
-		pool[n++] = host->ssid;
-	if (n == 0U || strcmp(pool[0], "ZWRT") != 0)
-		pool[n++] = "ZWRT";
-	return pool[idx % n];
+	tp_refresh_token_seeds(host);
+	if (g_tp_seeds.count == 0U)
+		return "ZWRT";
+	return g_tp_seeds.seeds[idx % g_tp_seeds.count];
 }
 
 /* IEEE 802.11i-style PRF-SHA1 with UTF-32LE "Pairwise key expansion" (88B) */
@@ -3765,18 +3961,7 @@ static zmesh_err_t tplink_lower_intent(const struct zmesh_node_ir *target,
 	return zmesh_cmdu_finish(&w, &tx_out->len);
 }
 
-static zmesh_err_t tplink_lower_roam(const struct zmesh_node_ir *target,
-				     const struct zmesh_roam_req_ir *req,
-				     struct zmesh_tx_frame *tx_out)
-{
-	if (!target || !req || !tx_out)
-		return ZMESH_ERR_INVAL;
-	memset(tx_out, 0, sizeof(*tx_out));
-	tx_out->ethertype = ZMESH_ETH_P_1905;
-	memcpy(tx_out->dst_mac, target->al_mac, 6U);
-	return zmesh_1905_build_client_steer(tx_out->buf, sizeof(tx_out->buf), &tx_out->len,
-					     g_tpds_mid++, req);
-}
+/* FG-ZRM-07: Plaintext 0x8014 lower_roam is disabled on TP-Link TPDS; steering uses encrypted 0x4A via exec_action. */
 
 static int tp_process_tlvs(const struct zmesh_mod_host_api *host,
 			   const uint8_t src_mac[6], uint16_t msg_type,
@@ -4391,7 +4576,11 @@ static zmesh_err_t tplink_exec_action(const struct zmesh_mod_host_api *host,
 		uint8_t val[22], pay[48], inner[192];
 		size_t poff = 0U, ioff = 0U;
 
-		if (zmesh_mac_is_zero(act->sta_mac) || zmesh_mac_is_zero(act->target_bssid))
+		/* FG-ZRM-17 / M4-R1: Require verified unicast wireless BSSID; reject br-lan local_al_mac */
+		if (zmesh_mac_is_zero(act->sta_mac) ||
+		    !zmesh_is_verified_unicast_bssid(act->target_bssid) ||
+		    (!zmesh_mac_is_zero(host->local_al_mac) &&
+		     memcmp(act->target_bssid, host->local_al_mac, 6U) == 0))
 			return ZMESH_ERR_INVAL;
 		memcpy(val, host->local_al_mac, 6U);
 		memcpy(val + 6U, act->sta_mac, 6U);
@@ -4449,7 +4638,7 @@ static const struct zmesh_proto_ops g_tplink_ops = {
 	.match_frame  = tplink_match,
 	.decode_to_ir = tplink_decode,
 	.lower_intent = tplink_lower_intent,
-	.lower_roam   = tplink_lower_roam,
+	.lower_roam   = NULL,
 	.on_rx_cmdu   = tplink_on_rx_cmdu,
 	.on_tick      = tplink_on_tick,
 	.exec_action  = tplink_exec_action

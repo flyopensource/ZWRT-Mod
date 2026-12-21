@@ -181,7 +181,8 @@ static bool read_uci_option(const struct zmesh_fttr_adopt_ctx *fc,
 			rest[len - 1U] = '\0';
 			memmove(rest, rest + 1, len - 1U);
 		}
-		(void)snprintf(val_out, val_sz, "%s", rest);
+		if (val_sz > 0U)
+			(void)snprintf(val_out, val_sz, "%.*s", (int)(val_sz - 1U), rest);
 		fclose(fp);
 		return true;
 	}
@@ -1503,7 +1504,7 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 	if (!zmesh_fttr_check_l2(fc, reason, sizeof(reason))) {
 		zmesh_fttr_adopt_close(fc);
 		fc->state = ZMESH_FTTR_ST_BLOCKED_L2;
-		(void)snprintf(fc->last_reason, sizeof(fc->last_reason), "L2 blocked: %s", reason);
+		(void)snprintf(fc->last_reason, sizeof(fc->last_reason), "L2 blocked: %.82s", reason);
 		return;
 	}
 

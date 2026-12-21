@@ -11,6 +11,9 @@
 				"luci.zte_fttr": [
 					"get_dashboard",
 					"get_mgmt_leases"
+				],
+				"luci.zmesh": [
+					"get_dashboard"
 				]
 			}
 		},

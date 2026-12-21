@@ -188,7 +188,7 @@ struct zmesh_mod_host_api {
 
 	/* OEM policy answers (zte_oem ACD) */
 	bool                               is_controller;
-	const struct zmesh_host_fronthaul *fronthaul;  /* NULL: not known */
+	const struct zmesh_host_fronthaul *fronthaul;  /* NULL: ACD off (zte_acd=0) or mgmt_only */
 	/*
 	 * Whether the host would admit src_mac as an agent now (with the 1905
 	 * WSC gate: pairing window, enrolled, or on a trusted port), for

@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 const struct zmesh_mod_desc *zmesh_mod_zte_oem_desc(void);
 
@@ -333,21 +334,57 @@ static unsigned int acl_q(uint8_t band, uint32_t limit, uint8_t bssn, uint16_t m
 	return entries;
 }
 
+/* acl_q() with stderr captured: want in the log, or no log line (NULL) */
+static unsigned int acl_q_log(uint8_t band, uint32_t limit, uint8_t bssn, uint16_t mid,
+			      const char *want)
+{
+	char log[512];
+	FILE *tmp = tmpfile();
+	int saved = dup(STDERR_FILENO);
+	unsigned int n;
+	size_t r;
+
+	assert(tmp && saved >= 0);
+	(void)fflush(stderr);
+	assert(dup2(fileno(tmp), STDERR_FILENO) >= 0);
+	n = acl_q(band, limit, bssn, mid);
+	(void)fflush(stderr);
+	assert(dup2(saved, STDERR_FILENO) >= 0);
+	(void)close(saved);
+	rewind(tmp);
+	r = fread(log, 1U, sizeof(log) - 1U, tmp);
+	log[r] = '\0';
+	(void)fclose(tmp);
+	if (want)
+		assert(strstr(log, want) != NULL);
+	else
+		assert(r == 0U);
+	return n;
+}
+
 static void test_acl(void)
 {
 	setup(10U);
 	assert(acl_q(0U, 64U, 3U, 0x40U) == 10U);
 	assert(acl_q(1U, 64U, 2U, 0x41U) == 10U);
-	/* stock agent limit 64: 100 configured -> 64 sent (and logged) */
-	setup(100U);
-	assert(acl_q(0U, 64U, 3U, 0x42U) == 64U);
-	/* agent limit above 64: bounded by 4 TLVs of <= 0x3CA */
+	/*
+	 * The stock limit of 64 is for both bands together: 32 fit on each,
+	 * the 33rd is left out on each band and logged, one line per band.
+	 */
+	setup(32U);
+	assert(acl_q_log(0U, 64U, 3U, 0x42U, NULL) == 32U);
+	assert(acl_q_log(1U, 64U, 2U, 0x43U, NULL) == 32U);
+	setup(33U);
+	assert(acl_q_log(0U, 64U, 3U, 0x44U, "band 0: 32 of 33 entries sent") == 32U);
+	assert(acl_q_log(1U, 64U, 2U, 0x45U, "band 1: 32 of 33 entries sent") == 32U);
+	/* ... at most once a minute per band */
+	assert(acl_q_log(1U, 64U, 2U, 0x46U, NULL) == 32U);
+	g_host.now_ms += 60000U;
+	assert(acl_q_log(1U, 64U, 2U, 0x47U, "band 1: 32 of 33") == 32U);
+	/* a larger limit does not raise the cap, a smaller one lowers it */
 	setup(200U);
-	{
-		unsigned int e = acl_q(0U, 1000U, 3U, 0x43U);
-
-		assert(e > 64U && e < 200U);
-	}
+	assert(acl_q(0U, 1000U, 3U, 0x48U) == 32U);
+	assert(acl_q(0U, 40U, 3U, 0x49U) == 20U);
 	/* host already truncated at ZMESH_HOST_ACL_MAX */
 	setup(300U);
 	assert(g_fh.acl_cnt == ZMESH_HOST_ACL_MAX && g_fh.acl_cfg_cnt == 300U);
@@ -361,7 +398,7 @@ static void test_acl(void)
 	/* limit 0 */
 	setup(5U);
 	assert(acl_q(0U, 0U, 3U, 0x46U) == 0U);
-	printf("[PASS] msgtype 2: stock ACL layout, agent limit honoured, <= 4 TLVs\n");
+	printf("[PASS] msgtype 2: stock ACL layout, 32 per band, dropped entries logged\n");
 }
 
 static void expect_silent(const uint8_t *src, const uint8_t *t, size_t n)

@@ -61,7 +61,8 @@ static void test_config(const char *conf_path)
 		       "  \"guest_ssid\": \"Guest\",\n"
 		       "  \"guest_key\": \"guestpass\",\n"
 		       "  \"iot_ssid\": \"IoT\",\n"
-		       "  \"iot_key\": \"\",\n"
+		       "  \"iot_key\": \"short\",\n"
+		       "  \"zte_acd\": 1,\n"
 		       "  \"acl_mode\": \"deny\",\n"
 		       "  \"acl_macs\": [\"02:00:00:00:00:01\", \"bogus\", \"02:00:00:00:00:02\"]\n"
 		       "}\n");
@@ -81,7 +82,10 @@ static void test_config(const char *conf_path)
 	assert(!st->fh.band[0].bss[1].hidden);
 	assert(st->fh.band[0].bss[1].acl_policy == ZMESH_HOST_ACL_OFF);
 	assert(strcmp(st->fh.band[0].bss[2].ssid, "IoT") == 0);
+	/* key under 8: the IoT AP is open, and the table holds no key for it */
 	assert(st->fh.band[0].bss[2].akm_mask == ZMESH_AKM_OPEN);
+	assert(st->fh.band[0].bss[2].passphrase[0] == '\0');
+	assert(strcmp(st->fh.band[0].bss[1].passphrase, "guestpass") == 0);
 	assert(st->fh.band[1].bss_count == 2U);
 	assert(strcmp(st->fh.band[1].bss[0].ssid, "Home-5G") == 0);
 	assert(strcmp(st->fh.band[1].bss[0].passphrase, "home-pass-5g") == 0);
@@ -128,6 +132,7 @@ static void test_config(const char *conf_path)
 		       "}\n");
 	assert(load_json_config(st, conf_path));
 	build_host_api(st, &host);
+	assert(host.fronthaul == NULL);	/* no zte_acd key: modules get no table */
 	assert(st->fh.band[0].bss_count == 1U && st->fh.band[1].bss_count == 1U);
 	assert(strcmp(st->fh.band[1].bss[0].ssid, "Home") == 0);
 	assert(!st->fh.band[0].bss[0].hidden);
@@ -325,6 +330,48 @@ static void test_config(const char *conf_path)
 	printf("[PASS] zmeshd.json fronthaul: per-band, Guest/IoT, ACL count, reload clears\n");
 }
 
+/*
+ * A valid ACD query of a known stock agent through the whole receive path:
+ * zte_acd off sends nothing at all, on sends the one reply.
+ */
+static void test_acd_gate(const char *conf_path)
+{
+	struct zmeshd_state *st = zmeshd_state_alloc();
+	const uint8_t al[6] = { 0x02, 0x00, 0x00, 0x00, 0x16, 0x45 };
+	/* 1905 vendor CMDU: band config, SSID 0 and ACL query for 2.4G and 5G */
+	uint8_t q[] = { 0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x80,
+			0x0B, 0x00, 0x06, 0x00, 0x19, 0xC6, 0x01, 0x00, 0x00,
+			0x00, 0x00, 0x00 };
+	unsigned int on, i;
+
+	assert(st != NULL);
+	zmeshd_ir_register_builtins(&st->ir);
+	memcpy(st->nodes[0].al_mac, al, 6U);
+	(void)snprintf(st->nodes[0].vendor, sizeof(st->nodes[0].vendor), "ZTE");
+	st->node_count = 1U;
+	for (on = 0U; on < 2U; ++on) {
+		write_file_str(conf_path, on ?
+			       "{ \"ssid\": \"Home\", \"wps_gate_1905\": 0, \"zte_acd\": 1 }" :
+			       "{ \"ssid\": \"Home\", \"wps_gate_1905\": 0, \"zte_acd\": 0 }");
+		assert(load_json_config(st, conf_path));
+		assert(!st->wps_gate);
+		for (i = 0U; i < 6U; ++i) {
+			struct zmesh_ir_event ev;
+			uint64_t tx = st->net.tx_frames;
+
+			memset(&ev, 0, sizeof(ev));
+			q[5] = (uint8_t)(1U + i + 6U * on);	/* MID */
+			q[15] = (uint8_t)(i & 1U);		/* band */
+			q[16] = (uint8_t)(i >> 1);		/* msgtype */
+			(void)process_rx_cmdu(st, al, st->net.local_mac, ZMESH_ETH_P_1905,
+					      q, sizeof(q), &ev);
+			assert(st->net.tx_frames == tx + on);
+		}
+	}
+	zmeshd_state_free(st);
+	printf("[PASS] ACD queries: ignored with zte_acd off, one reply each with it on\n");
+}
+
 static void test_m2_multi(void)
 {
 	struct zmesh_wsc_session *enr = calloc(1U, sizeof(*enr));
@@ -445,12 +492,14 @@ static void test_mod_per_band(const char *conf_path)
 	st->intent.akm_mask_5g = ZMESH_AKM_SAE;
 
 	/* Management only: no controller, no fronthaul */
+	st->fh_cfg.zte_acd = true;
 	st->mgmt_only = true;
 	build_host_api(st, &host);
 	assert(!host.is_controller && !host.fronthaul && !host.mesh_enabled);
 	st->mgmt_only = false;
 	build_host_api(st, &host);
 	assert(host.is_controller && host.fronthaul == &st->fh && host.mesh_enabled);
+	st->fh_cfg.zte_acd = false;
 
 	/* One-band M1s of a stock ZTE agent: 5G, then 2.4G */
 	st->wps_gate = false;
@@ -508,6 +557,7 @@ int main(void)
 	(void)snprintf(conf_path, sizeof(conf_path), "%s/zmeshd.json", root);
 	assert(setenv("ZMESH_STATE_DIR", root, 1) == 0);
 	test_config(conf_path);
+	test_acd_gate(conf_path);
 	test_m2_multi();
 	test_mod_per_band(conf_path);
 	(void)unlink(conf_path);

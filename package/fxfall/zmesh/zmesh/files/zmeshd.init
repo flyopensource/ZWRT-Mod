@@ -143,9 +143,13 @@ generate_json_config() {
 		fi
 	}
 	config_list_foreach global acl_mac _zmesh_append_acl
-	if [ "$acl_mac_count" -gt 64 ]; then
-		logger -t zmeshd "acl_mac has $acl_mac_count entries: stock ZTE mesh agents take at most 64, the rest are not applied on them"
-	fi
+	# A stock ZTE agent holds 64 entries for both bands together
+	case "$zte_acd:$acl_mode" in
+	1:allow|1:deny)
+		[ "$acl_mac_count" -le 32 ] || \
+			logger -t zmeshd "acl_mac has $acl_mac_count entries: stock ZTE mesh agents get the first 32 per band, the rest are not applied on them"
+		;;
+	esac
 
 	# WSC M1 gate: ports whose peers may enroll without a pairing window
 	local trusted_ports_json=""

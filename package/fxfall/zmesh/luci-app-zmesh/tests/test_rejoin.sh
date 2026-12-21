@@ -126,6 +126,42 @@ want q5 '"zmeshd_disabled": false'
 want q5 '"zmeshd_restarted": true'
 rm -f "$T/rpmark"
 
+Q_AG_OFF='{"enabled":false,"role":"agent","ssid":"Mesh-Test","key":"x12345678","encryption":"sae-mixed","smart_connect":false}'
+Q_AG_ON='{"enabled":true,"role":"agent","ssid":"Mesh-Test","key":"x12345678","encryption":"sae-mixed","smart_connect":false}'
+
+# 10a. Mesh switched off on an agent: recorded, so that zmesh-agent yields
+run a1 enabled=1 role=agent onboard_state=bound -- quick "$Q_AG_OFF"
+want a1 '"enabled": "0"'
+want a1 '"role": "agent"'
+want a1 '"user_disabled": "1"'
+want a1 '"agent_kicked": true'
+
+# 10b. Saved with Mesh off before: a waiting agent, stays one
+run a2 enabled=0 role=agent onboard_state=unconfigured -- quick "$Q_AG_OFF"
+want a2 '"user_disabled": null'
+want a2 '"agent_kicked": false'
+
+# 10c. Switched on again: lifted, still an agent
+run a3 enabled=0 role=agent onboard_state=unconfigured user_disabled=1 -- quick "$Q_AG_ON"
+want a3 '"enabled": "1"'
+want a3 '"role": "agent"'
+want a3 '"user_disabled": null'
+
+# 10d. Switched on as controller on Lite: the chosen role is kept
+run a4 enabled=0 role=agent user_disabled=1 edition_applied=lite -- quick "$Q"
+want a4 '"role": "controller"'
+want a4 '"user_disabled": null'
+
+# 10e. The button lifts it too, Mesh stays off and the role agent
+run a5 enabled=0 role=agent user_disabled=1 -- rejoin
+want a5 '"enabled": "0"'
+want a5 '"role": "agent"'
+want a5 '"user_disabled": null'
+want a5 '"agent_kicked": true'
+
+# 10f. A controller switched off yields by its role, nothing is recorded
+want q4 '"user_disabled": null'
+
 # 11. Local unbind of a wired (not FTTR) agent: default Wi-Fi names, then controller
 run u1 enabled=1 role=agent onboard_state=bound controller_id=02:00:00:00:00:01 -- unbind
 want u1 '"ok": true'

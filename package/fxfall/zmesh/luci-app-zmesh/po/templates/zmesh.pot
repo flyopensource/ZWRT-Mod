@@ -611,7 +611,7 @@ msgstr ""
 msgid "This device is an FTTR slave bridged to the master over fibre. Unbinding restores the standalone router (192.168.1.1) and stops automatic re-adoption until Mesh is switched from off to on in Quick Setup or “Resume Automatic Join” is clicked on this device. The WPS button does not lift it."
 msgstr ""
 
-msgid "This device was unbound from the FTTR master; automatic re-adoption over fibre is paused. To allow it again, click “Resume Automatic Join” or switch Mesh from off to on in Quick Setup."
+msgid "Automatic joining is paused, because this device was unbound from the FTTR master or Mesh was switched off here. To allow it again, click “Resume Automatic Join” or switch Mesh from off to on in Quick Setup."
 msgstr ""
 
 msgid "Resume Automatic Join"

@@ -784,7 +784,7 @@ return view.extend({
 
 		return E('div', { 'class': 'zmesh-root' }, [
 			(d.fttr_unbound && !d.fttr_slave) ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
-				E('span', {}, _('This device was unbound from the FTTR master; automatic re-adoption over fibre is paused. To allow it again, click “Resume Automatic Join” or switch Mesh from off to on in Quick Setup.')),
+				E('span', {}, _('Automatic joining is paused, because this device was unbound from the FTTR master or Mesh was switched off here. To allow it again, click “Resume Automatic Join” or switch Mesh from off to on in Quick Setup.')),
 				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, [
 					E('button', {
 						'type': 'button',

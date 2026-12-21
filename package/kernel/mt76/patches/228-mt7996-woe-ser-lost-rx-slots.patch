@@ -1,0 +1,32 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] mt76: mt7996: woe: get back RX slab slots the chip drops at an L1 SER
+
+Since 226 the slots of RXDMAD_C and of the refill rings go back to the slab at
+an SER, but under uplink load about 140 more were lost each time: the chip had
+taken them from the refill rings and not put them into RXDMAD_C yet.
+
+Tell the slab at the one point where no slot is posted. It returns the marked
+slots later, once the NPU cannot hold them any more.
+
+mt7915 does not need this. MT7916 has no HW RRO in this mode; it writes into the
+one ring WOE reads, and 222 gives every entry WOE has not taken back.
+
+Not run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/mt7996/zte_woe.c
++++ b/mt7996/zte_woe.c
+@@ -1820,6 +1820,12 @@ void mt7996_zte_woe_ser_reset(struct mt7
+ 					       ctx->ser_didx[0]);
+ 		mt7996_woe_recycle_refill_ring(&dev->mt76, ctx->refill_q1,
+ 					       ctx->ser_didx[1]);
++		/*
++		 * Buffers the chip fetched but had not indicated yet (RRO
++		 * reorder) are dropped by the reset and are in no ring. All
++		 * slots still out now are either those or in the NPU.
++		 */
++		zte_woe_rx_slab_mark_lost(MT7996_ZTE_WOE_RX_WOE_ID);
+ 	}
+ 	ctx->rx_wr = 0;
+ 	ctx->rx_magic = 0;

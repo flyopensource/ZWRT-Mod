@@ -16,7 +16,7 @@ Subject: [PATCH] mt7915: woe: sample the HW reorder state before reo->lock
 Compile check only (-Werror, no warnings); not run on a device.
 --- a/mt7915/zte_woe.c
 +++ b/mt7915/zte_woe.c
-@@ -3207,8 +3207,9 @@
+@@ -3237,8 +3237,9 @@
  	struct mt7915_dev *dev = ctx->dev;
  	unsigned long now = mt7915_woe_reo_now();
  	unsigned long win = msecs_to_jiffies(zte_woe_desync_ms);
@@ -28,7 +28,7 @@ Compile check only (-Werror, no warnings); not run on a device.
  	u32 air[8] = {};
  	u16 cur[8] = {};
  	u8 tid, t;
-@@ -3217,6 +3218,27 @@
+@@ -3247,6 +3248,27 @@
  	if (vport < 16)
  		return;
  
@@ -56,7 +56,7 @@ Compile check only (-Werror, no warnings); not run on a device.
  	spin_lock_bh(&reo->lock);
  	for (tid = 0; tid < 8U; tid++) {
  		struct mt7915_woe_reo_tid *st = &reo->tid[wcid->idx * 8U + tid];
-@@ -3236,8 +3258,10 @@
+@@ -3266,8 +3288,10 @@
  		/* diagnostics-only baseline: no BAID polling, no WTBL reads */
  		if (!READ_ONCE(zte_woe_reorder_heal) && !zte_woe_desync_ms)
  			continue;

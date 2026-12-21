@@ -846,9 +846,8 @@ const methods = {
 					online_count: daemon?.online_count || 0,
 					loid_auth: daemon?.loid_auth || null,
 					loid_invalid: !!daemon?.loid_invalid,
-					/* LOID and password in effect on the master */
+					/* LOID in effect on the master */
 					loid: (daemon?.loid != null) ? '' + daemon.loid : null,
-					loid_password: (daemon?.loid_password != null) ? '' + daemon.loid_password : null,
 					urx_rx_mode: (daemon?.urx_rx_mode == 'native' || daemon?.urx_rx_mode == '2x') ? daemon.urx_rx_mode : null,
 					urx_native_profile: (daemon?.urx_native_profile in URX_NATIVE_PROFILES) ? daemon.urx_native_profile : null,
 					/* Upstream bandwidth allocation in effect */

@@ -3435,7 +3435,10 @@ static bool wsc_bridge_port_of_mac(const char *bridge, const uint8_t mac[6],
 		if (fgets(buf, sizeof(buf), pfp)) {
 			pno = strtoul(buf, NULL, 0);
 			if (pno == (unsigned long)found_port) {
-				(void)snprintf(port_out, port_sz, "%s", de->d_name);
+				size_t nl = strnlen(de->d_name, port_sz - 1U);
+
+				memcpy(port_out, de->d_name, nl);
+				port_out[nl] = '\0';
 				fclose(pfp);
 				closedir(dir);
 				return true;

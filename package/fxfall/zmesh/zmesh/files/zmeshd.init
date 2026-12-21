@@ -17,6 +17,7 @@ json_escape() {
 
 generate_json_config() {
 	local role bridge ssid enc mod_dir profile_dir hook_dir
+	local unified psk ssid_5g psk_5g enc_5g sfx band5=''
 	config_get role global role 'controller'
 	config_get bridge global bridge 'br-lan'
 	config_get ssid global ssid 'ZMesh'
@@ -25,18 +26,42 @@ generate_json_config() {
 	config_get profile_dir global profile_dir '/usr/share/zmesh/profiles'
 	config_get hook_dir global hook_dir '/usr/libexec/zmesh/hooks.d/roam.d'
 
+	# Dual-band unification (smart_connect, default off): one SSID/key for
+	# all bands. Off: 5G gets its own, resolved like sync-local-wifi does for
+	# this unit's radios (ssid_5g, else ssid + essid_suffix; key_5g and
+	# encryption_5g fall back to the 2.4G ones), so agents match the master.
+	config_get_bool unified global smart_connect 0
+	if [ "$unified" -eq 0 ]; then
+		config_get psk global passphrase ''
+		[ -z "$psk" ] && config_get psk global key ''
+		config_get ssid_5g global ssid_5g ''
+		config_get sfx global essid_suffix '-5G'
+		[ -n "$ssid_5g" ] || ssid_5g="${ssid}${sfx}"
+		config_get psk_5g global key_5g ''
+		[ -n "$psk_5g" ] || psk_5g="$psk"
+		config_get enc_5g global encryption_5g ''
+		[ -n "$enc_5g" ] || enc_5g="$enc"
+		band5="
+  \"ssid_5g\": \"$(json_escape "$ssid_5g")\",
+  \"passphrase_5g\": \"$(json_escape "$psk_5g")\",
+  \"encryption_5g\": \"$(json_escape "$enc_5g")\","
+	fi
+
 	mkdir -p "$RUN_DIR"
-	cat > "$CONF_JSON" <<EOF
+	(
+		umask 077
+		cat > "$CONF_JSON" <<EOF
 {
   "role": "$(json_escape "$role")",
   "bridge": "$(json_escape "$bridge")",
   "ssid": "$(json_escape "$ssid")",
-  "encryption": "$(json_escape "$enc")",
+  "encryption": "$(json_escape "$enc")",${band5}
   "mod_dir": "$(json_escape "$mod_dir")",
   "profile_dir": "$(json_escape "$profile_dir")",
   "hook_dir": "$(json_escape "$hook_dir")"
 }
 EOF
+	)
 }
 
 append_acl_mac() {

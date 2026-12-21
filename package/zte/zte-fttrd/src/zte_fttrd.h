@@ -556,7 +556,7 @@ struct fttr_onu {
 	uint8_t auth_try_me;	/* the one being asked */
 	uint8_t auth_unsupp;	/* MEs the ONU says it does not have */
 	uint8_t auth_set_val;	/* status being sent */
-	bool auth_loid_ok;	/* printable and NUL padded */
+	bool auth_loid_ok;	/* not empty, all printable */
 	bool auth_pw_ok;
 	uint8_t auth_loid[FTTR_LOID_LEN];
 	char loid[FTTR_LOID_LEN + 1];	/* printable part, for display */

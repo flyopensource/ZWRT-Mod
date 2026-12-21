@@ -1002,13 +1002,18 @@ const methods = {
 				return { ok: false, error: 'LOID 最长 24 个字符，只能使用可打印 ASCII 字符' };
 			if (!valid_loid_str(pw, 12))
 				return { ok: false, error: 'LOID 密码最长 12 个字符，只能使用可打印 ASCII 字符' };
-			if (profile == 'custom' && (mode == 'loid' || mode == 'loid_pw') && !length(loid))
+			if (profile == 'custom' && (mode == 'loid' || mode == 'loid_pw') && !length(rtrim(loid)))
 				return { ok: false, error: '自定义预设需要填写 LOID' };
 			if (type(retry) != 'int' || retry < 5 || retry > 600)
 				return { ok: false, error: '重试间隔需为 5..600 秒的整数' };
 
 			const uci = cursor();
 			uci.load('zte_fttr');
+			/* As zte-fttrd reads it: trailing spaces are padding */
+			const new_pw = p.clear_loid_password ? '' :
+				(length(pw) ? pw : (uci.get('zte_fttr', 'global', 'loid_password') || ''));
+			if (profile == 'custom' && mode == 'loid_pw' && !length(rtrim(new_pw)))
+				return { ok: false, error: '校验 LOID 和密码需要填写 LOID 密码' };
 			if (!uci.get('zte_fttr', 'global'))
 				uci.set('zte_fttr', 'global', 'fttr');
 			uci.set('zte_fttr', 'global', 'loid_auth', mode);

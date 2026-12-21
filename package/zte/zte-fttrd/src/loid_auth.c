@@ -154,6 +154,9 @@ const char *fttr_loid_parse_cfg(struct fttr_cfg *cfg, const struct fttr_loid_opt
 		err = "loid is empty";
 	(void)fttr_loid_field_norm(cfg->loid_pw, FTTR_LOID_PW_LEN, cfg->loid_pw);
 	cfg->loid_pw_set = cfg->loid_pw[0] != 0U;
+	/* Without one a slave that reports no password would pass */
+	if (!err && cfg->loid_mode == FTTR_LOID_PW && !cfg->loid_pw_set)
+		err = "loid_password is empty";
 
 	if (err) {
 		cfg->loid_invalid = true;
@@ -165,13 +168,13 @@ const char *fttr_loid_parse_cfg(struct fttr_cfg *cfg, const struct fttr_loid_opt
 }
 
 /* Whether slaves admitted under one setting would be admitted under the other.
- * The retry time does not count.
+ * The retry time does not count, nor does the password when it is not checked.
  */
 bool fttr_loid_policy_equal(const struct fttr_cfg *a, const struct fttr_cfg *b)
 {
 	uint8_t diff = 0;
 
-	for (unsigned int i = 0; i < FTTR_LOID_PW_LEN; i++)
+	for (unsigned int i = 0; i < FTTR_LOID_PW_LEN && a->loid_mode == FTTR_LOID_PW; i++)
 		diff |= (uint8_t)(a->loid_pw[i] ^ b->loid_pw[i]);
 	return a->loid_mode == b->loid_mode && a->loid_me == b->loid_me &&
 	       a->loid_invalid == b->loid_invalid &&
@@ -224,14 +227,13 @@ int fttr_loid_parse_get(const uint8_t c[32], uint16_t mask, uint8_t *out, unsign
 	return 1;
 }
 
-/* A SET is acknowledged with result 0 and nothing else */
+/* Content of a Baseline SET response: [0] result. The attribute masks behind it
+ * count only with result 9 and the rest is padding, so, as for a GET, stale
+ * bytes there are not looked at.
+ */
 bool fttr_loid_parse_set(const uint8_t c[32])
 {
-	uint8_t any = 0;
-
-	for (unsigned int i = 0; i < 32U; i++)
-		any |= c[i];
-	return any == 0U;
+	return c[0] == 0U;
 }
 
 /* Leading printable ASCII of raw[0..n), NUL terminated; out has n + 1 bytes */
@@ -308,7 +310,7 @@ bool fttr_loid_pw_equal(const uint8_t a[FTTR_LOID_PW_LEN], const uint8_t b[FTTR_
 
 /*
  * Status to send: 1 accepted, 2 LOID wrong, 3 password wrong, 4 LOID already
- * in use. loid_ok false (not printable, or data after the padding) is a wrong
+ * in use. loid_ok false (empty or not printable) is a wrong
  * LOID unless every LOID is accepted.
  */
 uint8_t fttr_loid_decide(const struct fttr_cfg *cfg, const uint8_t loid[FTTR_LOID_LEN],

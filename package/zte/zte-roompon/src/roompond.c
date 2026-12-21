@@ -47,6 +47,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <strings.h>
 #include <syslog.h>
 #include <time.h>
@@ -245,6 +246,7 @@ static struct {
 	struct in_addr allow;
 	time_t expires;
 	off_t size;
+	pid_t kids[2];		/* image streams at once (own design) */
 } upg = { .lfd = { .fd = -1 } };
 
 static void rp_log(int prio, const char *fmt, ...)
@@ -2539,12 +2541,32 @@ out:
 	close(fd);
 }
 
+/* A free slot in upg.kids, -1 when ARRAY_SIZE(upg.kids) streams run. */
+static int upg_kid_slot(void)
+{
+	size_t i;
+	pid_t r;
+
+	for (i = 0; i < ARRAY_SIZE(upg.kids); i++) {
+		if (upg.kids[i] > 0) {
+			/* uloop's SIGCHLD handler may have reaped it already */
+			r = waitpid(upg.kids[i], NULL, WNOHANG);
+			if (r == upg.kids[i] || (r < 0 && errno == ECHILD))
+				upg.kids[i] = 0;
+		}
+		if (upg.kids[i] <= 0)
+			return (int)i;
+	}
+	return -1;
+}
+
 static void upg_accept_cb(struct uloop_fd *u, unsigned int events)
 {
+	static const char deny[] = "HTTP/1.0 404 Not Found\r\nConnection: close\r\n\r\n";
 	struct sockaddr_in sa;
 	socklen_t sl = sizeof(sa);
 	pid_t pid;
-	int fd;
+	int fd, slot;
 
 	(void)events;
 	fd = accept4(u->fd, (struct sockaddr *)&sa, &sl, SOCK_CLOEXEC);
@@ -2553,6 +2575,24 @@ static void upg_accept_cb(struct uloop_fd *u, unsigned int events)
 	if (time(NULL) > upg.expires) {
 		close(fd);
 		upg_stop();
+		return;
+	}
+	/*
+	 * Only the slave being upgraded is served, and by at most two
+	 * children: refuse anyone else before forking, so LAN hosts cannot
+	 * make the daemon fork once per connection.
+	 */
+	if (upg.allow.s_addr && sa.sin_addr.s_addr != upg.allow.s_addr) {
+		if (send(fd, deny, sizeof(deny) - 1, MSG_NOSIGNAL | MSG_DONTWAIT) < 0)
+			rp_log(LOG_DEBUG, "upgrade server: refusing %s", inet_ntoa(sa.sin_addr));
+		close(fd);
+		return;
+	}
+	slot = upg_kid_slot();
+	if (slot < 0) {
+		rp_log(LOG_INFO, "upgrade server busy, closing a connection from %s",
+		       inet_ntoa(sa.sin_addr));
+		close(fd);
 		return;
 	}
 	pid = fork();
@@ -2569,8 +2609,10 @@ static void upg_accept_cb(struct uloop_fd *u, unsigned int events)
 		_exit(0);
 	}
 	close(fd);
-	if (pid > 0)
+	if (pid > 0) {
+		upg.kids[slot] = pid;
 		rp_log(LOG_NOTICE, "serving upgrade image to %s", inet_ntoa(sa.sin_addr));
+	}
 }
 
 /*

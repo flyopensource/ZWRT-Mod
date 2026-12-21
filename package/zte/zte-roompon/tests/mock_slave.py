@@ -69,8 +69,12 @@ NO_MF = [i for i in SLAVE_HANDLED if i != 31]
 SLAVE_BINARY = list(range(1, 24)) + list(range(30, 36))
 MASTER_CAP = list(range(0, 24)) + list(range(30, 37)) + [46]   # 44 only by list master_cap
 
+LED_ON = b"\x01\0\0\0"     # event 5 body: LE u32 1 (G1615 HandleLedStatusUpdate)
+
 fails = 0
 procs = []
+SERVERS = []        # every SlaveServer, for the restart and final event 5 checks
+FAIL_BIND = None    # flag file of tests/fail_bind.c, None when not preloaded
 
 
 def check(cond, what):
@@ -240,6 +244,7 @@ class SlaveServer(threading.Thread):
         self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.ls.bind((ip, 23002))
         self.ls.listen(backlog)
+        SERVERS.append(self)
 
     def run(self):
         while True:
@@ -280,6 +285,17 @@ class SlaveServer(threading.Thread):
             while len(self.events) < n and time.time() < end:
                 self.lock.wait(0.2)
             return list(self.events)
+
+    def wait_ev(self, ev, n0, tmo=8):
+        """Wait for an event ev after index n0; returns its body or None."""
+        end = time.time() + tmo
+        with self.lock:
+            while time.time() < end:
+                for e in self.events[n0:]:
+                    if e[1] == ev:
+                        return e[2]
+                self.lock.wait(0.2)
+        return None
 
 
 def mf_error(P):
@@ -380,10 +396,21 @@ def main():
     if os.path.exists(state):
         os.unlink(state)
     log = open(os.path.join(WORK, "roompond.log"), "w")
+    # Native runs: tests/fail_bind.so makes bind() to the upgrade port fail
+    # while FAIL_BIND exists (forced upgrade test).
+    global FAIL_BIND
+    denv = dict(os.environ)
+    shim = os.path.join(QROOT, "fail_bind.so")
+    if os.environ.get("RP_QEMU", "1") == "0" and os.path.exists(shim):
+        FAIL_BIND = os.path.join(WORK, "fail_bind")
+        if os.path.exists(FAIL_BIND):
+            os.unlink(FAIL_BIND)
+        denv.update(LD_PRELOAD=shim, RP_FAIL_BIND=FAIL_BIND, RP_FAIL_BIND_PORT="23080")
 
     def start_daemon():
         procs.append(subprocess.Popen(q(os.path.join(QROOT, "zte-roompond"), "-f", "-c", conf,
-                                        "-s", SOCK, "-S", state), stderr=log, stdout=log))
+                                        "-s", SOCK, "-S", state), stderr=log, stdout=log,
+                                      env=denv))
         time.sleep(1.5)
     start_daemon()
 
@@ -393,7 +420,17 @@ def main():
         d.wait(5)
         with open(conf, "a") as f:
             f.write(extra)
+        n = {id(sv): len(sv.events) for sv in SERVERS}
         start_daemon()
+        # The WAN LED on goes to every restored slave once at start: let it
+        # land before the next test counts events.
+        rc, lst, _ = ubus("list")
+        macs = {e["mac"].replace(":", "").upper() for e in (lst or {}).get("slaves", [])
+                if e.get("registered")}
+        for sv in SERVERS:
+            if sv.mac in macs:
+                sv.wait_ev(5, n[id(sv)])
+        time.sleep(0.3)
 
     # The main slave answers the MF commands put in mf_answers; ZSCP answers all.
     mf_answers = {}
@@ -408,8 +445,9 @@ def main():
 
     rc, st, _ = ubus("status")
     check(rc == 0 and st and st["listening"] and st["port"] == 23003, "ubus status, listening")
-    check(st and st.get("wan_state") == "unknown" and st.get("force_channel") == "off",
-          "no netifd: wan_state unknown, force_channel off")
+    check(st and "wan_state" not in st and "wan_interface" not in st and
+          st.get("push_wanled") is True and st.get("force_channel") == "off",
+          "status: no WAN state (not probed), push_wanled on, force_channel off")
 
     # 1. REPORT_CAP, stock compressed JSON (type 1 + 0x00 + zlib + trailing NUL pad)
     #    with colon-lowercase MAC as live CMCC G1615 V3.0.6P2T2 sends it.
@@ -446,23 +484,24 @@ def main():
                                          "Status": "0"}},
           "BR0 answer exactly as AV5 0x21dc0 (parameter, no rpcMethod)")
 
-    # 3. registration pushes on 23002: 11, 13, 14 (no WAN LED while the state is unknown)
-    evs = srv.wait(3)
+    # 3. registration pushes on 23002: 11, 5 (WAN LED on, no WAN probing), 13, 14
+    evs = srv.wait(4)
     time.sleep(0.5)
     ids = [e[1] for e in srv.events]
-    check(ids[:3] == [11, 13, 14] and 5 not in ids,
-          "registration pushes 11,13,14, no event 5 with WAN unknown: %s" % ids)
-    if len(evs) >= 3:
-        by = {e[1]: e for e in evs[:3]}
+    check(ids == [11, 5, 13, 14],
+          "registration pushes 11,5,13,14 (AV5 0x15d44 table order): %s" % ids)
+    if len(evs) >= 4:
+        by = {e[1]: e for e in evs[:4]}
+        check(by[5][2] == LED_ON, "event 5 on registration: LED on 01000000: %s" % by[5][2].hex())
         m = by[11][2]
-        check(all(e[0] == 2 for e in evs[:3]), "pushes are type 2 frames")
+        check(all(e[0] == 2 for e in evs[:4]), "pushes are type 2 frames")
         check(len(m) == 672 and m[2] == 1 and m[28:42] == b"OBJ_MESHCFG_ID" and m[124] == 1,
               "event 11: 672 B, flag@2, OBJ_MESHCFG_ID@28, enable@124=1 (AV5 0x22b94, G1615 0x205e4)")
         o = by[13][2]
         check(len(o) == 74 and o[:9].rstrip(b"\0") == b"AABBCC" and
               o[9:].rstrip(b"\0") == b"ZWRTTEST0001", "event 13: OUI[9]+SN[65] (AV5 0x21cec)")
         check(by[14][2] == b"1;" + b"\0" * 30, "event 14: '1;' in 32 B (AV5 0x1c658)")
-        seqs = [e[3] for e in evs[:3]]
+        seqs = [e[3] for e in evs[:4]]
         check(seqs == sorted(seqs) and seqs[0] >= 1, "u16 BE sequence increases: %s" % seqs)
 
     # 4. STA info
@@ -794,7 +833,12 @@ def main():
     d.terminate()
     d.wait(5)
     os.chmod(state, 0o644)      # as older versions wrote it
+    n0 = len(srv.events)
     start_daemon()
+    body = srv.wait_ev(5, n0)
+    check(body == LED_ON and [e[1] for e in srv.events[n0:]] == [5],
+          "restored slave gets only the WAN LED on once at start: %s" %
+          [(e[1], e[2].hex()) for e in srv.events[n0:]])
     rc, lst, _ = ubus("list")
     sl = (lst or {}).get("slaves", [])
     check(rc == 0 and len(sl) == 1 and sl[0]["mac"] == SLAVE_MAC17 and sl[0]["registered"]
@@ -806,8 +850,8 @@ def main():
     # 15. resync re-sends the pushes, forget removes the slave
     n0 = len(srv.events)
     ubus("resync", {"mac": SLAVE_MAC17})
-    evs = srv.wait(n0 + 3)
-    check([e[1] for e in evs[n0:n0 + 3]] == [11, 13, 14], "resync re-sends 11,13,14")
+    evs = srv.wait(n0 + 4)
+    check([e[1] for e in evs[n0:n0 + 4]] == [11, 5, 13, 14], "resync re-sends 11,5,13,14")
     rc, _, _ = ubus("forget", {"mac": SLAVE_MAC17})
     rc2, lst, _ = ubus("list")
     check(rc == 0 and lst["slaves"] == [], "forget removes the slave")
@@ -823,7 +867,7 @@ def zscp_tests(restart_with):
     s1 = SlaveServer(Z1_IP, z1, Z1_MAC)
     s1.start()
     register(Z1_IP, Z1_MAC, Z1_MAC17, NO_MF)
-    s1.wait(3)
+    s1.wait(4)
     e = slave_entry(Z1_MAC17)
     check(e.get("zscp") and not e.get("mf") and e.get("online"), "Z1: ZSCP, no MF, online")
 
@@ -904,7 +948,7 @@ def zscp_tests(restart_with):
     s2 = SlaveServer(Z2_IP, z2, Z2_MAC, mf=mf_error)
     s2.start()
     register(Z2_IP, Z2_MAC, Z2_MAC17, SLAVE_HANDLED)
-    s2.wait(3)
+    s2.wait(4)
     t0 = time.time()
     rc, out, evs = call(s2, "wifi", Z2_MAC17, n=2)
     check([e[1] for e in evs] == [31, 17] and out.get("ok") and out.get("via") == "zscp"
@@ -982,11 +1026,12 @@ def zscp_tests(restart_with):
     check(not e.get("online"), "Z1 offline after offline_timeout without frames")
     n0 = len(s1.events)
     register(Z1_IP, Z1_MAC, Z1_MAC17, NO_MF)
-    s1.wait(n0 + 3)
+    s1.wait(n0 + 4)
     e = slave_entry(Z1_MAC17)
+    rj = s1.events[n0:n0 + 4]
     check(e.get("online") and e.get("since", 99) < 5 and
-          [x[1] for x in s1.events[n0:n0 + 3]] == [11, 13, 14],
-          "rejoin: online, registration age reset, pushes sent again")
+          [x[1] for x in rj] == [11, 5, 13, 14] and rj[1][2] == LED_ON,
+          "rejoin: online, registration age reset, pushes (WAN LED on) sent again")
     # BR0 alone from an online slave is not a new registration
     time.sleep(3)
     t_before = slave_entry(Z1_MAC17).get("since", 0)
@@ -1036,7 +1081,7 @@ def force_upgrade_test(s2):
     s4 = SlaveServer(Z4_IP, z4, Z4_MAC)
     s4.start()
     register(Z4_IP, Z4_MAC, Z4_MAC17, SLAVE_HANDLED)
-    s4.wait(3)
+    s4.wait(4)
     rc, out, evs = call(s2, "upgrade", Z2_MAC17, {"path": img, "confirm": "upgrade"})
     seq_a = out.get("seq")
     url_a = jbody(evs[0]).get("Parameter", {}).get("UpgURL", "") if evs else ""
@@ -1050,6 +1095,43 @@ def force_upgrade_test(s2):
     rc, out, _ = ubus("upgrade", {"mac": Z4_MAC17, "path": img, "confirm": "upgrade",
                                   "force": "yes"})
     check(rc != 0 and len(s4.events) == n0, "force must be a boolean")
+    rc, out, _ = ubus("upgrade", {"mac": Z4_MAC17, "path": "/nonexistent", "confirm": "upgrade",
+                                  "force": True})
+    rc2, info, _ = ubus("info", {"mac": Z2_MAC17})
+    u = (info or {}).get("upgrade", {})
+    rc3, st, _ = ubus("status")
+    check(rc != 0 and len(s4.events) == n0 and u.get("state") == "started" and
+          u.get("seq") == seq_a and (st or {}).get("upgrade_serving"),
+          "force with a missing image: refused, the waiting upgrade and its server stay")
+    if FAIL_BIND:
+        open(FAIL_BIND, "w").close()
+        rc, out, _ = ubus("upgrade", {"mac": Z4_MAC17, "path": img, "confirm": "upgrade",
+                                      "force": True})
+        os.unlink(FAIL_BIND)
+        time.sleep(0.5)
+        rc2, info, _ = ubus("info", {"mac": Z2_MAC17})
+        u = (info or {}).get("upgrade", {})
+        rc3, st, _ = ubus("status")
+        check(rc != 0 and "image server" in (out or {}).get("error", "") and
+              len(s4.events) == n0, "force while the image server cannot start: refused, "
+              "nothing sent to Z4: %s" % out)
+        check(u.get("state") == "failed" and u.get("seq") == seq_a and
+              u.get("error") == "image server replaced" and
+              (st or {}).get("upgrade_serving") is False,
+              "the waiting Z2 upgrade failed at once (image server replaced), no server: %s" % u)
+        try:
+            old = http_get(Z2_IP, url_a.split(":23080")[1]) if ":23080" in url_a else b"x"
+        except OSError:
+            old = b""       # connection refused: nothing listens any more
+        check(old == b"", "old image URL no longer served (port closed): %r" % old[:40])
+        # nothing waits now: Z2 starts again without force, the flow below goes on
+        rc, out, evs = call(s2, "upgrade", Z2_MAC17, {"path": img, "confirm": "upgrade"})
+        seq_a = out.get("seq")
+        url_a = jbody(evs[0]).get("Parameter", {}).get("UpgURL", "") if evs else ""
+        check(rc == 0 and out.get("state") == "started" and seq_a and url_a,
+              "after the failed force, a new upgrade starts without force")
+    else:
+        print("skip  force with a failing image server: no fail_bind.so preload (qemu or not built)")
     rc, out, evs = call(s4, "upgrade", Z4_MAC17, {"path": img, "confirm": "upgrade",
                                                   "force": True})
     seq_b = out.get("seq")
@@ -1091,7 +1173,7 @@ def stall_test():
     s3 = SlaveServer(Z3_IP, z3, Z3_MAC, backlog=0)
     s3.start()
     register(Z3_IP, Z3_MAC, Z3_MAC17, SLAVE_HANDLED)
-    s3.wait(3)
+    s3.wait(4)
     time.sleep(1)
     # Stop accepting and fill the accept queue: the daemon's connects hang
     # (SYNs dropped) until its 3 s connect timeout.
@@ -1143,99 +1225,19 @@ def wan_cap_tests(restart_with, srv):
           and mc[-1] == "46/ID_FTTR_CUSTOMIZE_END",
           "list master_cap with 44: perf advertised, %d entries, end marker last" % len(mc))
 
-    # 20. WAN auto-detect (wan_interface auto) against a fake netifd
-    fake = os.path.join(QROOT, "fake_netifd")
-    if not os.path.exists(fake):
-        print("skip  WAN auto-detect: no %s (build tests/fake_netifd.c)" % fake)
-        return
-    dumpf = os.path.join(WORK, "netifd.json")
-
-    def netifd(*ifs):
-        with open(dumpf + ".tmp", "w") as f:
-            json.dump({"interface": list(ifs)}, f)
-        os.replace(dumpf + ".tmp", dumpf)
-
-    def ifc(name, proto, up, route=None):
-        d = {"interface": name, "proto": proto, "up": up, "route": []}
-        if route:
-            d["route"] = [{"target": route, "mask": 0, "nexthop": "192.0.2.1"}]
-        return d
-
-    def wan():
-        rc, st, _ = ubus("status")
-        return (st or {}).get("wan_state"), (st or {}).get("wan_interface")
-
-    def wait_wan(want, tmo=14):
-        end = time.time() + tmo
-        while time.time() < end:
-            w = wan()
-            if w == want:
-                return w
-            time.sleep(1)
-        return wan()
-
-    def led(n0):
-        return [e[2] for e in srv.events[n0:] if e[1] == 5]
-
-    lan = ifc("lan", "static", True, "0.0.0.0")
-    netifd(lan, ifc("loopback", "static", True), ifc("fttr0", "dhcp", True, "0.0.0.0"))
-    procs.insert(1, subprocess.Popen(q(fake, "-s", SOCK, dumpf)))
-    time.sleep(0.5)
+    # 20. WAN LED: on at registration, never off, no netifd needed
     restart_with("")
     n0 = len(srv.events)
     register(SLAVE_IP, SLAVE_MAC, SLAVE_MAC17, SLAVE_HANDLED)
-    srv.wait(n0 + 3)
+    srv.wait(n0 + 4)
     time.sleep(0.5)
-    check(wan() == ("unknown", None) and not led(n0),
-          "WAN auto: lan/loopback/fttr0 only -> unknown, no event 5: %s %s" % (wan(), led(n0)))
-
+    led = [e[2] for e in srv.events[n0:] if e[1] == 5]
+    check(led == [LED_ON], "WAN LED on at registration without any netifd: %s" %
+          [x.hex() for x in led])
     n0 = len(srv.events)
-    netifd(lan, ifc("wg0", "wireguard", True, "0.0.0.0"), ifc("vpn0", "openvpn", True, "::"))
-    restart_with("")
-    time.sleep(1)
-    check(wan() == ("unknown", None) and not led(n0),
-          "WAN auto: VPN protos only -> unknown, no event 5: %s %s" % (wan(), led(n0)))
-
-    # restart while the uplinks have no default route: down at once, LED off
-    n0 = len(srv.events)
-    netifd(lan, ifc("wg0", "wireguard", True, "0.0.0.0"), ifc("iptv", "dhcp", True),
-           ifc("guest", "static", True))
-    restart_with("")
-    time.sleep(1)
-    w = wan()
-    check(w == ("down", "iptv") and led(n0) == [b"\0\0\0\0"],
-          "WAN auto: restart, candidates without a default route -> down on the first, "
-          "LED off pushed: %s %s" % (w, led(n0)))
-
-    n0 = len(srv.events)
-    netifd(lan, ifc("wg0", "wireguard", True, "0.0.0.0"), ifc("wan", "pppoe", True, "0.0.0.0"))
-    restart_with("")
-    time.sleep(1)
-    w = wan()
-    check(w == ("up", "wan") and led(n0) == [b"\x01\0\0\0"],
-          "WAN auto: pppoe wan with a default route -> up on wan, LED on pushed: %s %s"
-          % (w, led(n0)))
-
-    n0 = len(srv.events)
-    netifd(lan, ifc("wg0", "wireguard", True, "0.0.0.0"), ifc("wan", "pppoe", False))
-    w = wait_wan(("down", "wan"))
-    time.sleep(0.5)
-    check(w == ("down", "wan") and led(n0) == [b"\0\0\0\0"],
-          "WAN auto: picked wan loses its route -> down on wan, LED off pushed: %s %s"
-          % (w, led(n0)))
-
-    n0 = len(srv.events)
-    netifd(lan, ifc("wg0", "wireguard", True, "0.0.0.0"))
-    w = wait_wan(("unknown", None))
-    check(w == ("unknown", None) and not led(n0),
-          "WAN auto: wan gone from netifd -> unknown, no event 5: %s %s" % (w, led(n0)))
-
-    n0 = len(srv.events)
-    netifd(lan, ifc("wan6", "dhcpv6", True, "::"))
-    w = wait_wan(("up", "wan6"))
-    time.sleep(0.5)
-    check(w == ("up", "wan6") and led(n0) == [b"\x01\0\0\0"],
-          "WAN auto: dhcpv6 wan6 with ::/0 -> up, LED on pushed: %s %s" % (w, led(n0)))
+    time.sleep(12)          # longer than the old 10 s WAN poll
+    check(not [e for e in srv.events[n0:] if e[1] == 5],
+          "no further event 5 while the slave stays registered")
 
 
 try:
@@ -1247,6 +1249,9 @@ finally:
             p.wait(3)
         except Exception:
             p.kill()
+    off = [(sv.mac, e[2].hex()) for sv in SERVERS for e in sv.events
+           if e[1] == 5 and e[2] not in (LED_ON, bytes.fromhex("00000001"))]
+    check(SERVERS and not off, "event 5 only ever LED on (bar the raw push test): %s" % off)
     log = os.path.join(WORK, "roompond.log")
     if os.path.exists(log):
         text = open(log).read()

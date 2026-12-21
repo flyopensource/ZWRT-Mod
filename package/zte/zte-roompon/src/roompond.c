@@ -95,7 +95,6 @@ static struct rp_cfg {
 	bool push_linkinfo;
 	char oui[16];
 	char sn[65];
-	char wan_interface[32];
 	int poll_interval;	/* s, 0 = off (own design) */
 	int offline_timeout;	/* s without any frame from a slave, 0 = off */
 	int mf_timeout;		/* s */
@@ -226,9 +225,7 @@ static struct ubus_context *ubus;
 static struct blob_buf bb;
 static uint16_t bin_seq;
 static unsigned int mf_seq, zscp_seq, pend_tag;
-static int wan_state = -1;	/* 1 up, 0 down, -1 unknown */
-static char wan_ifname[32];	/* interface the state comes from */
-static struct uloop_timeout wan_timer, poll_timer, ubus_retry, health_timer;
+static struct uloop_timeout wanled_timer, poll_timer, ubus_retry, health_timer;
 static unsigned long stat_frames_in, stat_frames_bad, stat_out_ok, stat_out_fail;
 
 /* upgrade server (own design) */
@@ -801,9 +798,15 @@ static void push_registration(struct rp_slave *s)
 		rp_build_meshcfg(mesh, mesh_enabled());
 		send_event(s, RP_EV_WEB_MASTER_SYNCHRONIZE_SLAVE, mesh, sizeof(mesh));
 	}
-	/* No LED push while the WAN state is unknown. */
-	if (cfg.push_wanled && wan_state >= 0 && slave_supports(s, RP_EV_WANLEDSTATUS)) {
-		rp_build_wanled(led, wan_state > 0);
+	/*
+	 * WAN LED on (user decision): lit whenever the slave can reach the
+	 * master, whatever the master's WAN state; never switched off from
+	 * here. The G1615 cspd clears it itself once both its 0x9A06 (route_mgr
+	 * doKernelRTEntry: route removed) and 0x9A0C (sender not read) flags
+	 * are down; it reports BR0_ADDRESS again when its LAN route is back.
+	 */
+	if (cfg.push_wanled && slave_supports(s, RP_EV_WANLEDSTATUS)) {
+		rp_build_wanled(led, 1);
 		send_event(s, RP_EV_WANLEDSTATUS, led, sizeof(led));
 	}
 	if (cfg.push_ouisn && slave_supports(s, RP_EV_MASTEROUI_ANDSN)) {
@@ -2467,178 +2470,22 @@ static int upg_start(const char *path, struct in_addr allow, const char *model)
 }
 
 /* ------------------------------------------------------------------ */
-/* WAN LED follow, poll, offline check (own design)                    */
-
-static void blob_json_cb(struct ubus_request *req, int type, struct blob_attr *msg)
-{
-	json_object **out = req->priv;
-	char *js;
-
-	(void)type;
-	if (!msg)
-		return;
-	js = blobmsg_format_json(msg, true);
-	if (!js)
-		return;
-	*out = json_tokener_parse(js);
-	free(js);
-}
-
-static json_object *ubus_get(const char *obj, const char *method)
-{
-	json_object *out = NULL;
-	uint32_t id;
-
-	if (!ubus || ubus_lookup_id(ubus, obj, &id))
-		return NULL;
-	blob_buf_init(&bb, 0);
-	if (ubus_invoke(ubus, id, method, bb.head, blob_json_cb, &out, 2000)) {
-		if (out)
-			json_object_put(out);
-		return NULL;
-	}
-	return out;
-}
-
-static bool jtrue(json_object *o, const char *key)
-{
-	json_object *v;
-
-	return o && json_object_object_get_ex(o, key, &v) &&
-	       json_object_is_type(v, json_type_boolean) && json_object_get_boolean(v);
-}
-
-/* A route to 0.0.0.0/0 or ::/0 in a netifd interface status. */
-static bool has_default_route(json_object *ifc)
-{
-	json_object *routes, *r, *v;
-	size_t i, n;
-	const char *t;
-
-	if (!json_object_object_get_ex(ifc, "route", &routes) ||
-	    !json_object_is_type(routes, json_type_array))
-		return false;
-	n = json_object_array_length(routes);
-	for (i = 0; i < n; i++) {
-		r = json_object_array_get_idx(routes, i);
-		t = jstr(r, "target");
-		if (!t || (strcmp(t, "0.0.0.0") && strcmp(t, "::")))
-			continue;
-		if (json_object_object_get_ex(r, "mask", &v) && json_object_get_int(v) == 0)
-			return true;
-	}
-	return false;
-}
-
-/* Auto WAN candidates: real uplink protos only (no wireguard, openvpn,
- * other tunnels), not lan, loopback or fttr*. */
-static bool wan_candidate(json_object *ifc, const char **name)
-{
-	static const char *const protos[] = { "dhcp", "dhcpv6", "pppoe", "static" };
-	const char *p = jstr(ifc, "proto");
-	size_t i;
-
-	*name = jstr(ifc, "interface");
-	if (!*name || !p || !strcmp(*name, "lan") || !strcmp(*name, "loopback") ||
-	    !strncmp(*name, "fttr", 4))
-		return false;
-	for (i = 0; i < sizeof(protos) / sizeof(protos[0]); i++)
-		if (!strcmp(p, protos[i]))
-			return true;
-	return false;
-}
+/* WAN LED after a restart, poll, offline check (own design)           */
 
 /*
- * Auto mode on a network.interface dump: up on the first candidate that is
- * up with a default route; else down when there is a candidate (on the one
- * picked before if still a candidate, else on the first); unknown only with
- * no candidate at all (no uplink interface).
+ * Slaves restored from the state file do not register again while their
+ * link stays up: send them the WAN LED on once at start (a build that
+ * followed the WAN state may have left it off).
  */
-static char wan_last[32];
-
-static int wan_pick(json_object *dump, char *ifname, size_t len)
-{
-	json_object *arr, *ifc;
-	const char *name, *first_cand = NULL;
-	bool last_seen = false;
-	size_t i, n;
-
-	ifname[0] = '\0';
-	if (!json_object_object_get_ex(dump, "interface", &arr) ||
-	    !json_object_is_type(arr, json_type_array))
-		return -1;
-	n = json_object_array_length(arr);
-	for (i = 0; i < n; i++) {
-		ifc = json_object_array_get_idx(arr, i);
-		if (!wan_candidate(ifc, &name))
-			continue;
-		if (jtrue(ifc, "up") && has_default_route(ifc)) {
-			snprintf(wan_last, sizeof(wan_last), "%s", name);
-			snprintf(ifname, len, "%s", name);
-			return 1;
-		}
-		if (!first_cand)
-			first_cand = name;
-		if (wan_last[0] && !strcmp(name, wan_last))
-			last_seen = true;
-	}
-	if (!first_cand)
-		return -1;
-	snprintf(ifname, len, "%s", last_seen ? wan_last : first_cand);
-	return 0;
-}
-
-/*
- * WAN state for the slaves' WAN LED: the configured wan_interface, or
- * (empty / "auto") wan_pick. 1 up, 0 down, -1 unknown (netifd or the
- * configured interface not there, no auto candidate).
- */
-static int wan_detect(char *ifname, size_t len)
-{
-	json_object *dump, *ifc;
-	char obj[64];
-	int state;
-
-	ifname[0] = '\0';
-	if (cfg.wan_interface[0] && strcmp(cfg.wan_interface, "auto")) {
-		snprintf(ifname, len, "%s", cfg.wan_interface);
-		snprintf(obj, sizeof(obj), "network.interface.%s", cfg.wan_interface);
-		ifc = ubus_get(obj, "status");
-		if (!ifc)
-			return -1;
-		state = jtrue(ifc, "up") ? 1 : 0;
-		json_object_put(ifc);
-		return state;
-	}
-	dump = ubus_get("network.interface", "dump");
-	if (!dump)
-		return -1;
-	state = wan_pick(dump, ifname, len);
-	json_object_put(dump);
-	return state;
-}
-
-static void wan_timer_cb(struct uloop_timeout *t)
+static void wanled_timer_cb(struct uloop_timeout *t)
 {
 	struct rp_slave *s;
-	char ifname[32];
 	uint8_t led[4];
-	int st;
 
-	uloop_timeout_set(t, 10000);
-	if (!ubus)
+	(void)t;
+	if (!cfg.push_wanled)
 		return;
-	st = wan_detect(ifname, sizeof(ifname));
-	snprintf(wan_ifname, sizeof(wan_ifname), "%s", ifname);
-	if (st == wan_state)
-		return;
-	rp_log(LOG_INFO, "WAN state %s%s%s", st > 0 ? "up" : st == 0 ? "down" : "unknown",
-	       ifname[0] ? " on " : "", ifname);
-	wan_state = st;
-	/* Unknown: leave the slaves' LED as it is. */
-	if (st < 0 || !cfg.push_wanled)
-		return;
-	rp_build_wanled(led, st > 0);
+	rp_build_wanled(led, 1);
 	list_for_each_entry(s, &slaves, list)
 		if (s->registered && slave_supports(s, RP_EV_WANLEDSTATUS))
 			send_event(s, RP_EV_WANLEDSTATUS, led, sizeof(led));
@@ -2803,11 +2650,7 @@ static int u_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_u32(&bb, "frames_bad", (uint32_t)stat_frames_bad);
 	blobmsg_add_u32(&bb, "out_ok", (uint32_t)stat_out_ok);
 	blobmsg_add_u32(&bb, "out_fail", (uint32_t)stat_out_fail);
-	blobmsg_add_u8(&bb, "wan_up", wan_state > 0);
-	blobmsg_add_string(&bb, "wan_state", wan_state > 0 ? "up" :
-			   wan_state == 0 ? "down" : "unknown");
-	if (wan_ifname[0])
-		blobmsg_add_string(&bb, "wan_interface", wan_ifname);
+	blobmsg_add_u8(&bb, "push_wanled", cfg.push_wanled);
 	blobmsg_add_u8(&bb, "mesh_enable", mesh_enabled());
 	blobmsg_add_u8(&bb, "allow_wifi_set", cfg.allow_wifi_set);
 	blobmsg_add_u8(&bb, "allow_mf_set", cfg.allow_mf_set);
@@ -3535,6 +3378,27 @@ static int u_set_radio(struct ubus_context *ctx, struct ubus_object *obj,
 			  "over ZSCP only one band (2.4G or 5G), without Standard, can be set");
 }
 
+/* Drop the waiting upgrades (one at most), recorded as state with err. */
+static void upgrade_drop_pending(struct rp_slave *by, const char *state, const char *err)
+{
+	struct rp_mf *m, *n;
+
+	list_for_each_entry_safe(m, n, &mf_pending, list) {
+		struct rp_slave *o;
+
+		if (m->kind != K_UPGRADE)
+			continue;
+		o = slave_find(m->mac);
+		rp_log(LOG_NOTICE, "upgrade of %s (seq %s) %s: %s (forced upgrade of %s)",
+		       o ? o->mac_str : "?", m->seq, state, err, by->mac_str);
+		if (o) {
+			upgrade_record(o, state, m->seq, NULL, err);
+			slave_notify(o, "slave.report", o->upgrade);
+		}
+		req_free(m);
+	}
+}
+
 /*
  * upgrade: MF SET_SFU_UPGRADE ("Parameter" with capital P, UpgURL,
  * AutoReboot). The slave never answers it with event 32 (audit #17): the
@@ -3548,10 +3412,10 @@ static int u_upgrade(struct ubus_context *ctx, struct ubus_object *obj,
 {
 	struct blob_attr *tb[__A_MAX];
 	struct rp_slave *s;
-	struct rp_mf *m, *n;
+	struct rp_mf *m;
 	char url[300], ip[INET_ADDRSTRLEN], model[32];
 	struct in_addr local;
-	bool force;
+	bool force, serving;
 	int ret;
 
 	(void)obj;
@@ -3585,25 +3449,23 @@ static int u_upgrade(struct ubus_context *ctx, struct ubus_object *obj,
 	if (!local.s_addr && local_ipv4(cfg.listen_device, &local))
 		return UBUS_STATUS_UNKNOWN_ERROR;
 	slave_model(s, model, sizeof(model));
+	serving = upg.lfd.fd >= 0;
 	ret = upg_start(blobmsg_get_string(tb[A_PATH]), s->ip, model);
+	/*
+	 * upg_start stops the old server before it opens the new one: when
+	 * that fails (urandom, socket, bind), a waiting upgrade has lost its
+	 * image server. Fail it now rather than at its 1800 s timeout.
+	 */
+	if (ret && serving && upg.lfd.fd < 0)
+		upgrade_drop_pending(s, "failed", "image server replaced");
 	if (ret == -EINVAL)
 		return UBUS_STATUS_INVALID_ARGUMENT;
-	if (ret)
+	if (ret == -ENOENT)
 		return UBUS_STATUS_UNKNOWN_ERROR;
-	list_for_each_entry_safe(m, n, &mf_pending, list) {
-		struct rp_slave *o;
-
-		if (m->kind != K_UPGRADE)
-			continue;
-		o = slave_find(m->mac);
-		rp_log(LOG_NOTICE, "upgrade of %s (seq %s) superseded by a forced upgrade of %s",
-		       o ? o->mac_str : "?", m->seq, s->mac_str);
-		if (o) {
-			upgrade_record(o, "superseded", m->seq, NULL, "replaced by a forced upgrade");
-			slave_notify(o, "slave.report", o->upgrade);
-		}
-		req_free(m);
-	}
+	if (ret)
+		return mgmt_refuse(ctx, req, s, method, "the image server could not start",
+				   UBUS_STATUS_UNKNOWN_ERROR);
+	upgrade_drop_pending(s, "superseded", "replaced by a forced upgrade");
 	/* Stock slave takes http or ftp with a host:port (fttr_get_slave_json_ipv4). */
 	snprintf(url, sizeof(url), "http://%s:%d/fw/%s.bin",
 		 inet_ntop(AF_INET, &local, ip, sizeof(ip)), cfg.upgrade_port, upg.token);
@@ -3907,7 +3769,6 @@ static void load_config(void)
 	for (i = 0; i < cfg.n_extra; i++)
 		free(cfg.extra[i].body);
 	memset(&cfg, 0, sizeof(cfg));
-	wan_last[0] = '\0';	/* auto WAN pick starts over on a new config */
 	if (u && !uci_load(u, cfg_path, &pkg)) {
 		uci_foreach_element(&pkg->sections, e) {
 			struct uci_section *x = uci_to_section(e);
@@ -3931,9 +3792,6 @@ static void load_config(void)
 	cfg.push_linkinfo = uint_opt(sec, "push_linkinfo", 1);
 	snprintf(cfg.oui, sizeof(cfg.oui), "%s", uopt(sec, "oui", ""));
 	snprintf(cfg.sn, sizeof(cfg.sn), "%s", uopt(sec, "sn", ""));
-	/* empty or "auto": detect (wan_detect) */
-	snprintf(cfg.wan_interface, sizeof(cfg.wan_interface), "%s",
-		 uopt(sec, "wan_interface", "auto"));
 	cfg.poll_interval = uint_opt(sec, "poll_interval", 60);
 	if (cfg.poll_interval < 0)
 		cfg.poll_interval = 0;
@@ -4029,8 +3887,8 @@ int main(int argc, char **argv)
 	state_load();
 	ubus_retry.cb = ubus_connect_cb;
 	ubus_connect_cb(&ubus_retry);
-	wan_timer.cb = wan_timer_cb;
-	uloop_timeout_set(&wan_timer, 1000);
+	wanled_timer.cb = wanled_timer_cb;
+	uloop_timeout_set(&wanled_timer, 1000);
 	poll_timer.cb = poll_timer_cb;
 	/* First poll soon: restored slaves show offline until they answer. */
 	if (cfg.poll_interval > 0)

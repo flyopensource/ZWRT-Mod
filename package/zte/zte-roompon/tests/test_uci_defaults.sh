@@ -1,11 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Host test for files/95_zte-roompon-wan with a real uci binary on a temp
-# config dir. Usage: test_uci_defaults.sh <path to uci>
+# Host test for files/95_zte-roompon-migrate with a real uci binary on a
+# temp config dir. Usage: test_uci_defaults.sh <path to uci>
 set -u
 UCI_BIN=${1:-uci}
 HERE=$(cd "$(dirname "$0")" && pwd)
-SCRIPT=$HERE/../files/95_zte-roompon-wan
+SCRIPT=$HERE/../files/95_zte-roompon-migrate
 T=$(mktemp -d)
 fails=0
 
@@ -16,44 +16,75 @@ exec "$UCI_BIN" -c "$T/etc" -t "$T/save" "\$@"
 EOF
 chmod +x "$T/bin/uci"
 
-setup() {	# <wan_interface or -> <network has wan: 0/1>
+setup() {	# <wan_interface or -> <mf_timeout or ->
 	rm -f "$T/etc/"*
-	printf "config roompon 'global'\n" > "$T/etc/zte_roompon"
+	printf "config roompon 'global'\n\toption enabled '1'\n" > "$T/etc/zte_roompon"
 	[ "$1" = - ] || printf "\toption wan_interface '%s'\n" "$1" >> "$T/etc/zte_roompon"
-	printf "config interface 'lan'\n\toption proto 'static'\n" > "$T/etc/network"
-	[ "$2" = 1 ] && printf "config interface 'wan'\n\toption proto 'dhcp'\n" >> "$T/etc/network"
+	[ "$2" = - ] || printf "\toption mf_timeout '%s'\n" "$2" >> "$T/etc/zte_roompon"
 	:
 }
 
 run() {
 	PATH="$T/bin:$PATH" sh "$SCRIPT"
+	rc=$?
+	[ $rc -eq 0 ] || { echo "FAIL  exit $rc"; fails=$((fails + 1)); }
 }
 
-expect() {	# <name> <wanted wan_interface or ->
-	got=$(PATH="$T/bin:$PATH" uci -q get zte_roompon.global.wan_interface || echo -)
-	if [ "$got" = "$2" ]; then
+get() {
+	PATH="$T/bin:$PATH" uci -q get "zte_roompon.global.$1" || echo -
+}
+
+expect() {	# <name> <wanted wan_interface or -> <wanted mf_timeout or ->
+	w=$(get wan_interface)
+	m=$(get mf_timeout)
+	e=$(get enabled)
+	if [ "$w" = "$2" ] && [ "$m" = "$3" ] && [ "$e" = 1 ]; then
 		echo "ok    $1"
 	else
-		echo "FAIL  $1: got '$got', want '$2'"
+		echo "FAIL  $1: wan_interface '$w' (want '$2'), mf_timeout '$m' (want '$3'), enabled '$e'"
 		fails=$((fails + 1))
 	fi
 }
 
-setup wan 0; run; rc=$?
-[ $rc -eq 0 ] || { echo "FAIL  exit $rc"; fails=$((fails + 1)); }
-expect "'wan', no network.wan -> auto" auto
-run; expect "second run keeps auto" auto
+for w in auto wan wan6 ''; do
+	setup "$w" -; run; expect "wan_interface '$w' deleted" - -
+done
+setup - -; run; expect "nothing set: nothing added" - -
 
-setup wan 1; run; expect "'wan', network.wan exists -> unchanged" wan
-run; expect "second run still unchanged" wan
-setup auto 0; run; expect "'auto' unchanged" auto
-setup wan6 0; run; expect "other name unchanged" wan6
-setup - 0; run; expect "option absent stays absent" -
+setup - 10; run; expect "mf_timeout 10 (old default) -> 6" - 6
+run; expect "second run keeps 6" - 6
+setup - 6; run; expect "mf_timeout 6 unchanged" - 6
+setup - 15; run; expect "mf_timeout 15 (user value) unchanged" - 15
+setup - 2; run; expect "mf_timeout 2 (user value) unchanged" - 2
 
-# network.wan of another type does not count as an interface
-setup wan 0
-printf "config device 'wan'\n\toption name 'eth1'\n" >> "$T/etc/network"
-run; expect "'wan' only a device section -> auto" auto
+setup auto 10; run; expect "both migrated in one run" - 6
+cp "$T/etc/zte_roompon" "$T/before"
+run
+if cmp -s "$T/before" "$T/etc/zte_roompon"; then
+	echo "ok    second run leaves the file as it is"
+else
+	echo "FAIL  second run changed the file"
+	fails=$((fails + 1))
+fi
+
+# no config file, or no global section: exits 0, creates nothing
+rm -f "$T/etc/"*
+run
+if [ -e "$T/etc/zte_roompon" ]; then
+	echo "FAIL  config created where there was none"
+	fails=$((fails + 1))
+else
+	echo "ok    no config: nothing created"
+fi
+printf "config other 'x'\n\toption mf_timeout '10'\n" > "$T/etc/zte_roompon"
+cp "$T/etc/zte_roompon" "$T/before"
+run
+if cmp -s "$T/before" "$T/etc/zte_roompon"; then
+	echo "ok    no global section: file unchanged"
+else
+	echo "FAIL  no global section: file changed"
+	fails=$((fails + 1))
+fi
 
 rm -rf "$T"
 echo "$fails failure(s)"

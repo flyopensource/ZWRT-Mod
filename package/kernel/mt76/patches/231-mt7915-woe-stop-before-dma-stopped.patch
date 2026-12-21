@@ -1,0 +1,105 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] mt76: mt7915: woe: hold WOE before the host reports DMA_STOPPED at an L1 SER
+
+mt7915_zte_woe_ser_enter() runs from mt7915_dma_reset(), when the MCU has
+already reset WFDMA. The stall watchdog holds WOE before it asks for an SER
+(222), but an SER from the firmware or by hand has no such protection: with a
+stuck TX ring and WOE still ringing its doorbell, most of them left RX and TX
+of that PCIe function hung on the bench.
+
+Hold WOE before DMA_STOPPED is written, as mt7996 does. Only the hold moves:
+ser_enter() still returns the RX slots, resets the rings and lets WOE run again
+at the same points as before. Holding WOE twice does no harm; the watchdog path
+does it already.
+
+If RESET_DONE does not come, mt7915_dma_reset() is skipped and nothing would
+let WOE run again. Release it there. This must not be ser_exit(): it sets the
+WFDMA TX CPU index to 0, while the WOE and WFDMA rings have not been reset.
+This also ends the hold of a watchdog SER that timed out, without waiting for
+the 10 s limit.
+
+Not run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1680,6 +1680,8 @@ void mt7915_mac_reset_work(struct work_s
+ 	if (mtk_wed_device_active(&dev->mt76.mmio.wed))
+ 		mtk_wed_device_stop(&dev->mt76.mmio.wed);
+ 
++	mt7915_zte_woe_ser_stop(dev);
++
+ 	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_DMA_STOPPED);
+ 
+ 	if (mt7915_wait_reset_state(dev, MT_MCU_CMD_RESET_DONE)) {
+@@ -1690,6 +1692,8 @@ void mt7915_mac_reset_work(struct work_s
+ 
+ 		mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_DMA_INIT);
+ 		mt7915_wait_reset_state(dev, MT_MCU_CMD_RECOVERY_DONE);
++	} else {
++		mt7915_zte_woe_ser_abort(dev);
+ 	}
+ 
+ 	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_RESET_DONE);
+--- a/mt7915/zte_woe.c
++++ b/mt7915/zte_woe.c
+@@ -4027,6 +4027,38 @@ void mt7915_zte_woe_ba_bar(struct mt7915
+ }
+ 
+ /*
++ * L1 SER, before the host reports DMA_STOPPED: only hold WOE, so that it rings
++ * no doorbell while the MCU resets WFDMA. The rings stay as they are until
++ * mt7915_zte_woe_ser_enter(), as the MCU may still fail to reset them.
++ */
++void mt7915_zte_woe_ser_stop(struct mt7915_dev *dev)
++{
++	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
++	u32 i;
++
++	if (!ctx || !READ_ONCE(ctx->active))
++		return;
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++)
++		if (ctx->bands[i].configured)
++			woe_set_ser_mode(i, 1U);
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++)
++		if (ctx->bands[i].configured)
++			mt7915_woe_ser_settle(dev, i);
++}
++
++/*
++ * The MCU did not reset WFDMA: let WOE run again on the untouched rings. Not
++ * mt7915_zte_woe_ser_exit(), which writes TX index 0 and needs reset rings.
++ */
++void mt7915_zte_woe_ser_abort(struct mt7915_dev *dev)
++{
++	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
++
++	if (ctx && READ_ONCE(ctx->active))
++		mt7915_woe_tx_unpark(ctx);
++}
++
++/*
+  * SER recovery hooks, called with NAPI off. WFDMA is stopped by the MCU at an
+  * L1 SER; at a full reset it may still run until mt7915_wfsys_reset(). RX slots
+  * returned in ser_enter are not handed out again before that.
+--- a/mt7915/zte_woe.h
++++ b/mt7915/zte_woe.h
+@@ -68,6 +68,8 @@ void mt7915_zte_woe_ba_bar(struct mt7915
+ 			   struct mt7915_sta *msta,
+ 			   u16 wcid, u8 tid, u16 ssn);
+ 
++void mt7915_zte_woe_ser_stop(struct mt7915_dev *dev);
++void mt7915_zte_woe_ser_abort(struct mt7915_dev *dev);
+ void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev);
+ void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev);
+ void mt7915_zte_woe_ser_exit(struct mt7915_dev *dev);
+@@ -323,6 +325,8 @@ static inline void mt7915_zte_woe_rx_set
+ 	(void)status;
+ 	(void)direct;
+ }
++static inline void mt7915_zte_woe_ser_stop(struct mt7915_dev *dev) { (void)dev; }
++static inline void mt7915_zte_woe_ser_abort(struct mt7915_dev *dev) { (void)dev; }
+ static inline void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev) { (void)dev; }
+ static inline void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev) { (void)dev; }
+ static inline void mt7915_zte_woe_ser_exit(struct mt7915_dev *dev) { (void)dev; }

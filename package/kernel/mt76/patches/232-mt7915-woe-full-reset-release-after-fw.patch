@@ -1,0 +1,39 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] mt76: mt7915: woe: let WOE run only with the firmware up at a full reset
+
+At a full chip reset mt7915_dma_reset() let WOE run again and turned WFDMA TX
+on before the firmware was loaded. The PPU keeps its station entries, so the NPU
+could send frames to WFDMA rings 18/19 of a chip without firmware.
+
+Release WOE after mt7915_mcu_init_firmware(), whether it worked or not, so that
+a failed load does not leave WOE held either. No interface runs yet at that
+point, so the rings are still at index 0. The L1 SER is unchanged.
+
+Found by reading the code. No failure was seen, and no full chip reset of mt7915
+has been run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/mt7915/dma.c
++++ b/mt7915/dma.c
+@@ -670,7 +670,9 @@ int mt7915_dma_reset(struct mt7915_dev *
+ 		mt76_rmw(dev, MT_WFDMA0_EXT0_CFG, MT_WFDMA0_EXT0_RXWB_KEEP,
+ 			 MT_WFDMA0_EXT0_RXWB_KEEP);
+ 
+-	mt7915_zte_woe_ser_exit(dev);
++	/* at a full reset, mt7915_mac_restart() does it with the firmware up */
++	if (!force)
++		mt7915_zte_woe_ser_exit(dev);
+ 	mt7915_dma_enable(dev, !force);
+ 
+ 	return 0;
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1487,6 +1487,7 @@ mt7915_mac_restart(struct mt7915_dev *de
+ 
+ 	/* load firmware */
+ 	ret = mt7915_mcu_init_firmware(dev);
++	mt7915_zte_woe_ser_exit(dev);
+ 	if (ret)
+ 		goto out;
+ 

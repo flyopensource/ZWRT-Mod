@@ -16,10 +16,11 @@
 #
 # up: interface network.pon_mgmt on the 8021q device <pon>.<vid> (device
 # section network.pon_mgmt_dev), proto dhcp (defaultroute 0, peerdns 0) or
-# static; firewall zone pon_mgmt (output ACCEPT, forward REJECT, no
-# forwardings) with input ACCEPT when trusted (ssh, LuCI) and input REJECT
-# otherwise, rules pon_mgmt_dhcp (DHCP renew) and pon_mgmt_ping (echo
-# request); bridge-family nftables table zte_pon_mgmt that drops VID <vid> in
+# static; firewall zone pon_mgmt (input REJECT, output ACCEPT, forward
+# REJECT, no forwardings), rules pon_mgmt_dhcp (DHCP renew) and pon_mgmt_ping
+# (echo request), and when trusted rule pon_mgmt_admin (TCP 22, 80, 443: ssh
+# and LuCI only; the trust comes from an unauthenticated OMCI attribute, so it
+# never opens the whole zone); bridge-family nftables table zte_pon_mgmt that drops VID <vid> in
 # the forward path of every software bridge, so LAN and Wi-Fi clients can
 # neither send into nor receive the management VLAN. <pon>.<vid> takes the
 # PON side's VID frames before br-lan. Frames the NPU bridges in hardware do
@@ -44,8 +45,9 @@ DEVSEC="pon_mgmt_dev"
 ZONE="pon_mgmt"
 RULE_DHCP="pon_mgmt_dhcp"
 RULE_PING="pon_mgmt_ping"
+RULE_ADMIN="pon_mgmt_admin"
 TABLE="zte_pon_mgmt"
-SECTIONS="network.$IFACE network.$DEVSEC firewall.$ZONE firewall.$RULE_DHCP firewall.$RULE_PING"
+SECTIONS="network.$IFACE network.$DEVSEC firewall.$ZONE firewall.$RULE_DHCP firewall.$RULE_PING firewall.$RULE_ADMIN"
 
 CH_network=0
 CH_firewall=0
@@ -169,7 +171,7 @@ fw_sec() {
 }
 
 cmd_up() {
-	local vid="$1" proto="$2" ip="$3" mask="$4" gw="$5" pon dev s input reup=0 mac
+	local vid="$1" proto="$2" ip="$3" mask="$4" gw="$5" pon dev s access reup=0 mac
 
 	valid_vid "$vid" || usage
 	case "$proto" in
@@ -187,8 +189,8 @@ cmd_up() {
 	esac
 	pon="$(pon_ifname)"
 	dev="${pon}.${vid}"
-	input=REJECT
-	[ "${MGMT_TRUST:-}" = "trusted" ] && input=ACCEPT
+	access=none
+	[ "${MGMT_TRUST:-}" = "trusted" ] && access="ssh+LuCI"
 
 	for s in $SECTIONS; do
 		if sec_exists "$s" && ! sec_owned "$s"; then
@@ -258,11 +260,10 @@ cmd_up() {
 	uset firewall "$ZONE.zte_pon_mgmt" 1
 	uset firewall "$ZONE.name" "$ZONE"
 	uset firewall "$ZONE.network" "$IFACE"
-	uset firewall "$ZONE.input" "$input"
+	uset firewall "$ZONE.input" REJECT
 	uset firewall "$ZONE.output" ACCEPT
 	uset firewall "$ZONE.forward" REJECT
 
-	# Needed with input REJECT, harmless with ACCEPT
 	fw_sec "$RULE_DHCP" rule
 	uset firewall "$RULE_DHCP.zte_pon_mgmt" 1
 	uset firewall "$RULE_DHCP.name" Allow-PON-Mgmt-DHCP
@@ -281,11 +282,26 @@ cmd_up() {
 	uset firewall "$RULE_PING.family" ipv4
 	uset firewall "$RULE_PING.target" ACCEPT
 
+	if [ "$access" = none ]; then
+		sec_owned "firewall.$RULE_ADMIN" && {
+			uci -q delete "firewall.$RULE_ADMIN"
+			CH_firewall=1
+		}
+	else
+		fw_sec "$RULE_ADMIN" rule
+		uset firewall "$RULE_ADMIN.zte_pon_mgmt" 1
+		uset firewall "$RULE_ADMIN.name" Allow-PON-Mgmt-Admin
+		uset firewall "$RULE_ADMIN.src" "$ZONE"
+		uset firewall "$RULE_ADMIN.proto" tcp
+		uset firewall "$RULE_ADMIN.dest_port" "22 80 443"
+		uset firewall "$RULE_ADMIN.target" ACCEPT
+	fi
+
 	if [ "$CH_network" -eq 1 ] || [ "$CH_firewall" -eq 1 ]; then
 		if [ "$proto" = "static" ]; then
-			log notice "management VLAN $vid on $dev: static $ip/$mask, input $input"
+			log notice "management VLAN $vid on $dev: static $ip/$mask, admin access $access"
 		else
-			log notice "management VLAN $vid on $dev: dhcp, input $input"
+			log notice "management VLAN $vid on $dev: dhcp, admin access $access"
 		fi
 	fi
 	commit_and_reload

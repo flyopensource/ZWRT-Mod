@@ -320,6 +320,15 @@ def ubus(method, args=None, tmo=30):
     return r.returncode, (json.loads(out) if out else None), r.stderr.strip()
 
 
+def ubus_raw(method, args=None, tmo=30):
+    """ubus call stdout as printed (duplicate keys visible)."""
+    cmd = q(os.path.join(QROOT, "bin/ubus"), "-s", SOCK, "-t", str(tmo), "call",
+            "zte.roompon", method)
+    if args is not None:
+        cmd.append(json.dumps(args))
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=tmo + 10).stdout
+
+
 def ubus_async(method, args, result):
     result["r"] = ubus(method, args)
 
@@ -692,25 +701,46 @@ def main():
     c.settimeout(1.0)
     try:
         back = c.recv(64)
+        how = "eof" if back == b"" else "data"
     except socket.timeout:
-        back = b""
+        back, how = b"", "timeout"
+    check(how == "timeout", "no ack is sent for event 30, connection kept open: %s %r" %
+          (how, back[:16]))
+    # the same connection still takes a frame (TX reason, checked below)
+    try:
+        c.sendall(frame(2, bytes.fromhex(SLAVE_MAC) + struct.pack(">I", 30) +
+                        cjson_print(ap_pon("TRANSMIT_OPTICAL_POWER", "-4.50", "-4.00-0.00"))))
+        sent2 = True
+    except OSError:
+        sent2 = False
+    time.sleep(0.5)
     c.close()
-    check(back == b"", "no ack is sent for event 30: %r" % back[:16])
+    check(sent2, "second event 30 written on the same connection")
     rc, info, _ = uinfo()
     up = info.get("uplink_pon", {})
     hist = info.get("alarms", [])
-    check(rc == 0 and hist and hist[-1].get("event") == 30 and
-          hist[-1].get("eventName") == "AP_UPLINK_PON_EXCEPTION" and
-          hist[-1].get("parameters", {}).get("power") == "-23.10" and
-          len(hist) == min(nhist + 1, 32),
+    check(rc == 0 and len(hist) >= 2 and
+          all(h.get("event") == 30 and h.get("eventName") == "AP_UPLINK_PON_EXCEPTION"
+              for h in hist[-2:]) and
+          [h.get("parameters", {}).get("power") for h in hist[-2:]] == ["-23.10", "-4.50"] and
+          len(hist) == min(nhist + 2, 32),
           "event 30 AP_UPLINK_PON_EXCEPTION goes to history raw")
     r = up.get("RECEIVE_OPTICAL_POWER", {})
     check(r.get("power") == "-23.10" and r.get("threshold") == "-22.00-0.00" and
           r.get("reason") == "RECEIVE_OPTICAL_POWER" and r.get("count") == 1 and r.get("time"),
           "uplink_pon.RECEIVE_OPTICAL_POWER keeps power, threshold, time, count 1: %s" % up)
     check(info.get("alarms_active") == [], "AP_UPLINK_PON_EXCEPTION is not active (stock has no clear)")
-    check(slave_entry(SLAVE_MAC17).get("uplink_pon") == 1, "list shows uplink_pon 1")
-    send_event(30, cjson_print(ap_pon("TRANSMIT_OPTICAL_POWER", "-4.50", "-4.00-0.00")))
+    tx = up.get("TRANSMIT_OPTICAL_POWER", {})
+    check(tx.get("count") == 1 and tx.get("power") == "-4.50",
+          "second frame on the same connection handled: %s" % tx)
+    ent = slave_entry(SLAVE_MAC17)
+    check(ent.get("uplink_pon") == 2 and
+          ent.get("uplink_pon_time", 0) >= r.get("time", 1 << 62),
+          "list shows uplink_pon 2 and the newest time: %s" % ent)
+    raw = ubus_raw("info", {"mac": SLAVE_MAC17})
+    check(raw.count('"uplink_pon"') == 1 and raw.count('"alarms_active"') == 1 and
+          '"uplink_pon_time"' not in raw,
+          "info: uplink_pon and alarms_active once each (no list counts)")
     send_event(30, cjson_print(ap_pon("RECEIVE_OPTICAL_POWER", "-40.00")))
     rc, info, _ = uinfo()
     up = info.get("uplink_pon", {})
@@ -1323,6 +1353,32 @@ def wan_cap_tests(restart_with, srv):
     time.sleep(12)          # longer than the old 10 s WAN poll
     check(not [e for e in srv.events[n0:] if e[1] == 5],
           "no further event 5 while the slave stays registered")
+
+    # 21. a BR0 report inside the 10 s push window is pushed when the window
+    # ends, not dropped (G1615 reports again once its LAN route is back and
+    # its LED stays off until pushed); more reports meanwhile add nothing
+    n0 = len(srv.events)
+    post_json(br0_msg(SLAVE_IP, SLAVE_MAC))
+    srv.wait(n0 + 4, tmo=4)
+    t0 = time.time()
+    check([e[1] for e in srv.events[n0:]] == [11, 5, 13, 14],
+          "BR0 after the window: pushes at once: %s" % [e[1] for e in srv.events[n0:]])
+    time.sleep(4)
+    n1 = len(srv.events)
+    post_json(br0_msg(SLAVE_IP, SLAVE_MAC))
+    time.sleep(1)
+    post_json(br0_msg(SLAVE_IP, SLAVE_MAC))
+    time.sleep(0.5)
+    check(not [e for e in srv.events[n1:] if e[1] == 5],
+          "BR0 inside the window: no push right away")
+    body = srv.wait_ev(5, n1, tmo=10)
+    dt = time.time() - t0
+    check(body == LED_ON and 8.5 <= dt <= 12,
+          "BR0 inside the window: LED on pushed when it ends (%.1f s after the last push)" % dt)
+    time.sleep(2.5)
+    led = [e for e in srv.events[n1:] if e[1] == 5]
+    check(len(led) == 1 and [e[1] for e in srv.events[n1:]] == [11, 5, 13, 14],
+          "two reports in the window: one deferred push: %s" % [e[1] for e in srv.events[n1:]])
 
 
 try:

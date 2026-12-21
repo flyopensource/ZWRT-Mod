@@ -1677,9 +1677,21 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 				}
 			}
 			state_save();
-			/* Stock runs the pushes per report; rate-limit to 10 s. */
-			if (fresh || time(NULL) - s->last_push >= 10)
-				uloop_timeout_set(&s->reg_timer, 300);
+			/*
+			 * Stock runs the pushes per report; rate-limit to 10 s.
+			 * A report inside the window is pushed when it ends, not
+			 * dropped: the G1615 reports again once its LAN route is
+			 * back, and its WAN LED stays off until it is pushed.
+			 */
+			{
+				time_t el = time(NULL) - s->last_push;
+
+				if (fresh || el < 0 || el >= 10)
+					uloop_timeout_set(&s->reg_timer, 300);
+				else if (!s->reg_timer.pending)
+					uloop_timeout_set(&s->reg_timer,
+							  (int)(10 - el) * 1000 + 300);
+			}
 		}
 		/* Stock answer has no rpcMethod (AV5 0x21dc0). */
 		resp = json_object_new_object();
@@ -2637,7 +2649,8 @@ static void poll_timer_cb(struct uloop_timeout *t)
 /* ------------------------------------------------------------------ */
 /* ubus                                                                */
 
-static void add_slave_summary(struct rp_slave *s)
+/* counts: list only; info carries alarms_active and uplink_pon in full. */
+static void add_slave_summary(struct rp_slave *s, bool counts)
 {
 	char mac[18], ip[INET_ADDRSTRLEN];
 	time_t now = time(NULL);
@@ -2668,8 +2681,25 @@ static void add_slave_summary(struct rp_slave *s)
 	}
 	blobmsg_add_u8(&bb, "mf", slave_supports(s, RP_EV_MF_CMDREQ));
 	blobmsg_add_u8(&bb, "zscp", slave_supports(s, RP_EV_ZSCP_OPEREQ));
+	if (!counts)
+		return;
 	blobmsg_add_u32(&bb, "alarms_active", (uint32_t)json_object_object_length(s->alarms_active));
 	blobmsg_add_u32(&bb, "uplink_pon", (uint32_t)json_object_object_length(s->uplink_pon));
+	/* uplink_pon is the last exception seen per reason, never cleared */
+	{
+		int64_t last = 0;
+
+		json_object_object_foreach(s->uplink_pon, k, v) {
+			json_object *t;
+
+			(void)k;
+			if (json_object_object_get_ex(v, "time", &t) &&
+			    json_object_get_int64(t) > last)
+				last = json_object_get_int64(t);
+		}
+		if (last > 0)
+			blobmsg_add_u64(&bb, "uplink_pon_time", (uint64_t)last);
+	}
 }
 
 enum { A_MAC, A_CMD, A_PARAMS, A_PATH, A_AUTOREBOOT, A_EVENT, A_HEX, A_STATE,
@@ -2748,7 +2778,7 @@ static int u_list(struct ubus_context *ctx, struct ubus_object *obj,
 	a = blobmsg_open_array(&bb, "slaves");
 	list_for_each_entry(s, &slaves, list) {
 		t = blobmsg_open_table(&bb, NULL);
-		add_slave_summary(s);
+		add_slave_summary(s, true);
 		blobmsg_close_table(&bb, t);
 	}
 	blobmsg_close_array(&bb, a);
@@ -2769,7 +2799,7 @@ static int u_info(struct ubus_context *ctx, struct ubus_object *obj,
 	if (!s)
 		return UBUS_STATUS_NOT_FOUND;
 	blob_buf_init(&bb, 0);
-	add_slave_summary(s);
+	add_slave_summary(s, false);
 	if (slave_region(s) >= 0)
 		blobmsg_add_u32(&bb, "region_code", (uint32_t)slave_region(s));
 	if (s->br0)

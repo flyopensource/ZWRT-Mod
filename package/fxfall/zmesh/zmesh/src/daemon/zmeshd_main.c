@@ -232,6 +232,12 @@ struct zmeshd_state {
 	char                       run_dir[160];
 	uint32_t                   conf_gen;
 	bool                       fttr_master;
+	/*
+	 * Mesh off, zmeshd runs only for modules that manage devices on their
+	 * own sockets (--mgmt-only): no 1905 L2/UDP, no datapath, no local
+	 * hostapd, no Renew; IPC and module poll entries only.
+	 */
+	bool                       mgmt_only;
 };
 
 static void on_signal(int sig)
@@ -433,6 +439,8 @@ static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
 
 	if (json_get_bool(buf, "fttr_master", &bv))
 		st->fttr_master = bv;
+	if (json_get_bool(buf, "mgmt_only", &bv) && bv)
+		st->mgmt_only = true;
 	if (json_get_bool(buf, "smart_connect", &bv))
 		st->roam_cfg.smart_connect = bv;
 	if (json_get_bool(buf, "mlo_enable", &bv))
@@ -1998,7 +2006,10 @@ static void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *h
 	host->run_dir = st->run_dir;
 	host->conf_gen = st->conf_gen;
 	host->fttr_master = st->fttr_master;
-	host->mesh_enabled = true;
+	host->mgmt_only = st->mgmt_only;
+	host->mesh_enabled = !st->mgmt_only;
+	if (st->mgmt_only)
+		host->is_controller = false;
 }
 
 /* ---- L0 Datapath Callbacks ---- */
@@ -4848,6 +4859,19 @@ static void handle_rpc(struct zmeshd_state *st, const char *req, char *resp, siz
 		return;
 	}
 
+	/*
+	 * Management-only (Mesh off): the daemon serves its modules only. Mesh
+	 * calls get -32002, so callers (LuCI, the WPS button) see Mesh as not
+	 * running rather than an empty controller.
+	 */
+	if (st->mgmt_only && strcmp(method, "zmesh.mod.call") != 0 &&
+	    strcmp(method, "zmesh.modules.list") != 0) {
+		(void)snprintf(resp, resp_sz,
+			       "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32002,"
+			       "\"message\":\"management-only mode (Mesh off)\"}}\n");
+		return;
+	}
+
 	if (strcmp(method, "zmesh.status") == 0 || strcmp(method, "zmesh.dashboard") == 0) {
 		rpc_handle_status(st, resp, resp_sz);
 		return;
@@ -5032,6 +5056,7 @@ static void print_usage(const char *prog)
 		"  --wps-gate            WSC M2 only for enrolled agents or in the pairing window\n"
 		"  --trusted-port <if>   Bridge port whose agents enroll without pairing (max 4)\n"
 		"  --enroll-file <path>  Persistent list of enrolled agent AL MACs\n"
+		"  --mgmt-only           Mesh off: only IPC and module device management\n"
 		"  --dump-modules        Print loaded modules & profiles JSON and exit\n",
 		prog, ZMESH_DEFAULT_SOCK_PATH, ZMESH_DEFAULT_CONF_PATH,
 		ZMESH_DEFAULT_MOD_DIR, ZMESH_DEFAULT_PROFILE_DIR, ZMESH_DEFAULT_HOOK_DIR);
@@ -5048,6 +5073,48 @@ static void set_run_dir(struct zmeshd_state *st)
 		*slash = '\0';
 	else
 		(void)snprintf(st->run_dir, sizeof(st->run_dir), "/var/run/zmesh");
+}
+
+/*
+ * Management-only loop (Mesh off): the IPC socket and the module poll
+ * entries, nothing that talks 1905 or touches Wi-Fi. Module timers run
+ * from on_pollfds; on_tick is not called (no node table to work on).
+ */
+static void run_mgmt_only(struct zmeshd_state *st, int lfd)
+{
+	fprintf(stderr, "zmeshd: management-only mode (Mesh off): no 1905, no Wi-Fi\n");
+	while (!g_stop) {
+		struct pollfd pfds[1U + ZMESHD_IR_MAX_MOD_PFDS];
+		struct zmesh_mod_host_api host;
+		size_t mcnt, i;
+		int tmo = 500, prc;
+
+		if (g_reload) {
+			g_reload = 0;
+			(void)load_json_config(st, st->conf_path);
+			st->conf_gen++;
+		}
+		pfds[0].fd = lfd;
+		pfds[0].events = POLLIN;
+		pfds[0].revents = 0;
+		mcnt = zmeshd_ir_fill_pollfds(&st->ir, pfds + 1, ZMESHD_IR_MAX_MOD_PFDS, &tmo);
+		if (tmo < 0 || tmo > 500)
+			tmo = 500;
+		prc = poll(pfds, (nfds_t)(1U + mcnt), tmo);
+		if (prc <= 0)
+			for (i = 0U; i < 1U + mcnt; ++i)
+				pfds[i].revents = 0;
+		build_host_api(st, &host);
+		zmeshd_ir_dispatch_pollfds(&st->ir, &host, pfds + 1, mcnt);
+		if (pfds[0].revents & POLLIN) {
+			int cfd = accept(lfd, NULL, NULL);
+
+			if (cfd >= 0) {
+				serve_client(st, cfd);
+				(void)close(cfd);
+			}
+		}
+	}
 }
 
 static struct zmeshd_state *zmeshd_state_alloc(void)
@@ -5196,6 +5263,8 @@ int main(int argc, char **argv)
 				st->role = ZMESH_ROLE_CONTROLLER;
 		} else if (strcmp(argv[i], "--dump-modules") == 0)
 			dump_only = true;
+		else if (strcmp(argv[i], "--mgmt-only") == 0)
+			st->mgmt_only = true;
 		else {
 			print_usage(argv[0]);
 			zmeshd_state_free(st);
@@ -5223,6 +5292,28 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
+	signal(SIGINT, on_signal);
+	signal(SIGTERM, on_signal);
+	signal(SIGHUP, on_signal);
+	signal(SIGPIPE, SIG_IGN);
+
+	if (st->mgmt_only) {
+		/* sockets stay closed (-1); only the fields are set */
+		zmeshd_net_init(&st->net, st->bridge, st->udp_port);
+		lfd = open_ipc_socket(st->sock_path);
+		if (lfd < 0) {
+			fprintf(stderr, "zmeshd: failed to bind %s: %s\n", st->sock_path,
+				strerror(errno));
+			zmeshd_state_free(st);
+			return 1;
+		}
+		run_mgmt_only(st, lfd);
+		(void)close(lfd);
+		(void)unlink(st->sock_path);
+		zmeshd_state_free(st);
+		return 0;
+	}
+
 	zmeshd_load_cluster_ft_state(st);
 	zmeshd_reconcile_ft_state(st, st->boot_ms);
 	(void)snprintf(st->dp.bridge, sizeof(st->dp.bridge), "%s", st->bridge);
@@ -5230,11 +5321,6 @@ int main(int argc, char **argv)
 	zmeshd_net_init(&st->net, st->bridge, st->udp_port);
 	(void)zmeshd_net_open(&st->net, extra_ets, extra_cnt);
 	(void)zmeshd_datapath_open(&st->dp, &st->net);
-
-	signal(SIGINT, on_signal);
-	signal(SIGTERM, on_signal);
-	signal(SIGHUP, on_signal);
-	signal(SIGPIPE, SIG_IGN);
 
 	lfd = open_ipc_socket(st->sock_path);
 	if (lfd < 0) {
@@ -5508,6 +5594,7 @@ static void zmeshd_no_main_keep_refs(void)
 	(void)serve_client;
 	(void)print_usage;
 	(void)set_run_dir;
+	(void)run_mgmt_only;
 	(void)zmeshd_load_cluster_ft_state;
 	(void)zmeshd_reconcile_11k_neighbors;
 	(void)zmeshd_run_roam_arbitrator_tick;

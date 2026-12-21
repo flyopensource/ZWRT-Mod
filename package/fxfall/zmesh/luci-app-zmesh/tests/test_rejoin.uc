@@ -1,6 +1,7 @@
 'use strict';
 /*
- * Host harness for luci.zmesh rejoin / save_quick after an FTTR unbind.
+ * Host harness for luci.zmesh rejoin / save_quick after an FTTR unbind,
+ * and the local unbind of a unit that is no FTTR slave.
  * Run by tests/test_rejoin.sh inside a private mount namespace whose
  * /etc/config is a scratch copy; system() is recorded, not executed.
  *
@@ -17,6 +18,8 @@ const kase = ARGV[1];
 let r;
 if (kase == 'rejoin')
 	r = m.rejoin.call({ args: {} });
+else if (kase == 'unbind')
+	r = m.mesh_action.call({ args: { payload: { cmd: 'unbind' } } });
 else
 	r = m.save_quick.call({ args: { payload: json(ARGV[2]) } });
 
@@ -32,5 +35,6 @@ print(sprintf('%J\n', {
 	unbound_role: g.unbound_role,
 	controller_id: g.controller_id,
 	agent_started: length(filter(global.calls, (x) => index(x, '/etc/init.d/zmesh-agent start') >= 0)) > 0,
+	wifi_default_names: length(filter(global.calls, (x) => index(x, '/usr/libexec/zmesh/wifi-default-names') >= 0)) > 0,
 	zmeshd_restarted: length(filter(global.calls, (x) => index(x, '/etc/init.d/zmeshd restart') >= 0)) > 0
 }));

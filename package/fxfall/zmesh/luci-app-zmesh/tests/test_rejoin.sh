@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # Host test: lifting an FTTR unbind (rejoin, quick setup Mesh off->on) makes
-# an unbound agent an agent again; other units keep their role.
+# an unbound agent an agent again; other units keep their role. The local
+# unbind of a wired agent gives its APs the default Wi-Fi names.
 #
 #   UCODE=/path/to/ucode [UCODE_LIB=/path/to/lib] sh tests/test_rejoin.sh
 #
@@ -104,6 +105,28 @@ want q2 '"agent_started": false'
 # 8. Off->on without an unbind: payload role as before
 run q3 enabled=0 role=controller onboard_state=standalone -- quick "$Q"
 want q3 '"role": "controller"'
+
+# 9. Local unbind of a wired (not FTTR) agent: default Wi-Fi names, then controller
+run u1 enabled=1 role=agent onboard_state=bound controller_id=02:00:00:00:00:01 -- unbind
+want u1 '"ok": true'
+want u1 '"role": "controller"'
+want u1 '"onboard_state": "standalone"'
+want u1 '"wifi_default_names": true'
+want u1 '"zmeshd_restarted": true'
+
+# 10. Local "unbind" on a controller: its own Wi-Fi names stay
+run u2 enabled=1 role=controller onboard_state=standalone -- unbind
+want u2 '"ok": true'
+want u2 '"wifi_default_names": false'
+
+# 11. Mesh off, not an FTTR slave: refused as before, nothing renamed
+run u3 enabled=0 role=agent onboard_state=bound -- unbind
+want u3 '"ok": false'
+want u3 '"wifi_default_names": false'
+
+# 12. Rejoin and quick setup never rename
+want r1 '"wifi_default_names": false'
+want q1 '"wifi_default_names": false'
 
 if [ "$fails" -ne 0 ]; then
 	echo "$fails check(s) FAILED"

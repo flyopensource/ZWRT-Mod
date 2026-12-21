@@ -280,8 +280,16 @@ resolve_wan_dev() {
 	cfg_dev="$(uci -q get zte_iptv.main.wan_dev 2>/dev/null || true)"
 	if [ -n "${cfg_dev}" ] && [ "${cfg_dev}" != "auto" ]; then
 		cfg_dev="${cfg_dev%%.*}"
-		printf '%s' "${cfg_dev}"
-		return 0
+		# Goes into netdev names, the nft rules and sysfs paths
+		case "${cfg_dev}" in
+		''|*[!A-Za-z0-9_-]*)
+			logger -t zte-iptv -p daemon.err "zte_iptv.main.wan_dev '${cfg_dev}' is not a device name, using auto" 2>/dev/null || true
+			;;
+		*)
+			printf '%s' "${cfg_dev}"
+			return 0
+			;;
+		esac
 	fi
 	pon_dev="$(find_pon_netdev 2>/dev/null || true)"
 	if [ -n "${pon_dev}" ]; then

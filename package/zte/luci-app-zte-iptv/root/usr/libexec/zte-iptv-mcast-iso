@@ -34,6 +34,14 @@ log() {
 	logger -t "$TAG" -p "daemon.$1" "$2" 2>/dev/null || true
 }
 
+# A netdev name that is safe inside the nft script and the sysfs paths
+valid_ifname() {
+	case "$1" in
+	''|.|..|*[!A-Za-z0-9_.-]*) return 1 ;;
+	esac
+	[ "${#1}" -le 15 ]
+}
+
 # "uc_dev mc_dev" when br-iptv carries both VLAN ports, else nothing
 collect_pair() {
 	local uc mc ports
@@ -41,6 +49,10 @@ collect_pair() {
 	uc="$(uci -q get "network.${UC_SEC}.name")"
 	mc="$(uci -q get "network.${MC_SEC}.name")"
 	[ -n "$uc" ] && [ -n "$mc" ] && [ "$uc" != "$mc" ] || return 0
+	if ! valid_ifname "$uc" || ! valid_ifname "$mc"; then
+		log err "${BR}: invalid port name in network.${UC_SEC} / network.${MC_SEC}, not isolating"
+		return 0
+	fi
 	ports=" $(uci -q get network.zte_iptv_br.ports) "
 	case "$ports" in
 	*" $uc "*) ;;

@@ -313,6 +313,14 @@ return view.extend({
 		o.default = '1053';
 		o.depends('override_enable', '1');
 
+		o = s.taboption('dns', form.ListValue, 'dns_ipv6', _('IPv6 DNS 解析 (Mihomo)'),
+			_('控制生成的 Mihomo DNS 配置是否返回 AAAA 记录，不改变 IPv6 流量支持。关闭后，仅有 AAAA 记录的域名可能无法解析；IPv6 Fake-IP 地址池仅在同时开启 IPv6 流量支持与 IPv6 DNS 解析时生成（若关闭 IPv6 流量支持但强制启用 IPv6 DNS 解析，仅 Fake-IP Filter 命中域名返回真实 AAAA 记录）。'));
+		o.value('inherit', _('跟随 IPv6 流量设置（默认）'));
+		o.value('1', _('启用'));
+		o.value('0', _('禁用'));
+		o.default = 'inherit';
+		o.depends('override_enable', '1');
+
 		o = s.taboption('dns', form.DynamicList, 'cn_dns', _('本地递归 DNS 服务器'),
 			_('用于解析本地及直连域名的低延迟上游 DNS。'));
 		o.placeholder = '223.5.5.5';

@@ -677,6 +677,15 @@ static int open_nonblock_ubus_conn(const struct zmesh_node_cred *cred, bool *con
 		sin6.sin6_port = htons(cred->port ? cred->port : 80U);
 		if (inet_pton(AF_INET6, ip6, &sin6.sin6_addr) != 1)
 			return -1;
+		if (IN6_IS_ADDR_LOOPBACK(&sin6.sin6_addr) ||
+		    IN6_IS_ADDR_UNSPECIFIED(&sin6.sin6_addr) ||
+		    IN6_IS_ADDR_MULTICAST(&sin6.sin6_addr))
+			return -1;
+		if (IN6_IS_ADDR_V4MAPPED(&sin6.sin6_addr)) {
+			uint8_t o0 = sin6.sin6_addr.s6_addr[12];
+			if (o0 == 0U || o0 == 127U || o0 >= 224U)
+				return -1;
+		}
 		if (IN6_IS_ADDR_LINKLOCAL(&sin6.sin6_addr))
 			sin6.sin6_scope_id = if_nametoindex(scope_if);
 
@@ -704,6 +713,11 @@ static int open_nonblock_ubus_conn(const struct zmesh_node_cred *cred, bool *con
 		sin.sin_port = htons(cred->port ? cred->port : 80U);
 		if (inet_pton(AF_INET, cred->host, &sin.sin_addr) != 1)
 			return -1;
+		{
+			uint8_t o0 = (uint8_t)(ntohl(sin.sin_addr.s_addr) >> 24);
+			if (o0 == 0U || o0 == 127U || o0 >= 224U)
+				return -1;
+		}
 
 		fd = socket(AF_INET, SOCK_STREAM, 0);
 		if (fd < 0)
@@ -2137,9 +2151,17 @@ static int check_http_complete(char *buf, size_t len, bool eof_seen,
 		if (i == 0U || buf[i - 1U] == '\n') {
 			if (strncasecmp(buf + i, "Content-Length:", 15U) == 0) {
 				const char *v = buf + i + 15U;
+				char *ep = NULL;
+				unsigned long cl_ul;
 				while (v < hdr_end && (*v == ' ' || *v == '\t'))
 					v++;
-				clen = (size_t)strtoul(v, NULL, 10);
+				if (v >= hdr_end || !isdigit((unsigned char)*v))
+					return -1;
+				errno = 0;
+				cl_ul = strtoul(v, &ep, 10);
+				if (ep == v || errno == ERANGE || cl_ul > (unsigned long)OWRT_RX_CAP)
+					return -1;
+				clen = (size_t)cl_ul;
 				has_clen = true;
 			} else if (i + 18U < hdr_len &&
 				   strncasecmp(buf + i, "Transfer-Encoding:", 18U) == 0) {
@@ -2177,8 +2199,11 @@ static int check_http_complete(char *buf, size_t len, bool eof_seen,
 			}
 			if (!crlf)
 				break;
+			if (!isxdigit((unsigned char)*scan))
+				return -1;
+			errno = 0;
 			csz = strtoul(scan, &ep, 16);
-			if (ep == scan)
+			if (ep == scan || errno == ERANGE || csz > (unsigned long)OWRT_RX_CAP)
 				return -1;
 			scan = crlf + 2;
 			if (csz == 0UL) {
@@ -2187,7 +2212,7 @@ static int check_http_complete(char *buf, size_t len, bool eof_seen,
 				break;
 			}
 			avail = (size_t)(end - scan);
-			if (avail < (size_t)csz + 2U)
+			if (avail < 2U || (size_t)csz > avail - 2U)
 				break;
 			scan += (size_t)csz + 2U;
 		}
@@ -2200,19 +2225,27 @@ static int check_http_complete(char *buf, size_t len, bool eof_seen,
 			const char *src = hdr_end;
 			while (src < end) {
 				const char *crlf = NULL;
+				char *ep = NULL;
 				unsigned long csz;
+				size_t rem_c;
 				for (const char *q = src; q + 1 < end; ++q) {
 					if (q[0] == '\r' && q[1] == '\n') {
 						crlf = q;
 						break;
 					}
 				}
-				if (!crlf)
-					break;
-				csz = strtoul(src, NULL, 16);
+				if (!crlf || !isxdigit((unsigned char)*src))
+					return -1;
+				errno = 0;
+				csz = strtoul(src, &ep, 16);
+				if (ep == src || errno == ERANGE || csz > (unsigned long)OWRT_RX_CAP)
+					return -1;
 				src = crlf + 2;
 				if (csz == 0UL)
 					break;
+				rem_c = (size_t)(end - src);
+				if (rem_c < 2U || (size_t)csz > rem_c - 2U)
+					return -1;
 				if (dst != src)
 					memmove(dst, src, (size_t)csz);
 				dst += (size_t)csz;
@@ -2793,13 +2826,8 @@ static void drive_peer(const struct zmesh_mod_host_api *host, struct zmesh_node_
 	p->is_real_host = (strncmp(cred.host, "twin:", 5U) != 0 &&
 			   strncmp(cred.host, "unix:", 5U) != 0);
 
-	if (!cred.has_explicit && !cred.password[0] && strcmp(nd->vendor, "QWRT") == 0) {
-		/* Zero-config QWRT factory default login (single-shot; locked on first failure per FG-ZIR-08) */
-		(void)snprintf(cred.password, sizeof(cred.password), "password");
-		p->used_default_pass = true;
-	} else if (cred.has_explicit) {
+	if (cred.has_explicit)
 		p->used_default_pass = false;
-	}
 
 	if (p->addr_tier == 1U && p->arp_ip[0] &&
 	    strncmp(cred.host, "twin:", 5U) != 0 && strncmp(cred.host, "unix:", 5U) != 0) {
@@ -2851,8 +2879,8 @@ static void drive_peer(const struct zmesh_mod_host_api *host, struct zmesh_node_
 			      p->pending_act || p->pending_reboot || !p->board_done;
 		bool poll_due = (p->last_poll_ms == 0ULL) ||
 				(host->now_ms - p->last_poll_ms >= OWRT_POLL_PERIOD_MS);
-		/* Initiate login for explicit credentials, adopting nodes, or QWRT zero-config */
-		if ((urgent || poll_due) && (cred.has_explicit || p->used_default_pass ||
+		/* Initiate login only for explicit credentials, active sessions, or admin-triggered adoption */
+		if ((urgent || poll_due) && (cred.has_explicit ||
 					     p->sid[0] ||
 					     strcmp(nd->tx_status, "adopting") == 0)) {
 			enum owrt_rpc_step stp = pick_next_step(p, OWRT_STEP_IDLE);

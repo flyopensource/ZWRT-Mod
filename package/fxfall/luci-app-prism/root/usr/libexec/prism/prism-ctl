@@ -918,6 +918,7 @@ load_uci_cfg() {
 	config_get CFG_MODE config mode "rule"
 	config_get CFG_LOG_LEVEL config log_level "warning"
 	config_get CFG_IPV6 config ipv6 "1"
+	config_get CFG_DNS_V6 config dns_ipv6 "inherit"
 	config_get CFG_CORE_MODE config core_mode "github"
 	config_get CFG_MIHOMO_CORE_PATH config core_path "/etc/prism/core/mihomo"
 	config_get CFG_SINGBOX_CORE_PATH config singbox_core_path "/etc/prism/core/sing-box"
@@ -1649,6 +1650,187 @@ append_yaml_list_item() {
 	YAML_LIST_CNT=$((YAML_LIST_CNT + 1))
 }
 
+append_yaml_fakeip_filter_item() {
+	local v="${1:-}" out="${2:-$YAML_OUT_TARGET}" vl=""
+	[ -n "$v" ] || return 0
+	vl="$(printf '%s' "$v" | tr 'A-Z' 'a-z')"
+	case "$YAML_FAKEIP_SEEN" in
+		*"
+${vl}
+"*) return 0 ;;
+	esac
+	YAML_FAKEIP_SEEN="${YAML_FAKEIP_SEEN}${vl}
+"
+	append_yaml_list_item "$v" "$out"
+}
+
+# Return local DNS patterns that a single active local dnsmasq instance serves
+# authoritatively on 127.0.0.1:53 without risking a loopback forwarding cycle.
+collect_mihomo_local_dns_names() {
+	[ "$CFG_DNS_HIJACK" = "1" ] || return 0
+	# Do not query 127.0.0.1:53 when Mihomo owns port 53 or output_dns intercepts it.
+	[ "$CFG_LOCAL_DNS_HIJACK" != "1" ] && [ "$CFG_DNS_PORT" != "53" ] || return 0
+
+	(
+		_dm_cnt=0
+		_dm_sec=""
+		_dm_disabled=0
+		_dm_port=""
+		_has_listen=0
+		_listen_lo=0
+		_has_iface=0
+		_iface_lo=0
+		_notiface_lo=0
+		_loop_upstream=0
+		_raw_locals=""
+		_raw_domains=""
+
+		_prism_each_opt_or_list() {
+			local _sec="$1" _opt="$2" _cb="$3" _len="" _val=""
+			config_get _len "$_sec" "${_opt}_LENGTH"
+			if [ -n "$_len" ]; then
+				config_list_foreach "$_sec" "$_opt" "$_cb"
+			else
+				config_get _val "$_sec" "$_opt"
+				if [ -n "$_val" ]; then
+					"$_cb" "$_val"
+				fi
+			fi
+		}
+
+		_prism_cb_listen() {
+			_has_listen=1
+			if [ "$1" = "127.0.0.1" ]; then
+				_listen_lo=1
+			fi
+		}
+
+		_prism_cb_iface() {
+			_has_iface=1
+			case "$1" in
+				lo|loopback) _iface_lo=1 ;;
+			esac
+		}
+
+		_prism_cb_notiface() {
+			case "$1" in
+				lo|loopback) _notiface_lo=1 ;;
+			esac
+		}
+
+		_prism_cb_server() {
+			local _srv="$1"
+			case "$_srv" in
+				*/*) _srv="${_srv##*/}" ;;
+			esac
+			_srv="${_srv%%@*}"
+			case "$_srv" in
+				"127.0.0.1#${CFG_DNS_PORT}"|"::1#${CFG_DNS_PORT}"|"localhost#${CFG_DNS_PORT}")
+					_loop_upstream=1 ;;
+			esac
+		}
+
+		_prism_cb_local() {
+			_raw_locals="${_raw_locals}${1}
+"
+		}
+
+		_prism_cb_dnsmasq() {
+			_dm_cnt=$((_dm_cnt + 1))
+			_dm_sec="$1"
+		}
+
+		_prism_cb_domain() {
+			local _sec="$1" _names="" _ip="" _n=""
+			config_get _names "$_sec" name
+			config_get _ip "$_sec" ip
+			[ -n "$_names" ] && [ -n "$_ip" ] || return 0
+			for _n in $_names; do
+				_raw_domains="${_raw_domains}${_n}
+"
+			done
+		}
+
+		config_load dhcp 2>/dev/null || exit 0
+		config_foreach _prism_cb_dnsmasq dnsmasq
+		[ "$_dm_cnt" -eq 1 ] && [ -n "$_dm_sec" ] || exit 0
+
+		config_get_bool _dm_disabled "$_dm_sec" disabled 0
+		[ "$_dm_disabled" -eq 0 ] || exit 0
+
+		config_get _dm_port "$_dm_sec" port
+		[ -z "$_dm_port" ] || [ "$_dm_port" = "53" ] || exit 0
+
+		_prism_each_opt_or_list "$_dm_sec" listen_address _prism_cb_listen
+		[ "$_has_listen" -eq 0 ] || [ "$_listen_lo" -eq 1 ] || exit 0
+
+		_prism_each_opt_or_list "$_dm_sec" interface _prism_cb_iface
+		[ "$_has_iface" -eq 0 ] || [ "$_iface_lo" -eq 1 ] || exit 0
+
+		_prism_each_opt_or_list "$_dm_sec" notinterface _prism_cb_notiface
+		[ "$_notiface_lo" -eq 0 ] || exit 0
+
+		_prism_each_opt_or_list "$_dm_sec" server _prism_cb_server
+		_prism_each_opt_or_list "$_dm_sec" local _prism_cb_local
+		_prism_each_opt_or_list "$_dm_sec" server _prism_cb_local
+
+		if [ "$_loop_upstream" -eq 0 ]; then
+			config_foreach _prism_cb_domain domain
+		fi
+
+		{
+			printf '%s' "$_raw_locals" | LC_ALL=C awk '
+			function dns_name(s, labels, count, i) {
+				s = tolower(s)
+				sub(/\.$/, "", s)
+				if (s == "" || length(s) > 253) return ""
+				count = split(s, labels, ".")
+				for (i = 1; i <= count; i++)
+					if (length(labels[i]) < 1 || length(labels[i]) > 63 || labels[i] !~ /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/)
+						return ""
+				return s
+			}
+			/^\/[^\/]+(\/[^\/]+)*\/$/ {
+				count = split($0, parts, "/")
+				for (i = 2; i < count; i++) {
+					name = dns_name(parts[i])
+					if (name != "") print "L\t" name
+				}
+			}'
+			printf '%s' "$_raw_domains" | LC_ALL=C awk '
+			function dns_name(s, labels, count, i) {
+				s = tolower(s)
+				sub(/\.$/, "", s)
+				if (s == "" || length(s) > 253) return ""
+				count = split(s, labels, ".")
+				for (i = 1; i <= count; i++)
+					if (length(labels[i]) < 1 || length(labels[i]) > 63 || labels[i] !~ /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/)
+						return ""
+				return s
+			}
+			{
+				name = dns_name($0)
+				if (name != "") print "D\t" name
+			}'
+		} | LC_ALL=C awk -F '\t' '
+		$1 == "L" { suffixes[$2] = 1; next }
+		$1 == "D" { domains[$2] = 1; next }
+		END {
+			for (s in suffixes) print "+." s
+			for (d in domains) {
+				covered = 0
+				for (s in suffixes) {
+					if (d == s || (length(d) > length(s) && substr(d, length(d) - length(s)) == "." s)) {
+						covered = 1
+						break
+					}
+				}
+				if (!covered) print d
+			}
+		}' | LC_ALL=C sort -u
+	)
+}
+
 append_yaml_policy_item() {
 	local v="${1:-}" out="${2:-$YAML_OUT_TARGET}"
 	[ -n "$v" ] || return 0
@@ -1752,8 +1934,14 @@ write_runtime_yaml_to() {
 		return 0
 	fi
 
-	local bool_v6="false" eff_tun4="" eff_tun6=""
+	local bool_v6="false" bool_dns_v6 eff_tun4="" eff_tun6=""
 	[ "$CFG_IPV6" = "1" ] && bool_v6="true"
+	# Preserve the old DNS setting unless the user explicitly overrides it.
+	case "$CFG_DNS_V6" in
+		1) bool_dns_v6="true" ;;
+		0) bool_dns_v6="false" ;;
+		*) bool_dns_v6="$bool_v6" ;;
+	esac
 	eff_tun4="$(resolve_tun_ipv4_cidr)"
 	[ -n "$eff_tun4" ] || eff_tun4="172.19.0.1/30"
 	if [ "$CFG_IPV6" = "1" ]; then
@@ -1855,13 +2043,13 @@ EOF
 	cat >> "$out" <<EOF
 dns:
   enable: true
-  ipv6: ${bool_v6}
+  ipv6: ${bool_dns_v6}
   listen: "${dns_listen}"
   respect-rules: ${bool_respect}
   enhanced-mode: fake-ip
   fake-ip-range: ${CFG_FAKE4:-198.18.0.0/15}
 EOF
-	if [ "$CFG_IPV6" = "1" ]; then
+	if [ "$CFG_IPV6" = "1" ] && [ "$bool_dns_v6" = "true" ]; then
 		printf '  fake-ip-range6: %s\n' "${CFG_FAKE6:-fc00::/18}" >> "$out"
 	fi
 
@@ -1871,14 +2059,23 @@ EOF
 		has_geosite=1
 	fi
 
+	local local_dns_names="" local_dns_name
+	local_dns_names="$(collect_mihomo_local_dns_names)"
+
 	printf '  fake-ip-filter:\n' >> "$out"
 	YAML_OUT_TARGET="$out"
 	YAML_LIST_CNT=0
-	config_list_foreach config fakeip_filter append_yaml_list_item "$out"
+	YAML_FAKEIP_SEEN="
+"
+	config_list_foreach config fakeip_filter append_yaml_fakeip_filter_item "$out"
 	if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ]; then
-		printf '    - "+.cn"\n    - "+.china"\n' >> "$out"
-		[ "$has_geosite" -eq 1 ] && printf '    - "geosite:cn"\n' >> "$out"
+		append_yaml_fakeip_filter_item "+.cn" "$out"
+		append_yaml_fakeip_filter_item "+.china" "$out"
+		[ "$has_geosite" -eq 1 ] && append_yaml_fakeip_filter_item "geosite:cn" "$out"
 	fi
+	for local_dns_name in $local_dns_names; do
+		append_yaml_fakeip_filter_item "$local_dns_name" "$out"
+	done
 
 	printf '  default-nameserver:\n' >> "$out"
 	YAML_LIST_CNT=0
@@ -1927,6 +2124,10 @@ EOF
 			printf '      - "223.5.5.5#DIRECT"\n      - "119.29.29.29#DIRECT"\n' >> "$out"
 		fi
 	fi
+	for local_dns_name in $local_dns_names; do
+		printf '    "%s":\n' "$(escape_yaml_dq "$local_dns_name")" >> "$out"
+		append_yaml_direct_policy_item '127.0.0.1' "$out"
+	done
 
 	YAML_CRULES_FILE="$crules_file"
 	: > "$crules_file"

@@ -22,11 +22,13 @@
 #include "zmesh_mod_abi.h"
 
 #include <ctype.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #define TP_MAX_WSC_SESS     4U
 #define TP_MAX_STA_CACHE    64U
@@ -91,7 +93,10 @@ struct tp_peer_ctx {
 	uint8_t  ucast_key[16];
 	uint8_t  mcast_key[16];
 	uint64_t tx_pn;
-	uint64_t rx_pn;
+	uint64_t rx_pn_ucast;
+	uint64_t rx_pn_mcast;
+	bool     rx_pn_ucast_init;
+	bool     rx_pn_mcast_init;
 	uint8_t  poll_step;
 	uint8_t  led_caps;
 	bool     wlan_no_bs;
@@ -149,6 +154,12 @@ struct tp_global_ctx {
 	bool     pmk_valid;
 	uint8_t  pmk_token[32];
 	uint8_t  pmk[32];
+	bool     salt_ready;
+	uint8_t  token_salt[16];
+	char     fallback_bh_key[33];
+	bool     auth_peers_loaded;
+	uint8_t  auth_peers[ZMESH_MAX_NODES][6];
+	size_t   auth_peer_count;
 	uint64_t last_bh_ms;
 	uint64_t last_disc_ms;
 };
@@ -726,15 +737,165 @@ static void tp_ensure_keys(void)
 	g_tp.keys_ready = true;
 }
 
-/* Byte-for-byte identical to zte_mesh_1905.c:699-734 */
+static const char *tp_state_dir(void)
+{
+	const char *env = getenv("ZMESH_STATE_DIR");
+	return (env && env[0]) ? env : "/etc/zmesh";
+}
+
+static __attribute__((noinline)) void tp_ensure_token_salt(void)
+{
+	static const char hex[] = "0123456789abcdef";
+	char dir[224], path[256], tmp[272];
+	uint8_t raw[32];
+	bool loaded = false;
+	int fd;
+	size_t i;
+
+	if (g_tp.salt_ready)
+		return;
+	(void)snprintf(dir, sizeof(dir), "%s", tp_state_dir());
+	(void)snprintf(path, sizeof(path), "%s/tpds_secret.bin", dir);
+	fd = open(path, O_RDONLY);
+	if (fd >= 0) {
+		ssize_t nr = read(fd, raw, sizeof(raw));
+		(void)close(fd);
+		if (nr == (ssize_t)sizeof(raw))
+			loaded = true;
+	}
+	if (!loaded) {
+		zmesh_rng_bytes(raw, sizeof(raw));
+		(void)mkdir(dir, 0700);
+		(void)snprintf(tmp, sizeof(tmp), "%s/tpds_secret.bin.tmp", dir);
+		fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		if (fd >= 0) {
+			ssize_t nw = write(fd, raw, sizeof(raw));
+			(void)close(fd);
+			if (nw == (ssize_t)sizeof(raw))
+				(void)rename(tmp, path);
+			else
+				(void)unlink(tmp);
+		}
+	}
+	memcpy(g_tp.token_salt, raw, 16U);
+	for (i = 0U; i < 16U; ++i) {
+		g_tp.fallback_bh_key[i * 2U]      = hex[(raw[16U + i] >> 4) & 0x0FU];
+		g_tp.fallback_bh_key[i * 2U + 1U] = hex[raw[16U + i] & 0x0FU];
+	}
+	g_tp.fallback_bh_key[32] = '\0';
+	zmesh_wipe_secret(raw, sizeof(raw));
+	g_tp.salt_ready = true;
+}
+
+static __attribute__((noinline)) void tp_load_auth_peers(void)
+{
+	char path[256], line[64];
+	FILE *fp;
+
+	if (g_tp.auth_peers_loaded)
+		return;
+	g_tp.auth_peers_loaded = true;
+	g_tp.auth_peer_count = 0U;
+	(void)snprintf(path, sizeof(path), "%s/tpds_peers.list", tp_state_dir());
+	fp = fopen(path, "r");
+	if (!fp)
+		return;
+	while (g_tp.auth_peer_count < ZMESH_MAX_NODES && fgets(line, sizeof(line), fp)) {
+		uint8_t mac[6];
+		if (zmesh_parse_mac(line, mac) && !zmesh_mac_is_zero(mac) && (mac[0] & 1U) == 0U) {
+			memcpy(g_tp.auth_peers[g_tp.auth_peer_count], mac, 6U);
+			g_tp.auth_peer_count++;
+		}
+	}
+	(void)fclose(fp);
+}
+
+static __attribute__((noinline)) void tp_save_auth_peers(void)
+{
+	char dir[224], path[256], tmp[272];
+	int fd;
+	FILE *fp;
+	size_t i;
+
+	(void)snprintf(dir, sizeof(dir), "%s", tp_state_dir());
+	(void)mkdir(dir, 0700);
+	(void)snprintf(path, sizeof(path), "%s/tpds_peers.list", dir);
+	(void)snprintf(tmp, sizeof(tmp), "%s/tpds_peers.list.tmp", dir);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd < 0)
+		return;
+	fp = fdopen(fd, "w");
+	if (!fp) {
+		(void)close(fd);
+		(void)unlink(tmp);
+		return;
+	}
+	for (i = 0U; i < g_tp.auth_peer_count; ++i) {
+		(void)fprintf(fp, "%02X:%02X:%02X:%02X:%02X:%02X\n",
+			      (unsigned)g_tp.auth_peers[i][0], (unsigned)g_tp.auth_peers[i][1],
+			      (unsigned)g_tp.auth_peers[i][2], (unsigned)g_tp.auth_peers[i][3],
+			      (unsigned)g_tp.auth_peers[i][4], (unsigned)g_tp.auth_peers[i][5]);
+	}
+	(void)fclose(fp);
+	(void)rename(tmp, path);
+}
+
+static bool tp_is_auth_peer(const uint8_t mac[6])
+{
+	size_t i;
+
+	if (!mac || zmesh_mac_is_zero(mac))
+		return false;
+	tp_load_auth_peers();
+	for (i = 0U; i < g_tp.auth_peer_count; ++i) {
+		if (memcmp(g_tp.auth_peers[i], mac, 6U) == 0)
+			return true;
+	}
+	return false;
+}
+
+static void tp_record_auth_peer(const uint8_t mac[6])
+{
+	if (!mac || zmesh_mac_is_zero(mac) || (mac[0] & 1U) != 0U)
+		return;
+	if (tp_is_auth_peer(mac))
+		return;
+	if (g_tp.auth_peer_count >= ZMESH_MAX_NODES)
+		return;
+	memcpy(g_tp.auth_peers[g_tp.auth_peer_count], mac, 6U);
+	g_tp.auth_peer_count++;
+	tp_save_auth_peers();
+}
+
+static void tp_forget_auth_peer(const uint8_t mac[6])
+{
+	size_t i;
+
+	if (!mac || zmesh_mac_is_zero(mac))
+		return;
+	tp_load_auth_peers();
+	for (i = 0U; i < g_tp.auth_peer_count; ++i) {
+		if (memcmp(g_tp.auth_peers[i], mac, 6U) == 0) {
+			if (i + 1U < g_tp.auth_peer_count)
+				memmove(g_tp.auth_peers[i], g_tp.auth_peers[i + 1U],
+					(g_tp.auth_peer_count - i - 1U) * 6U);
+			g_tp.auth_peer_count--;
+			tp_save_auth_peers();
+			return;
+		}
+	}
+}
+
+/* Controller identity token: salted with persisted 128-bit per-controller CSPRNG salt */
 static void tp_build_identity_token(const struct zmesh_mod_host_api *host,
 				    const char *ssid_opt,
 				    uint8_t tok_out[32])
 {
 	const char *ssid = (ssid_opt && ssid_opt[0] != '\0') ? ssid_opt : NULL;
-	uint8_t seed[64];
+	uint8_t seed[80];
 	size_t slen;
 
+	tp_ensure_token_salt();
 	if (!ssid && host && host->ssid[0] != '\0')
 		ssid = host->ssid;
 	if (!ssid)
@@ -745,8 +906,9 @@ static void tp_build_identity_token(const struct zmesh_mod_host_api *host,
 		slen = 32U;
 	memcpy(seed, "ZWRT-TP-TOKEN!", 14U);
 	memcpy(seed + 14U, host->local_al_mac, 6U);
-	memcpy(seed + 20U, ssid, slen);
-	zmesh_hash256_oneshot(seed, 20U + slen, tok_out);
+	memcpy(seed + 20U, g_tp.token_salt, sizeof(g_tp.token_salt));
+	memcpy(seed + 20U + sizeof(g_tp.token_salt), ssid, slen);
+	zmesh_hash256_oneshot(seed, 20U + sizeof(g_tp.token_salt) + slen, tok_out);
 	zmesh_wipe_secret(seed, sizeof(seed));
 }
 
@@ -1119,7 +1281,8 @@ static bool tp_try_decrypt_cmdu(const struct zmesh_mod_host_api *host,
 				uint16_t mid, uint8_t flags,
 				const uint8_t *tlv_buf, size_t tlv_len,
 				uint8_t *plain_tlvs, size_t plain_cap,
-				size_t *plain_len_out, uint64_t *pn_out)
+				size_t *plain_len_out, uint64_t *pn_out,
+				bool *used_mcast_out)
 {
 	uint16_t l59, s59_len, aad_len, l58, s58_len;
 	size_t t58_off, rem, ct_len, vlen;
@@ -1129,7 +1292,7 @@ static bool tp_try_decrypt_cmdu(const struct zmesh_mod_host_api *host,
 	const uint8_t *key_cands[2];
 	uint8_t flag_cands[3];
 	size_t nflags = 0U, di, fi, ki;
-	bool ok = false;
+	bool ok = false, matched_mcast = false;
 
 	if (!host || !g_tp.keys_ready || !tlv_buf || !plain_tlvs || !plain_len_out)
 		return false;
@@ -1206,8 +1369,10 @@ static bool tp_try_decrypt_cmdu(const struct zmesh_mod_host_api *host,
 				if (zmesh_aes128_ccm_decrypt(key_cands[idx], pn, 8U,
 							     aad, aad_len,
 							     ct, ct_len, tag, 16U,
-							     plain_tlvs) == 0)
+							     plain_tlvs) == 0) {
 					ok = true;
+					matched_mcast = (idx == 1U);
+				}
 			}
 		}
 	}
@@ -1228,6 +1393,8 @@ static bool tp_try_decrypt_cmdu(const struct zmesh_mod_host_api *host,
 	*plain_len_out = vlen;
 	if (pn_out)
 		*pn_out = tp_rd_le64(pn);
+	if (used_mcast_out)
+		*used_mcast_out = matched_mcast;
 	return true;
 }
 
@@ -1694,9 +1861,10 @@ static bool tp_wsc_put_m8_credential(const struct zmesh_mod_host_api *host,
 	};
 	uint8_t mid_buf[9], tp_v1[25], tp_tok[42], tp_cap[16];
 	char bh_ssid[9];
+	tp_ensure_token_salt();
 	const char *ssid = (host->ssid[0] != '\0') ? host->ssid : "ZWRT";
 	const char *bh_key = (!(host->akm_mask & 0x04U) && strlen(host->passphrase) >= 8U)
-			     ? host->passphrase : "ZWRT666E12345678";
+			     ? host->passphrase : g_tp.fallback_bh_key;
 	size_t coff = 0U, mod_payload_len, uncomp_len, lzma_len, cfg_blob_len;
 	uint32_t pkr_crc;
 	int jn;
@@ -1859,6 +2027,24 @@ static void tp_handle_wsc_m1(const struct zmesh_mod_host_api *host,
 	}
 	if (!has_mac || !has_n1 || !has_pke)
 		return;
+	{
+		const uint8_t *peer_id = (al_mac && !zmesh_mac_is_zero(al_mac)) ? al_mac : m1_mac;
+		bool unbound = host->is_node_unbound &&
+			       host->is_node_unbound(host->host_ctx, peer_id);
+		struct zmesh_node_ir *existing;
+		bool authorized;
+
+		if (unbound && !host->pairing_open) {
+			tp_forget_auth_peer(peer_id);
+			return;
+		}
+		existing = host->find_node ? host->find_node(host->host_ctx, peer_id) : NULL;
+		authorized = !unbound && ((existing && existing->encrypted_ready) ||
+					  tp_is_auth_peer(peer_id) ||
+					  tp_is_auth_peer(m1_mac));
+		if (!host->pairing_open && !authorized)
+			return;
+	}
 
 	zmesh_rng_bytes(priv_r, sizeof(priv_r));
 	priv_r[0] |= 0x80U;
@@ -2180,6 +2366,7 @@ static void tp_handle_wsc_m7(const struct zmesh_mod_host_api *host,
 		zmesh_wipe_secret(g_wsc_plain, sizeof(g_wsc_plain));
 		return;
 	}
+	tp_record_auth_peer(!zmesh_mac_is_zero(s->al_mac) ? s->al_mac : s->m1_mac);
 	zmesh_mac256_oneshot(s->auth_key, 32U, g_wsc_plain, poff, calc);
 	if (!tp_wsc_put(g_wsc_plain, sizeof(g_wsc_plain), &poff, 0x101EU, calc, 8U)) {
 		zmesh_wipe_secret(g_wsc_plain, sizeof(g_wsc_plain));
@@ -3687,6 +3874,10 @@ static void tp_handle_vendor_sub(const struct zmesh_mod_host_api *host,
 					g_tp.mcast_pn += (1ULL << 42);
 			}
 			peer->pw_ready = false;
+			peer->rx_pn_ucast = 0U;
+			peer->rx_pn_ucast_init = false;
+			peer->rx_pn_mcast = 0U;
+			peer->rx_pn_mcast_init = false;
 			peer->topo_synced = false;
 			peer->topo_sync_sent = false;
 			peer->uplink_confirmed = false;
@@ -4238,15 +4429,22 @@ static int tplink_on_rx_cmdu(const struct zmesh_mod_host_api *host,
 	if (tp_is_sub59_header(tlv_buf, tlv_len)) {
 		size_t dec_len = 0U;
 		uint64_t rx_pn = 0U;
+		bool used_mcast = false;
 		struct tp_peer_ctx *peer;
 
 		if (tp_try_decrypt_cmdu(host, src_mac, msg_type, mid, flags,
 					tlv_buf, tlv_len,
 					g_rx_dec_buf, sizeof(g_rx_dec_buf),
-					&dec_len, &rx_pn)) {
+					&dec_len, &rx_pn, &used_mcast)) {
 			peer = tp_find_peer(src_mac, src_mac);
-			if (peer)
-				peer->rx_pn = rx_pn;
+			if (peer) {
+				uint64_t *last_pn = used_mcast ? &peer->rx_pn_mcast : &peer->rx_pn_ucast;
+				bool *pn_init = used_mcast ? &peer->rx_pn_mcast_init : &peer->rx_pn_ucast_init;
+				if (*pn_init && rx_pn <= *last_pn)
+					return 1;
+				*last_pn = rx_pn;
+				*pn_init = true;
+			}
 			return tp_process_tlvs(host, src_mac, msg_type, mid, flags,
 					       g_rx_dec_buf, dec_len, true);
 		}
@@ -4264,6 +4462,10 @@ static int tplink_on_rx_cmdu(const struct zmesh_mod_host_api *host,
 		peer = tp_find_or_alloc_peer(src_mac, src_mac, now_ms);
 		if (peer) {
 			peer->pw_ready = false;
+			peer->rx_pn_ucast = 0U;
+			peer->rx_pn_ucast_init = false;
+			peer->rx_pn_mcast = 0U;
+			peer->rx_pn_mcast_init = false;
 			peer->topo_synced = false;
 			peer->topo_sync_sent = false;
 			(void)tp_sync_node_ir(host, peer);

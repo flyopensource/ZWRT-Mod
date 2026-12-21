@@ -2,7 +2,7 @@
 
 [简体中文](new-device-and-pr-guide.md) | **English** · [Back to Project Root](../../README.en.md) · [Documentation](../README.en.md)
 
-This document defines the unified engineering standards and acceptance gates for submitting **new board ports, kernel driver fixes, userspace utilities, and LuCI app Pull Requests (PRs)** to the ZWRT `next` mainline (**ZWRT v4.0**: Linux `7.3.9` + four-zone `ZFP V4.0` three-layer hardware acceleration & dual-SoC microcode parity + decoupled 7-package userspace + `ZX279131` standalone target).
+This document defines the unified engineering standards and acceptance gates for submitting **new board ports, kernel driver fixes, userspace utilities, and LuCI app Pull Requests (PRs)** to the ZWRT `next` mainline (**ZWRT v4.0**: Linux `7.3.10` + four-zone `ZFP V4.0` three-layer hardware acceleration & dual-SoC microcode parity + decoupled 7-package userspace + `ZX279131` standalone target).
 
 > [!IMPORTANT]
 > **Read this guide in full before opening a PR.** Submissions that violate factory partition protection, board-file isolation, `100% 0-offset` owner-patch folding, or the **`ZFP` microcode `Register → Arm → Scrub` lifecycle** cannot be merged directly.

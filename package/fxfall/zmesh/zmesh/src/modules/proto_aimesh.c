@@ -35,6 +35,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define AIMESH_PORT_DISCOVERY  9999U
@@ -116,6 +117,9 @@ struct aimesh_runtime {
 	uint8_t                  gk[32];
 	uint32_t                 cfg_ver;
 	uint8_t                  last_intent_hash[32];
+	bool                     auth_peers_loaded;
+	uint8_t                  auth_peers[ZMESH_MAX_NODES][6];
+	size_t                   auth_peer_count;
 
 	bool                     net_attempted;
 	bool                     test_mode;
@@ -147,6 +151,113 @@ static void am_put_be32(uint8_t *p, uint32_t v)
 	p[1] = (uint8_t)(v >> 16);
 	p[2] = (uint8_t)(v >> 8);
 	p[3] = (uint8_t)v;
+}
+
+static const char *am_state_dir(void)
+{
+	const char *env = getenv("ZMESH_STATE_DIR");
+	return (env && env[0]) ? env : "/etc/zmesh";
+}
+
+static void am_load_auth_peers(struct aimesh_runtime *am)
+{
+	char path[256], line[64];
+	FILE *fp;
+
+	if (!am || am->auth_peers_loaded)
+		return;
+	am->auth_peers_loaded = true;
+	am->auth_peer_count = 0U;
+	(void)snprintf(path, sizeof(path), "%s/aimesh_peers.list", am_state_dir());
+	fp = fopen(path, "r");
+	if (!fp)
+		return;
+	while (am->auth_peer_count < ZMESH_MAX_NODES && fgets(line, sizeof(line), fp)) {
+		uint8_t mac[6];
+		if (zmesh_parse_mac(line, mac) && !zmesh_mac_is_zero(mac) && (mac[0] & 1U) == 0U) {
+			memcpy(am->auth_peers[am->auth_peer_count], mac, 6U);
+			am->auth_peer_count++;
+		}
+	}
+	(void)fclose(fp);
+}
+
+static void am_save_auth_peers(const struct aimesh_runtime *am)
+{
+	char dir[224], path[256], tmp[272];
+	int fd;
+	FILE *fp;
+	size_t i;
+
+	if (!am)
+		return;
+	(void)snprintf(dir, sizeof(dir), "%s", am_state_dir());
+	(void)mkdir(dir, 0700);
+	(void)snprintf(path, sizeof(path), "%s/aimesh_peers.list", dir);
+	(void)snprintf(tmp, sizeof(tmp), "%s/aimesh_peers.list.tmp", dir);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd < 0)
+		return;
+	fp = fdopen(fd, "w");
+	if (!fp) {
+		(void)close(fd);
+		(void)unlink(tmp);
+		return;
+	}
+	for (i = 0U; i < am->auth_peer_count; ++i) {
+		(void)fprintf(fp, "%02X:%02X:%02X:%02X:%02X:%02X\n",
+			      (unsigned)am->auth_peers[i][0], (unsigned)am->auth_peers[i][1],
+			      (unsigned)am->auth_peers[i][2], (unsigned)am->auth_peers[i][3],
+			      (unsigned)am->auth_peers[i][4], (unsigned)am->auth_peers[i][5]);
+	}
+	(void)fclose(fp);
+	(void)rename(tmp, path);
+}
+
+static bool am_is_auth_peer(struct aimesh_runtime *am, const uint8_t mac[6])
+{
+	size_t i;
+
+	if (!am || !mac || zmesh_mac_is_zero(mac))
+		return false;
+	am_load_auth_peers(am);
+	for (i = 0U; i < am->auth_peer_count; ++i) {
+		if (memcmp(am->auth_peers[i], mac, 6U) == 0)
+			return true;
+	}
+	return false;
+}
+
+static void am_record_auth_peer(struct aimesh_runtime *am, const uint8_t mac[6])
+{
+	if (!am || !mac || zmesh_mac_is_zero(mac) || (mac[0] & 1U) != 0U)
+		return;
+	if (am_is_auth_peer(am, mac))
+		return;
+	if (am->auth_peer_count >= ZMESH_MAX_NODES)
+		return;
+	memcpy(am->auth_peers[am->auth_peer_count], mac, 6U);
+	am->auth_peer_count++;
+	am_save_auth_peers(am);
+}
+
+static void am_forget_auth_peer(struct aimesh_runtime *am, const uint8_t mac[6])
+{
+	size_t i;
+
+	if (!am || !mac || zmesh_mac_is_zero(mac))
+		return;
+	am_load_auth_peers(am);
+	for (i = 0U; i < am->auth_peer_count; ++i) {
+		if (memcmp(am->auth_peers[i], mac, 6U) == 0) {
+			if (i + 1U < am->auth_peer_count)
+				memmove(am->auth_peers[i], am->auth_peers[i + 1U],
+					(am->auth_peer_count - i - 1U) * 6U);
+			am->auth_peer_count--;
+			am_save_auth_peers(am);
+			return;
+		}
+	}
 }
 
 static size_t cm_tlv_pack(uint8_t *out, size_t out_cap,
@@ -1069,23 +1180,53 @@ static int handle_tcp_cm_tlv(struct aimesh_runtime *am,
 			}
 		}
 
-		if (!zmesh_mac_is_zero(c->peer_mac)) {
-			if (host->is_node_unbound &&
-			    host->is_node_unbound(host->host_ctx, c->peer_mac) &&
-			    !host->pairing_open) {
+		{
+			bool need_auth = (tlv_type == CM_TLV_REQ_JOIN ||
+					  tlv_type == CM_TLV_REQ_GKEY ||
+					  tlv_type == CM_TLV_REQ_RPT);
+			bool peer_authorized = false;
+			bool unbound = false;
+
+			if (!zmesh_mac_is_zero(c->peer_mac)) {
+				unbound = host->is_node_unbound &&
+					  host->is_node_unbound(host->host_ctx, c->peer_mac);
+				if (unbound && !host->pairing_open) {
+					am_forget_auth_peer(am, c->peer_mac);
+					zmesh_wipe_secret(jbuf, AIMESH_MAX_TLV_BODY + 1U);
+					free(jbuf);
+					free(resp_json);
+					return -1;
+				}
+				if (!unbound) {
+					struct zmesh_node_ir *existing = host->find_node
+						? host->find_node(host->host_ctx, c->peer_mac) : NULL;
+					if ((existing && existing->encrypted_ready) ||
+					    am_is_auth_peer(am, c->peer_mac))
+						peer_authorized = true;
+				}
+			}
+
+			if (need_auth && (zmesh_mac_is_zero(c->peer_mac) ||
+					  (!peer_authorized && !host->pairing_open))) {
+				zmesh_wipe_secret(jbuf, AIMESH_MAX_TLV_BODY + 1U);
 				free(jbuf);
 				free(resp_json);
 				return -1;
 			}
-			if (host->find_or_add_node)
-				nd = host->find_or_add_node(host->host_ctx, c->peer_mac, "aimesh");
-			sess = find_or_alloc_sess(am, c->peer_mac);
-			if (sess) {
-				memcpy(sess->sk, c->sk, 32U);
-				sess->has_sk = true;
-				if (c->peer_ip[0])
-					(void)snprintf(sess->peer_ip, sizeof(sess->peer_ip),
-						       "%s", c->peer_ip);
+
+			if (!zmesh_mac_is_zero(c->peer_mac)) {
+				if (need_auth && (host->pairing_open || peer_authorized))
+					am_record_auth_peer(am, c->peer_mac);
+				if (host->find_or_add_node)
+					nd = host->find_or_add_node(host->host_ctx, c->peer_mac, "aimesh");
+				sess = find_or_alloc_sess(am, c->peer_mac);
+				if (sess) {
+					memcpy(sess->sk, c->sk, 32U);
+					sess->has_sk = true;
+					if (c->peer_ip[0])
+						(void)snprintf(sess->peer_ip, sizeof(sess->peer_ip),
+							       "%s", c->peer_ip);
+				}
 			}
 		}
 

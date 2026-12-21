@@ -407,7 +407,19 @@ bool zmesh_fttr_should_yield(const struct zmesh_fttr_adopt_ctx *fc,
 	if (!fc)
 		return false;
 
-	/* 1. Explicit local Controller in /etc/config/zte_mesh or configured /etc/config/zmesh */
+	/* 1. Explicit local Controller or user-disabled zmesh */
+	if (read_uci_option(fc, "/etc/config/zmesh", "user_disabled", en, sizeof(en)) &&
+	    strcmp(en, "1") == 0) {
+		if (reason_out && reason_sz > 0U)
+			(void)snprintf(reason_out, reason_sz, "local zmesh user_disabled=1");
+		return true;
+	}
+	if (read_uci_option(fc, "/etc/config/zmesh", "enabled", en, sizeof(en)) &&
+	    strcmp(en, "0") == 0) {
+		if (reason_out && reason_sz > 0U)
+			(void)snprintf(reason_out, reason_sz, "local zmesh enabled=0");
+		return true;
+	}
 	if (read_uci_option(fc, "/etc/config/zte_mesh", "enabled", en, sizeof(en)) &&
 	    strcmp(en, "1") == 0 &&
 	    read_uci_option(fc, "/etc/config/zte_mesh", "role", role, sizeof(role)) &&

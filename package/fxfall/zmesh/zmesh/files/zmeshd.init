@@ -21,8 +21,8 @@ trim_ws() {
 }
 
 generate_json_config() {
-	local role bridge ssid enc mod_dir profile_dir hook_dir
-	local unified psk ssid_5g psk_5g enc_5g sfx band5=''
+	local role bridge ssid psk enc ubus_pass mod_dir profile_dir hook_dir
+	local unified ssid_5g psk_5g enc_5g sfx band5=''
 	local smart_connect mlo_enable band_steering roam_11k roam_11v roam_11r
 	local mobility_domain ft_over_ds roam_rssi_2g roam_rssi_5g roam_rssi_threshold
 	local roam_hysteresis roam_cooldown roam_auto_steer roam_force fast_roam_offload
@@ -30,7 +30,10 @@ generate_json_config() {
 	config_get role global role 'controller'
 	config_get bridge global bridge 'br-lan'
 	config_get ssid global ssid 'ZMesh'
+	config_get psk global passphrase ''
+	[ -z "$psk" ] && config_get psk global key ''
 	config_get enc global encryption 'sae-mixed'
+	config_get ubus_pass global ubus_pass ''
 	config_get mod_dir global mod_dir '/usr/lib/zmesh/modules'
 	config_get profile_dir global profile_dir '/usr/share/zmesh/profiles'
 	config_get hook_dir global hook_dir '/usr/libexec/zmesh/hooks.d/roam.d'
@@ -42,8 +45,6 @@ generate_json_config() {
 	config_get_bool unified global smart_connect 0
 	smart_connect=$unified
 	if [ "$unified" -eq 0 ]; then
-		config_get psk global passphrase ''
-		[ -z "$psk" ] && config_get psk global key ''
 		config_get ssid_5g global ssid_5g ''
 		ssid_5g=$(trim_ws "$ssid_5g")
 		config_get sfx global essid_suffix '-5G'
@@ -77,6 +78,7 @@ generate_json_config() {
 	config_get_bool fast_roam_offload global fast_roam_offload 1
 
 	mkdir -p "$RUN_DIR"
+	chmod 700 "$RUN_DIR" 2>/dev/null || true
 	(
 		umask 077
 		cat > "${CONF_JSON}.tmp.$$" <<EOF
@@ -84,7 +86,9 @@ generate_json_config() {
   "role": "$(json_escape "$role")",
   "bridge": "$(json_escape "$bridge")",
   "ssid": "$(json_escape "$ssid")",
+  "passphrase": "$(json_escape "$psk")",
   "encryption": "$(json_escape "$enc")",${band5}
+  "ubus_pass": "$(json_escape "$ubus_pass")",
   "smart_connect": $smart_connect,
   "mlo_enable": $mlo_enable,
   "band_steering": $band_steering,
@@ -106,6 +110,7 @@ generate_json_config() {
   "hook_dir": "$(json_escape "$hook_dir")"
 }
 EOF
+		chmod 600 "${CONF_JSON}.tmp.$$" 2>/dev/null || true
 		mv -f "${CONF_JSON}.tmp.$$" "$CONF_JSON"
 	)
 }
@@ -236,9 +241,7 @@ start_service() {
 		--mod-dir "$mod_dir" \
 		--profile-dir "$profile_dir" \
 		--hook-dir "$hook_dir"
-	[ -n "$psk" ] && procd_append_param command --psk "$psk"
 	[ -n "$ubus_user" ] && procd_append_param command --ubus-user "$ubus_user"
-	[ -n "$ubus_pass" ] && procd_append_param command --ubus-pass "$ubus_pass"
 	[ "$hidden" -eq 1 ] && procd_append_param command --hidden
 	[ "$wifi5_compat" -eq 1 ] && procd_append_param command --wifi5-compat
 	procd_append_param command --beacon-interval "$beacon_interval"

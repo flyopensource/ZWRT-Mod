@@ -2098,6 +2098,76 @@ static ZMESH_NOINLINE zmesh_err_t spawn_detached_deadman(const char *arm_script_
 	return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? ZMESH_OK : ZMESH_ERR_IO;
 }
 
+static size_t append_sh_sq(char *dst, size_t cap, size_t off, const char *s)
+{
+	if (!dst || off + 2U >= cap)
+		return off;
+	dst[off++] = '\'';
+	if (s) {
+		while (*s != '\0') {
+			if (*s == '\'') {
+				if (off + 5U >= cap)
+					break;
+				memcpy(dst + off, "'\\''", 4U);
+				off += 4U;
+			} else {
+				if (off + 2U >= cap)
+					break;
+				dst[off++] = *s;
+			}
+			s++;
+		}
+	}
+	if (off + 1U < cap)
+		dst[off++] = '\'';
+	dst[off] = '\0';
+	return off;
+}
+
+static size_t append_mtk_iwpriv_set_line(char *dst, size_t cap, size_t off,
+					 const char *bin, const char *ifname,
+					 const char *key, const char *val)
+{
+	int n;
+
+	off = append_sh_sq(dst, cap, off, bin);
+	n = snprintf(dst + off, cap - off, " ");
+	if (n > 0 && off + (size_t)n < cap)
+		off += (size_t)n;
+	off = append_sh_sq(dst, cap, off, ifname);
+	n = snprintf(dst + off, cap - off, " set ");
+	if (n > 0 && off + (size_t)n < cap)
+		off += (size_t)n;
+	if (off + 2U < cap) {
+		dst[off++] = '\'';
+		n = snprintf(dst + off, cap - off, "%s=", key);
+		if (n > 0 && off + (size_t)n < cap)
+			off += (size_t)n;
+		if (val) {
+			while (*val != '\0') {
+				if (*val == '\'') {
+					if (off + 5U >= cap)
+						break;
+					memcpy(dst + off, "'\\''", 4U);
+					off += 4U;
+				} else {
+					if (off + 2U >= cap)
+						break;
+					dst[off++] = *val;
+				}
+				val++;
+			}
+		}
+		if (off + 1U < cap)
+			dst[off++] = '\'';
+		dst[off] = '\0';
+	}
+	n = snprintf(dst + off, cap - off, " >/dev/null 2>&1 || true\n");
+	if (n > 0 && off + (size_t)n < cap)
+		off += (size_t)n;
+	return off;
+}
+
 /* FG-QWRT-004 & FG-QMESH-08: Dual-Stack QCOM+MTK Snapshot & Detached setsid() 2PC Rollback */
 static ZMESH_NOINLINE zmesh_err_t
 prepare_2pc_transaction(uint32_t tx_id,
@@ -2164,41 +2234,34 @@ prepare_2pc_transaction(uint32_t tx_id,
 			const char *oe = (ms && ms->orig_encr[0]) ? ms->orig_encr : "NONE";
 			const char *op = (ms && ms->orig_psk[0]) ? ms->orig_psk : "";
 			const char *os = r->ssid[0] ? r->ssid : "QWRT-MTK";
+			char ch_s[16];
 
-			n = snprintf(g_qwrt.script_scratch + off,
-				     sizeof(g_qwrt.script_scratch) - off,
-				     "\"%s\" \"%s\" set \"AuthMode=%s\" >/dev/null 2>&1 || true\n"
-				     "\"%s\" \"%s\" set \"EncrypType=%s\" >/dev/null 2>&1 || true\n"
-				     "\"%s\" \"%s\" set \"AccessPolicy=0\" >/dev/null 2>&1 || true\n"
-				     "\"%s\" \"%s\" set \"ACLClearAll=1\" >/dev/null 2>&1 || true\n",
-				     g_qwrt.tx_mtk_abs, r->ifname, oa,
-				     g_qwrt.tx_mtk_abs, r->ifname, oe,
-				     g_qwrt.tx_mtk_abs, r->ifname,
-				     g_qwrt.tx_mtk_abs, r->ifname);
-			if (n > 0 && off + (size_t)n < sizeof(g_qwrt.script_scratch))
-				off += (size_t)n;
+			off = append_mtk_iwpriv_set_line(g_qwrt.script_scratch,
+							 sizeof(g_qwrt.script_scratch), off,
+							 g_qwrt.tx_mtk_abs, r->ifname, "AuthMode", oa);
+			off = append_mtk_iwpriv_set_line(g_qwrt.script_scratch,
+							 sizeof(g_qwrt.script_scratch), off,
+							 g_qwrt.tx_mtk_abs, r->ifname, "EncrypType", oe);
+			off = append_mtk_iwpriv_set_line(g_qwrt.script_scratch,
+							 sizeof(g_qwrt.script_scratch), off,
+							 g_qwrt.tx_mtk_abs, r->ifname, "AccessPolicy", "0");
+			off = append_mtk_iwpriv_set_line(g_qwrt.script_scratch,
+							 sizeof(g_qwrt.script_scratch), off,
+							 g_qwrt.tx_mtk_abs, r->ifname, "ACLClearAll", "1");
 			if (op[0] != '\0') {
-				n = snprintf(g_qwrt.script_scratch + off,
-					     sizeof(g_qwrt.script_scratch) - off,
-					     "\"%s\" \"%s\" set \"WPAPSK=%s\" >/dev/null 2>&1 || true\n",
-					     g_qwrt.tx_mtk_abs, r->ifname, op);
-				if (n > 0 && off + (size_t)n < sizeof(g_qwrt.script_scratch))
-					off += (size_t)n;
+				off = append_mtk_iwpriv_set_line(g_qwrt.script_scratch,
+								 sizeof(g_qwrt.script_scratch), off,
+								 g_qwrt.tx_mtk_abs, r->ifname, "WPAPSK", op);
 			}
 			if (r->channel > 0U) {
-				n = snprintf(g_qwrt.script_scratch + off,
-					     sizeof(g_qwrt.script_scratch) - off,
-					     "\"%s\" \"%s\" set \"Channel=%u\" >/dev/null 2>&1 || true\n",
-					     g_qwrt.tx_mtk_abs, r->ifname, (unsigned)r->channel);
-				if (n > 0 && off + (size_t)n < sizeof(g_qwrt.script_scratch))
-					off += (size_t)n;
+				(void)snprintf(ch_s, sizeof(ch_s), "%u", (unsigned)r->channel);
+				off = append_mtk_iwpriv_set_line(g_qwrt.script_scratch,
+								 sizeof(g_qwrt.script_scratch), off,
+								 g_qwrt.tx_mtk_abs, r->ifname, "Channel", ch_s);
 			}
-			n = snprintf(g_qwrt.script_scratch + off,
-				     sizeof(g_qwrt.script_scratch) - off,
-				     "\"%s\" \"%s\" set \"SSID=%s\" >/dev/null 2>&1 || true\n",
-				     g_qwrt.tx_mtk_abs, r->ifname, os);
-			if (n > 0 && off + (size_t)n < sizeof(g_qwrt.script_scratch))
-				off += (size_t)n;
+			off = append_mtk_iwpriv_set_line(g_qwrt.script_scratch,
+							 sizeof(g_qwrt.script_scratch), off,
+							 g_qwrt.tx_mtk_abs, r->ifname, "SSID", os);
 		} else if (r->channel > 0U && bi->has_cfg80211tool) {
 			n = snprintf(g_qwrt.script_scratch + off,
 				     sizeof(g_qwrt.script_scratch) - off,

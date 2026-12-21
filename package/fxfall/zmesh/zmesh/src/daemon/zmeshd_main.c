@@ -138,6 +138,8 @@ struct zmeshd_state {
 	char                       local_ip[46];
 	char                       default_user[32];
 	char                       default_pass[65];
+	bool                       cli_psk_set;
+	bool                       cli_ubus_pass_set;
 	struct zmesh_cred_entry    creds[ZMESH_MAX_NODES];
 	struct zmesh_unbind_entry  unbound[ZMESH_MAX_NODES];
 	uint64_t                   last_ip_refresh_ms;
@@ -151,6 +153,7 @@ struct zmeshd_state {
 	uint16_t                   mid_seq;
 	struct zmesh_cmdu_reasm    reasm[ZMESH_REASM_SLOTS];
 	uint8_t                    tx_frag_buf[4096];
+	uint8_t                    topo_resp_tlvs[4096];
 	struct zmesh_nr_entry_ir   nr_scratch[ZMESH_MAX_NR_ENTRIES];
 	uint32_t                   last_topo_nr_sig;
 	uint64_t                   nr_dirty_since_ms;
@@ -408,8 +411,12 @@ static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
 		(void)snprintf(st->bridge, sizeof(st->bridge), "%.31s", s);
 	if (json_get_str(buf, "ssid", s, sizeof(s)) && s[0])
 		(void)snprintf(st->intent.ssid, sizeof(st->intent.ssid), "%.32s", s);
+	if (!st->cli_psk_set && json_get_str(buf, "passphrase", s, sizeof(s)))
+		(void)snprintf(st->intent.passphrase, sizeof(st->intent.passphrase), "%.64s", s);
 	if (json_get_str(buf, "encryption", s, sizeof(s)) && s[0])
 		st->intent.akm_mask = parse_encryption_akm(s);
+	if (!st->cli_ubus_pass_set && json_get_str(buf, "ubus_pass", s, sizeof(s)))
+		(void)snprintf(st->default_pass, sizeof(st->default_pass), "%.64s", s);
 	if (json_get_str(buf, "mod_dir", s, sizeof(s)) && s[0])
 		(void)snprintf(st->mod_dir, sizeof(st->mod_dir), "%.159s", s);
 	if (json_get_str(buf, "profile_dir", s, sizeof(s)) && s[0])
@@ -470,6 +477,8 @@ static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
 		st->roam_cfg.fast_roam_offload = bv;
 
 	st->dp.fast_offload = st->roam_cfg.fast_roam_offload;
+	zmesh_wipe_secret(s, sizeof(s));
+	zmesh_wipe_secret(buf, 8192U);
 	free(buf);
 	return true;
 }
@@ -3644,14 +3653,18 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 							 txbuf, txlen);
 			}
 		} else if (hdr.msg_type == ZMESH_CMDU_TOPO_QUERY) {
+			/* host_send_cmdu_frag() uses st->tx_frag_buf as its frame
+			 * buffer, so build the TLV template in st->topo_resp_tlvs
+			 * (kept in zmeshd_state rather than stack to stay under
+			 * -Wframe-larger-than=1536) to avoid memcpy() overlap. */
 			if (zmesh_1905_build_ctrl_topo_resp_tlvs(
-					txbuf, sizeof(st->tx_frag_buf), &txlen,
+					st->topo_resp_tlvs, sizeof(st->topo_resp_tlvs), &txlen,
 					st->net.local_mac,
 					st->local_hapd.radios, st->local_hapd.radio_count,
 					st->local_hapd.clients, st->local_hapd.client_count,
 					has_ext ? &ext : NULL) == ZMESH_OK) {
 				(void)host_send_cmdu_frag(st, src_mac, ZMESH_CMDU_TOPO_RESPONSE,
-							  hdr.mid, 0U, txbuf, txlen);
+							  hdr.mid, 0U, st->topo_resp_tlvs, txlen);
 			}
 		}
 #ifndef ZMESH_NO_WSC
@@ -4970,15 +4983,17 @@ int main(int argc, char **argv)
 			(void)snprintf(st->bridge, sizeof(st->bridge), "%s", argv[++i]);
 		else if (strcmp(argv[i], "--ssid") == 0 && i + 1 < argc)
 			(void)snprintf(st->intent.ssid, sizeof(st->intent.ssid), "%s", argv[++i]);
-		else if (strcmp(argv[i], "--psk") == 0 && i + 1 < argc)
+		else if (strcmp(argv[i], "--psk") == 0 && i + 1 < argc) {
 			(void)snprintf(st->intent.passphrase, sizeof(st->intent.passphrase), "%s", argv[++i]);
-		else if (strcmp(argv[i], "--encryption") == 0 && i + 1 < argc)
+			st->cli_psk_set = true;
+		} else if (strcmp(argv[i], "--encryption") == 0 && i + 1 < argc)
 			st->intent.akm_mask = parse_encryption_akm(argv[++i]);
 		else if (strcmp(argv[i], "--ubus-user") == 0 && i + 1 < argc)
 			(void)snprintf(st->default_user, sizeof(st->default_user), "%s", argv[++i]);
-		else if (strcmp(argv[i], "--ubus-pass") == 0 && i + 1 < argc)
+		else if (strcmp(argv[i], "--ubus-pass") == 0 && i + 1 < argc) {
 			(void)snprintf(st->default_pass, sizeof(st->default_pass), "%s", argv[++i]);
-		else if (strcmp(argv[i], "--udp-port") == 0 && i + 1 < argc)
+			st->cli_ubus_pass_set = true;
+		} else if (strcmp(argv[i], "--udp-port") == 0 && i + 1 < argc)
 			st->udp_port = (uint16_t)atoi(argv[++i]);
 		else if (strcmp(argv[i], "--hidden") == 0)
 			st->ssid_hidden = true;

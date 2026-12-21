@@ -1,4 +1,4 @@
-# ZWRT Standard Build Guide (ImmortalWrt 25.12 / Linux 7.3.9)
+# ZWRT Standard Build Guide (ImmortalWrt 25.12 / Linux 7.3.10)
 
 [简体中文](build-guide.md) | **English** · [Back to Project Root](../../README.en.md) · [Documentation](../README.en.md)
 

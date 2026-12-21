@@ -1,4 +1,4 @@
-# ZWRT 标准编译指南（ImmortalWrt 25.12 / Linux 7.3.9）
+# ZWRT 标准编译指南（ImmortalWrt 25.12 / Linux 7.3.10）
 
 **简体中文** | [English](build-guide.en.md) · [返回项目首页](../../README.md) · [文档目录](../README.md)
 

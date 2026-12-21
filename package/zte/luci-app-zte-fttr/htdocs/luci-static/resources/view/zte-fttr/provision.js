@@ -102,10 +102,9 @@ return view.extend({
 			['itu_256', '只用 ITU ONU-G (ME 256)']
 		], cfg.loid_me || 'auto'));
 		var loidIn = E('input', { 'class': 'zfttr-input', 'maxlength': '24', 'value': cfg.loid || '', 'placeholder': '最长 24 个字符' });
-		/* Stored password shown as it is (plain text field); saving it empty clears it */
-		var lpwIn = E('input', { 'class': 'zfttr-input', 'type': 'text', 'maxlength': '12', 'autocomplete': 'off',
-			'value': cfg.loid_password || '',
-			'placeholder': '未设置，最长 12 个字符；清空后保存即删除密码' });
+		var lpwIn = E('input', { 'class': 'zfttr-input', 'type': 'password', 'maxlength': '12', 'autocomplete': 'new-password',
+			'placeholder': cfg.loid_password_set ? '已设置，留空则保持不变' : '未设置，最长 12 个字符' });
+		var lpwClr = E('input', { 'type': 'checkbox' });
 		var ldInput = E('input', { 'type': 'checkbox', 'checked': cfg.loid_dup_check ? 'checked' : null });
 		var lrIn = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '5', 'max': '600', 'value': String(cfg.loid_retry_sec || 30) });
 
@@ -134,8 +133,7 @@ return view.extend({
 		var authText = function(o) {
 			var why = { 1: '认证成功', 2: 'LOID 不符', 3: '密码错误', 4: 'LOID 重复' };
 			var st = o.auth_state || 'open';
-			var tail = (o.loid ? (' · ' + o.loid) : '') +
-				(o.loid_password != null ? (' · 密码 ' + o.loid_password) : '');
+			var tail = o.loid ? (' · ' + o.loid) : '';
 			if (!o.online)
 				return api.pill('muted', '离线');
 			if (st === 'open')
@@ -393,7 +391,11 @@ return view.extend({
 						cfg.loid_valid === false ? E('div', {}, [ loidIn,
 							E('div', { 'style': 'font-size:12.5px;color:var(--zfttr-muted);' },
 								'已保存的 LOID 不合法（最长 24 个可打印 ASCII 字符），保存前请改正') ]) : loidIn ]),
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'LOID 密码（自定义预设时使用，留空保存即清除）'), lpwIn ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, 'LOID 密码（自定义预设时使用）'), lpwIn ]),
+					E('div', { 'class': 'zfttr-row' }, [
+						E('label', {}, '清除已保存的密码'),
+						E('label', { 'style': 'display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--zfttr-muted);' }, [ lpwClr, ' 保存时删除已保存的 LOID 密码' ])
+					]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '读取 LOID 的实体'), lmSel ]),
 					E('div', { 'class': 'zfttr-row' }, [
 						E('label', {}, '拒绝重复的 LOID'),
@@ -413,6 +415,7 @@ return view.extend({
 									loid_profile: lpSel.value,
 									loid: loidIn.value,
 									loid_password: lpwIn.value,
+									clear_loid_password: lpwClr.checked,
 									loid_me: lmSel.value,
 									loid_dup_check: ldInput.checked,
 									loid_retry_sec: Number(lrIn.value)

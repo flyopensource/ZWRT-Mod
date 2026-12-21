@@ -560,10 +560,6 @@ struct fttr_onu {
 	bool auth_pw_ok;
 	uint8_t auth_loid[FTTR_LOID_LEN];
 	char loid[FTTR_LOID_LEN + 1];	/* printable part, for display */
-	/* LOID password the ONU reported (loid_pw mode), as received */
-	bool auth_pw_got;
-	uint8_t auth_pw[FTTR_LOID_PW_LEN];
-	char loid_pw[FTTR_LOID_PW_LEN + 1];	/* printable part, for display */
 	uint16_t auth_backoff;	/* seconds before the next attempt */
 	uint32_t auth_attempts;
 	uint32_t auth_rejects;

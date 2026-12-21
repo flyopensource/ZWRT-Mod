@@ -594,13 +594,12 @@ const methods = {
 				guaranteed_mbps: dba_mbps(g.guaranteed_mbps) ?? 0,
 				max_mbps: dba_mbps(g.max_mbps) ?? 0,
 				iptv_vlan: +(g.iptv_vlan || 0),
-				/* LOID authentication, stored values as they are */
+				/* LOID authentication; the password itself never leaves here */
 				loid_auth: (g.loid_auth in LOID_AUTH_MODES) ? g.loid_auth : (g.loid_auth ? 'invalid' : 'legacy'),
 				loid_me: g.loid_me || 'auto',
 				loid_profile: g.loid_profile || 'ct_fttr',
 				loid: '' + (g.loid ?? ''),
 				loid_valid: valid_loid_str(g.loid, 24),
-				loid_password: '' + (g.loid_password ?? ''),
 				loid_password_set: !!(g.loid_password && length(g.loid_password)),
 				loid_dup_check: g.loid_dup_check == '1',
 				loid_retry_sec: +(g.loid_retry_sec || 30),
@@ -664,9 +663,7 @@ const methods = {
 						auth_status: +(o.auth_status || 0),
 						auth_me: clean_ascii(o.auth_me || 'none', 16),
 						loid: clean_ascii(o.loid || '', 24),
-						/* As the slave reported them (LOID password, Request_Password reply) */
-						loid_password: (o.loid_password != null) ? '' + o.loid_password : null,
-						loid_password_hex: (o.loid_password_hex != null) ? '' + o.loid_password_hex : null,
+						/* As the slave reported them (Request_Password reply) */
 						password: (o.password != null) ? '' + o.password : null,
 						password_hex: (o.password_hex != null) ? '' + o.password_hex : null,
 						password_replies: (o.password_replies != null) ? +o.password_replies : null,
@@ -909,7 +906,6 @@ const methods = {
 				return { ok: false, error: 'LOID 预设无效' };
 			if (!valid_loid_str(loid, 24))
 				return { ok: false, error: 'LOID 最长 24 个字符，只能使用可打印 ASCII 字符' };
-			/* Empty clears it, so a bad stored one never blocks saving */
 			if (!valid_loid_str(pw, 12))
 				return { ok: false, error: 'LOID 密码最长 12 个字符，只能使用可打印 ASCII 字符' };
 			if (profile == 'custom' && (mode == 'loid' || mode == 'loid_pw') && !length(loid))
@@ -928,12 +924,11 @@ const methods = {
 				uci.set('zte_fttr', 'global', 'loid', loid);
 			else
 				uci.delete('zte_fttr', 'global', 'loid');
-			/* The page sends the box as it is: empty clears the stored
-			 * password. A caller that leaves the key out keeps it. */
-			if (length(pw))
-				uci.set('zte_fttr', 'global', 'loid_password', pw);
-			else if ('loid_password' in p)
+			/* An empty field keeps the stored password */
+			if (p.clear_loid_password)
 				uci.delete('zte_fttr', 'global', 'loid_password');
+			else if (length(pw))
+				uci.set('zte_fttr', 'global', 'loid_password', pw);
 			uci.set('zte_fttr', 'global', 'loid_dup_check', p.loid_dup_check ? '1' : '0');
 			uci.set('zte_fttr', 'global', 'loid_retry_sec', '' + retry);
 			uci.commit('zte_fttr');

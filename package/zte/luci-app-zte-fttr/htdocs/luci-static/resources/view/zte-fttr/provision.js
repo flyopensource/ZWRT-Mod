@@ -404,10 +404,10 @@ return view.extend({
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '读取 LOID 的实体'), lmSel ]),
 					E('div', { 'class': 'zfttr-row' }, [
 						E('label', {}, '拒绝重复的 LOID'),
-						E('label', { 'style': 'display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--zfttr-muted);' }, [ ldInput, ' 同一个 LOID 只放行一台从光猫（电信 FTTR 预设下所有从光猫的 LOID 相同，此项不生效）' ])
+						E('label', { 'style': 'display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--zfttr-muted);' }, [ ldInput, ' 同一个 LOID 只放行一台从光猫（只在自定义预设加“校验 LOID”或“校验 LOID 和密码”时生效）' ])
 					]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '被拒绝后的重试间隔（秒，每次加倍，最长 600）'), lrIn ]),
-					E('div', { 'class': 'zfttr-sub', 'style': 'margin:6px 0 10px;' }, 'ZWRT 从光猫默认上报 LOID subGateway、密码 0000000000，可在从光猫上用 pon.main.fttr_loid / fttr_loid_password 修改。只有从光猫本机设置了 pon.main.fttr_slave=1（默认关闭，以免伪造的 OLT 换走运营商 LOID），并且上级自称 ZWRT 主光猫时才上报这组值，其余情况仍上报运营商 LOID。开启 LOID 认证后，主光猫在读取前先表明身份，看不到从光猫的运营商 LOID。保存后，已在线的从光猫会重新注册，并按新规则认证。'),
+					E('div', { 'class': 'zfttr-sub', 'style': 'margin:6px 0 10px;' }, 'ZWRT 从光猫默认上报 LOID subGateway、密码 0000000000，可在从光猫上用 pon.main.fttr_loid / fttr_loid_password 修改。只有从光猫本机打开了「PON 光口接入 → 自定义参数 → FTTR 从光猫」开关（pon.main.fttr_slave=1，默认关闭，以免伪造的 OLT 换走运营商 LOID；加入 FTTR 组网时自动打开），并且上级自称 ZWRT 主光猫时才上报这组值，其余情况仍上报运营商 LOID。开启 LOID 认证后，主光猫在读取前先表明身份，看不到从光猫的运营商 LOID。保存后，已在线的从光猫会重新注册，并按新规则认证。'),
 					E('div', { 'class': 'zfttr-actions' }, [
 						E('button', {
 							'type': 'button',

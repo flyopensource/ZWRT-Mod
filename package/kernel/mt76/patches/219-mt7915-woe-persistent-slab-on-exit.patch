@@ -10,12 +10,13 @@ Subject: [PATCH] mt7915: woe: keep the RX slab across driver unload
   and keeps its free ring (796 no longer re-seeds an active slab).
 - Return the slots still posted on the RX ring to the slab: entries before
   the WOE RX read index went to WOE and come back through the IDM FREE
-  rings, so only [rd..head) is returned. If SER did not become ready, the
-  read index is not trusted and nothing is returned.
+  rings, so only [rd..head) is returned. The read index is read before the
+  SER reset and trusted when two reads 100 us apart agree. Otherwise
+  nothing is returned and a warning gives the number of slots kept out.
 - The SER reset path (mt7915_zte_woe_ser_reset) is unchanged.
 --- a/mt7915/zte_woe.c
 +++ b/mt7915/zte_woe.c
-@@ -1908,6 +1908,49 @@ void mt7915_zte_woe_enable(struct mt7915_dev *dev)
+@@ -1908,6 +1908,54 @@ void mt7915_zte_woe_enable(struct mt7915_dev *dev)
  	}
  }
  
@@ -24,15 +25,19 @@ Subject: [PATCH] mt7915: woe: keep the RX slab across driver unload
 + * back to the persistent WOE rx_slab. [tail..first) were consumed by WOE HW
 + * and come back through the IDM FREE rings, so they are only dropped from
 + * the ring; [first..head) were never handed to WOE. With first unknown,
-+ * nothing is returned (a small leak, never a slot that is still in flight).
++ * nothing is returned, so no slot that may still be in flight is handed
++ * out twice; the caller warns with the count, as those slots stay lost
++ * until the slab is rebuilt. Returns the number of slots not returned.
 + */
-+static void mt7915_woe_return_rx_ring(struct mt7915_woe_band *b, u32 first)
++static u32 mt7915_woe_return_rx_ring(struct mt7915_woe_band *b, u32 first)
 +{
 +	struct mt76_queue *q = b->rx_q;
 +	u32 pas[64], n = 0;
 +
-+	if (!q || !q->ndesc || !q->entry || first >= (u32)q->ndesc)
-+		return;
++	if (!q || !q->ndesc || !q->entry)
++		return 0;
++	if (first >= (u32)q->ndesc)
++		return q->queued;
 +
 +	spin_lock_bh(&q->lock);
 +	while (q->queued > 0 && q->tail != first) {
@@ -60,12 +65,13 @@ Subject: [PATCH] mt7915: woe: keep the RX slab across driver unload
 +	spin_unlock_bh(&q->lock);
 +	if (n)
 +		zte_woe_rx_slab_recycle_batch(b->woe_id, pas, n);
++	return 0;
 +}
 +
  void mt7915_zte_woe_exit(struct mt7915_dev *dev)
  {
  	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
-@@ -1948,14 +1991,16 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
+@@ -1948,14 +1996,16 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
  	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
  		struct mt7915_woe_band *b = &ctx->bands[i];
  
@@ -85,17 +91,23 @@ Subject: [PATCH] mt7915: woe: keep the RX slab across driver unload
  			 */
  			woe_set_ser_mode(i, 1U);
  			for (loop = 0; loop < MT7915_ZTE_WOE_SER_READY_LOOPS;
-@@ -1966,6 +2011,9 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
+@@ -1966,6 +2016,15 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
  				udelay(100);
  			}
  			zte_woe_rx_slab_poll_recycle(i);
-+			/* WOE RX read index before SER zeroes it */
-+			if (loop < MT7915_ZTE_WOE_SER_READY_LOOPS)
-+				rx_first = zte_woe_get_rx_rd_idx(i);
++			/*
++			 * WOE RX read index before SER zeroes it. WOE is already
++			 * disabled here; trust the index once it reads the same
++			 * twice, whether or not SER reported ready.
++			 */
++			rx_first = zte_woe_get_rx_rd_idx(i);
++			udelay(100);
++			if (zte_woe_get_rx_rd_idx(i) != rx_first)
++				rx_first = U32_MAX;
  			woe_ser_reset_tx(i);
  			woe_ser_reset_rx(i);
  			woe_set_ser_mode(i, 0U);
-@@ -1976,8 +2024,17 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
+@@ -1976,8 +2035,22 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
  			b->tx_q->flags &= ~MT_QFLAG_ZTE_WOE_TX;
  		if (b->rx_q)
  			b->rx_q->flags &= ~MT_QFLAG_ZTE_WOE_RX;
@@ -110,7 +122,12 @@ Subject: [PATCH] mt7915: woe: keep the RX slab across driver unload
 +		 */
  		if (b->slab_ready) {
 -			zte_woe_rx_slab_exit(i);
-+			mt7915_woe_return_rx_ring(b, rx_first);
++			u32 kept = mt7915_woe_return_rx_ring(b, rx_first);
++
++			if (kept)
++				dev_warn(dev->mt76.dev,
++					 "ZTE WOE%u: RX read index unknown at unload, %u slab slots not returned\n",
++					 i, kept);
  			b->slab_ready = false;
  		}
  		b->configured = false;

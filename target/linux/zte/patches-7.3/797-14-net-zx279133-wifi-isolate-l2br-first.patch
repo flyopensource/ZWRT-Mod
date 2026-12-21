@@ -1,0 +1,64 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: wifi: leave the hardware bridge before the slot is reprogrammed
+
+When a Wi-Fi port's isolate flag changes, zx279133_wifi_vport_set_flag()
+queues wifi_sync_work and the l2br resync (wan_port_work) on two
+workqueues, so either may run first. Make wifi_sync_work flush
+wan_port_work first after an isolate change, so the port has left the
+hardware L2 bridge before its slot flags are reprogrammed. The flush runs
+before wifi_sync_work takes any lock; wan_port_work takes np->access and
+datapath_lock and never waits for wifi_sync_work.
+
+Compile check only; not run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -1789,6 +1789,11 @@ static void zx279133_wifi_sync_work_fn(struct work_struct *work)
+ 	struct zx279133_eth *eth =
+ 		container_of(work, struct zx279133_eth, wifi_sync_work);
+ 
++	/* An isolate change: let the queued l2br sync finish first (no lock held) */
++	if (READ_ONCE(eth->wifi_iso_l2br_first) &&
++	    xchg(&eth->wifi_iso_l2br_first, false))
++		flush_work(&eth->wan_port_work);
++
+ 	if (READ_ONCE(eth->woe_ops) == &zx279133_mtk_woe_ops) {
+ 		rtnl_lock();
+ 		if (READ_ONCE(wifi_d15_en)) {
+@@ -2340,7 +2345,6 @@ static int zx279133_wifi_vport_set_flag(struct net_device *dev, u32 flag_bit,
+ 			break;
+ 		}
+ 		if (changed) {
+-			queue_work(system_percpu_wq, &eth->wifi_sync_work);
+ 			/*
+ 			 * A bridge flag change raises no netdev event: resync the
+ 			 * l2br slots too, so a VAP that turns isolated leaves the
+@@ -2348,9 +2352,15 @@ static int zx279133_wifi_vport_set_flag(struct net_device *dev, u32 flag_bit,
+ 			 * Wi-Fi ingress) instead of waiting for another resync. With
+ 			 * the experimental wifi_d21_isolated hook (783) on, this
+ 			 * also re-counts isolated VAPs for zfp-l2b-wifi-iso.
++			 * wifi_sync_work waits for that l2br sync before it
++			 * reprograms the slot, so the port is out of the
++			 * hardware bridge first.
+ 			 */
+-			if (flag_bit == ZX279133_WIFI_VPORT_F_ISOLATE)
++			if (flag_bit == ZX279133_WIFI_VPORT_F_ISOLATE) {
++				WRITE_ONCE(eth->wifi_iso_l2br_first, true);
+ 				zx279133_wan_port_schedule_sync(eth);
++			}
++			queue_work(system_percpu_wq, &eth->wifi_sync_work);
+ 			if (flag_bit == ZX279133_WIFI_VPORT_F_MC2UC) {
+ 				unsigned long flags;
+ 				bool any_sta = false;
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1781,6 +1781,7 @@ struct zx279133_eth {
+ 	struct notifier_block wifi_netdev_nb;
+ 	struct notifier_block wifi_switchdev_nb;
+ 	struct work_struct wifi_sync_work;
++	bool wifi_iso_l2br_first;	/* wifi_sync_work flushes wan_port_work first */
+ 	struct delayed_work wifi_sta_work;
+ #ifdef CONFIG_DEBUG_FS
+ 	struct dentry *wifi_debugfs;

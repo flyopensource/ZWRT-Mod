@@ -304,7 +304,8 @@ function normalize_sec(req_enc, req_key, band) {
 	return { enc: e, key: k };
 }
 
-const smart_connect = (g.smart_connect != '0');
+/* Dual-band unification (smart_connect): off unless set, as in zmesh.config */
+const smart_connect = (g.smart_connect == '1');
 const sfx = g.essid_suffix || '-5G';
 const hidden = (g.hidden == '1') ? '1' : '0';
 const r11k = (g.roam_11k != '0') ? '1' : '0';

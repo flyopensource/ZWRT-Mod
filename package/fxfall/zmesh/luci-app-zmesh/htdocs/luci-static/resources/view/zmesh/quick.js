@@ -45,10 +45,10 @@ return view.extend({
 			E('span', {}, _('Wired Controller mode selected: this device only dispatches Mesh config to agents without altering its own wireless interfaces. Connect new agents to a LAN port via Ethernet to pair.'))
 		]);
 
-		var scInput = E('input', { 'type': 'checkbox', 'checked': cfg.smart_connect !== false ? 'checked' : null });
-		var ssidLabel = E('label', {}, (cfg.smart_connect !== false) ? _('Main Wi-Fi SSID') : _('2.4G Wi-Fi SSID'));
-		var keyLabel = E('label', {}, (cfg.smart_connect !== false) ? _('Main Wi-Fi Passphrase') : _('2.4G Wi-Fi Passphrase'));
-		var encLabel = E('label', {}, (cfg.smart_connect !== false) ? _('Security Encryption') : _('2.4G Security Encryption'));
+		var scInput = E('input', { 'type': 'checkbox', 'checked': cfg.smart_connect === true ? 'checked' : null });
+		var ssidLabel = E('label', {}, (cfg.smart_connect === true) ? _('Main Wi-Fi SSID') : _('2.4G Wi-Fi SSID'));
+		var keyLabel = E('label', {}, (cfg.smart_connect === true) ? _('Main Wi-Fi Passphrase') : _('2.4G Wi-Fi Passphrase'));
+		var encLabel = E('label', {}, (cfg.smart_connect === true) ? _('Security Encryption') : _('2.4G Security Encryption'));
 		var ssidInput = E('input', { 'class': 'zmesh-input', 'type': 'text', 'maxlength': '32', 'value': cfg.ssid || 'ZMesh' });
 		var keyInput = E('input', { 'class': 'zmesh-input', 'type': 'password', 'value': cfg.key || '', 'placeholder': _('8-63 character passphrase (leave empty for Open)') });
 		var showPwd = E('input', { 'type': 'checkbox', 'change': function() { keyInput.type = this.checked ? 'text' : 'password'; } });
@@ -86,7 +86,7 @@ return view.extend({
 		]);
 
 		var band5ghBox = E('div', {
-			'style': 'display:' + ((cfg.smart_connect === false && showTriband5gh) ? 'flex' : 'none') + ';flex-direction:column;gap:12px;padding-top:10px;border-top:1px dashed var(--zmesh-border,#d8e0ea);'
+			'style': 'display:' + ((cfg.smart_connect !== true && showTriband5gh) ? 'flex' : 'none') + ';flex-direction:column;gap:12px;padding-top:10px;border-top:1px dashed var(--zmesh-border,#d8e0ea);'
 		}, [
 			E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('5G-High Wi-Fi SSID')), ssid5ghInput ]),
 			E('div', { 'class': 'zmesh-row' }, [
@@ -100,7 +100,7 @@ return view.extend({
 		]);
 
 		var band5gBox = E('div', {
-			'style': 'display:' + ((cfg.smart_connect !== false) ? 'none' : 'flex') + ';flex-direction:column;gap:12px;padding-top:10px;border-top:1px dashed var(--zmesh-border,#d8e0ea);'
+			'style': 'display:' + ((cfg.smart_connect === true) ? 'none' : 'flex') + ';flex-direction:column;gap:12px;padding-top:10px;border-top:1px dashed var(--zmesh-border,#d8e0ea);'
 		}, [
 			E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('5G Wi-Fi SSID')), ssid5gInput ]),
 			E('div', { 'class': 'zmesh-row' }, [

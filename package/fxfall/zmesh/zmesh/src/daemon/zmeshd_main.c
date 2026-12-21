@@ -274,6 +274,69 @@ static const char *band_name(uint8_t b)
 	return "5G";
 }
 
+/*
+ * Own fronthaul credentials for one band (ZMESH_RF_5G / ZMESH_RF_6G). Values
+ * equal to the 2.4G ones clear the band: same result as dual-band unification.
+ */
+static void intent_set_band_cred(struct zmesh_intent_ir *in, uint8_t bit,
+				 const char *ssid, const char *psk, uint8_t akm)
+{
+	unsigned int idx = (bit == ZMESH_RF_6G) ? 2U : 1U;
+	struct zmesh_band_cred *c = &in->per_band[idx];
+
+	in->per_band_mask &= (uint8_t)~bit;
+	memset(c, 0, sizeof(*c));
+	if (!ssid || !ssid[0])
+		return;
+	if (!psk)
+		psk = "";
+	if (strcmp(ssid, in->ssid) == 0 && strcmp(psk, in->passphrase) == 0 &&
+	    akm == in->akm_mask)
+		return;
+	(void)snprintf(c->ssid, sizeof(c->ssid), "%s", ssid);
+	(void)snprintf(c->passphrase, sizeof(c->passphrase), "%s", psk);
+	c->akm_mask = akm;
+	in->per_band_mask |= bit;
+}
+
+/*
+ * Per-band fronthaul from the --config JSON written by the init script:
+ * ssid_5g / passphrase_5g / encryption_5g, present only while dual-band
+ * unification (smart_connect) is off. Absent: every band gets --ssid.
+ */
+static void load_conf_band_creds(struct zmeshd_state *st)
+{
+	char ssid[33] = "", psk[65] = "", enc[32] = "";
+	char *buf;
+	size_t n;
+	FILE *fp;
+
+	if (!st->conf_path[0])
+		return;
+	fp = fopen(st->conf_path, "r");
+	if (!fp)
+		return;
+	buf = calloc(1U, 4096U);
+	if (!buf) {
+		fclose(fp);
+		return;
+	}
+	n = fread(buf, 1U, 4095U, fp);
+	fclose(fp);
+	buf[n] = '\0';
+	if (json_get_str(buf, "ssid_5g", ssid, sizeof(ssid)) && ssid[0]) {
+		uint8_t akm = st->intent.akm_mask;
+
+		(void)json_get_str(buf, "passphrase_5g", psk, sizeof(psk));
+		if (json_get_str(buf, "encryption_5g", enc, sizeof(enc)) && enc[0])
+			akm = parse_encryption_akm(enc);
+		intent_set_band_cred(&st->intent, ZMESH_RF_5G, ssid, psk, akm);
+	}
+	zmesh_wipe_secret(psk, sizeof(psk));
+	zmesh_wipe_secret(buf, 4096U);
+	free(buf);
+}
+
 static void get_bridge_ipv4(const char *ifname, char out[46])
 {
 	int fd;
@@ -1688,12 +1751,41 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 					(unsigned)st->wsc_sess.peer_auth_flags,
 					(unsigned)st->wsc_sess.peer_rf_bands,
 					st->wsc_sess.m1_len);
-				if (zmesh_wsc_build_m2_cmdu(&st->wsc_sess, ruid, &st->intent,
-							    hdr.mid, NULL,
-							    txbuf, sizeof(st->tx_frag_buf),
-							    &txlen) == ZMESH_OK) {
-					fprintf(stderr, "zmeshd: WSC M2 tx len=%zu ssid=%s akm=0x%x\n",
-						txlen, st->intent.ssid, (unsigned)st->intent.akm_mask);
+				/*
+				 * Fronthaul per band of the M1 (RF Bands): one band ->
+				 * that band's SSID/key. A multi-band M1 gets one WSC TLV
+				 * per band when the agent says it can apply them as one
+				 * change; older agents keep the single 2.4G TLV.
+				 */
+				struct zmesh_intent_ir m2i[2];
+				uint8_t m2rf[2];
+				size_t m2n;
+				uint32_t peer_caps = 0U;
+				struct zmesh_ext_caps_msg pc;
+				size_t pclen = 0U;
+				const uint8_t *pcp = zmesh_ext_find_sub(&tlvs, ZMESH_EXT_SUB_CAPS,
+									NULL, &pclen);
+
+				if (pcp && zmesh_ext_parse_caps(pcp, pclen, &pc) == ZMESH_OK)
+					peer_caps = pc.caps_bitmap;
+				m2n = zmesh_wsc_m2_plan(&st->intent, st->wsc_sess.peer_rf_bands,
+							peer_caps, m2i, m2rf);
+				if (m2n == 1U && st->intent.per_band_mask != 0U &&
+				    (m2rf[0] & ZMESH_RF_2G) != 0U &&
+				    (m2rf[0] & (ZMESH_RF_5G | ZMESH_RF_6G)) != 0U)
+					fprintf(stderr,
+						"zmeshd: WSC M1 rf=0x%02x from an agent without per-band WSC: all its bands get ssid=%s\n",
+						(unsigned)m2rf[0], m2i[0].ssid);
+				if (zmesh_wsc_build_m2_multi_cmdu(&st->wsc_sess, ruid, m2i, m2rf, m2n,
+								  hdr.mid, NULL,
+								  txbuf, sizeof(st->tx_frag_buf),
+								  &txlen) == ZMESH_OK) {
+					size_t mi;
+
+					for (mi = 0U; mi < m2n; ++mi)
+						fprintf(stderr, "zmeshd: WSC M2 tx len=%zu tlv=%zu/%zu rf=0x%02x ssid=%s akm=0x%x\n",
+							txlen, mi + 1U, m2n, (unsigned)m2rf[mi],
+							m2i[mi].ssid, (unsigned)m2i[mi].akm_mask);
 					(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905,
 								 txbuf, txlen);
 					st->wsc_handshakes++;
@@ -1706,6 +1798,7 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 									 txbuf, txlen);
 					}
 				}
+				zmesh_wipe_secret(m2i, sizeof(m2i));
 				zmesh_wsc_session_clear(&st->wsc_sess);
 			}
 		}
@@ -2063,7 +2156,8 @@ static void handle_rpc(struct zmeshd_state *st, const char *req, char *resp, siz
 	}
 
 	if (strcmp(method, "zmesh.status") == 0 || strcmp(method, "zmesh.dashboard") == 0) {
-		char essid[72];
+		char essid[72], essid5[72];
+		struct zmesh_intent_ir i5;
 		size_t i, online_cnt = 0U;
 		bool ext_avail = zmeshd_ir_has_capability(&st->ir, ZMESH_MOD_CAP_ZMESH_EXT);
 		uint64_t now_ms = zmesh_mono_ms();
@@ -2075,6 +2169,9 @@ static void handle_rpc(struct zmeshd_state *st, const char *req, char *resp, siz
 				online_cnt++;
 		}
 		zmesh_json_escape(essid, sizeof(essid), st->intent.ssid);
+		zmesh_intent_for_band(&st->intent, ZMESH_RF_5G, &i5);
+		zmesh_json_escape(essid5, sizeof(essid5), i5.ssid);
+		zmesh_wipe_secret(&i5, sizeof(i5));
 		(void)snprintf(resp, resp_sz,
 			       "{\"jsonrpc\":\"2.0\",\"result\":{"
 			       "\"version\":\"%s\",\"role\":\"%s\",\"bridge\":\"%.31s\","
@@ -2083,7 +2180,7 @@ static void handle_rpc(struct zmeshd_state *st, const char *req, char *resp, siz
 			       "\"modules_loaded\":%zu,\"profiles_loaded\":%zu,"
 			       "\"zmesh_ext_loaded\":%s,\"zmesh_agent_status\":\"wip\","
 			       "\"pair_mode\":\"%s\",\"pair_remaining\":%u,"
-			       "\"ssid\":\"%.32s\",\"roam_events\":%llu,"
+			       "\"ssid\":\"%.32s\",\"ssid_5g\":\"%.32s\",\"roam_events\":%llu,"
 			       "\"roam_stats\":{\"total\":%llu,\"hooks_executed\":%llu,"
 			       "\"last_mac\":\"%s\",\"last_ts_ms\":%llu},"
 			       "\"rx_frames\":%llu,\"tx_frames\":%llu,"
@@ -2096,7 +2193,7 @@ static void handle_rpc(struct zmeshd_state *st, const char *req, char *resp, siz
 			       st->ir.module_count, st->ir.profile_count,
 			       ext_avail ? "true" : "false",
 			       pair_rem > 0U ? "wps" : "idle", pair_rem,
-			       essid, (unsigned long long)st->roam_events,
+			       essid, essid5, (unsigned long long)st->roam_events,
 			       (unsigned long long)st->roam_events,
 			       (unsigned long long)st->roam_hooks_ran,
 			       st->last_roam_mac,
@@ -2730,6 +2827,7 @@ int main(int argc, char **argv)
 		}
 	}
 
+	load_conf_band_creds(st);
 	enrolled_load(st);
 
 	/* Load hybrid modules (builtin + dynamic .so + declarative JSON profiles) */

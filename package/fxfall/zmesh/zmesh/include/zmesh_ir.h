@@ -185,6 +185,18 @@ struct zmesh_action_ir {
 	uint16_t            disassoc_timer;
 };
 
+/* WSC RF Bands bits, also used as per-band credential selectors */
+#define ZMESH_RF_2G              0x01U
+#define ZMESH_RF_5G              0x02U
+#define ZMESH_RF_6G              0x04U
+
+/* Fronthaul credentials of one band (ssid/passphrase/akm as in the intent) */
+struct zmesh_band_cred {
+	char     ssid[33];
+	char     passphrase[65];
+	uint8_t  akm_mask;
+};
+
 struct zmesh_intent_ir {
 	uint32_t tx_id;
 	char     ssid[33];
@@ -196,7 +208,23 @@ struct zmesh_intent_ir {
 	bool     roam_11k;
 	bool     roam_11v;
 	bool     roam_11r;
+	/*
+	 * Per-band fronthaul (dual-band unification off). ssid/passphrase/
+	 * akm_mask above are the 2.4G values and apply to every band whose
+	 * ZMESH_RF_* bit is clear in per_band_mask; per_band[1] holds 5G,
+	 * per_band[2] 6G (6G falls back to 5G when only 5G is set). Appended
+	 * so modules built against the older layout keep working.
+	 */
+	uint8_t                per_band_mask;
+	struct zmesh_band_cred per_band[3];
 };
+
+/*
+ * Flat intent for the radios in rf_bands (ZMESH_RF_* bits): the per-band
+ * credentials when exactly that band has its own, else the 2.4G ones.
+ */
+void zmesh_intent_for_band(const struct zmesh_intent_ir *in, uint8_t rf_bands,
+			   struct zmesh_intent_ir *out);
 
 struct zmesh_roam_req_ir {
 	uint8_t  sta_mac[6];

@@ -371,6 +371,49 @@ static bool radio_matches_band_mask(const char *dev_name, size_t n_rad, uint8_t 
 	return true;
 }
 
+/*
+ * Credentials for an AP on radio @dev_name: the per-band ones when the
+ * intent carries them for that radio's band (6G falls back to 5G), else the
+ * intent's own when its band_mask covers the radio. NULL: leave the AP alone.
+ */
+static const struct zmesh_intent_ir *iface_intent(const struct zmesh_intent_ir *intent,
+						  const char *dev_name, size_t n_rad,
+						  struct zmesh_intent_ir *tmp)
+{
+	size_t i;
+
+	if (intent->per_band_mask != 0U) {
+		for (i = 0U; i < n_rad; ++i) {
+			const struct zmesh_band_cred *c = NULL;
+			uint8_t band;
+
+			if (strcmp(g_radios[i].uci_name, dev_name) != 0)
+				continue;
+			band = g_radios[i].band;
+			if (band == 1U && (intent->per_band_mask & ZMESH_RF_5G) != 0U)
+				c = &intent->per_band[1];
+			else if (band == 2U && (intent->per_band_mask & ZMESH_RF_6G) != 0U)
+				c = &intent->per_band[2];
+			else if (band == 2U && (intent->per_band_mask & ZMESH_RF_5G) != 0U)
+				c = &intent->per_band[1];
+			if (c) {
+				*tmp = *intent;
+				(void)snprintf(tmp->ssid, sizeof(tmp->ssid), "%s", c->ssid);
+				(void)snprintf(tmp->passphrase, sizeof(tmp->passphrase), "%s",
+					       c->passphrase);
+				tmp->akm_mask = c->akm_mask;
+				tmp->band_mask = 0U;
+				tmp->per_band_mask = 0U;
+				return tmp;
+			}
+			break;
+		}
+	}
+	if (!radio_matches_band_mask(dev_name, n_rad, intent->band_mask))
+		return NULL;
+	return intent;
+}
+
 static void spawn_exec_detached(char *const argv[])
 {
 	pid_t pid;
@@ -463,9 +506,11 @@ static void uci_del_k(const char *key)
 }
 
 static __attribute__((noinline)) bool rewrite_sandbox_wireless(
-	const struct zmesh_intent_ir *intent,
-	size_t n_rad, const char *enc)
+	const struct zmesh_intent_ir *all_in, size_t n_rad)
 {
+	static struct zmesh_intent_ir s_tmp;
+	const struct zmesh_intent_ir *intent = all_in;
+	const char *enc = akm_to_uci_enc(all_in);
 	char path[256];
 	FILE *fp;
 	char line[256];
@@ -518,12 +563,17 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 				for (i = 0U; i < ZWRT_MAX_IFACES; ++i) {
 					if (!g_ifaces[i].uci_name[0])
 						continue;
-					if (strcmp(g_ifaces[i].uci_name, cur_sec) == 0 &&
-					    strcmp(g_ifaces[i].mode, "ap") == 0 &&
-					    (g_ifaces[i].network[0] == '\0' ||
-					     strcmp(g_ifaces[i].network, "lan") == 0) &&
-					    radio_matches_band_mask(g_ifaces[i].device, n_rad,
-								    intent->band_mask)) {
+					const struct zmesh_intent_ir *vin;
+
+					if (strcmp(g_ifaces[i].uci_name, cur_sec) != 0 ||
+					    strcmp(g_ifaces[i].mode, "ap") != 0 ||
+					    (g_ifaces[i].network[0] != '\0' &&
+					     strcmp(g_ifaces[i].network, "lan") != 0))
+						continue;
+					vin = iface_intent(all_in, g_ifaces[i].device, n_rad, &s_tmp);
+					if (vin) {
+						intent = vin;
+						enc = akm_to_uci_enc(vin);
 						in_target_iface = true;
 						break;
 					}
@@ -626,7 +676,9 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 				     char *log_buf, size_t log_sz)
 {
 	size_t n_rad = 0U, n_if = 0U, i, matched = 0U, changed = 0U;
-	const char *enc;
+	const char *enc, *venc;
+	const struct zmesh_intent_ir *vin;
+	struct zmesh_intent_ir vtmp;
 	char src_path[256], bak_path[160], pend_path[160];
 	uint16_t dm_sec;
 
@@ -634,6 +686,13 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 		return ZMESH_ERR_INVAL;
 	if (!is_safe_uci_val(intent->ssid) || !is_safe_uci_val(intent->passphrase))
 		return ZMESH_ERR_INVAL;
+	for (i = 1U; i <= 2U; ++i) {
+		if ((intent->per_band_mask & (1U << i)) != 0U &&
+		    (!intent->per_band[i].ssid[0] ||
+		     !is_safe_uci_val(intent->per_band[i].ssid) ||
+		     !is_safe_uci_val(intent->per_band[i].passphrase)))
+			return ZMESH_ERR_INVAL;
+	}
 
 	parse_wireless_uci(&n_rad, &n_if);
 	enc = akm_to_uci_enc(intent);
@@ -644,12 +703,14 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 			continue;
 		if (vi->network[0] && strcmp(vi->network, "lan") != 0)
 			continue;
-		if (!radio_matches_band_mask(vi->device, n_rad, intent->band_mask))
+		vin = iface_intent(intent, vi->device, n_rad, &vtmp);
+		if (!vin)
 			continue;
+		venc = akm_to_uci_enc(vin);
 		matched++;
-		if (strcmp(vi->ssid, intent->ssid) != 0 ||
-		    strcmp(vi->encryption, enc) != 0 ||
-		    (strcmp(enc, "none") != 0 && strcmp(vi->key, intent->passphrase) != 0) ||
+		if (strcmp(vi->ssid, vin->ssid) != 0 ||
+		    strcmp(vi->encryption, venc) != 0 ||
+		    (strcmp(venc, "none") != 0 && strcmp(vi->key, vin->passphrase) != 0) ||
 		    vi->disabled) {
 			changed++;
 		}
@@ -686,7 +747,7 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 	}
 
 	if (g_root_prefix[0] != '\0') {
-		if (!rewrite_sandbox_wireless(intent, n_rad, enc))
+		if (!rewrite_sandbox_wireless(intent, n_rad))
 			return ZMESH_ERR_IO;
 	} else if (!g_dry_run) {
 		for (i = 0U; i < n_if; ++i) {
@@ -696,16 +757,18 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 				continue;
 			if (vi->network[0] && strcmp(vi->network, "lan") != 0)
 				continue;
-			if (!radio_matches_band_mask(vi->device, n_rad, intent->band_mask))
+			vin = iface_intent(intent, vi->device, n_rad, &vtmp);
+			if (!vin)
 				continue;
+			venc = akm_to_uci_enc(vin);
 
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.ssid", vi->uci_name);
-			uci_set_kv(key_buf, intent->ssid);
+			uci_set_kv(key_buf, vin->ssid);
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.encryption", vi->uci_name);
-			uci_set_kv(key_buf, enc);
+			uci_set_kv(key_buf, venc);
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.key", vi->uci_name);
-			if (strcmp(enc, "none") != 0 && intent->passphrase[0])
-				uci_set_kv(key_buf, intent->passphrase);
+			if (strcmp(venc, "none") != 0 && vin->passphrase[0])
+				uci_set_kv(key_buf, vin->passphrase);
 			else
 				uci_del_k(key_buf);
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.disabled", vi->uci_name);
@@ -714,7 +777,7 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 			uci_set_kv(key_buf, intent->roam_11k ? "1" : "0");
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.bss_transition", vi->uci_name);
 			uci_set_kv(key_buf, intent->roam_11v ? "1" : "0");
-			if (strcmp(enc, "none") != 0 && intent->roam_11r) {
+			if (strcmp(venc, "none") != 0 && intent->roam_11r) {
 				(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.ieee80211r", vi->uci_name);
 				uci_set_kv(key_buf, "1");
 			}
@@ -732,8 +795,10 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 
 	if (log_buf && log_sz > 0U) {
 		(void)snprintf(log_buf, log_sz,
-			       "zwrt: applied ssid=%s enc=%s band_mask=0x%x changed=%zu/%zu%s",
-			       intent->ssid, enc, (unsigned)intent->band_mask,
+			       "zwrt: applied ssid=%s ssid_5g=%s enc=%s band_mask=0x%x changed=%zu/%zu%s",
+			       intent->ssid,
+			       (intent->per_band_mask & ZMESH_RF_5G) ? intent->per_band[1].ssid : "-",
+			       enc, (unsigned)intent->band_mask,
 			       changed, matched, g_dry_run ? " (dry-run)" : "");
 	}
 	return ZMESH_OK;
@@ -1101,7 +1166,8 @@ static const struct zmesh_agent_backend_ops g_zwrt_ops = {
 	.flush_sta       = zwrt_flush_sta,
 	.assoc_ctrl      = zwrt_assoc_ctrl,
 	.detect_backhaul = zwrt_detect_backhaul,
-	.probe_ports     = zwrt_probe_ports
+	.probe_ports     = zwrt_probe_ports,
+	.per_band_creds  = true
 };
 
 const struct zmesh_agent_backend_ops *zmesh_agent_backend_zwrt_ops(void)

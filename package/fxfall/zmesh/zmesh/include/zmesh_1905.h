@@ -106,6 +106,8 @@ typedef enum {
 #define ZMESH_EXT_CAP_MULTI_SSID_VLAN   (1U << 5)
 #define ZMESH_EXT_CAP_UDP_FALLBACK      (1U << 6)
 #define ZMESH_EXT_CAP_CONTROLLER_READY  (1U << 7)
+/* Agent takes one WSC TLV per band in an M2 and applies them as one change */
+#define ZMESH_EXT_CAP_WSC_PER_BAND      (1U << 8)
 
 typedef enum {
 	ZMESH_2PC_PREPARE  = 1,
@@ -245,6 +247,27 @@ zmesh_err_t zmesh_wsc_build_m2_cmdu(struct zmesh_wsc_session *sess,
 				    uint16_t mid,
 				    const struct zmesh_ext_caps_msg *opt_ext,
 				    uint8_t *buf, size_t cap, size_t *out_len);
+/*
+ * M2 with one WSC TLV per entry: TLV i carries intents[i] and RF Bands
+ * rf_bands[i] (n <= 2, so the CMDU still fits one 1905 frame).
+ */
+zmesh_err_t zmesh_wsc_build_m2_multi_cmdu(struct zmesh_wsc_session *sess,
+					  const uint8_t ruid[6],
+					  const struct zmesh_intent_ir *intents,
+					  const uint8_t *rf_bands, size_t n,
+					  uint16_t mid,
+					  const struct zmesh_ext_caps_msg *opt_ext,
+					  uint8_t *buf, size_t cap, size_t *out_len);
+/*
+ * Fronthaul TLVs of the M2 answering an M1 with RF Bands peer_rf (0 = not
+ * sent): one band -> that band's SSID/key; several bands -> one TLV for 2.4G
+ * and one for 5G/6G if the agent advertised ZMESH_EXT_CAP_WSC_PER_BAND in
+ * peer_ext_caps, else the single 2.4G TLV (older agents apply one TLV to
+ * every radio). Returns the TLV count (1 or 2).
+ */
+size_t zmesh_wsc_m2_plan(const struct zmesh_intent_ir *intent, uint8_t peer_rf,
+			 uint32_t peer_ext_caps,
+			 struct zmesh_intent_ir out[2], uint8_t out_rf[2]);
 zmesh_err_t zmesh_wsc_parse_m2_tlv(struct zmesh_wsc_session *sess,
 				   const uint8_t *wsc_val, size_t wsc_len,
 				   struct zmesh_intent_ir *intent_out);

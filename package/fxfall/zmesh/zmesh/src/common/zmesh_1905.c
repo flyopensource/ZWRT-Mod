@@ -216,13 +216,45 @@ zmesh_err_t zmesh_ext_put_caps(struct zmesh_cmdu_writer *w,
 	return put_ext_tlv(w, ZMESH_EXT_SUB_CAPS, flags, body, (uint16_t)(7U + blen));
 }
 
+void zmesh_intent_for_band(const struct zmesh_intent_ir *in, uint8_t rf_bands,
+			   struct zmesh_intent_ir *out)
+{
+	const struct zmesh_band_cred *c = NULL;
+
+	if (!in || !out)
+		return;
+	if (out != in)
+		*out = *in;
+	if (rf_bands != 0U && (rf_bands & ZMESH_RF_2G) == 0U) {
+		if ((rf_bands & ZMESH_RF_5G) != 0U && (in->per_band_mask & ZMESH_RF_5G) != 0U)
+			c = &in->per_band[1];
+		else if ((rf_bands & ZMESH_RF_6G) != 0U && (in->per_band_mask & ZMESH_RF_6G) != 0U)
+			c = &in->per_band[2];
+		else if ((rf_bands & ZMESH_RF_6G) != 0U && (in->per_band_mask & ZMESH_RF_5G) != 0U)
+			c = &in->per_band[1];
+	}
+	if (c) {
+		(void)snprintf(out->ssid, sizeof(out->ssid), "%s", c->ssid);
+		(void)snprintf(out->passphrase, sizeof(out->passphrase), "%s", c->passphrase);
+		out->akm_mask = c->akm_mask;
+	}
+	out->per_band_mask = 0U;
+}
+
+/*
+ * INTENT_DELTA body: tx_id(4) akm ch2g ch5g rflags slen ssid plen psk, then
+ * an optional per-band tail: count, count x {rf_bit akm slen ssid plen psk}.
+ * Older parsers stop after psk and ignore the tail (all bands get ssid).
+ */
 zmesh_err_t zmesh_ext_put_intent(struct zmesh_cmdu_writer *w,
 				 const struct zmesh_intent_ir *intent, uint8_t flags)
 {
-	uint8_t body[12 + 32 + 64];
+	uint8_t body[12 + 32 + 64 + 1 + 2 * (3 + 32 + 64)];
 	size_t slen, plen;
 	uint8_t rflags = 0U;
 	size_t off = 0U;
+	size_t cnt_off;
+	unsigned int b;
 
 	if (!intent)
 		return ZMESH_ERR_INVAL;
@@ -252,6 +284,29 @@ zmesh_err_t zmesh_ext_put_intent(struct zmesh_cmdu_writer *w,
 	if (plen > 0U) {
 		memcpy(body + off, intent->passphrase, plen);
 		off += plen;
+	}
+	if ((intent->per_band_mask & (ZMESH_RF_5G | ZMESH_RF_6G)) != 0U) {
+		cnt_off = off;
+		body[off++] = 0U;
+		for (b = 1U; b <= 2U; ++b) {
+			const struct zmesh_band_cred *c = &intent->per_band[b];
+			uint8_t bit = (uint8_t)(1U << b);
+			size_t cs, cp;
+
+			if ((intent->per_band_mask & bit) == 0U)
+				continue;
+			cs = strnlen(c->ssid, 32U);
+			cp = strnlen(c->passphrase, 64U);
+			body[off++] = bit;
+			body[off++] = c->akm_mask;
+			body[off++] = (uint8_t)cs;
+			memcpy(body + off, c->ssid, cs);
+			off += cs;
+			body[off++] = (uint8_t)cp;
+			memcpy(body + off, c->passphrase, cp);
+			off += cp;
+			body[cnt_off]++;
+		}
 	}
 	return put_ext_tlv(w, ZMESH_EXT_SUB_INTENT_DELTA, flags, body, (uint16_t)off);
 }
@@ -386,6 +441,41 @@ zmesh_err_t zmesh_ext_parse_intent(const uint8_t *payload, size_t len,
 	if (plen > 0U)
 		memcpy(out->passphrase, payload + off, plen);
 	out->passphrase[plen] = '\0';
+	off += plen;
+
+	/* Optional per-band tail; a malformed tail leaves the 2.4G values alone */
+	if (off < len) {
+		size_t cnt = payload[off++], k;
+
+		for (k = 0U; k < cnt; ++k) {
+			uint8_t bit, akm;
+			size_t cs, cp, idx;
+
+			if (off + 3U > len)
+				break;
+			bit = payload[off];
+			akm = payload[off + 1U];
+			cs = payload[off + 2U];
+			off += 3U;
+			if (cs > 32U || off + cs + 1U > len)
+				break;
+			idx = (bit == ZMESH_RF_5G) ? 1U : ((bit == ZMESH_RF_6G) ? 2U : 0U);
+			cp = payload[off + cs];
+			if (cp > 64U || off + cs + 1U + cp > len)
+				break;
+			if (idx != 0U && cs > 0U) {
+				struct zmesh_band_cred *c = &out->per_band[idx];
+
+				memcpy(c->ssid, payload + off, cs);
+				c->ssid[cs] = '\0';
+				memcpy(c->passphrase, payload + off + cs + 1U, cp);
+				c->passphrase[cp] = '\0';
+				c->akm_mask = akm;
+				out->per_band_mask |= bit;
+			}
+			off += cs + 1U + cp;
+		}
+	}
 	return ZMESH_OK;
 }
 
@@ -1354,12 +1444,16 @@ zmesh_err_t zmesh_wsc_parse_m1_tlv(const uint8_t *wsc_val, size_t wsc_len,
 	return ZMESH_OK;
 }
 
-zmesh_err_t zmesh_wsc_build_m2_cmdu(struct zmesh_wsc_session *sess,
-				    const uint8_t ruid[6],
-				    const struct zmesh_intent_ir *intent,
-				    uint16_t mid,
-				    const struct zmesh_ext_caps_msg *opt_ext,
-				    uint8_t *buf, size_t cap, size_t *out_len)
+/*
+ * Append one WSC M2 TLV for @intent to @w, built in place (no large stack
+ * buffer). Each call draws a fresh Registrar DH key pair and nonce, so the
+ * enrollee checks every TLV on its own against its M1.
+ */
+static zmesh_err_t wsc_put_m2_tlv(struct zmesh_cmdu_writer *w,
+				  struct zmesh_wsc_session *sess,
+				  const uint8_t ruid[6],
+				  const struct zmesh_intent_ir *intent,
+				  uint8_t rf_bands)
 {
 	static const uint8_t wfa_map_ext[6] = { 0x00, 0x37, 0x2A, 0x06, 0x01, 0x20 };
 	static const uint8_t wfa_ver2_ext[6] = { 0x00, 0x37, 0x2A, 0x00, 0x01, 0x20 };
@@ -1370,17 +1464,18 @@ zmesh_err_t zmesh_wsc_build_m2_cmdu(struct zmesh_wsc_session *sess,
 	uint8_t kwa[ZMESH_HASH256_BYTES];
 	uint8_t auth_tag[ZMESH_HASH256_BYTES];
 	struct zmesh_span spans[2];
-	struct zmesh_cmdu_writer w;
-	uint8_t *plain = NULL;
-	uint8_t *enc  = NULL;
-	size_t plain_off = 0U, enc_len = 0U, m2_off = 0U;
+	uint8_t *plain, *enc, *m2;
+	size_t plain_off = 0U, enc_len = 0U, m2_off = 0U, m2_cap;
 	size_t slen, plen;
 	uint16_t auth_type, encr_type, auth_flags_m2;
-	uint8_t rf_bands;
 	bool peer_has_sae;
 
-	if (!sess || !sess->active || !ruid || !intent || !buf)
-		return ZMESH_ERR_INVAL;
+	if (!w || w->overflow || w->len + 3U + 3U >= w->cap)
+		return ZMESH_ERR_NOSPC;
+	m2 = w->buf + w->len + 3U;
+	m2_cap = w->cap - w->len - 3U - 3U; /* keep room for the EOM TLV */
+	if (m2_cap > 768U)
+		m2_cap = 768U;
 
 	/* Generate Registrar DH keypair + nonce, derive AuthKey & KeyWrapKey */
 	zmesh_rng_bytes(sess->dh_priv, sizeof(sess->dh_priv));
@@ -1416,7 +1511,6 @@ zmesh_err_t zmesh_wsc_build_m2_cmdu(struct zmesh_wsc_session *sess,
 		encr_type = 0x0008U;
 	}
 	auth_flags_m2 = peer_has_sae ? 0x0063U : 0x0023U;
-	rf_bands = (sess->peer_rf_bands != 0U) ? sess->peer_rf_bands : 0x03U;
 
 	/* WFA Multi-AP §17.2.2 Table 31: flat ConfigData inside Encrypted Settings + KWA */
 	if (!wsc_put_attr(plain, 240U, &plain_off, WSC_ATTR_SSID, intent->ssid, (uint16_t)slen) ||
@@ -1437,65 +1531,116 @@ zmesh_err_t zmesh_wsc_build_m2_cmdu(struct zmesh_wsc_session *sess,
 				     enc + 16U, 288U, &enc_len) != 0)
 		return ZMESH_ERR_IO;
 
-	/* Build M2 directly inside destination buffer after reserving CMDU + TLV header space */
-	if (cap < ZMESH_1905_HDR_LEN + 9U + 3U + 768U)
+	memset(uuid_r, 0xA5U, sizeof(uuid_r));
+	memcpy(uuid_r + 10, ruid, 6U);
+
+	if (!wsc_put_u8(m2, m2_cap, &m2_off, WSC_ATTR_VERSION, 0x10U) ||
+	    !wsc_put_u8(m2, m2_cap, &m2_off, WSC_ATTR_MSG_TYPE, WSC_MSG_M2) ||
+	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_ENROLLEE_NONCE, sess->nonce_e, 16U) ||
+	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_REGISTRAR_NONCE, sess->nonce_r, 16U) ||
+	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_UUID_R, uuid_r, 16U) ||
+	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_PUBLIC_KEY, sess->dh_pub, ZMESH_MODP1536_LEN) ||
+	    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_AUTH_TYPE_FLAGS, auth_flags_m2) ||
+	    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_ENCR_TYPE_FLAGS, 0x0009U) ||
+	    !wsc_put_u8(m2, m2_cap, &m2_off, WSC_ATTR_CONN_TYPE_FLAGS, 0x01U) ||
+	    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_CONFIG_METHODS, 0x0108U) ||
+	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_MANUFACTURER, "ZWRT", 4U) ||
+	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_MODEL_NAME, "ZWRT", 4U) ||
+	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_MODEL_NUMBER, "1.0", 3U) ||
+	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_SERIAL_NUMBER, "ZWRT0001", 8U) ||
+	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_PRIM_DEV_TYPE, prim_dev, sizeof(prim_dev)) ||
+	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_DEVICE_NAME, "ZWRT-Controller", 15U) ||
+	    !wsc_put_u8(m2, m2_cap, &m2_off, WSC_ATTR_RF_BANDS, rf_bands) ||
+	    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_ASSOC_STATE, 0x0000U) ||
+	    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_CONFIG_ERROR, 0x0000U) ||
+	    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_DEV_PASS_ID, 0x0000U) ||
+	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_OS_VERSION, os_ver, sizeof(os_ver)) ||
+	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_VENDOR_EXT, wfa_ver2_ext, sizeof(wfa_ver2_ext)) ||
+	    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_ENCR_SETTINGS,
+			  enc, (uint16_t)(16U + enc_len)))
 		return ZMESH_ERR_NOSPC;
 
-	/* Reuse tail of output buffer temporarily to assemble WSC M2 (zero large stack array) */
-	{
-		uint8_t *m2 = buf + cap - 768U;
-		size_t m2_cap = 768U;
+	spans[0].ptr = sess->m1_raw;
+	spans[0].n   = sess->m1_len;
+	spans[1].ptr = m2;
+	spans[1].n   = m2_off;
+	zmesh_mac256_spans(sess->auth_key, sizeof(sess->auth_key), spans, 2U, auth_tag);
+	if (!wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_AUTHENTICATOR, auth_tag, 8U))
+		return ZMESH_ERR_NOSPC;
+	zmesh_wipe_secret(auth_tag, sizeof(auth_tag));
 
-		memset(uuid_r, 0xA5U, sizeof(uuid_r));
-		memcpy(uuid_r + 10, ruid, 6U);
+	/* TLV header in front of the attributes built in place */
+	w->buf[w->len] = ZMESH_TLV_WSC;
+	put_be16(w->buf + w->len + 1U, (uint16_t)m2_off);
+	w->len += 3U + m2_off;
+	return ZMESH_OK;
+}
 
-		if (!wsc_put_u8(m2, m2_cap, &m2_off, WSC_ATTR_VERSION, 0x10U) ||
-		    !wsc_put_u8(m2, m2_cap, &m2_off, WSC_ATTR_MSG_TYPE, WSC_MSG_M2) ||
-		    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_ENROLLEE_NONCE, sess->nonce_e, 16U) ||
-		    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_REGISTRAR_NONCE, sess->nonce_r, 16U) ||
-		    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_UUID_R, uuid_r, 16U) ||
-		    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_PUBLIC_KEY, sess->dh_pub, ZMESH_MODP1536_LEN) ||
-		    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_AUTH_TYPE_FLAGS, auth_flags_m2) ||
-		    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_ENCR_TYPE_FLAGS, 0x0009U) ||
-		    !wsc_put_u8(m2, m2_cap, &m2_off, WSC_ATTR_CONN_TYPE_FLAGS, 0x01U) ||
-		    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_CONFIG_METHODS, 0x0108U) ||
-		    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_MANUFACTURER, "ZWRT", 4U) ||
-		    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_MODEL_NAME, "ZWRT", 4U) ||
-		    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_MODEL_NUMBER, "1.0", 3U) ||
-		    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_SERIAL_NUMBER, "ZWRT0001", 8U) ||
-		    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_PRIM_DEV_TYPE, prim_dev, sizeof(prim_dev)) ||
-		    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_DEVICE_NAME, "ZWRT-Controller", 15U) ||
-		    !wsc_put_u8(m2, m2_cap, &m2_off, WSC_ATTR_RF_BANDS, rf_bands) ||
-		    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_ASSOC_STATE, 0x0000U) ||
-		    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_CONFIG_ERROR, 0x0000U) ||
-		    !wsc_put_u16(m2, m2_cap, &m2_off, WSC_ATTR_DEV_PASS_ID, 0x0000U) ||
-		    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_OS_VERSION, os_ver, sizeof(os_ver)) ||
-		    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_VENDOR_EXT, wfa_ver2_ext, sizeof(wfa_ver2_ext)) ||
-		    !wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_ENCR_SETTINGS,
-				  enc, (uint16_t)(16U + enc_len)))
-			return ZMESH_ERR_NOSPC;
+zmesh_err_t zmesh_wsc_build_m2_multi_cmdu(struct zmesh_wsc_session *sess,
+					  const uint8_t ruid[6],
+					  const struct zmesh_intent_ir *intents,
+					  const uint8_t *rf_bands, size_t n,
+					  uint16_t mid,
+					  const struct zmesh_ext_caps_msg *opt_ext,
+					  uint8_t *buf, size_t cap, size_t *out_len)
+{
+	struct zmesh_cmdu_writer w;
+	zmesh_err_t rc;
+	size_t i;
 
-		spans[0].ptr = sess->m1_raw;
-		spans[0].n   = sess->m1_len;
-		spans[1].ptr = m2;
-		spans[1].n   = m2_off;
-		zmesh_mac256_spans(sess->auth_key, sizeof(sess->auth_key), spans, 2U, auth_tag);
-		if (!wsc_put_attr(m2, m2_cap, &m2_off, WSC_ATTR_AUTHENTICATOR, auth_tag, 8U))
-			return ZMESH_ERR_NOSPC;
-		zmesh_wipe_secret(auth_tag, sizeof(auth_tag));
+	if (!sess || !sess->active || !ruid || !intents || !rf_bands || !buf ||
+	    n == 0U || n > 2U)
+		return ZMESH_ERR_INVAL;
 
-		/* Assemble final 1905.1 CMDU at start of buf (ensure no overlap: header+ruid+m2 < cap-768) */
-		if (ZMESH_1905_HDR_LEN + 9U + 3U + m2_off + 64U > cap - 768U) {
-			/* Fallback: copy via memmove-safe path only when cap is tight */
-			return ZMESH_ERR_NOSPC;
-		}
-		zmesh_cmdu_init(&w, buf, cap, ZMESH_CMDU_AP_AUTOCFG_WSC, mid, ZMESH_1905_FLAG_LAST_FRAG);
-		(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AP_RADIO_ID, ruid, 6U);
-		(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_WSC, m2, (uint16_t)m2_off);
-		if (opt_ext)
-			(void)zmesh_ext_put_caps(&w, opt_ext, 0U);
-		return zmesh_cmdu_finish(&w, out_len);
+	zmesh_cmdu_init(&w, buf, cap, ZMESH_CMDU_AP_AUTOCFG_WSC, mid, ZMESH_1905_FLAG_LAST_FRAG);
+	(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AP_RADIO_ID, ruid, 6U);
+	for (i = 0U; i < n; ++i) {
+		rc = wsc_put_m2_tlv(&w, sess, ruid, &intents[i], rf_bands[i]);
+		if (rc != ZMESH_OK)
+			return rc;
 	}
+	if (opt_ext)
+		(void)zmesh_ext_put_caps(&w, opt_ext, 0U);
+	rc = zmesh_cmdu_finish(&w, out_len);
+	/* Sent unfragmented: must fit one 1905 frame */
+	if (rc == ZMESH_OK && out_len && *out_len > 1500U)
+		return ZMESH_ERR_NOSPC;
+	return rc;
+}
+
+size_t zmesh_wsc_m2_plan(const struct zmesh_intent_ir *intent, uint8_t peer_rf,
+			 uint32_t peer_ext_caps,
+			 struct zmesh_intent_ir out[2], uint8_t out_rf[2])
+{
+	uint8_t rf = (peer_rf != 0U) ? peer_rf : (ZMESH_RF_2G | ZMESH_RF_5G);
+	uint8_t hi = (uint8_t)(rf & (ZMESH_RF_5G | ZMESH_RF_6G));
+
+	out_rf[0] = rf;
+	zmesh_intent_for_band(intent, rf, &out[0]);
+	if (intent->per_band_mask == 0U || (rf & ZMESH_RF_2G) == 0U || hi == 0U ||
+	    (peer_ext_caps & ZMESH_EXT_CAP_WSC_PER_BAND) == 0U)
+		return 1U;
+	out_rf[0] = ZMESH_RF_2G;
+	zmesh_intent_for_band(intent, ZMESH_RF_2G, &out[0]);
+	out_rf[1] = hi;
+	zmesh_intent_for_band(intent, hi, &out[1]);
+	return 2U;
+}
+
+zmesh_err_t zmesh_wsc_build_m2_cmdu(struct zmesh_wsc_session *sess,
+				    const uint8_t ruid[6],
+				    const struct zmesh_intent_ir *intent,
+				    uint16_t mid,
+				    const struct zmesh_ext_caps_msg *opt_ext,
+				    uint8_t *buf, size_t cap, size_t *out_len)
+{
+	uint8_t rf_bands;
+
+	if (!sess || !intent)
+		return ZMESH_ERR_INVAL;
+	rf_bands = (sess->peer_rf_bands != 0U) ? sess->peer_rf_bands : 0x03U;
+	return zmesh_wsc_build_m2_multi_cmdu(sess, ruid, intent, &rf_bands, 1U, mid,
+					     opt_ext, buf, cap, out_len);
 }
 
 zmesh_err_t zmesh_wsc_parse_m2_tlv(struct zmesh_wsc_session *sess,

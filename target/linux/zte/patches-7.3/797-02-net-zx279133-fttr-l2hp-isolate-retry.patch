@@ -1,0 +1,47 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: fttr: retry zfp-fttr-l2hp after a failed rewrite
+
+zfp-fttr-l2hp encodes client isolation too (isolate ? DISCARD : arm ?
+continue : same-port punt), but zx279133_fttr_hp_words_sync_locked()
+only tracks isolate through fttr_hp_isolate, which is set once the HP
+word at PC+4 is written. If a later L2HP ppu_hash_write() failed
+(timeout or readback mismatch), the next call saw arm, isolate and prio
+equal to the stored state and returned 0 early, so L2HP kept the old,
+non-isolating jump until isolation was toggled again, while
+zx279133_fttr_up_hw_sync_locked() saw success and enabled the up_hw tag
+map.
+
+On such a failure put fttr_hp_isolate back to its old value, so the next
+call sees the change and rewrites both blocks. The caller still gets the
+error and keeps isolation on the CPU for this round.
+
+Needs a failed IRAM write to trigger. Compile check only; not run on a
+device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -8968,6 +8968,7 @@ static int zx279133_fttr_hp_words_sync_locked(struct zx279133_eth *eth,
+ 					      bool arm, bool isolate, bool prio)
+ {
+ 	u64 hp[ZFP_FTTR_L2HP_WORDS + ZFP_FTTR_HP_WORDS];
++	bool old_isolate = eth->fttr_hp_isolate;
+ 	bool l2hp_dirty;
+ 	unsigned int i;
+ 	u32 gate;
+@@ -9008,6 +9009,14 @@ static int zx279133_fttr_hp_words_sync_locked(struct zx279133_eth *eth,
+ 		if (!ret && i + 4U == ZFP_FTTR_L2HP_WORDS)
+ 			WRITE_ONCE(eth->fttr_l2hp_armed, arm);
+ 	}
++	/*
++	 * zfp-fttr-l2hp also encodes isolate (isolate ? DISCARD : ...). If its
++	 * rewrite failed after the HP word took the new isolate, put the old
++	 * value back so the next call sees a change and rewrites both blocks,
++	 * instead of returning early with L2HP still on the old jump.
++	 */
++	if (ret && l2hp_dirty && isolate != old_isolate)
++		WRITE_ONCE(eth->fttr_hp_isolate, old_isolate);
+ 	zx279133_pps_agclk_put(eth, gate);
+ 	mutex_unlock(&eth->np_ind_lock);
+ 	return ret;

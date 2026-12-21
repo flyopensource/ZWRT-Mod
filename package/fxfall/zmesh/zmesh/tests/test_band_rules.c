@@ -156,27 +156,44 @@ static void test_wsc_marks(void)
 	assert(strcmp(effective_radio_ssid(st, &st->nodes[0], &r6), "Home-6") == 0);
 
 	/* Per-band agent, tri-band M1 with three different sets: 6G rides with
-	 * the 5G TLV, so its 6G radio is not reported as running Home-6 */
+	 * the 5G TLV, so its 6G radio runs Home-5 */
 	n = zmesh_wsc_m2_plan(&st->intent, ZMESH_RF_2G | ZMESH_RF_5G | ZMESH_RF_6G,
 			      ZMESH_EXT_CAP_WSC_PER_BAND, m2i, m2rf);
 	assert(n == 2U);
 	wsc_note_band_creds(st, 0U, m2i, m2rf, n);
 	assert(strcmp(effective_radio_ssid(st, &st->nodes[0], &r5), "Home-5") == 0);
-	assert(strcmp(effective_radio_ssid(st, &st->nodes[0], &r6), "Home-6") != 0);
+	assert(strcmp(effective_radio_ssid(st, &st->nodes[0], &r6), "Home-5") == 0);
+
+	/* Older agent, tri-band M1: one TLV, every radio runs the 2.4G SSID */
+	n = zmesh_wsc_m2_plan(&st->intent, ZMESH_RF_2G | ZMESH_RF_5G | ZMESH_RF_6G,
+			      0U, m2i, m2rf);
+	assert(n == 1U);
+	wsc_note_band_creds(st, 0U, m2i, m2rf, n);
+	assert(strcmp(effective_radio_ssid(st, &st->nodes[0], &r5), "Home") == 0);
+	assert(strcmp(effective_radio_ssid(st, &st->nodes[0], &r6), "Home") == 0);
+
+	/* A node this unit never configured over WSC: unknown */
+	st->node_count = 2U;
+	memset(&st->nodes[1], 0, sizeof(st->nodes[1]));
+	st->nodes[1].al_mac[0] = 0x02;
+	st->nodes[1].al_mac[5] = 0x02;
+	st->node_wsc_rf[1] = 0U;
+	assert(effective_radio_ssid(st, &st->nodes[1], &r5)[0] == '\0');
+	assert(effective_radio_ssid(st, &st->nodes[1], &r6)[0] == '\0');
 
 	/* 5G+6G M1 from an agent without per-band WSC: one TLV with the 5G values */
 	n = zmesh_wsc_m2_plan(&st->intent, ZMESH_RF_5G | ZMESH_RF_6G, 0U, m2i, m2rf);
 	assert(n == 1U && strcmp(m2i[0].ssid, "Home-5") == 0);
 	wsc_note_band_creds(st, 0U, m2i, m2rf, n);
 	assert(strcmp(effective_radio_ssid(st, &st->nodes[0], &r5), "Home-5") == 0);
-	/* its 6G radio got the 5G SSID, not the 6G one: not reported as Home-6 */
-	assert(strcmp(effective_radio_ssid(st, &st->nodes[0], &r6), "Home-6") != 0);
+	/* its 6G radio got the 5G SSID, not the 6G one */
+	assert(strcmp(effective_radio_ssid(st, &st->nodes[0], &r6), "Home-5") == 0);
 
 	/* This unit's own radios */
 	assert(strcmp(effective_radio_ssid(st, NULL, &r6), "Home-6") == 0);
 
 	zmeshd_state_free(st);
-	printf("[PASS] WSC marks: per-band agents, one-TLV agents\n");
+	printf("[PASS] WSC marks: per-band agents, one-TLV agents, 6G with 5G, no WSC\n");
 }
 
 /* A sync RPC never sets a key hostapd would refuse */

@@ -172,8 +172,10 @@ struct zmeshd_state {
 	int8_t                     node_ft_pushed[ZMESH_MAX_NODES];
 	uint16_t                   node_ft_mdid[ZMESH_MAX_NODES];
 	/*
-	 * ZMESH_RF_5G / ZMESH_RF_6G bits for which the node's last WSC M2
-	 * carried that band's own credentials (parallel to nodes[]).
+	 * What the node's last WSC M2 gave its high bands (parallel to
+	 * nodes[]): ZMESH_RF_5G / ZMESH_RF_6G bits = that band's own
+	 * credentials, WSC_RF_BASE(bit) = the 2.4G ones (one TLV for all its
+	 * radios), WSC_6G_GOT_5G = 6G got the 5G ones (6G rode with 5G).
 	 */
 	uint8_t                    node_wsc_rf[ZMESH_MAX_NODES];
 	uint64_t                   ft_transitions;
@@ -2171,6 +2173,10 @@ static uint32_t nr_crc32_step(uint32_t crc, const void *data, size_t len)
 	return crc;
 }
 
+/* node_wsc_rf bits besides ZMESH_RF_5G / ZMESH_RF_6G */
+#define WSC_RF_BASE(bit)  ((uint8_t)((bit) << 4))
+#define WSC_6G_GOT_5G     0x80U
+
 /*
  * SSID the radios of one band (ZMESH_RF_*) run under the intent, by the
  * rule of zmesh_intent_for_band: 5G its own or the 2.4G one, 6G its own,
@@ -2206,16 +2212,26 @@ static const char *effective_radio_ssid(const struct zmeshd_state *st,
 		return st->intent.ssid;
 	/*
 	 * Dual-band unification off and the high bands have their own SSID.
-	 * Only this unit and nodes whose WSC M2 carried this band's
-	 * credentials (per-band agents, one-band M1 senders such as stock
-	 * ZTE slaves) are known to run it; any other node's band is unknown,
-	 * keep it out of 11k/roam candidates.
+	 * This unit runs it; a remote node runs what its last WSC M2 gave
+	 * that band: its own values (per-band agents, one-band M1 senders
+	 * such as stock ZTE slaves), the 2.4G ones (older agents: one TLV for
+	 * all radios) or, on 6G, the 5G ones. A node never configured over
+	 * WSC by this unit (other protocols, or a ZMESH_NO_WSC agent that
+	 * only gets INTENT_DELTA, which does not say whether it took the
+	 * per-band part) is unknown: kept out of 11k/roam candidates.
 	 */
 	bit = (r->band == 2U) ? ZMESH_RF_6G : ZMESH_RF_5G;
 	if (nd) {
 		idx = find_node_idx(st, nd->al_mac);
-		if (idx < 0 || (st->node_wsc_rf[idx] & bit) == 0U)
+		if (idx < 0)
 			return "";
+		if ((st->node_wsc_rf[idx] & bit) != 0U)
+			return band_cred_ssid(&st->intent, bit);
+		if ((st->node_wsc_rf[idx] & WSC_RF_BASE(bit)) != 0U)
+			return st->intent.ssid;
+		if (bit == ZMESH_RF_6G && (st->node_wsc_rf[idx] & WSC_6G_GOT_5G) != 0U)
+			return band_cred_ssid(&st->intent, ZMESH_RF_5G);
+		return "";
 	}
 	return band_cred_ssid(&st->intent, bit);
 }
@@ -3452,10 +3468,10 @@ static void send_periodic_discovery(struct zmeshd_state *st)
 
 #ifndef ZMESH_NO_WSC
 /*
- * Record which high bands of node idx got their own credentials in the M2
- * just sent: those whose TLV carried the SSID the band resolves to
- * (band_cred_ssid). A TLV that gave a band anything else (an older agent's
- * single TLV for all its radios) leaves that band unknown.
+ * Record what the high bands of node idx got in the M2 just sent, by the
+ * SSID of their TLV: the one the band resolves to (band_cred_ssid), the
+ * 2.4G one (an older agent's single TLV for all its radios), or for 6G the
+ * 5G one. Anything else leaves the band unknown.
  */
 static void wsc_note_band_creds(struct zmeshd_state *st, size_t idx,
 				const struct zmesh_intent_ir *m2i,
@@ -3469,13 +3485,20 @@ static void wsc_note_band_creds(struct zmeshd_state *st, size_t idx,
 	for (mi = 0U; mi < m2n; ++mi) {
 		for (b = 0U; b < 2U; ++b) {
 			uint8_t bit = hi_bits[b];
+			uint8_t *rf = &st->node_wsc_rf[idx];
 
 			if ((m2rf[mi] & bit) == 0U)
 				continue;
+			*rf &= (uint8_t)~(bit | WSC_RF_BASE(bit));
+			if (bit == ZMESH_RF_6G)
+				*rf &= (uint8_t)~WSC_6G_GOT_5G;
 			if (strcmp(m2i[mi].ssid, band_cred_ssid(&st->intent, bit)) == 0)
-				st->node_wsc_rf[idx] |= bit;
-			else
-				st->node_wsc_rf[idx] &= (uint8_t)~bit;
+				*rf |= bit;
+			else if (strcmp(m2i[mi].ssid, st->intent.ssid) == 0)
+				*rf |= WSC_RF_BASE(bit);
+			else if (bit == ZMESH_RF_6G &&
+				 strcmp(m2i[mi].ssid, band_cred_ssid(&st->intent, ZMESH_RF_5G)) == 0)
+				*rf |= WSC_6G_GOT_5G;
 		}
 	}
 }

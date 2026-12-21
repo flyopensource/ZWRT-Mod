@@ -620,12 +620,12 @@ return view.extend({
 							api.pill(txOn ? 'ok' : 'muted', txOn ? _('TX Laser ON') : _('TX Laser OFF')),
 							slave.enabled ? api.pill(slave.joined ? 'ok' : 'warn', slave.joined ? _('FTTR Slave: Joined') : _('FTTR Slave: Waiting')) : '',
 							modelBadge ? api.pill('muted', modelBadge) : '',
-							snText ? E('span', { 'class': 'zpon-mono' }, snText) : '',
+							snText ? E('span', { 'class': 'zpon-mono' }, [ snText ]) : '',
 							(sni && sni.invalid) ? pillWithTitle('err', _('SN Invalid'), sni.rejected) : '',
 							auxPill
 						]),
 						reasons.length ? E('div', { 'class': 'zpon-card-sub', 'style': 'margin-top:6px;color:var(--zpon-warn);' },
-							reasons.map(function(r) { return E('div', {}, r); })) : ''
+							reasons.map(function(r) { return E('div', {}, [ r ]); })) : ''
 					])
 				]),
 				E('div', { 'class': 'zpon-actions' }, [

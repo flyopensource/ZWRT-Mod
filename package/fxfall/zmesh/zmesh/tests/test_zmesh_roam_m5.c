@@ -624,6 +624,8 @@ static void test_m5_r8_ft_repush_after_rejoin(void)
 
 	/* 4. Unbind A (slots shift), a new slave C takes the freed slot: C gets FT */
 	assert(host_find_or_add_node(st, b_al, "zmesh_ext") != NULL);
+	/* B's last M2 carried its own 5G credentials */
+	st->node_wsc_rf[find_node_idx(st, b_al)] = ZMESH_RF_5G;
 	zmeshd_reconcile_ft_state(st, t0 + 3500ULL);
 	rpc_resp = (char *)malloc(ZMESH_IPC_MAX_RESP);
 	assert(rpc_resp != NULL);
@@ -639,6 +641,9 @@ static void test_m5_r8_ft_repush_after_rejoin(void)
 	en = false;
 	assert(m5_ft_frames_to(c_al, &en) == 1U && en);
 	assert(m5_ft_frames_to(b_al, NULL) == 0U);
+	/* B moved down with its band bits; C does not inherit them in the freed slot */
+	assert(st->node_wsc_rf[find_node_idx(st, b_al)] == ZMESH_RF_5G);
+	assert(st->node_wsc_rf[find_node_idx(st, c_al)] == 0U);
 
 	free(rpc_resp);
 	zmesh_wsc_session_clear(enr);

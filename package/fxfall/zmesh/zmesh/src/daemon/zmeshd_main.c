@@ -380,6 +380,7 @@ static void init_default_roam_cfg(struct zmeshd_roam_cfg *rc)
 	rc->fast_roam_offload   = true;
 }
 
+ZMESH_NOINLINE
 static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
 {
 	FILE *fp;
@@ -1277,6 +1278,8 @@ static struct zmesh_node_ir *host_find_or_add_node(void *host_ctx,
 	nd->rx_packets = 1U;
 	nd->last_seen_ms = zmesh_mono_ms();
 	st->node_client_cnt[st->node_count] = 0U;
+	/* A slot freed by an unbind keeps the last node's band bits */
+	st->node_wsc_rf[st->node_count] = 0U;
 	ft_push_forget(st, st->node_count);
 	st->node_count++;
 	return nd;
@@ -5105,6 +5108,7 @@ static void set_run_dir(struct zmeshd_state *st)
  * entries, nothing that talks 1905 or touches Wi-Fi. Module timers run
  * from on_pollfds; on_tick is not called (no node table to work on).
  */
+ZMESH_NOINLINE
 static void run_mgmt_only(struct zmeshd_state *st, int lfd)
 {
 	fprintf(stderr, "zmeshd: management-only mode (Mesh off): no 1905, no Wi-Fi\n");

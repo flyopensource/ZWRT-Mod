@@ -1,0 +1,44 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: wifi: take the reorder debugfs snapshot off the stack
+
+zx279133_wifi_reorder_debugfs_show() copied wifi_bas[] into a 768 byte
+array on the stack (32 BA entries of 24 bytes). Allocate the snapshot
+instead, as the BA debug dump next to it already does.
+
+Compile check only; not run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -4498,15 +4498,20 @@ static struct dentry *zx279133_wifi_reo_debugfs;
+ static int zx279133_wifi_reorder_debugfs_show(struct seq_file *s, void *unused)
+ {
+ 	struct zx279133_eth *eth = s->private;
+-	struct zx279133_wifi_ba_entry snap[ZTE_WOE_REORDER_MAX_BAIDS];
++	struct zx279133_wifi_ba_entry *snap;
+ 	u32 en = 0, tu = 0, age_thr = 0, age0 = 0, age1 = 0, sta0 = 0, sta1 = 0;
+ 	unsigned long flags, now = jiffies;
+ 	unsigned int b, i, cap;
+ 
+ 	if (!eth)
+ 		return 0;
++	/* 32 x 24 B: too much for the stack of a debugfs read */
++	snap = kmalloc_array(ARRAY_SIZE(eth->wifi_bas), sizeof(*snap),
++			     GFP_KERNEL);
++	if (!snap)
++		return -ENOMEM;
+ 	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+-	memcpy(snap, eth->wifi_bas, sizeof(snap));
++	memcpy(snap, eth->wifi_bas, sizeof(eth->wifi_bas));
+ 	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+ 
+ 	spin_lock_bh(&eth->wifi_reorder_lock);
+@@ -4580,6 +4585,7 @@ static int zx279133_wifi_reorder_debugfs_show(struct seq_file *s, void *unused)
+ 			   r->old_ssn, r->new_ssn, r->delta, r->result);
+ 	}
+ 	spin_unlock_irqrestore(&zx279133_wifi_reo.lock, flags);
++	kfree(snap);
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(zx279133_wifi_reorder_debugfs);

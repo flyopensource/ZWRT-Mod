@@ -321,29 +321,23 @@ function mac_la_add(mac, n) {
 /*
  * LAN address of a ZWRT slave from its PON MAC: its br-lan defaults to
  * LA(PON MAC + 8) (zte-pon-tools 12-zte-pon-mac), looked up in the leases
- * then ARP when the FTTR FDB saw it behind this ONU (or cannot be read); else
- * the lease whose client-id is the DUID-LL/LLT of the PON MAC
- * (13_zte-dhcp-duid-ll), for a changed br-lan MAC. Addresses in the
- * management subnet are left out. { address, mac, source } or null.
+ * then ARP (exact MAC, so no FTTR FDB check: it may be learned on a copper
+ * port or have aged out); else the lease whose client-id is the DUID-LL/LLT
+ * of the PON MAC (13_zte-dhcp-duid-ll), for a changed br-lan MAC. Addresses
+ * in the management subnet are left out. { address, mac, source } or null.
  */
-function zwrt_lan_lookup(pmac, onu_id, data_gem, leases, arp, fdb, net, mask) {
+function zwrt_lan_lookup(pmac, leases, arp, net, mask) {
 	if (!valid_mac(pmac))
 		return null;
 	pmac = lc(pmac);
 	const usable = (ipn) => (ipn & mask) != net;
 	const brmac = mac_la_add(pmac, 8);
-	let seen = (fdb == null);
-	for (let e in (fdb ?? []))
-		if (e.mac == brmac && e.vid == 0 && ((onu_id >= 0 && e.onu == onu_id) || (data_gem > 0 && e.gem == data_gem)))
-			seen = true;
-	if (seen) {
-		for (let l in leases)
-			if (l.mac == brmac && usable(l.ipn))
-				return { address: l.ip, mac: brmac, hostname: l.hostname, source: 'lan' };
-		for (let a in arp)
-			if (a.mac == brmac && usable(a.ipn))
-				return { address: a.ip, mac: brmac, hostname: '', source: 'lan' };
-	}
+	for (let l in leases)
+		if (l.mac == brmac && usable(l.ipn))
+			return { address: l.ip, mac: brmac, hostname: l.hostname, source: 'lan' };
+	for (let a in arp)
+		if (a.mac == brmac && usable(a.ipn))
+			return { address: a.ip, mac: brmac, hostname: '', source: 'lan' };
 	for (let l in leases) {
 		if (!usable(l.ipn))
 			continue;
@@ -518,7 +512,7 @@ function mgmt_slaves(onus, leases, fdb, net, mask, arp, mgmt_reachable) {
 			if (!length(s.address))
 				s.lan = lan_lookup(onu_id, data_gem, model, mac, leases, fdb, net, mask);
 			/* Its own LAN address (br-lan), for the web UI link */
-			const zl = zwrt_lan_lookup(mac, onu_id, data_gem, leases, arp ?? [], fdb, net, mask);
+			const zl = zwrt_lan_lookup(mac, leases, arp ?? [], net, mask);
 			if (zl) {
 				s.lan_address = zl.address;
 				s.lan_mac = zl.mac;

@@ -625,7 +625,7 @@ function read_dhcp_arp_maps() {
  * 8) (zte-pon-tools 12-zte-pon-mac) and its LAN DHCP client-id is the
  * DUID-LL of the PON MAC (13_zte-dhcp-duid-ll). Order: LAN address by that
  * br-lan MAC (lease, then ARP), LAN lease by client-id, then the lease in the
- * management VLAN when the LAN can reach it. A stock slave: the one LAN
+ * management VLAN when the LAN can reach it (as luci.zte_fttr does). A stock slave: the one LAN
  * lease behind that ONU whose hostname holds the model.
  */
 const FTTR_FDB_PATH = '/sys/kernel/debug/zx279133-fttr-fdb';
@@ -757,20 +757,20 @@ function fttr_onu_web(o, maps, mg) {
 		const pmac = valid_mac(o.mgmt_mac) ? lc(o.mgmt_mac) : '';
 		if (!length(pmac))
 			return res;
-		/* br-lan at its default MAC, seen behind this ONU (or no FDB to ask) */
+		/* br-lan at its default MAC (exact, so no FDB check: it may be
+		 * learned on a copper port or have aged out of the FTTR FDB)
+		 */
 		const brmac = fttr_mac_la_add(pmac, 8);
-		if (behind == null || behind[brmac] != null) {
-			for (let l in maps.leases)
-				if (l.mac == brmac && !in_mgmt(l.ipn)) {
-					res.ip = l.ip; res.source = 'lan'; res.lan_mac = brmac;
-					return res;
-				}
-			for (let a in maps.arp)
-				if (a.mac == brmac && !in_mgmt(a.ipn)) {
-					res.ip = a.ip; res.source = 'lan'; res.lan_mac = brmac;
-					return res;
-				}
-		}
+		for (let l in maps.leases)
+			if (l.mac == brmac && !in_mgmt(l.ipn)) {
+				res.ip = l.ip; res.source = 'lan'; res.lan_mac = brmac;
+				return res;
+			}
+		for (let a in maps.arp)
+			if (a.mac == brmac && !in_mgmt(a.ipn)) {
+				res.ip = a.ip; res.source = 'lan'; res.lan_mac = brmac;
+				return res;
+			}
 		/* br-lan MAC changed: the LAN lease carries the PON MAC in its
 		 * DUID-LL (00:03:00:01:<mac>) or DUID-LLT (00:01:00:01:<time>:<mac>)
 		 */
@@ -785,7 +785,7 @@ function fttr_onu_web(o, maps, mg) {
 		}
 		/* Management VLAN, only if a LAN browser can reach it */
 		const st = o.mgmt_state;
-		if (mg.reachable && (st == null || st == 'provisioned'))
+		if (mg.reachable && (st == null || st == 'provisioned' || st == 'probing'))
 			for (let l in maps.leases)
 				if (l.mac == pmac && in_mgmt(l.ipn)) {
 					res.ip = l.ip; res.source = 'mgmt';

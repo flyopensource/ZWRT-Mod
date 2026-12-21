@@ -52,6 +52,7 @@ check('mgmt source', s.TSTA00000003?.web?.source, 'mgmt');
 check('stock web', s.TSTB00000004?.web?.ip, '192.0.2.34');
 check('stock path', s.TSTB00000004?.web?.path, '/');
 check('hostile web', s.TSTA00000005?.web?.ip, '');
+check('no-fdb web', s.TSTA00000006?.web?.ip, '192.0.2.78');
 
 /* LAN access to the management VLAN off: no management link */
 mgmt = { ...mgmt, lan_access: false };
@@ -73,7 +74,7 @@ check('dash mgmt', o.TSTA00000003?.web?.ip, '198.51.100.30');
 /* get_mgmt_leases still lists the management leases */
 const ml = t.methods.get_mgmt_leases.call({ args: {} });
 check('mgmt leases', join(',', map(ml.leases, (l) => l.ip)), '198.51.100.20,198.51.100.30');
-check('mgmt slaves', length(ml.slaves), 5);
+check('mgmt slaves', length(ml.slaves), 6);
 
 print(fails ? `FAILED ${fails}\n` : 'ALL OK\n');
 exit(fails ? 1 : 0);

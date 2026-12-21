@@ -60,6 +60,10 @@ w = t.fttr_onu_web(by_sn.TSTA00000003, maps, mg);
 check('mgmt ip', w.ip, '198.51.100.30');
 check('mgmt source', w.source, 'mgmt');
 
+/* br-lan MAC in ARP but not in the FTTR FDB (copper-learned / aged) */
+w = t.fttr_onu_web(by_sn.TSTA00000006, maps, mg);
+check('no-fdb ip', w.ip, '192.0.2.78');
+
 /* Same with LAN access off: no link */
 w = t.fttr_onu_web(by_sn.TSTA00000003, maps, { reachable: false, net: mg.net, mask: mg.mask });
 check('mgmt unreachable', w.ip, '');
@@ -96,7 +100,9 @@ check('row hostile ip', rows.TSTA00000005?.ip, '');
 const raw = [
 	{ node_id: '02:00:5e:00:53:18', al_mac: '02:00:5e:00:53:18', proto_id: 'zmesh-ext', role: 'agent', online: true, ip: '' },
 	{ node_id: '02:00:5e:00:53:28', al_mac: '02:00:5e:00:53:28', proto_id: 'zmesh-ext', role: 'agent', online: true, ip: '192.0.2.99', gpon_sn: 'TSTA00000002' },
-	{ node_id: '02:00:5e:00:53:88', al_mac: '02:00:5e:00:53:88', proto_id: 'zmesh-ext', role: 'agent', online: true, ip: '', gpon_sn: 'TSTA00000003' }
+	{ node_id: '02:00:5e:00:53:88', al_mac: '02:00:5e:00:53:88', proto_id: 'zmesh-ext', role: 'agent', online: true, ip: '', gpon_sn: 'TSTA00000003' },
+	/* wired Lite slave, no ONU: address by its AL MAC (ARP only) */
+	{ node_id: '02:00:5e:00:53:60', al_mac: '02:00:5e:00:53:60', proto_id: 'zmesh-ext', role: 'agent', online: true, ip: '' }
 ];
 topo = t.build_topology_nodes(uci, g, {}, raw, 'disabled', []);
 const nodes = {};
@@ -109,6 +115,8 @@ check('agent ip kept', nodes['02:00:5e:00:53:28']?.ip, '192.0.2.99');
 /* Merged by SN, AL MAC with no lease or ARP: the ONU's own address */
 check('merged fallback ip', nodes['02:00:5e:00:53:88']?.ip, '198.51.100.30');
 check('merged fallback source', nodes['02:00:5e:00:53:88']?.ip_source, 'mgmt');
+check('wired ip', nodes['02:00:5e:00:53:60']?.ip, '192.0.2.80');
+check('wired not merged', nodes['02:00:5e:00:53:60']?.fttr_merged, null);
 check('no omci duplicate', rows.TSTA00000001 != null && !length(filter(topo.nodes, (n) => n.node_id == 'fttr-tsta00000001')), true);
 
 print(fails ? `FAILED ${fails}\n` : 'ALL OK\n');

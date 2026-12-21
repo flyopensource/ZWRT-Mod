@@ -578,7 +578,7 @@ static void set_ascii(struct zte_omci_me *e, uint8_t idx, const char *s)
  * can send that equipment ID, and the carrier LOID must never be swapped on
  * its word alone. Towards a carrier OLT the carrier LOID is never replaced.
  * A master with LOID auth on sends OLT-G
- * before the MIB reset, so it never sees the carrier LOID. A master in the
+ * before the MIB reset, so with fttr_slave on it never sees the carrier LOID. A master in the
  * default legacy mode sends OLT-G only after the first MIB upload of a
  * session, so that one upload still carries the configured carrier LOID
  * (the master ignores it).

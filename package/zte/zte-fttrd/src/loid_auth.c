@@ -6,7 +6,11 @@
  * The OMCI rules (MEs, attributes, what counts as "not supported", the order
  * of the checks, revoking an unacknowledged success) follow Heroicus
  * ZWRT-G100S-17N3 zwrt-olt omci.rs / daemon.rs (GPL-2.0-only), written anew
- * in C.
+ * in C. One difference on purpose: the Rust code wants zeros in every byte
+ * a GET reply does not use, here those bytes are ignored and LOID / password
+ * padding is normalised (see fttr_loid_parse_get() and
+ * fttr_loid_field_norm()), so slaves with untidy OMCI stacks still get an
+ * answer. What is compared stays exact.
  */
 #include <string.h>
 

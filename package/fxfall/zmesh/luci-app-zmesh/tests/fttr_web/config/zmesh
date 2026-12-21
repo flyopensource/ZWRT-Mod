@@ -1,0 +1,5 @@
+config zmesh 'global'
+	option enabled '1'
+	option role 'controller'
+	option bridge 'br-lan'
+	option network 'lan'

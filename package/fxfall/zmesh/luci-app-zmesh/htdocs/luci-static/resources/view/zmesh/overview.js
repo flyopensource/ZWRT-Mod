@@ -415,10 +415,9 @@ return view.extend({
 				])
 			]));
 
-		var isOemStock = api.isOemStockProto(node.proto);
 		var isTpStockRe = (node.role === 'agent' && node.proto === 'tplink-easymesh');
 		var isRemovable = (node.role === 'agent');
-		var nodeUrl = (node.role === 'agent' && !isTpStockRe) ? api.formatHostUrl(node.ip, isOemStock ? '/' : '/cgi-bin/luci/') : '';
+		var nodeUrl = (node.role === 'agent' && !isTpStockRe) ? api.formatHostUrl(node.ip, api.nodeWebPath(node)) : '';
 		var delBtn = isRemovable ? E('button', {
 			'type': 'button',
 			'class': 'btn cbi-button-negative zmesh-btn zmesh-btn-danger',

@@ -1956,7 +1956,90 @@ static void append_epon_oam_json(struct zte_strbuf *sb,
 	sb_put_json_str(sb, oam->summary);
 }
 
-static int cmd_omci_dump(const char *dev_path, bool as_json)
+/* Mask bit of the LOID password in the MEs that have one, else 0 */
+static uint16_t omci_loid_pw_bit(uint16_t class_id)
+{
+	switch (class_id) {
+	case 256U:	return 0x0020U;	/* ONU-G attribute 11 */
+	case 65529U:
+	case 65530U:	return 0x2000U;	/* CTC, attribute 3 */
+	default:	return 0U;
+	}
+}
+
+static uint16_t pdu_be16(const uint8_t *p)
+{
+	return (uint16_t)((uint16_t)p[0] << 8 | p[1]);
+}
+
+/*
+ * Where the attribute values start in a captured frame that carries the LOID
+ * password, len for any other frame. Everything from there on has to go, the
+ * MIC too: with the rest of the frame known, a short password can be found
+ * from it.
+ */
+static size_t pdu_secret_off(const uint8_t *p, size_t len)
+{
+	size_t mask_at, val_at;
+	bool ak, ext;
+
+	/* CTC OAM authentication response: LOID, then the password */
+	if (len > 50U && p[0] == 0x01U && p[1] == 0x80U && p[2] == 0xc2U &&
+	    p[12] == 0x88U && p[13] == 0x09U && p[17] == 0xfeU &&
+	    p[21] == 0x05U && p[22] == 0x02U && p[25] == 0x01U)
+		return 50U;
+	if (len < 14U)
+		return len;
+
+	ak = (p[2] & 0x20U) != 0U;
+	ext = p[3] == 0x0bU;
+	switch (p[2] & 0x1fU) {
+	case 14U:	/* MIB upload next: the ME is in the contents */
+		if (!ak)
+			return len;
+		if (!ext)
+			return pdu_be16(&p[12]) & omci_loid_pw_bit(pdu_be16(&p[8])) ?
+			       14U : len;
+		for (size_t o = 10U; o + 8U < len; o += 8U + pdu_be16(&p[o]))
+			if (pdu_be16(&p[o + 6U]) & omci_loid_pw_bit(pdu_be16(&p[o + 2U])))
+				return o + 8U;
+		return len;
+	case 9U:	/* Get response */
+		if (!ak)
+			return len;
+		mask_at = ext ? 11U : 9U;
+		val_at = ext ? 17U : 11U;
+		break;
+	case 8U:	/* Set request */
+	case 17U:	/* attribute value change */
+		if (ak)
+			return len;
+		mask_at = ext ? 10U : 8U;
+		val_at = mask_at + 2U;
+		break;
+	default:
+		return len;
+	}
+	return val_at < len && (pdu_be16(&p[mask_at]) & omci_loid_pw_bit(pdu_be16(&p[4]))) ?
+	       val_at : len;
+}
+
+#define PDU_REDACTED	"***REDACTED***"
+
+/* The first max bytes in hex; out has 2 * max + sizeof(PDU_REDACTED) bytes */
+static void pdu_hex(const struct zte_pon_omci_cap_entry *e, size_t max,
+		    bool redact, char *out)
+{
+	size_t len = e->len < sizeof(e->pdu) ? e->len : sizeof(e->pdu);
+	size_t n = len < max ? len : max;
+	size_t off = redact ? pdu_secret_off(e->pdu, len) : n;
+
+	zte_bytes_to_hex(e->pdu, off < n ? off : n, out, false);
+	if (off < n)
+		memcpy(&out[2U * off], PDU_REDACTED, sizeof(PDU_REDACTED));
+}
+
+static int cmd_omci_dump(const char *dev_path, bool as_json, bool redact)
 {
 	struct zte_pon_omci_cap cap;
 	struct zte_strbuf sb;
@@ -1986,10 +2069,10 @@ static int cmd_omci_dump(const char *dev_path, bool as_json)
 		for (i = 0; i < cap.count && i < ZTE_PON_OMCI_CAP_RING_SIZE; i++) {
 			const struct zte_pon_omci_cap_entry *e = &cap.entries[i];
 			size_t hex_len = e->len < 64U ? e->len : 64U;
-			char hex[132];
+			char hex[2U * 64U + sizeof(PDU_REDACTED)];
 			struct decoded_epon_oam oam;
 
-			zte_bytes_to_hex(e->pdu, hex_len, hex, false);
+			pdu_hex(e, 64U, redact, hex);
 			if (i > 0)
 				sb_puts(&sb, ",");
 			sb_appendf(&sb,
@@ -2041,11 +2124,10 @@ static int cmd_omci_dump(const char *dev_path, bool as_json)
 	for (i = 0; i < cap.count && i < ZTE_PON_OMCI_CAP_RING_SIZE; i++) {
 		const struct zte_pon_omci_cap_entry *e = &cap.entries[i];
 		size_t cap_len = e->len < 64U ? e->len : 64U;
-		size_t hex_len = e->len < 24U ? e->len : 24U;
-		char hex[56];
+		char hex[2U * 24U + sizeof(PDU_REDACTED)];
 		struct decoded_epon_oam oam;
 
-		zte_bytes_to_hex(e->pdu, hex_len, hex, false);
+		pdu_hex(e, 24U, redact, hex);
 		if (decode_epon_oam_frame(e->pdu, cap_len, &oam)) {
 			printf("[%02u] %9.3fs %-2s len=%-3u OAM 0x8809 flags=%#06x %s %s\n",
 			       (unsigned int)i,
@@ -3241,7 +3323,8 @@ static void print_usage(void)
 		"  reregister               Trigger PLOAM / LOID re-registration\n"
 		"  init | reinit [mode]     Initialize or force-reinit PON MAC/SerDes\n"
 		"  laser <on|off> | stop    Enable or shut down BOSA TX laser\n"
-		"  omci-dump [--json|-j]    Dump last 32 OMCI / EPON 0x8809 OAM PDUs from /dev/zte-pon\n"
+		"  omci-dump [--json|-j] [--redact]  Dump last 32 OMCI / EPON 0x8809 OAM PDUs from /dev/zte-pon\n"
+		"                           (--redact leaves out LOID passwords, for sharing)\n"
 		"  diag-snap [out.bin]      Dump opaque binary hardware diagnostic snapshot\n"
 		"  ddm [--raw] | i2c        Read BOSA optical DDM telemetry (--raw forces uncalibrated read)\n"
 		"  factory [--refresh]      Read parameter tags TAGH0201 factory identity\n"
@@ -3274,6 +3357,7 @@ int main(int argc, char **argv)
 	bool require_sn = false;
 	bool boot_flag = false;
 	bool raw_flag = false;
+	bool redact_flag = false;
 	int i, pos = 0;
 
 	/* Tag for the syslog lines of any command (send_kernel_cfg, apply) */
@@ -3292,6 +3376,8 @@ int main(int argc, char **argv)
 			boot_flag = true;
 		} else if (!strcmp(argv[i], "--raw")) {
 			raw_flag = true;
+		} else if (!strcmp(argv[i], "--redact")) {
+			redact_flag = true;
 		} else if ((!strcmp(argv[i], "-d") || !strcmp(argv[i], "--dev")) && i + 1 < argc) {
 			dev_path = argv[++i];
 		} else if ((!strcmp(argv[i], "-c") || !strcmp(argv[i], "--config")) && i + 1 < argc) {
@@ -3348,7 +3434,7 @@ int main(int argc, char **argv)
 		return cmd_apply(dev_path, pon_cfg_path, sock_path, false, NULL, require_sn);
 	}
 	if (!strcmp(sub, "omci-dump"))
-		return cmd_omci_dump(dev_path, json_flag);
+		return cmd_omci_dump(dev_path, json_flag, redact_flag);
 	if (!strcmp(sub, "diag-snap"))
 		return cmd_diag_snap(dev_path, arg1);
 	if (!strcmp(sub, "ddm") || !strcmp(sub, "i2c") || !strcmp(sub, "optical") ||
@@ -3389,7 +3475,7 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(sub, "dump")) {
 		(void)cmd_status_human(dev_path, pon_cfg_path, sock_path);
-		return cmd_omci_dump(dev_path, false);
+		return cmd_omci_dump(dev_path, false, redact_flag);
 	}
 	if (!strcmp(sub, "sn") || !strcmp(sub, "mac") ||
 	    !strcmp(sub, "pon-mac") || !strcmp(sub, "macaddr") ||

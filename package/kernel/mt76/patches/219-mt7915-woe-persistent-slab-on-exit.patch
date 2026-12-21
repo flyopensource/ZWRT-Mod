@@ -1,0 +1,116 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] mt7915: woe: keep the RX slab across driver unload
+
+- mt7915_zte_woe_exit() runs from mt7915_stop_hardware() before
+  mt7915_mcu_exit() and mt7915_dma_disable(). It freed the coherent RX slab
+  there while RXQ4/RXQ5 still pointed at slab slots, NPU queues still held
+  trapped buffers and IDM FREE_RING2 could still hold up to 31 slot PAs.
+  Any of that DMA after the free lands in pages the kernel has reused.
+- Keep the slab, as mt7996 does since 217: the next probe finds it active
+  and keeps its free ring (796 no longer re-seeds an active slab).
+- Return the slots still posted on the RX ring to the slab: entries before
+  the WOE RX read index went to WOE and come back through the IDM FREE
+  rings, so only [rd..head) is returned. If SER did not become ready, the
+  read index is not trusted and nothing is returned.
+- The SER reset path (mt7915_zte_woe_ser_reset) is unchanged.
+--- a/mt7915/zte_woe.c
++++ b/mt7915/zte_woe.c
+@@ -1908,6 +1908,49 @@ void mt7915_zte_woe_enable(struct mt7915_dev *dev)
+ 	}
+ }
+ 
++/*
++ * Driver unload: give the slab slots still posted on the MT7916 RX ring
++ * back to the persistent WOE rx_slab. [tail..first) were consumed by WOE HW
++ * and come back through the IDM FREE rings, so they are only dropped from
++ * the ring; [first..head) were never handed to WOE. With first unknown,
++ * nothing is returned (a small leak, never a slot that is still in flight).
++ */
++static void mt7915_woe_return_rx_ring(struct mt7915_woe_band *b, u32 first)
++{
++	struct mt76_queue *q = b->rx_q;
++	u32 pas[64], n = 0;
++
++	if (!q || !q->ndesc || !q->entry || first >= (u32)q->ndesc)
++		return;
++
++	spin_lock_bh(&q->lock);
++	while (q->queued > 0 && q->tail != first) {
++		q->entry[q->tail].dma_addr[0] = 0;
++		q->tail = (q->tail + 1U) % q->ndesc;
++		q->queued--;
++	}
++	while (q->queued > 0) {
++		u32 pa = lower_32_bits(q->entry[q->tail].dma_addr[0]);
++
++		q->entry[q->tail].buf = NULL;
++		q->entry[q->tail].dma_addr[0] = 0;
++		q->tail = (q->tail + 1U) % q->ndesc;
++		q->queued--;
++		if (!pa)
++			continue;
++		pas[n++] = pa;
++		if (n == ARRAY_SIZE(pas)) {
++			zte_woe_rx_slab_recycle_batch(b->woe_id, pas, n);
++			n = 0;
++		}
++	}
++	q->head = 0;
++	q->tail = 0;
++	spin_unlock_bh(&q->lock);
++	if (n)
++		zte_woe_rx_slab_recycle_batch(b->woe_id, pas, n);
++}
++
+ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
+ {
+ 	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
+@@ -1948,14 +1991,16 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
+ 	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+ 		struct mt7915_woe_band *b = &ctx->bands[i];
+ 
++		u32 rx_first = U32_MAX;
++
+ 		if (b->configured) {
+ 			u32 loop;
+ 
+ 			/*
+ 			 * Quiesce & zero WOE TX/RX cursors + token pools via SER
+-			 * BEFORE freeing coherent RX slab memory so in-flight IDM
+-			 * buffers drain cleanly and subsequent mt7915e reloads
+-			 * start from 0-aligned hardware ring pointers.
++			 * so in-flight IDM buffers drain cleanly and subsequent
++			 * mt7915e reloads start from 0-aligned hardware ring
++			 * pointers.
+ 			 */
+ 			woe_set_ser_mode(i, 1U);
+ 			for (loop = 0; loop < MT7915_ZTE_WOE_SER_READY_LOOPS;
+@@ -1966,6 +2011,9 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
+ 				udelay(100);
+ 			}
+ 			zte_woe_rx_slab_poll_recycle(i);
++			/* WOE RX read index before SER zeroes it */
++			if (loop < MT7915_ZTE_WOE_SER_READY_LOOPS)
++				rx_first = zte_woe_get_rx_rd_idx(i);
+ 			woe_ser_reset_tx(i);
+ 			woe_ser_reset_rx(i);
+ 			woe_set_ser_mode(i, 0U);
+@@ -1976,8 +2024,17 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
+ 			b->tx_q->flags &= ~MT_QFLAG_ZTE_WOE_TX;
+ 		if (b->rx_q)
+ 			b->rx_q->flags &= ~MT_QFLAG_ZTE_WOE_RX;
++		/*
++		 * Keep the coherent RX slab across rmmod/modprobe, as mt7996
++		 * does (217): this runs before mt7915_mcu_exit() and
++		 * mt7915_dma_disable(), so RXQ4/5 still point at slab slots,
++		 * NPU queues still hold trapped buffers and IDM FREE_RING2 may
++		 * still hold up to 31 slot PAs. Freeing the chunks here would
++		 * let that DMA land in pages the kernel has reused. The next
++		 * probe finds the slab active and keeps its free ring.
++		 */
+ 		if (b->slab_ready) {
+-			zte_woe_rx_slab_exit(i);
++			mt7915_woe_return_rx_ring(b, rx_first);
+ 			b->slab_ready = false;
+ 		}
+ 		b->configured = false;

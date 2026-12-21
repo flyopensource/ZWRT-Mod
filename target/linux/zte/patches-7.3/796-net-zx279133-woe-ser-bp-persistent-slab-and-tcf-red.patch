@@ -51,7 +51,7 @@ Subject: [PATCH] net: zx279133: fix WOE SER BP reset, persistent RX slab, TCF RE
  	bool wifi_tcf_active;
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
-@@ -381,6 +381,39 @@
+@@ -399,6 +399,39 @@
  		WRITE_ONCE(eth->wifi_tcf_active, active);
  	rcu_read_unlock();
  }

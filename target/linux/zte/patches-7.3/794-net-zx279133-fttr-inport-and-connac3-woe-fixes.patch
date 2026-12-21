@@ -37,6 +37,9 @@ Six targeted fixes for ZX279133 FTTR and G100P Connac3 WOE datapaths:
    1591 in D-21 Zone E2 (words 11..12, shifting JMP 4842/ISO to word 13,
    0 golden slots). LAN->Wi-Fi, Wi-Fi->PON (D-13u_eg), FTTR UNI 56->Wi-Fi,
    and all Master/non-pon-untagged PPU images stay unchanged.
+   This is a CPU fallback, not a fix: the cause of the QMG drop is not
+   known. npu.wifi_d21_pon_untagged_punt (default Y) switches it at run
+   time; N restores the hardware path for testing (l2br resync on write).
 
 5. drivers/net/ethernet/zte/zx279133-woe.c (zte_woe_133_program_mt7916_fmt):
    Match stock G100P np.ko woe_rx_setup by setting BIT(1)
@@ -125,7 +128,7 @@ index 9ae8f4f..e8fdc5e 100644
  	*header = BIT(7) | ((ZX279133_FTTR_ZCAM_WORDS / 4U) << 5) |
  		  (eth->miniolt_hash_table_id & 0x1fU);
 diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
-index 6a01123..7fb089a 100644
+index 6a01123..2469ceb 100644
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
 @@ -5427,7 +5427,10 @@ static_assert(ZFP_WOE_HIGH_OVERLAY_PC + ZFP_WOE_HIGH_OVERLAY_WORDS == ZFP_L2B_WI
@@ -343,14 +346,15 @@ index 6a01123..7fb089a 100644
  
  		memset(d21_prog, 0,
  		       sizeof(u64) * ZX279133_PPU_L2BR_D21_WORDS);
-@@ -9676,8 +9718,32 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+@@ -9676,8 +9718,33 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
  				d21_prog[10] = zx279133_ppu_cbr_raw(1591U, 2U,
  								    4U, 1U,
  								    0U, true);
 -			d21_prog[11] = zx279133_ppu_jmp_raw(
 -				4842U, ZX279133_PPU_L2BR_D21_PC + 11U);
 +			want_pon_untag_wifi = false;
-+			if (pon_ok) {
++			if (pon_ok &&
++			    zx279133_wifi_d21_pon_untagged_punt_enabled()) {
 +				for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
 +					const struct zx279133_l2br_slot *s =
 +						&eth->l2br_slots[k];
@@ -378,7 +382,7 @@ index 6a01123..7fb089a 100644
  			/*
  			 * Two or more isolated VAPs in one hardware bridge:
  			 * route Wi-Fi egress through zfp-l2b-wifi-iso. With none
-@@ -9699,10 +9765,12 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+@@ -9699,10 +9766,12 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
  				}
  			}
  			if (want_iso) {
@@ -393,7 +397,7 @@ index 6a01123..7fb089a 100644
  			}
  
  			ut->fall_target = ZX279133_PPU_L2BR_D21_PC;
-@@ -11454,7 +11522,7 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+@@ -11454,7 +11523,7 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
  				u64 l2hp[ZFP_FTTR_L2HP_WORDS];
  				unsigned int i;
  
@@ -402,7 +406,7 @@ index 6a01123..7fb089a 100644
  				for (i = 0; i < ZFP_FTTR_L2HP_WORDS; i += 4)
  					(void)zx279133_ppu_hash_write(
  						eth, ZFP_FTTR_L2HP_PC + i,
-@@ -11497,7 +11565,8 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+@@ -11497,7 +11566,8 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
  			if (had_fttr && READ_ONCE(eth->fttr_hp_loaded)) {
  				usleep_range(10, 20);
  				(void)zx279133_ppu_scrub_idle_range(
@@ -413,10 +417,35 @@ index 6a01123..7fb089a 100644
  				if (!READ_ONCE(eth->ppu_l2br_ext_active))
  					(void)zx279133_ppu_scrub_idle_range(
 diff --git a/drivers/net/ethernet/zte/zx279133-wifi.c b/drivers/net/ethernet/zte/zx279133-wifi.c
-index dbc2418..2df4b29 100644
+index dbc2418..1bc8431 100644
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
-@@ -631,9 +631,13 @@ static bool zx279133_wifi_classify_netdev(const struct net_device *dev,
+@@ -178,6 +178,24 @@ bool zx279133_wifi_d21_tagged_enabled(void)
+ 	return READ_ONCE(wifi_d21_tagged);
+ }
+ 
++/*
++ * D-21 on a slave bridge with an untagged GPON port (pon_untagged + Wi-Fi):
++ * Y (default) sends PON ingress to Wi-Fi to the CPU (PC 1591, br-lan ->
++ * WOE TX), N lets it through D-21 -> 4842 in hardware. Since 2026-12-20
++ * that hardware path was seen dropped in QMG (enq_drop); the cause is not
++ * known, so N is for testing only.
++ */
++static bool wifi_d21_pon_untagged_punt = true;
++module_param_cb(wifi_d21_pon_untagged_punt, &zx279133_wifi_policy_param_ops,
++		&wifi_d21_pon_untagged_punt, 0644);
++MODULE_PARM_DESC(wifi_d21_pon_untagged_punt,
++		 "D-21: punt untagged-PON ingress to Wi-Fi to the CPU on slave bridges (default: Y; N = hardware path, testing only)");
++
++bool zx279133_wifi_d21_pon_untagged_punt_enabled(void)
++{
++	return READ_ONCE(wifi_d21_pon_untagged_punt);
++}
++
+ /*
+  * Experimental; stock punts isolated Wi-Fi (trap 0x21); not bench-verified.
+  * Own design with no stock counterpart, so it is off by default: with N the
+@@ -631,9 +649,13 @@ static bool zx279133_wifi_classify_netdev(const struct net_device *dev,
  		/*
  		 * Distinguish 5GHz/6GHz secondary band on mac80211/mt76 across
  		 * multi-phy (phy1-ap*, wlan1*), single-wiphy multi-radio
@@ -432,6 +461,18 @@ index dbc2418..2df4b29 100644
  		    strstr(n, ".1-") || strstr(n, ".2-") ||
  		    !strncmp(n, "wlan1", 5) || !strncmp(n, "wlan2", 5) ||
  		    (dev->dev_port & 1U))
+diff --git a/drivers/net/ethernet/zte/zx279133-wifi.h b/drivers/net/ethernet/zte/zx279133-wifi.h
+index 2042547..1e984c6 100644
+--- a/drivers/net/ethernet/zte/zx279133-wifi.h
++++ b/drivers/net/ethernet/zte/zx279133-wifi.h
+@@ -301,6 +301,7 @@ struct zte_woe_ops {
+ bool zx279133_wifi_wmm_qos_enabled(void);
+ bool zx279133_wifi_hairpin_cpu_enabled(void);
+ bool zx279133_wifi_d21_tagged_enabled(void);
++bool zx279133_wifi_d21_pon_untagged_punt_enabled(void);
+ bool zx279133_wifi_d21_isolated_enabled(void);
+ bool zx279133_wifi_dev_l2_hw_isolated(const struct zx279133_eth *eth,
+ 				      const struct net_device *dev);
 diff --git a/drivers/net/ethernet/zte/zx279133-woe.c b/drivers/net/ethernet/zte/zx279133-woe.c
 index 7077506..0808e85 100644
 --- a/drivers/net/ethernet/zte/zx279133-woe.c

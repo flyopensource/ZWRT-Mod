@@ -1917,8 +1917,8 @@ msgstr "PON 光模块总开关已关闭（pon.main.enabled=%s）：发射激光�
 msgid "PON driver is not loaded (/dev/zte-pon missing); there is no optical link."
 msgstr "PON 驱动未加载（缺少 /dev/zte-pon），没有光链路。"
 
-msgid "The %s SN \"%s\" is not a valid PON SN (4 letters/digits + 8 hex, or 16 hex). The driver does not accept it and keeps SN \"%s\"; OMCI uses the %s SN \"%s\". The OLT will not recognise this ONU (stuck at O3)."
-msgstr "%s SN「%s」不是有效的 PON SN（4 位字母/数字 + 8 位十六进制，或 16 位十六进制）。驱动不接受该值，仍使用 SN「%s」；OMCI 使用%s SN「%s」。OLT 无法识别此 ONU（会卡在 O3）。"
+msgid "The %s SN \"%s\" is not a valid PON SN (4 letters/digits + 8 hex, or 16 hex). The driver does not accept it and keeps SN \"%s\"; OMCI uses SN \"%s\" (%s). The OLT will not recognise this ONU (stuck at O3)."
+msgstr "%s SN「%s」不是有效的 PON SN（4 位字母/数字 + 8 位十六进制，或 16 位十六进制）。驱动不接受该值，仍使用 SN「%s」；OMCI 使用 SN「%s」（%s）。OLT 无法识别此 ONU（会卡在 O3）。"
 
 msgid "Aux GPON BoB TX is not synced (aux_txp_synced=0, reg 0x6e=%s): the I2C write to the GN25L95 failed, the GPON laser may stay off and the ONU stays at O3."
 msgstr "辅助 GPON BoB 发射未同步（aux_txp_synced=0，寄存器 0x6e=%s）：写 GN25L95 的 I2C 失败，GPON 激光器可能不发光，ONU 会停在 O3。"

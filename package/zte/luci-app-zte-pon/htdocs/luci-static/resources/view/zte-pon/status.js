@@ -165,9 +165,9 @@ function noLightReasons(st, masterOn) {
 		return out;
 	}
 	if (sni && sni.invalid) {
-		out.push(_('The %s SN "%s" is not a valid PON SN (4 letters/digits + 8 hex, or 16 hex). The driver does not accept it and keeps SN "%s"; OMCI uses the %s SN "%s". The OLT will not recognise this ONU (stuck at O3).').format(
+		out.push(_('The %s SN "%s" is not a valid PON SN (4 letters/digits + 8 hex, or 16 hex). The driver does not accept it and keeps SN "%s"; OMCI uses SN "%s" (%s). The OLT will not recognise this ONU (stuck at O3).').format(
 			snSourceLabel(sni.rejected_from), sni.rejected, sni.driver || '-',
-			snSourceLabel(sni.source), sni.omci || '-'));
+			sni.omci || '-', snSourceLabel(sni.source)));
 	}
 	if (aux && aux.dual_bob && aux.tx_synced === false) {
 		out.push(_('Aux GPON BoB TX is not synced (aux_txp_synced=0, reg 0x6e=%s): the I2C write to the GN25L95 failed, the GPON laser may stay off and the ONU stays at O3.').format(aux.reg_0x6e || '-'));

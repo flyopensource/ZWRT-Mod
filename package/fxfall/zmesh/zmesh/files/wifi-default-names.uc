@@ -17,7 +17,7 @@
  * config as it was before the unbind restored its backup), so a restored
  * open pre-adoption AP gets its secured setting back. Only the names change.
  *
- * A Mesh profile in use (zmesh.global ssid and a key) gets the same per-band
+ * A Mesh profile in use (any ssid but the untouched 'ZMesh' default) gets the same per-band
  * names and the APs' keys, so a controller start (sync-local-wifi) does not
  * put the old names or another key back. The unchanged default profile
  * ('ZMesh', no key) is left alone. Saved user values (zmesh_orig_ssid) get
@@ -119,17 +119,16 @@ for (let s in aps) {
 	const sn = s['.name'];
 	const r = radio_of[s.device];
 
-	/* Security as it was before the unbind, when that AP was there */
+	/*
+	 * Security as it was before the unbind, when that AP was there and
+	 * secured; an open one never replaces what the restore brought back
+	 */
 	const old = keep ? keep.get_all('wireless', sn) : null;
 	if (old && old['.type'] == 'wifi-iface' && old.device == s.device &&
-	    length('' + (old.encryption || ''))) {
+	    length('' + (old.encryption || '')) && old.encryption != 'none' &&
+	    length('' + (old.key || '')) >= 8) {
 		wl_changed = set_if_diff('wireless', sn, 'encryption', old.encryption) || wl_changed;
-		if (old.key != null)
-			wl_changed = set_if_diff('wireless', sn, 'key', old.key) || wl_changed;
-		else if (s.key != null) {
-			uci.delete('wireless', sn, 'key');
-			wl_changed = true;
-		}
+		wl_changed = set_if_diff('wireless', sn, 'key', old.key) || wl_changed;
 	}
 
 	wl_changed = set_if_diff('wireless', sn, 'ssid', r.ssid) || wl_changed;
@@ -150,8 +149,10 @@ if (!uci.load('zmesh'))
 const g = uci.get_all('zmesh', 'global');
 if (!g)
 	exit(0);
+/* Untouched package default as sync-local-wifi sees it: never taken over */
+const pssid = trim('' + (g.ssid || ''));
 const pkey = trim('' + (g.passphrase || g.key || ''));
-if (!length(trim('' + (g.ssid || ''))) || length(pkey) < 8)
+if (!length(pssid) || (pssid == 'ZMesh' && !length(pkey)))
 	exit(0);
 
 function slot_radio(slots) {

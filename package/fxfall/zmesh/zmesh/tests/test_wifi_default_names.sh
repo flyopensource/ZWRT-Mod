@@ -146,6 +146,22 @@ ucode_run A3 "$SCRIPT" --keep-from "$T/pre"
 check A3 "wireless unchanged" "$(cmp -s "$T/wl.A" "$T/wl.A3" && echo same || echo differs)" same
 check A3 "zmesh unchanged" "$(cmp -s "$T/zm.A" "$T/zm.A3" && echo same || echo differs)" same
 
+# A4: profile with the controller's name but no key: names default, the
+# AP key copied in, so a controller sync neither renames nor opens the AP
+mesh_wl > "$T/wl.in"
+zmesh controller 1 ssid=Mesh-Test ssid_5g=Mesh-Test_5G passphrase= > "$T/zm.in"
+setup "$T/wl.in" "$T/zm.in" "$T/wl.in"
+ucode_run A4 "$SCRIPT" --keep-from "$T/pre"
+check A4 "profile ssid" "$(opt "$T/zm.A4" global ssid)" ZWRT-2G
+check A4 "profile passphrase from AP" "$(opt "$T/zm.A4" global passphrase)" meshkey123
+cp "$T/wl.A4" "$T/wl.in"; cp "$T/zm.A4" "$T/zm.in"
+setup "$T/wl.in" "$T/zm.in"
+# As zmeshd.init runs it (no flags); --no-reload only skips the Wi-Fi reload
+ucode_run A5 "$SYNC" --no-reload
+check A5 "2G ssid after controller sync" "$(opt "$T/wl.A5" default_radio0 ssid)" ZWRT-2G
+check A5 "5G key after controller sync" "$(opt "$T/wl.A5" default_radio1 key)" meshkey123
+check_no_open A5 "$T/wl.A5"
+
 # B: the restored backup is the open firmware default: names default, the
 # pre-unbind security comes back (never an open AP)
 { radio radio0 2g; ap radio0 ZWRT-2G none; radio radio1 5g; ap radio1 ZWRT-5G none; } > "$T/wl.bak"
@@ -162,6 +178,19 @@ check B "5G key" "$(opt "$w" default_radio1 key)" meshkey123
 check B "default profile untouched" "$(opt "$z" global ssid)" ZMesh
 check B "default profile no key" "$(opt "$z" global passphrase)" ""
 check_no_open B "$w"
+
+# B2: open before the unbind, secured backup: the backup's security stays
+{ radio radio0 2g; ap radio0 Own-2G psk2 ownkey123; radio radio1 5g; ap radio1 Own-5G psk2 ownkey123; } > "$T/wl.bak"
+{ radio radio0 2g; ap radio0 Mesh-Test none; radio radio1 5g; ap radio1 Mesh-Test_5G none; } > "$T/wl.open"
+zmesh agent 0 > "$T/zm.in"
+setup "$T/wl.bak" "$T/zm.in" "$T/wl.open"
+ucode_run B2 "$SCRIPT" --keep-from "$T/pre"
+w="$T/wl.B2"
+check B2 "2G ssid" "$(opt "$w" default_radio0 ssid)" ZWRT-2G
+check B2 "2G encryption (backup)" "$(opt "$w" default_radio0 encryption)" psk2
+check B2 "2G key (backup)" "$(opt "$w" default_radio0 key)" ownkey123
+check B2 "5G key (backup)" "$(opt "$w" default_radio1 key)" ownkey123
+check_no_open B2 "$w"
 
 # C: the backup holds the controller's names and an older key
 { radio radio0 2g; ap radio0 Mesh-Test psk2 oldkey123; radio radio1 5g; ap radio1 Mesh-Test_5G psk2 oldkey123; } > "$T/wl.bak"
@@ -189,6 +218,15 @@ check D "2G ssid" "$(opt "$w" default_radio0 ssid)" ZWRT-2G
 check D "5G ssid" "$(opt "$w" default_radio1 ssid)" ZWRT-5G
 check D "2G key kept (no pre-unbind copy)" "$(opt "$w" default_radio0 key)" ownkey123
 check D "2G encryption kept" "$(opt "$w" default_radio0 encryption)" psk2
+
+# D2: as on the device (always --keep-from): the live key replaces the
+# user's own backed-up key, the names are the defaults
+setup "$T/wl.bak" "$T/zm.in" "$T/wl.pre"
+ucode_run D2 "$SCRIPT" --keep-from "$T/pre"
+w="$T/wl.D2"
+check D2 "2G ssid" "$(opt "$w" default_radio0 ssid)" ZWRT-2G
+check D2 "2G key (live)" "$(opt "$w" default_radio0 key)" meshkey123
+check D2 "2G encryption (live)" "$(opt "$w" default_radio0 encryption)" sae-mixed
 
 # E: saved user values (Mesh-off restore) get the default name too; an
 # absent marker stays absent

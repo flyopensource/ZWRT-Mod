@@ -146,6 +146,21 @@ function snSourceLabel(src) {
 	}
 }
 
+/*
+ * aux_txp_synced only means something once the driver drives the aux BoB:
+ * dual-BoB board, driver initialised, GPON mode (the mode using the aux BoB).
+ */
+function auxRelevant(st) {
+	var drv = st.driver || {};
+	var aux = st.aux_bob || null;
+	return !!(aux && aux.dual_bob && drv.present && api.flagOn(drv.initialized) &&
+		drv.init_stage !== 'disabled' && drv.mode === 'gpon');
+}
+
+function auxTxNotSynced(st) {
+	return auxRelevant(st) && st.aux_bob.tx_synced === false;
+}
+
 /* Reasons the PON laser is dark or the ONU cannot pass O3 (raw values). */
 function noLightReasons(st, masterOn) {
 	var drv = st.driver || {};
@@ -165,14 +180,19 @@ function noLightReasons(st, masterOn) {
 		return out;
 	}
 	if (sni && sni.invalid) {
-		out.push(_('The %s SN "%s" is not a valid PON SN (4 letters/digits + 8 hex, or 16 hex). The driver does not accept it and keeps SN "%s"; OMCI uses SN "%s" (%s). The OLT will not recognise this ONU (stuck at O3).').format(
+		out.push(_('The %s SN "%s" is not a valid PON SN (4 letters/digits + 8 hex, or 16 hex). The driver does not accept it and keeps SN "%s"; OMCI uses SN "%s" (%s). The OLT may not recognise this ONU (stuck at O3).').format(
 			snSourceLabel(sni.rejected_from), sni.rejected, sni.driver || '-',
 			sni.omci || '-', snSourceLabel(sni.source)));
+	} else if (sni && sni.driver && sni.omci &&
+		   String(sni.driver).toUpperCase() !== String(sni.omci).toUpperCase()) {
+		out.push(_('Driver SN "%s" differs from OMCI SN "%s" (%s); the last PON config may have been rejected by the driver (see the system log). The OLT may not recognise this ONU.').format(
+			sni.driver, sni.omci, snSourceLabel(sni.source)));
 	}
-	if (aux && aux.dual_bob && aux.tx_synced === false) {
+	if (auxTxNotSynced(st))
 		out.push(_('Aux GPON BoB TX is not synced (aux_txp_synced=0, reg 0x6e=%s): the I2C write to the GN25L95 failed, the GPON laser may stay off and the ONU stays at O3.').format(aux.reg_0x6e || '-'));
-	}
-	if (!api.flagOn(drv.tx_enabled) && drv.init_stage !== 'disabled')
+	if (drv.init_stage === 'disabled')
+		out.push(_('PON SerDes is disabled in the driver (Stop Laser, or the last apply failed). Use Apply or Re-init to bring it up.'));
+	else if (!api.flagOn(drv.tx_enabled))
 		out.push(_('Master switch is on but the TX laser is off (init_stage=%s). Use Apply or Re-init to bring it up.').format(drv.init_stage || '-'));
 	return out;
 }
@@ -520,8 +540,28 @@ return view.extend({
 		var sni = st.sn_info || null;
 		var aux = st.aux_bob || null;
 		var reasons = noLightReasons(st, ponEnabled);
-		var snText = drv.sn || fac.sn || (sni && sni.omci) || '';
-		var snSrc = sni ? snSourceLabel(sni.source) : '';
+		var snText;
+		if (sni) {
+			var srcLbl = snSourceLabel(sni.source);
+			if (sni.driver && sni.omci && String(sni.driver).toUpperCase() !== String(sni.omci).toUpperCase())
+				snText = 'SN: ' + sni.driver + ' · OMCI: ' + sni.omci + (srcLbl ? ' (' + srcLbl + ')' : '');
+			else if (sni.driver || sni.omci)
+				snText = 'SN: ' + (sni.driver || sni.omci) + (srcLbl ? ' (' + srcLbl + ')' : '');
+			else
+				snText = (drv.sn || fac.sn) ? 'SN: ' + (drv.sn || fac.sn) : '';
+		} else {
+			snText = (drv.sn || fac.sn) ? 'SN: ' + (drv.sn || fac.sn) : '';
+		}
+		var auxPill = '';
+		if (!masterOff && auxRelevant(st)) {
+			if (aux.tx_synced === true || aux.tx_synced === false)
+				auxPill = pillWithTitle(aux.tx_synced ? 'ok' : 'err',
+					aux.tx_synced ? _('Aux BoB TX Synced') : _('Aux BoB TX Not Synced'),
+					'aux_txp_synced=' + (aux.tx_synced ? '1' : '0') + (aux.reg_0x6e ? ' reg_0x6e=' + aux.reg_0x6e : ''));
+			else
+				auxPill = pillWithTitle('muted', _('Aux BoB TX: n/a'),
+					aux.readable ? _('aux_txp_synced not reported by the driver') : _('debugfs status not readable'));
+		}
 		var tone = (masterOff || (drv.present && serdesInactive)) ? 'muted' : api.stateTone(drv);
 		var headline = !drv.present
 			? _('Driver Unavailable')
@@ -580,15 +620,9 @@ return view.extend({
 							api.pill(txOn ? 'ok' : 'muted', txOn ? _('TX Laser ON') : _('TX Laser OFF')),
 							slave.enabled ? api.pill(slave.joined ? 'ok' : 'warn', slave.joined ? _('FTTR Slave: Joined') : _('FTTR Slave: Waiting')) : '',
 							modelBadge ? api.pill('muted', modelBadge) : '',
-							snText ? E('span', { 'class': 'zpon-mono' }, 'SN: ' + snText + (snSrc ? ' (' + snSrc + ')' : '')) : '',
+							snText ? E('span', { 'class': 'zpon-mono' }, snText) : '',
 							(sni && sni.invalid) ? pillWithTitle('err', _('SN Invalid'), sni.rejected) : '',
-							(aux && aux.dual_bob)
-								? (aux.tx_synced === null || aux.tx_synced === undefined
-									? pillWithTitle('muted', _('Aux BoB TX: n/a'), _('debugfs status not readable'))
-									: pillWithTitle(aux.tx_synced ? 'ok' : 'err',
-										aux.tx_synced ? _('Aux BoB TX Synced') : _('Aux BoB TX Not Synced'),
-										'aux_txp_synced=' + (aux.tx_synced ? '1' : '0') + (aux.reg_0x6e ? ' reg_0x6e=' + aux.reg_0x6e : '')))
-								: ''
+							auxPill
 						]),
 						reasons.length ? E('div', { 'class': 'zpon-card-sub', 'style': 'margin-top:6px;color:var(--zpon-warn);' },
 							reasons.map(function(r) { return E('div', {}, r); })) : ''

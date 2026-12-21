@@ -572,16 +572,14 @@ static void set_ascii(struct zte_omci_me *e, uint8_t idx, const char *s)
 }
 
 /*
- * LOID and password to report. Behind a ZWRT FTTR master (it said so in
- * OLT-G this session) the FTTR LOID is reported, but only when this ONU was
- * made an FTTR slave locally (pon.main.fttr_slave '1', default '0'): any OLT
- * can send that equipment ID, and the carrier LOID must never be swapped on
- * its word alone. Towards a carrier OLT the carrier LOID is never replaced.
- * A master with LOID auth on sends OLT-G
- * before the MIB reset, so with fttr_slave on it never sees the carrier LOID. A master in the
- * default legacy mode sends OLT-G only after the first MIB upload of a
- * session, so that one upload still carries the configured carrier LOID
- * (the master ignores it).
+ * LOID and password to report. Behind a ZWRT FTTR master (it said so in OLT-G
+ * this session) the FTTR LOID is reported, but only when this ONU was made an
+ * FTTR slave locally (pon.main.fttr_slave '1', default '0'): any OLT can send
+ * that equipment ID, and the carrier LOID must never be swapped on its word
+ * alone. A master that checks the LOID sends OLT-G before it asks, so with
+ * fttr_slave on it never sees the carrier LOID. One in the default legacy mode
+ * sends OLT-G only after the first MIB upload of a session: that upload still
+ * carries the configured carrier LOID, which the master ignores.
  */
 static bool use_fttr_loid(const struct zte_pond_ctx *ctx)
 {

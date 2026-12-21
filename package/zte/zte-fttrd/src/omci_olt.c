@@ -745,7 +745,6 @@ static bool omci_auth_duplicate(const struct fttr_ctx *ctx, const struct fttr_on
 {
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
 		const struct fttr_onu *o = &ctx->onus[i];
-
 		bool taken = o->auth_state == FTTR_AUTH_OK && o->auth_status == 1U &&
 			     fttr_onu_service_open(ctx, o);
 

@@ -920,6 +920,7 @@ static int read_board_factory_mac(const char *param_override,
 {
 	static const char * const param_mtds[] = {
 		"parameter tags",
+		"parameter-tags",
 		"parameter_tags",
 		"tagparam",
 		"wlan",

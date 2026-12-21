@@ -26,7 +26,7 @@ this patch and stay on the software flowtable path. Enable with
 fnoffload.tun_6in4_offload=1 (patch 763).
 
 diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
-index b7252b9..9192451 100644
+index 8e149f5..e4f7ede 100644
 --- a/net/netfilter/nf_flow_table_offload.c
 +++ b/net/netfilter/nf_flow_table_offload.c
 @@ -31,6 +31,28 @@ struct nf_flow_hw_result {
@@ -83,7 +83,7 @@ index b7252b9..9192451 100644
  	key->meta.ingress_ifindex = nf_flow_tuple_iifidx(tuple);
  
  	mask->meta.ingress_ifindex = 0xffffffff;
-@@ -699,9 +739,29 @@ static int flow_offload_encap_tunnel(const struct flow_offload *flow,
+@@ -707,9 +747,29 @@ static int flow_offload_encap_tunnel(const struct flow_offload *flow,
  	struct dst_entry *dst;
  
  	this_tuple = &flow->tuplehash[dir].tuple;
@@ -115,7 +115,7 @@ index b7252b9..9192451 100644
  			return -EOPNOTSUPP;
  
  		memset(&flow_rule->tun_info, 0, sizeof(flow_rule->tun_info));
-@@ -751,8 +811,10 @@ static int flow_offload_decap_tunnel(const struct flow_offload *flow,
+@@ -759,8 +819,10 @@ static int flow_offload_decap_tunnel(const struct flow_offload *flow,
  
  	this_tuple = &flow->tuplehash[dir].tuple;
  	if (this_tuple->tun_num == 1) {
@@ -128,7 +128,7 @@ index b7252b9..9192451 100644
  			return -EOPNOTSUPP;
  
  		entry = flow_action_entry_next(flow_rule);
-@@ -1810,12 +1872,12 @@ static bool nf_flow_offload_tuple_tun_supported(const struct flow_offload_tuple
+@@ -1821,12 +1883,12 @@ static bool nf_flow_offload_tuple_tun_supported(const struct flow_offload_tuple
  	if (t->tun_num > 1)
  		return false;
  	if (t->tun_num == 1 &&

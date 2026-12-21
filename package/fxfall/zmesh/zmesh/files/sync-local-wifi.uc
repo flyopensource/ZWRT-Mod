@@ -168,6 +168,7 @@ const ZMESH_UNSET = '__unset__';
 const confdir = getenv('ZMESH_UCI_CONFDIR');
 const dry_run = (getenv('ZMESH_DRY_RUN') == '1');
 const uci = confdir ? cursor(confdir) : cursor();
+
 uci.load('zmesh');
 let g = uci.get_all('zmesh', 'global') || {};
 
@@ -469,13 +470,13 @@ let changed = false;
 
 /* Record the user's value once, before the first change (own sections excluded) */
 function save_orig(sec, opt) {
-	if (index(sec, 'zmesh_') == 0)
+	if (!sec || index(sec, 'zmesh_') == 0 || index(opt, 'zmesh_orig_') == 0)
 		return;
-	const k = `zmesh_orig_${opt}`;
-	if (uci.get('wireless', sec, k) != null)
+	const okey = `zmesh_orig_${opt}`;
+	if (uci.get('wireless', sec, okey) != null)
 		return;
 	const cur = uci.get('wireless', sec, opt);
-	uci.set('wireless', sec, k, (cur == null) ? ZMESH_UNSET : cur);
+	uci.set('wireless', sec, okey, (cur == null) ? ZMESH_UNSET : cur);
 }
 
 function set_if_diff(sec, opt, val) {

@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+. /lib/functions/uci-defaults.sh
+
+board_config_update
+
+for led_path in /sys/class/leds/*; do
+	[ -d "$led_path" ] || continue
+	led="${led_path##*/}"
+	case "$led" in
+	*:wan)
+		[ -e /sys/class/net/pon0 ] && \
+			ucidef_set_led_netdev "wan" "WAN" "$led" "pon0" "link tx rx"
+		;;
+	*:wlan)
+		[ -d /sys/class/ieee80211/phy0 ] && \
+			ucidef_set_led_trigger "wlan" "WLAN" "$led" "phy0tpt"
+		;;
+	esac
+done
+
+board_config_flush
+
+exit 0

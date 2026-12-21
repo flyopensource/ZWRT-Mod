@@ -36,6 +36,7 @@ This directory covers **UART-TTL safety precautions, the five bootloader/partiti
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **ZTE ZXSLC SR1010** | `zte_zxslc-sr1010` | <kbd>🟢 Verified</kbd> | Vendor dual-slot (`41M×2` + `Plugin/.owrt`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-sr1010.md](ttl-flash-sr1010.md) |
 | **ZTE ZXSLC SR1010 Max** | `zte_zxslc-sr1010-max` | <kbd>🟢 Verified</kbd> | Merged single-slot (`16M kernel + 106M ubi`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-sr1010.md](ttl-flash-sr1010.md) |
+| **ZTE ZXHN Z500** | `zte_zxhn-z500` (`zx279128`) | <kbd>🟡 Partial</kbd> | `kernel2(mtd8) + openwrt(mtd9) + vendor_header(mtd13)` | `sysupgrade.bin` + `initramfs.uImage` | [ttl-flash-zxhn-z500.md](ttl-flash-zxhn-z500.md) |
 | **ZTE ZXSLC SR7420** *(BE7200 MAX)* | `zte_zxslc-sr7420` | <kbd>🟡 Partial</kbd> | Vendor dual-slot (`80M×2` + `Plugin/.owrt`, Slot A stock fallback) | `sysupgrade.bin` (with external blobs) | [ttl-flash-sr7420.md](ttl-flash-sr7420.md) · [Notes](sr7420.md) |
 
 ### 2.2 Wired 10G PON ONUs (10 Boards, No Wi-Fi)

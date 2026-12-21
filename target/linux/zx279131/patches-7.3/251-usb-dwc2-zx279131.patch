@@ -1,0 +1,240 @@
+--- a/drivers/usb/dwc2/Kconfig
++++ b/drivers/usb/dwc2/Kconfig
+@@ -95,3 +95,11 @@
+ 	  incomplete. Note that this also disables some debug messages
+ 	  for which the transfer type cannot be deduced.
++
++config USB_DWC2_ZX279131
++	bool "ZTE ZX279131 DWC2 platform glue"
++	depends on OF && COMMON_CLK
++	help
++	  Say Y here to enable the Synopsys DesignWare USB 2.0 controller
++	  platform glue for the ZTE ZX279131 SoC.
++
+ endif
+--- a/drivers/usb/dwc2/Makefile
++++ b/drivers/usb/dwc2/Makefile
+@@ -27,3 +27,4 @@
+ 
+ obj-$(CONFIG_USB_DWC2_PCI)		+= dwc2_pci.o
+ dwc2_pci-y				:= pci.o
++obj-$(CONFIG_USB_DWC2_ZX279131)		+= dwc2-zx279131.o
+--- a/drivers/usb/Makefile
++++ b/drivers/usb/Makefile
+@@ -11,6 +11,7 @@
+ 
+ obj-$(CONFIG_USB_DWC3_ZX279131)	+= dwc3/
+ obj-$(CONFIG_USB_DWC3)		+= dwc3/
++obj-$(CONFIG_USB_DWC2_ZX279131)	+= dwc2/
+ obj-$(CONFIG_USB_DWC2)		+= dwc2/
+ obj-$(CONFIG_USB_ISP1760)	+= isp1760/
+ 
+--- a/drivers/usb/dwc2/params.c
++++ b/drivers/usb/dwc2/params.c
+@@ -303,7 +303,33 @@
+ 	p->hird_threshold_en = false;
+ }
+ 
++static void dwc2_set_zx279131_params(struct dwc2_hsotg *hsotg)
++{
++	struct dwc2_core_params *p = &hsotg->params;
++
++	p->otg_caps.hnp_support = false;
++	p->otg_caps.srp_support = false;
++	p->host_dma = true;
++	p->dma_desc_enable = false;
++	p->dma_desc_fs_enable = false;
++	p->speed = DWC2_SPEED_PARAM_HIGH;
++	p->host_rx_fifo_size = 1280;
++	p->host_nperio_tx_fifo_size = 640;
++	p->host_perio_tx_fifo_size = 768;
++	p->max_transfer_size = 65535;
++	p->max_packet_count = 1023;
++	p->host_channels = 16;
++	p->phy_type = DWC2_PHY_TYPE_PARAM_UTMI;
++	p->phy_utmi_width = 8;
++	p->power_down = DWC2_POWER_DOWN_PARAM_NONE;
++	p->lpm = false;
++	p->lpm_clock_gating = false;
++	p->besl = false;
++	p->hird_threshold_en = false;
++}
++
+ const struct of_device_id dwc2_of_match_table[] = {
++	{ .compatible = "zte,zx279131-dwc2-core", .data = dwc2_set_zx279131_params },
+ 	{ .compatible = "brcm,bcm2835-usb", .data = dwc2_set_bcm_params },
+ 	{ .compatible = "hisilicon,hi6220-usb", .data = dwc2_set_his_params },
+ 	{ .compatible = "ingenic,jz4775-otg", .data = dwc2_set_jz4775_params },
+--- /dev/null
++++ b/drivers/usb/dwc2/dwc2-zx279131.c
+@@ -0,0 +1,170 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * DWC2 USB 2.0 platform glue driver for ZTE ZX279131 SoC
++ */
++
++#include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/io.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++
++#define ZX_SYSCTRL_BASE		0x10e00000
++#define ZX_SYSCTRL_SIZE		0x1000
++#define ZX_SYSCTRL_USB2_CFG	0x0098
++
++#define ZX_TOPCRM_BASE		0x10e10000
++#define ZX_TOPCRM_SIZE		0x1000
++#define ZX_TOPCRM_RST_CTRL	0x0050
++#define ZX_TOPCRM_CLK_CTRL	0x0064
++#define ZX_TOPCRM_USB2_CLK_MASK	(BIT(0) | BIT(21))
++#define ZX_TOPCRM_CLK_UNLOCK	0x00fc
++
++#define ZX_USB2_PHY_BASE	0x15100000
++#define ZX_USB2_PHY_SIZE	0x1000
++
++struct dwc2_zx279131 {
++	struct device *dev;
++	struct clk_bulk_data *clks;
++	int num_clocks;
++};
++
++static void dwc2_zx279131_phy_rmw(void __iomem *base, u32 reg, u32 clear, u32 set)
++{
++	u32 val = readl(base + reg);
++
++	val &= ~clear;
++	val |= set;
++	writel(val, base + reg);
++	usleep_range(50, 100);
++}
++
++static int dwc2_zx279131_hw_init(u32 phy_tune)
++{
++	void __iomem *topcrm = NULL;
++	void __iomem *sysctrl = NULL;
++	void __iomem *phy = NULL;
++	u32 val;
++	int ret = 0;
++
++	/*
++	 * TOPCRM and SYSCTRL are shared with PCIe and PON; map temporarily
++	 * for clock/reset/PHY setup and unmap immediately so no resource
++	 * conflicts arise.
++	 */
++	topcrm = ioremap(ZX_TOPCRM_BASE, ZX_TOPCRM_SIZE);
++	sysctrl = ioremap(ZX_SYSCTRL_BASE, ZX_SYSCTRL_SIZE);
++	phy = ioremap(ZX_USB2_PHY_BASE, ZX_USB2_PHY_SIZE);
++	if (!topcrm || !sysctrl || !phy) {
++		ret = -ENOMEM;
++		goto out_unmap;
++	}
++
++	val = readl(topcrm + ZX_TOPCRM_CLK_CTRL);
++	if ((val & ZX_TOPCRM_USB2_CLK_MASK) != ZX_TOPCRM_USB2_CLK_MASK) {
++		val |= ZX_TOPCRM_USB2_CLK_MASK;
++		writel(val, topcrm + ZX_TOPCRM_CLK_CTRL);
++	}
++
++	writel((readl(topcrm + ZX_TOPCRM_CLK_UNLOCK) & BIT(0)) | 0x58,
++	       topcrm + ZX_TOPCRM_CLK_UNLOCK);
++	usleep_range(50, 100);
++
++	val = readl(topcrm + ZX_TOPCRM_RST_CTRL);
++	writel(val | 0x00c00000, topcrm + ZX_TOPCRM_RST_CTRL);
++	usleep_range(500, 700);
++	writel(val | 0x00c00002, topcrm + ZX_TOPCRM_RST_CTRL);
++	usleep_range(500, 700);
++
++	writel(0x160, sysctrl + ZX_SYSCTRL_USB2_CFG);
++	usleep_range(5500, 6500);
++
++	val = readl(topcrm + ZX_TOPCRM_RST_CTRL);
++	writel(val | 0x01, topcrm + ZX_TOPCRM_RST_CTRL);
++	usleep_range(50, 100);
++	writel(val | 0x05, topcrm + ZX_TOPCRM_RST_CTRL);
++	usleep_range(500, 700);
++	writel(val | 0x0d, topcrm + ZX_TOPCRM_RST_CTRL);
++	usleep_range(5500, 6500);
++
++	dwc2_zx279131_phy_rmw(phy, 0x00, 0x07, phy_tune & 0x07);
++	dwc2_zx279131_phy_rmw(phy, 0x60, 0x00, 0x01);
++	dwc2_zx279131_phy_rmw(phy, 0x18, 0x00, 0x03);
++	dwc2_zx279131_phy_rmw(phy, 0x14, 0x00, 0x80);
++	dwc2_zx279131_phy_rmw(phy, 0x28, 0x00, 0x40);
++	dwc2_zx279131_phy_rmw(phy, 0x28, 0xa0, 0x00);
++	dwc2_zx279131_phy_rmw(phy, 0x50, 0x60, 0x00);
++	dwc2_zx279131_phy_rmw(phy, 0x50, 0x00, 0x80);
++
++out_unmap:
++	if (phy)
++		iounmap(phy);
++	if (sysctrl)
++		iounmap(sysctrl);
++	if (topcrm)
++		iounmap(topcrm);
++
++	return ret;
++}
++
++static int dwc2_zx279131_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct dwc2_zx279131 *zx;
++	u32 phy_tune = 0;
++	int ret;
++
++	zx = devm_kzalloc(dev, sizeof(*zx), GFP_KERNEL);
++	if (!zx)
++		return -ENOMEM;
++
++	zx->dev = dev;
++	platform_set_drvdata(pdev, zx);
++
++	ret = devm_clk_bulk_get_all_enabled(dev, &zx->clks);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "failed to enable clocks\n");
++	zx->num_clocks = ret;
++
++	of_property_read_u32(dev->of_node, "zte,phy-tx-tune", &phy_tune);
++
++	ret = dwc2_zx279131_hw_init(phy_tune);
++	if (ret)
++		return ret;
++
++	ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	ret = of_platform_populate(dev->of_node, NULL, NULL, dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to populate dwc2 core\n");
++
++	return 0;
++}
++
++static void dwc2_zx279131_remove(struct platform_device *pdev)
++{
++	of_platform_depopulate(&pdev->dev);
++}
++
++static const struct of_device_id dwc2_zx279131_of_match[] = {
++	{ .compatible = "zte,zx279131-dwc2" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, dwc2_zx279131_of_match);
++
++static struct platform_driver dwc2_zx279131_driver = {
++	.probe = dwc2_zx279131_probe,
++	.remove = dwc2_zx279131_remove,
++	.driver = {
++		.name = "dwc2-zx279131",
++		.of_match_table = dwc2_zx279131_of_match,
++	},
++};
++builtin_platform_driver(dwc2_zx279131_driver);

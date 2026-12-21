@@ -278,8 +278,45 @@ static void test_zmesh_ext_auto_upgrade_and_2pc(void)
 		assert(ag->sta_count == 0U);
 	}
 
+	/* #393 counterproof: pinned controller cannot be hijacked or spoof-steered by rogue MAC */
+	{
+		const uint8_t rogue[6] = { 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01 };
+		uint8_t spoof[128];
+		size_t slen = 0U;
+		struct zmesh_cmdu_writer sw;
+		struct zmesh_roam_req_ir sroam;
+
+		assert(zmesh_1905_build_autocfg_resp(spoof, sizeof(spoof), &slen, 30U,
+						     ZMESH_1905_BAND_5G, NULL) == ZMESH_OK);
+		assert(zmesh_agent_handle_cmdu(ag, rogue, spoof, slen,
+					       reply, sizeof(reply), &rep_len) == ZMESH_ERR_AUTH);
+		assert(memcmp(ag->controller_mac, zmeshd_mac, 6U) == 0);
+
+		zmesh_cmdu_init(&sw, spoof, sizeof(spoof), ZMESH_CMDU_AP_AUTOCFG_RENEW, 31U,
+				ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_cmdu_finish(&sw, &slen) == ZMESH_OK);
+		assert(zmesh_agent_handle_cmdu(ag, rogue, spoof, slen,
+					       reply, sizeof(reply), &rep_len) == ZMESH_ERR_AUTH);
+		assert(memcmp(ag->controller_mac, zmeshd_mac, 6U) == 0);
+
+		memset(&sroam, 0, sizeof(sroam));
+		assert(zmesh_1905_build_client_steer(spoof, sizeof(spoof), &slen, 32U, &sroam) == ZMESH_OK);
+		assert(zmesh_agent_handle_cmdu(ag, rogue, spoof, slen,
+					       reply, sizeof(reply), &rep_len) == ZMESH_ERR_AUTH);
+		assert(zmesh_agent_handle_cmdu(ag, zmeshd_mac, spoof, slen,
+					       reply, sizeof(reply), &rep_len) == ZMESH_OK);
+
+		zmesh_cmdu_init(&sw, spoof, sizeof(spoof), ZMESH_CMDU_CLIENT_ASSOC_CTRL, 33U,
+				ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_cmdu_finish(&sw, &slen) == ZMESH_OK);
+		assert(zmesh_agent_handle_cmdu(ag, rogue, spoof, slen,
+					       reply, sizeof(reply), &rep_len) == ZMESH_ERR_AUTH);
+		assert(zmesh_agent_handle_cmdu(ag, zmeshd_mac, spoof, slen,
+					       reply, sizeof(reply), &rep_len) == ZMESH_OK);
+	}
+
 	free(ag);
-	printf("[PASS] ZMesh-Ext v1 auto-upgrade + HMAC anti-replay + 2PC + 0x09 ROAM_FLUSH verified\n");
+	printf("[PASS] ZMesh-Ext v1 auto-upgrade + HMAC anti-replay + 2PC + 0x09 ROAM_FLUSH + #393 controller-pinning verified\n");
 }
 
 int main(void)

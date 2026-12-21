@@ -129,7 +129,7 @@
 | `npu.wifi_hairpin_cpu` | 780 | 默认 N 就是原厂行为（同 VAP 单播硬件转发）；置 Y 是退回 CPU 的兜底 |
 | `npu.mcast_fttr` | 740 | 由 `zte-fttrd` 按 FTTR 状态写入，不是手动口子 |
 | `npu.mcast_cpu_copy` | 750 | 默认 1（用户决定"开着去验收"），自研但默认开启 |
-| `nf_flow_table.tun_fastpath`、`fnoffload.tunnel_sw_members`、firewall4 `flow_offloading_tunnels` | 760 / 761 / fw4 007 | 默认开启；隧道网卡作为 flowtable 纯软件成员，不是硬件路径 |
+| `fnoffload.tunnel_sw_members`、firewall4 `flow_offloading_tunnels`；`nf_flow_table.tun_fastpath`、`fnoffload.tun_sw_members` | 319 / 736 / 737 / 741 / fw4 007（上游实现） | 前两个默认开启：内核隧道网卡作为 flowtable 纯软件成员，不是硬件路径；后两个管用户态 `/dev/net/tun` 网卡，上游默认关闭 |
 | mt76 `zte_napi_threaded` | mt76 201 | 默认 0；RX NAPI 线程化的性能选项，不是硬件路径 |
 | `npu.woe_tcf_mode` | 793 | 默认 `-1`（按 DT `zte,woe-tcf-queue-mode` 决定：G100P 启用原厂 TCF 队列模式，AV5 保持 EXT 模式）；`0`/`1` 供台架强制切换 A/B 对比，不是未验证口子 |
 | `npu_pon.l2br_gpon_untagged_auto` | 770 | 默认 `Y`（原厂同款无标签 GPON L2 桥自动发现开关，另有旧用户态强制开关 `npu_pon.l2br_gpon_untagged` 默认 `N`、补丁 `737`/`770`），供排障关闭回退，不是留口子 |

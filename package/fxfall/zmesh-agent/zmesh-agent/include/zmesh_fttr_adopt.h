@@ -136,24 +136,20 @@ bool zmesh_fttr_cascade_enabled(const struct zmesh_fttr_adopt_ctx *fc);
  */
 char zmesh_fttr_sync_l2br(const struct zmesh_fttr_adopt_ctx *fc);
 
-/*
- * Explicit unbind of an adopted FTTR slave: restore /etc/zmesh-adopt-backup,
- * then write user_disabled='1' (so neither the restored backup nor the
- * resident daemon re-adopts), take `pon` out of br-lan, give br-lan back its
- * standalone static address and DHCP server when it was an FTTR DHCP client,
- * and set l2br_gpon_untagged N.
- * Network/dropbear reloads run in the background. Returns number of restored
- * backup files (>= 0).
- */
-int zmesh_fttr_unbind(struct zmesh_fttr_adopt_ctx *fc);
-
-/* Shell run by zmesh_fttr_unbind() on a live board (exposed for unit tests) */
-const char *zmesh_fttr_unbind_script(void);
-
+const char *zmesh_fttr_state_name(zmesh_fttr_state_t st);
 /* Strip in place every byte outside [A-Za-z0-9._:-] (OLT-provided strings) */
 void zmesh_fttr_sanitize_token(char *s);
-
-const char *zmesh_fttr_state_name(zmesh_fttr_state_t st);
+bool zmesh_fttr_cascade_enabled(const struct zmesh_fttr_adopt_ctx *fc);
+/*
+ * Explicit unbind of an adopted FTTR slave (shell, exposed for unit tests):
+ * restore /etc/zmesh-adopt-backup, take <pon> out of <bridge>, give the LAN
+ * its standalone static address and DHCP server back when it was an FTTR
+ * DHCP client (WAN auto restored), user_disabled='1', l2br_gpon_untagged N
+ * after nomaster; reloads run in the background.
+ */
+bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
+			      char *buf, size_t cap);
+bool zmesh_fttr_unbind(struct zmesh_fttr_adopt_ctx *fc);
 
 #ifdef __cplusplus
 }

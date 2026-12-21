@@ -30,6 +30,7 @@ int main(void)
 	assert(strstr(g_buf, "pass-5g") == NULL);
 
 	/* Same values in the 5G fields: unchanged output */
+	host.split_band = true;
 	(void)snprintf(host.ssid_5g, sizeof(host.ssid_5g), "Home");
 	(void)snprintf(host.passphrase_5g, sizeof(host.passphrase_5g), "pass-2g-123");
 	host.akm_mask_5g = ZMESH_AKM_PSK2_SAE;

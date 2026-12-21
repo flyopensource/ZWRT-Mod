@@ -908,6 +908,9 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 	}
 
 	if (hdr.msg_type == ZMESH_CMDU_AP_AUTOCFG_RESP) {
+		if (ag->controller_pinned &&
+		    memcmp(ag->controller_mac, src_mac, 6U) != 0)
+			return ZMESH_ERR_AUTH;
 		memcpy(ag->controller_mac, src_mac, 6U);
 		ag->controller_pinned = true;
 #ifndef ZMESH_NO_WSC
@@ -938,6 +941,11 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 		const struct zmesh_tlv_span *fb =
 			zmesh_tlv_find(tlvs, ZMESH_TLV_SUPPORTED_FREQ_BAND);
 		uint8_t band = (fb && fb->len >= 1U) ? fb->val[0] : ZMESH_1905_BAND_5G;
+
+		/* Reject spoofed Renew from non-controller peers once pinned */
+		if (ag->controller_pinned &&
+		    memcmp(ag->controller_mac, src_mac, 6U) != 0)
+			return ZMESH_ERR_AUTH;
 
 		/* Debounce back-to-back Renews so in-flight WSC DH keypair is not overwritten */
 		if (ag->controller_pinned &&
@@ -1070,6 +1078,10 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 		struct zmesh_roam_req_ir roam;
 		char log_buf[128];
 
+		if (!ag->controller_pinned ||
+		    memcmp(ag->controller_mac, src_mac, 6U) != 0)
+			return ZMESH_ERR_AUTH;
+
 		if (st && st->len >= 27U) {
 			memset(&roam, 0, sizeof(roam));
 			memcpy(roam.src_bssid, st->val, 6U);
@@ -1091,6 +1103,9 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 	if (hdr.msg_type == ZMESH_CMDU_CLIENT_ASSOC_CTRL) {
 		const struct zmesh_tlv_span *ac =
 			zmesh_tlv_find(tlvs, ZMESH_TLV_CLIENT_ASSOC_CTRL);
+		if (!ag->controller_pinned ||
+		    memcmp(ag->controller_mac, src_mac, 6U) != 0)
+			return ZMESH_ERR_AUTH;
 		if (ac)
 			handle_assoc_ctrl_tlv(ag, ac);
 		if (reply_buf && reply_cap >= 32U) {

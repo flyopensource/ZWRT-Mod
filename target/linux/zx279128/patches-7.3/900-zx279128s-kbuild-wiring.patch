@@ -1,0 +1,245 @@
+Subject: [PATCH] zx279128: wire ZX279128S drivers into Kconfig and Makefile
+
+diff --git a/arch/arm/mach-zte/Kconfig b/arch/arm/mach-zte/Kconfig
+index d3b404ca4..21d7fcdb8 100644
+--- a/arch/arm/mach-zte/Kconfig
++++ b/arch/arm/mach-zte/Kconfig
+@@ -26,4 +26,17 @@ config SOC_ZX297520V3
+ 	  Please read Documentation/arch/arm/zte/zx297520v3.rst on how to boot
+ 	  the kernel.
+ 
++config SOC_ZX279128S
++	bool "ZTE ZX279128S SoC"
++	select ARM_AMBA
++	select ARM_GIC
++	select CACHE_L2X0
++	select HAVE_ARM_SCU if SMP
++	select HAVE_ARM_TWD if SMP
++	help
++	  Support for the ZTE / Sanechips ZX279128S SoC, a dual core ARMv7
++	  Cortex-A9 gateway chip with an integrated PPE engine and a three port
++	  GE switch.  The bootloader passes a DTB whose root node carries the
++	  "zte,zx279128s" machine compatible.
++
+ endif
+diff --git a/arch/arm/mach-zte/Makefile b/arch/arm/mach-zte/Makefile
+index 1bfe4fddd..ae3fce609 100644
+--- a/arch/arm/mach-zte/Makefile
++++ b/arch/arm/mach-zte/Makefile
+@@ -1,2 +1,3 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_SOC_ZX297520V3) += zx297520v3.o
++obj-$(CONFIG_SOC_ZX279128S) += zx279128s.o platsmp-zx279128s.o
+diff --git a/drivers/clk/Kconfig b/drivers/clk/Kconfig
+index f9592fd9e..1b3e6380e 100644
+--- a/drivers/clk/Kconfig
++++ b/drivers/clk/Kconfig
+@@ -589,4 +589,12 @@ config CLK_DIVIDER_KUNIT_TEST
+ 	help
+ 	  Kunit test for the clk-divider type.
+ 
++config CLK_ZX279128S
++	bool "ZTE ZX279128S clock and reset controllers"
++	depends on ARCH_ZTE || COMPILE_TEST
++	help
++	  Support for the TOPCRM, CRM2 and the two LSP CRPM clock trees of the
++	  ZX279128S SoC.  TOPCRM is registered through CLK_OF_DECLARE_DRIVER
++	  because the UART and the timers depend on it.
++
+ endif
+diff --git a/drivers/clk/Makefile b/drivers/clk/Makefile
+index b18af485d..3d63e1fb6 100644
+--- a/drivers/clk/Makefile
++++ b/drivers/clk/Makefile
+@@ -183,3 +183,4 @@ endif
+ obj-y					+= xilinx/
+ obj-$(CONFIG_ARCH_ZYNQ)			+= zynq/
+ obj-$(CONFIG_COMMON_CLK_ZYNQMP)         += zynqmp/
++obj-$(CONFIG_CLK_ZX279128S)		+= clk-zx279128s.o
+diff --git a/drivers/gpio/Kconfig b/drivers/gpio/Kconfig
+index a48586bb8..92b542ff1 100644
+--- a/drivers/gpio/Kconfig
++++ b/drivers/gpio/Kconfig
+@@ -2156,4 +2156,12 @@ config GPIO_VIRTUSER
+ 
+ endmenu
+ 
++config GPIO_ZX279128S
++	tristate "ZTE ZX279128S GPIO support"
++	depends on OF_GPIO
++	depends on ARCH_ZTE || COMPILE_TEST
++	select GPIO_GENERIC
++	help
++	  Say yes here to support the six 32-bit GPIO banks of the ZX279128S.
++
+ endif
+diff --git a/drivers/gpio/Makefile b/drivers/gpio/Makefile
+index dc9e6d643..44f3ab659 100644
+--- a/drivers/gpio/Makefile
++++ b/drivers/gpio/Makefile
+@@ -225,3 +225,4 @@ obj-$(CONFIG_GPIO_XTENSA)		+= gpio-xtensa.o
+ obj-$(CONFIG_GPIO_ZEVIO)		+= gpio-zevio.o
+ obj-$(CONFIG_GPIO_ZYNQ)			+= gpio-zynq.o
+ obj-$(CONFIG_GPIO_ZYNQMP_MODEPIN)	+= gpio-zynqmp-modepin.o
++obj-$(CONFIG_GPIO_ZX279128S)		+= gpio-zx279128s.o
+diff --git a/drivers/net/ethernet/zte/Kconfig b/drivers/net/ethernet/zte/Kconfig
+index b95c2fc7d..60493c85c 100644
+--- a/drivers/net/ethernet/zte/Kconfig
++++ b/drivers/net/ethernet/zte/Kconfig
+@@ -17,4 +17,15 @@ if NET_VENDOR_ZTE
+ 
+ source "drivers/net/ethernet/zte/dinghai/Kconfig"
+ 
++config ZX279128S_ETH
++	tristate "ZTE ZX279128S PPE Ethernet support"
++	depends on OF
++	depends on ARCH_ZTE || COMPILE_TEST
++	select PHYLINK
++	select NET_SWITCHDEV
++	help
++	  Ethernet driver for the ZX279128S PPE engine and its integrated three
++	  port GE switch.  It is phylink based and does not use DSA: the three
++	  ports share one MDIO bus and one PPE datapath.
++
+ endif # NET_VENDOR_ZTE
+diff --git a/drivers/net/ethernet/zte/Makefile b/drivers/net/ethernet/zte/Makefile
+index cd9929b61..7de5604f4 100644
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -4,3 +4,5 @@
+ #
+ 
+ obj-$(CONFIG_DINGHAI) += dinghai/
++obj-$(CONFIG_ZX279128S_ETH) += zx279128s-eth.o
++zx279128s-eth-y := zx279128s-main.o zx279128s-ppe.o zx279128s-switch.o
+diff --git a/drivers/net/mdio/Kconfig b/drivers/net/mdio/Kconfig
+index a05229838..978957642 100644
+--- a/drivers/net/mdio/Kconfig
++++ b/drivers/net/mdio/Kconfig
+@@ -290,4 +290,12 @@ config MDIO_BUS_MUX_MMIOREG
+ 	  Currently, only 8/16/32 bits registers are supported.
+ 
+ endmenu
++
++config MDIO_ZX279128S
++	tristate "ZTE ZX279128S MDIO bus"
++	depends on ARCH_ZTE || COMPILE_TEST
++	help
++	  MDIO bus of the ZX279128S, used to reach the three integrated GE PHYs
++	  and the optional external PHY behind the switch.
++
+ endmenu
+diff --git a/drivers/net/mdio/Makefile b/drivers/net/mdio/Makefile
+index 048586746..aa7b37f6e 100644
+--- a/drivers/net/mdio/Makefile
++++ b/drivers/net/mdio/Makefile
+@@ -35,3 +35,4 @@ obj-$(CONFIG_MDIO_BUS_MUX_MESON_G12A)	+= mdio-mux-meson-g12a.o
+ obj-$(CONFIG_MDIO_BUS_MUX_MESON_GXL)	+= mdio-mux-meson-gxl.o
+ obj-$(CONFIG_MDIO_BUS_MUX_MMIOREG) 	+= mdio-mux-mmioreg.o
+ obj-$(CONFIG_MDIO_BUS_MUX_MULTIPLEXER) 	+= mdio-mux-multiplexer.o
++obj-$(CONFIG_MDIO_ZX279128S)		+= mdio-zx279128s.o
+diff --git a/drivers/pci/controller/dwc/Kconfig b/drivers/pci/controller/dwc/Kconfig
+index dcfbe7e22..9ab2a63fa 100644
+--- a/drivers/pci/controller/dwc/Kconfig
++++ b/drivers/pci/controller/dwc/Kconfig
+@@ -577,4 +577,16 @@ config PCIE_ULTRARISC
+ 	  By default, this symbol is enabled when ARCH_ULTRARISC is active,
+ 	  requiring no further configuration on that platform.
+ 
++config PCIE_ZX279128S
++	bool "ZTE ZX279128S PCIe controller"
++	depends on PCI
++	depends on PCI_MSI
++	depends on ARCH_ZTE || COMPILE_TEST
++	select PCIE_DW_HOST
++	select MFD_SYSCON
++	help
++	  Say Y here to enable the two DesignWare based PCIe root complexes of
++	  the ZX279128S.  Domain 0 hosts the MT7613BE (5 GHz) and domain 1 the
++	  MT7603E (2.4 GHz) of the reference board.
++
+ endmenu
+diff --git a/drivers/pci/controller/dwc/Makefile b/drivers/pci/controller/dwc/Makefile
+index d4f88cfc6..84f90761e 100644
+--- a/drivers/pci/controller/dwc/Makefile
++++ b/drivers/pci/controller/dwc/Makefile
+@@ -61,3 +61,4 @@ obj-$(CONFIG_ARM64) += pcie-hisi.o
+ obj-$(CONFIG_ARM64) += pcie-tegra194-acpi.o
+ endif
+ endif
++obj-$(CONFIG_PCIE_ZX279128S)		+= pcie-zx279128s.o
+diff --git a/drivers/phy/Kconfig b/drivers/phy/Kconfig
+index d142e16bb..a3c2bd5e4 100644
+--- a/drivers/phy/Kconfig
++++ b/drivers/phy/Kconfig
+@@ -203,5 +203,6 @@ source "drivers/phy/sunplus/Kconfig"
+ source "drivers/phy/tegra/Kconfig"
+ source "drivers/phy/ti/Kconfig"
+ source "drivers/phy/xilinx/Kconfig"
++source "drivers/phy/zte/Kconfig"
+ 
+ endmenu
+diff --git a/drivers/phy/Makefile b/drivers/phy/Makefile
+index d7aa516bc..34c82fb52 100644
+--- a/drivers/phy/Makefile
++++ b/drivers/phy/Makefile
+@@ -53,4 +53,5 @@ obj-$(CONFIG_GENERIC_PHY)		+= allwinner/	\
+ 					   sunplus/	\
+ 					   tegra/	\
+ 					   ti/		\
+-					   xilinx/
++					   xilinx/	\
++					   zte/
+diff --git a/drivers/phy/zte/Kconfig b/drivers/phy/zte/Kconfig
+new file mode 100644
+index 000000000..96aee1d0b
+--- /dev/null
++++ b/drivers/phy/zte/Kconfig
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++config PHY_ZX279128S_PCIE
++	tristate "ZTE ZX279128S PCIe PHY support"
++	depends on OF
++	depends on ARCH_ZTE || COMPILE_TEST
++	select GENERIC_PHY
++	select MFD_SYSCON
++	help
++	  Enable the two PCIe PHYs that live in the TOPCRM syscon block of the
++	  ZX279128S SoC.
+diff --git a/drivers/phy/zte/Makefile b/drivers/phy/zte/Makefile
+new file mode 100644
+index 000000000..fd1d5ae5a
+--- /dev/null
++++ b/drivers/phy/zte/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++obj-$(CONFIG_PHY_ZX279128S_PCIE)	+= phy-zx279128s-pcie.o
+diff --git a/drivers/thermal/Kconfig b/drivers/thermal/Kconfig
+index 810eecced..c262971a6 100644
+--- a/drivers/thermal/Kconfig
++++ b/drivers/thermal/Kconfig
+@@ -530,4 +530,13 @@ config LOONGSON2_THERMAL
+ 	  is higher than the high temperature threshold or lower than the low
+ 	  temperature threshold, the interrupt will occur.
+ 
++config ZX279128S_THERMAL
++	tristate "ZTE ZX279128S thermal sensor"
++	depends on OF
++	depends on ARCH_ZTE || COMPILE_TEST
++	select MFD_SYSCON
++	help
++	  Support for the on-die thermal sensor of the ZX279128S, reached
++	  through the CRM2 syscon (the "zte,crm2" phandle).
++
+ endif
+diff --git a/drivers/thermal/Makefile b/drivers/thermal/Makefile
+index 3b249195c..7c32751dd 100644
+--- a/drivers/thermal/Makefile
++++ b/drivers/thermal/Makefile
+@@ -70,3 +70,4 @@ obj-$(CONFIG_SPRD_THERMAL)	+= sprd_thermal.o
+ obj-$(CONFIG_KHADAS_MCU_FAN_THERMAL)	+= khadas_mcu_fan.o
+ obj-$(CONFIG_LOONGSON2_THERMAL)	+= loongson2_thermal.o
+ obj-$(CONFIG_THERMAL_CORE_TESTING)	+= testing/
++obj-$(CONFIG_ZX279128S_THERMAL)	+= zx279128s_thermal.o

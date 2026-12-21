@@ -332,7 +332,7 @@ return view.extend({
 					mesh_id: meshIdIn.value,
 					mesh_key: meshKeyIn.value,
 					mesh_rssi_threshold: Number(meshRssiIn.value),
-					woe_offload: woeChk.checked,
+					woe_hw_offload: woe.supported ? woeChk.checked : undefined,
 					market_sign: marketSignIn.value,
 					mesh_v2: meshV2Chk.checked,
 					wps_gate_1905: wpsGateChk.checked,
@@ -343,6 +343,8 @@ return view.extend({
 					saveAdvBtn.removeAttribute('disabled');
 					if (r && r.ok === false)
 						ui.addTimeLimitedNotification(null, E('p', {}, [ String(r.error || '') ]), 4000, 'danger');
+					else if (r && r.woe_reboot_required)
+						ui.addTimeLimitedNotification(null, E('p', {}, _('Settings saved. Reboot required for mt7915e WOE offload change to take effect.')), 5000, 'notice');
 					else if (r && r.enabled === false)
 						ui.addTimeLimitedNotification(null, E('p', {}, _('Advanced settings saved (Mesh is disabled; will take effect once enabled)')), 3000, 'notice');
 					else

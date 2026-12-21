@@ -89,10 +89,10 @@ static void perband_intent(struct zmesh_intent_ir *in)
 	snprintf(in->ssid, sizeof(in->ssid), "Home-2G");
 	snprintf(in->passphrase, sizeof(in->passphrase), "pass-2g-1234");
 	in->akm_mask = ZMESH_AKM_PSK2_SAE;
-	snprintf(in->per_band[1].ssid, sizeof(in->per_band[1].ssid), "Home-5G");
-	snprintf(in->per_band[1].passphrase, sizeof(in->per_band[1].passphrase), "pass-5g-5678");
-	in->per_band[1].akm_mask = ZMESH_AKM_SAE;
-	in->per_band_mask = ZMESH_RF_5G;
+	in->split_band = true;
+	snprintf(in->ssid_5g, sizeof(in->ssid_5g), "Home-5G");
+	snprintf(in->passphrase_5g, sizeof(in->passphrase_5g), "pass-5g-5678");
+	in->akm_mask_5g = ZMESH_AKM_SAE;
 }
 
 /*
@@ -183,8 +183,32 @@ static void test_wsc_m2_per_band(void)
 	assert(run_m2(&in, 0U, ZMESH_EXT_CAP_WSC_PER_BAND, got, rf) == 2U);
 	assert(strcmp(got[1].ssid, "Home-5G") == 0);
 
+	/* 6G with its own SSID (*_5gh); empty key/AKM take the 2.4G ones */
+	snprintf(in.ssid_5gh, sizeof(in.ssid_5gh), "Home-6G");
+	assert(run_m2(&in, ZMESH_RF_6G, 0U, got, rf) == 1U);
+	assert(strcmp(got[0].ssid, "Home-6G") == 0 &&
+	       strcmp(got[0].passphrase, "pass-2g-1234") == 0 &&
+	       got[0].akm_mask == ZMESH_AKM_PSK2_SAE);
+	in.ssid_5gh[0] = '\0';
+
+	/* Open 5G with an empty 5G key: the 2.4G passphrase does not leak (#386) */
+	in.passphrase_5g[0] = '\0';
+	in.akm_mask_5g = ZMESH_AKM_OPEN;
+	assert(run_m2(&in, ZMESH_RF_5G, 0U, got, rf) == 1U);
+	assert(strcmp(got[0].ssid, "Home-5G") == 0 && got[0].passphrase[0] == '\0');
+	assert(run_m2(&in, ZMESH_RF_2G | ZMESH_RF_5G, ZMESH_EXT_CAP_WSC_PER_BAND, got, rf) == 2U);
+	assert(strcmp(got[0].passphrase, "pass-2g-1234") == 0 && got[1].passphrase[0] == '\0');
+	perband_intent(&in);
+
+	/* 5G values equal to the 2.4G ones: no per-band set */
+	snprintf(in.ssid_5g, sizeof(in.ssid_5g), "Home-2G");
+	in.passphrase_5g[0] = '\0';
+	in.akm_mask_5g = 0U;
+	assert(zmesh_intent_band_mask(&in) == 0U);
+	perband_intent(&in);
+
 	/* Dual-band unification (no per-band values): today's single SSID everywhere */
-	in.per_band_mask = 0U;
+	in.split_band = false;
 	assert(run_m2(&in, ZMESH_RF_5G, 0U, got, rf) == 1U);
 	assert(strcmp(got[0].ssid, "Home-2G") == 0 && strcmp(got[0].passphrase, "pass-2g-1234") == 0);
 	assert(run_m2(&in, ZMESH_RF_2G | ZMESH_RF_5G, ZMESH_EXT_CAP_WSC_PER_BAND, got, rf) == 1U);
@@ -193,7 +217,8 @@ static void test_wsc_m2_per_band(void)
 	/* zmesh_intent_for_band */
 	perband_intent(&in);
 	zmesh_intent_for_band(&in, ZMESH_RF_2G | ZMESH_RF_5G, &flat);
-	assert(strcmp(flat.ssid, "Home-2G") == 0 && flat.per_band_mask == 0U);
+	assert(strcmp(flat.ssid, "Home-2G") == 0 && !flat.split_band &&
+	       flat.ssid_5g[0] == '\0' && flat.passphrase_5g[0] == '\0');
 	zmesh_intent_for_band(&in, ZMESH_RF_5G | ZMESH_RF_6G, &flat);
 	assert(strcmp(flat.ssid, "Home-5G") == 0 && flat.akm_mask == ZMESH_AKM_SAE);
 
@@ -216,10 +241,10 @@ static void test_ext_intent_per_band(void)
 	snprintf(in.ssid, sizeof(in.ssid), "Home-2G");
 	snprintf(in.passphrase, sizeof(in.passphrase), "pass-2g-1234");
 	in.akm_mask = ZMESH_AKM_PSK2_SAE;
-	snprintf(in.per_band[1].ssid, sizeof(in.per_band[1].ssid), "Home-5G");
-	snprintf(in.per_band[1].passphrase, sizeof(in.per_band[1].passphrase), "pass-5g-5678");
-	in.per_band[1].akm_mask = ZMESH_AKM_SAE;
-	in.per_band_mask = ZMESH_RF_5G;
+	in.split_band = true;
+	snprintf(in.ssid_5g, sizeof(in.ssid_5g), "Home-5G");
+	snprintf(in.passphrase_5g, sizeof(in.passphrase_5g), "pass-5g-5678");
+	in.akm_mask_5g = ZMESH_AKM_SAE;
 
 	zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_VENDOR_SPECIFIC, 1U, ZMESH_1905_FLAG_LAST_FRAG);
 	assert(zmesh_ext_put_intent(&w, &in, 0U) == ZMESH_OK);
@@ -228,24 +253,24 @@ static void test_ext_intent_per_band(void)
 	p = zmesh_ext_find_sub(&tlvs, ZMESH_EXT_SUB_INTENT_DELTA, NULL, &plen);
 	assert(p != NULL);
 	assert(zmesh_ext_parse_intent(p, plen, &out) == ZMESH_OK);
-	assert(strcmp(out.ssid, "Home-2G") == 0 && out.per_band_mask == ZMESH_RF_5G);
-	assert(strcmp(out.per_band[1].ssid, "Home-5G") == 0);
-	assert(strcmp(out.per_band[1].passphrase, "pass-5g-5678") == 0);
-	assert(out.per_band[1].akm_mask == ZMESH_AKM_SAE);
+	assert(strcmp(out.ssid, "Home-2G") == 0 && zmesh_intent_band_mask(&out) == ZMESH_RF_5G);
+	assert(strcmp(out.ssid_5g, "Home-5G") == 0);
+	assert(strcmp(out.passphrase_5g, "pass-5g-5678") == 0);
+	assert(out.akm_mask_5g == ZMESH_AKM_SAE);
 
 	/* An older reader sees the body up to psk only: same 2.4G result */
 	assert(zmesh_ext_parse_intent(p, 8U + 1U + 7U + 1U + 12U, &out) == ZMESH_OK);
-	assert(strcmp(out.ssid, "Home-2G") == 0 && out.per_band_mask == 0U);
+	assert(strcmp(out.ssid, "Home-2G") == 0 && zmesh_intent_band_mask(&out) == 0U);
 
 	/* Unified: no tail at all */
-	in.per_band_mask = 0U;
+	in.split_band = false;
 	zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_VENDOR_SPECIFIC, 2U, ZMESH_1905_FLAG_LAST_FRAG);
 	assert(zmesh_ext_put_intent(&w, &in, 0U) == ZMESH_OK);
 	assert(zmesh_cmdu_finish(&w, &len) == ZMESH_OK);
 	assert(zmesh_cmdu_parse(buf, len, &hdr, &tlvs) == ZMESH_OK);
 	p = zmesh_ext_find_sub(&tlvs, ZMESH_EXT_SUB_INTENT_DELTA, NULL, &plen);
 	assert(p != NULL && plen == 8U + 1U + 7U + 1U + 12U);
-	assert(zmesh_ext_parse_intent(p, plen, &out) == ZMESH_OK && out.per_band_mask == 0U);
+	assert(zmesh_ext_parse_intent(p, plen, &out) == ZMESH_OK && zmesh_intent_band_mask(&out) == 0U);
 	printf("[PASS] ZMesh-Ext intent per-band tail round trip, old readers unaffected\n");
 }
 

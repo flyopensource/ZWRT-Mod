@@ -35,7 +35,6 @@
 /* Off-stack I/O buffers for -Wframe-larger-than=1536 safety */
 static char g_pond_resp[4096];
 static char g_copy_buf[4096];
-static char g_sh_buf[2048];
 static uint8_t g_cmdu_buf[512];
 
 const char *zmesh_fttr_state_name(zmesh_fttr_state_t st)
@@ -202,6 +201,26 @@ static bool read_mesh_option(const struct zmesh_fttr_adopt_ctx *fc,
 	return read_uci_option(fc, "/etc/config/zte_mesh", opt_name, val_out, val_sz);
 }
 
+static bool is_safe_ifname(const char *s)
+{
+	size_t i;
+
+	if (!s || !s[0])
+		return false;
+	for (i = 0U; s[i]; ++i) {
+		unsigned char c = (unsigned char)s[i];
+		if (i >= 15U)
+			return false;
+		if (!(isalnum(c) || c == '_' || c == '-' || c == '.'))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * OLT-provided strings end up in logs, JSON and shell: keep only
+ * [A-Za-z0-9._:-] (quotes, $, (, ), ;, spaces and control bytes go).
+ */
 void zmesh_fttr_sanitize_token(char *s)
 {
 	size_t i, n = 0U;
@@ -402,13 +421,17 @@ bool zmesh_fttr_is_pon_bridged(const struct zmesh_fttr_adopt_ctx *fc)
 bool zmesh_fttr_should_yield(const struct zmesh_fttr_adopt_ctx *fc,
 			     char *reason_out, size_t reason_sz)
 {
-	char en[16], role[24];
+	char en[16], role[24], slave[16];
+	bool is_slave;
 
 	if (!fc)
 		return false;
 
-	/* 1. Explicit local Controller or user-disabled zmesh */
-	if (read_uci_option(fc, "/etc/config/zmesh", "user_disabled", en, sizeof(en)) &&
+	is_slave = read_mesh_option(fc, "fttr_slave", slave, sizeof(slave)) &&
+		   strcmp(slave, "1") == 0;
+
+	/* 1. Explicit user-disabled zmesh ALWAYS yields (even if previously adopted) */
+	if (read_mesh_option(fc, "user_disabled", en, sizeof(en)) &&
 	    strcmp(en, "1") == 0) {
 		if (reason_out && reason_sz > 0U)
 			(void)snprintf(reason_out, reason_sz, "local zmesh user_disabled=1");
@@ -416,11 +439,13 @@ bool zmesh_fttr_should_yield(const struct zmesh_fttr_adopt_ctx *fc,
 	}
 	/*
 	 * enabled=0 is also the normal state of an agent: a Lite unit waiting
-	 * for a controller and an adopted FTTR slave both carry enabled=0
-	 * role=agent (zmeshd off, zmesh-agent resident). Only a controller
-	 * switched off yields here.
+	 * for a controller and an adopted FTTR slave (fttr_slave=1, set by
+	 * execute_atomic_fttr_adoption()) both carry enabled=0 role=agent
+	 * (zmeshd off, zmesh-agent resident). Only a controller switched off
+	 * yields here.
 	 */
-	if (read_uci_option(fc, "/etc/config/zmesh", "enabled", en, sizeof(en)) &&
+	if (!is_slave &&
+	    read_uci_option(fc, "/etc/config/zmesh", "enabled", en, sizeof(en)) &&
 	    strcmp(en, "0") == 0 &&
 	    !(read_uci_option(fc, "/etc/config/zmesh", "role", role, sizeof(role)) &&
 	      strcmp(role, "agent") == 0)) {
@@ -440,9 +465,7 @@ bool zmesh_fttr_should_yield(const struct zmesh_fttr_adopt_ctx *fc,
 	    strcmp(en, "1") == 0 &&
 	    read_uci_option(fc, "/etc/config/zmesh", "role", role, sizeof(role)) &&
 	    strcmp(role, "controller") == 0) {
-		char psk[64], slave[16];
-		bool is_slave = read_uci_option(fc, "/etc/config/zmesh", "fttr_slave",
-						slave, sizeof(slave)) && strcmp(slave, "1") == 0;
+		char psk[64];
 		bool has_psk = read_uci_option(fc, "/etc/config/zmesh", "passphrase",
 					       psk, sizeof(psk)) && psk[0] != '\0';
 		if (!is_slave && has_psk) {
@@ -1070,50 +1093,197 @@ static bool execute_atomic_fttr_adoption(struct zmesh_fttr_adopt_ctx *fc)
 	/*
 	 * Strict ordering to prevent rogue DHCP offers or IP conflict on Master LAN:
 	 * 1. Disable local dhcp.lan server & RA/NDP + disable wan/wan6 auto
-	 * 2. Dynamically locate br-lan @device[N] and append `pon` to ports
+	 * 2. Dynamically locate <bridge> @device[N], append <pon>, enable STP if cascade=1
 	 * 3. Switch network.lan to proto=dhcp + fttr_slave=1 (remove static ipaddr)
 	 * 4. Commit UCI, restart dnsmasq FIRST, then reload network, set pon prio=16
 	 */
-	sh_len = snprintf(g_sh_buf, sizeof(g_sh_buf), "ZC=%d;%s",
-		       zmesh_fttr_cascade_enabled(fc) ? 1 : 0,
-		"uci set dhcp.lan.ignore='1';"
-		"uci set dhcp.lan.dhcpv4='disabled';"
-		"uci set dhcp.lan.dhcpv6='disabled';"
-		"uci set dhcp.lan.ra='disabled';"
-		"uci set dhcp.lan.ndp='disabled';"
-		"if [ -f /etc/config/zmesh ]; then "
-		"uci set zmesh.global.enabled='0';"
-		"uci set zmesh.global.role='agent';"
-		"uci set zmesh.global.fttr_slave='1';"
-		"uci commit zmesh;"
-		"/etc/init.d/zmeshd stop >/dev/null 2>&1 || true;"
-		"fi;"
-		"uci -q get network.wan >/dev/null && uci set network.wan.auto='0';"
-		"uci -q get network.wan6 >/dev/null && uci set network.wan6.auto='0';"
+	{
+		static char g_adopt_sh[2048];
+		const char *br = is_safe_ifname(fc->bridge) ? fc->bridge : "br-lan";
+		const char *pon = is_safe_ifname(fc->pon_ifname) ? fc->pon_ifname : "pon";
+		int cascade = zmesh_fttr_cascade_enabled(fc) ? 1 : 0;
+
+		sh_len = snprintf(g_adopt_sh, sizeof(g_adopt_sh),
+			"BR='%s'; PON='%s'; CASCADE=%d;"
+			"uci set dhcp.lan.ignore='1';"
+			"uci set dhcp.lan.dhcpv4='disabled';"
+			"uci set dhcp.lan.dhcpv6='disabled';"
+			"uci set dhcp.lan.ra='disabled';"
+			"uci set dhcp.lan.ndp='disabled';"
+			"if [ -f /etc/config/zmesh ]; then "
+			"uci set zmesh.global.enabled='0';"
+			"uci set zmesh.global.role='agent';"
+			"uci set zmesh.global.fttr_slave='1';"
+			"uci commit zmesh;"
+			"/etc/init.d/zmeshd stop >/dev/null 2>&1 || true;"
+			"fi;"
+			"uci -q get network.wan >/dev/null && uci set network.wan.auto='0';"
+			"uci -q get network.wan6 >/dev/null && uci set network.wan6.auto='0';"
+			"for i in 0 1 2 3 4 5; do "
+			"  n=$(uci -q get network.@device[$i].name); "
+			"  if [ \"$n\" = \"$BR\" ]; then "
+			"    uci -q get network.@device[$i].ports | grep -qw \"$PON\" || "
+			"      uci add_list network.@device[$i].ports=\"$PON\"; "
+			"    [ \"$CASCADE\" = \"1\" ] && uci set network.@device[$i].stp='1'; "
+			"    break; "
+			"  fi; "
+			"done;"
+			"uci set network.lan.proto='dhcp';"
+			"uci -q delete network.lan.ipaddr;"
+			"uci -q delete network.lan.netmask;"
+			"uci set network.lan.fttr_slave='1';"
+			"uci commit dhcp && uci commit network;"
+			"/etc/init.d/dnsmasq restart;"
+			"/etc/init.d/network reload;"
+			"sleep 1;"
+			"[ \"$CASCADE\" = \"1\" ] && [ -w \"/sys/class/net/$BR/bridge/stp_state\" ] && "
+			"  echo 1 > \"/sys/class/net/$BR/bridge/stp_state\" || true;"
+			"[ -w \"/sys/class/net/$PON/brport/priority\" ] && "
+			"  echo 16 > \"/sys/class/net/$PON/brport/priority\" || true",
+			br, pon, cascade);
+		if (sh_len <= 0 || (size_t)sh_len >= sizeof(g_adopt_sh))
+			return false;
+		(void)run_sh_cmd(g_adopt_sh);
+	}
+	return true;
+}
+
+static __attribute__((noinline)) void ensure_cascade_stp(const struct zmesh_fttr_adopt_ctx *fc)
+{
+	char path[256], buf[16];
+	static char g_stp_sh[512];
+	const char *br;
+
+	if (!fc || !zmesh_fttr_cascade_enabled(fc))
+		return;
+	br = is_safe_ifname(fc->bridge) ? fc->bridge : "br-lan";
+	(void)snprintf(path, sizeof(path), "%.95s/sys/class/net/%.15s/bridge/stp_state",
+		       fc->root_prefix, br);
+	if (read_line_file(path, buf, sizeof(buf)) && buf[0] == '1')
+		return;
+	if (fc->dry_run || fc->root_prefix[0] != '\0')
+		return;
+	(void)snprintf(g_stp_sh, sizeof(g_stp_sh),
+		"BR='%s';"
 		"for i in 0 1 2 3 4 5; do "
 		"  n=$(uci -q get network.@device[$i].name); "
-		"  if [ \"$n\" = \"br-lan\" ]; then "
-		"    uci -q get network.@device[$i].ports | grep -qw pon || "
-		"      uci add_list network.@device[$i].ports='pon'; "
-		"    [ \"$ZC\" = 1 ] && uci set network.@device[$i].stp='1'; "
+		"  if [ \"$n\" = \"$BR\" ]; then "
+		"    [ \"$(uci -q get network.@device[$i].stp)\" = \"1\" ] || { "
+		"      uci set network.@device[$i].stp='1'; uci commit network; }; "
 		"    break; "
 		"  fi; "
 		"done;"
-		"uci set network.lan.proto='dhcp';"
-		"uci -q delete network.lan.ipaddr;"
-		"uci -q delete network.lan.netmask;"
-		"uci set network.lan.fttr_slave='1';"
-		"uci commit dhcp && uci commit network;"
-		"/etc/init.d/dnsmasq restart;"
-		"/etc/init.d/network reload;"
-		"sleep 1;"
-		"[ \"$ZC\" = 1 ] && [ -w /sys/class/net/br-lan/bridge/stp_state ] && "
-		"echo 1 > /sys/class/net/br-lan/bridge/stp_state;"
-		"[ -w /sys/class/net/pon/brport/priority ] && echo 16 > /sys/class/net/pon/brport/priority || true"
-	);
-	if (sh_len <= 0 || (size_t)sh_len >= sizeof(g_sh_buf))
+		"[ -w \"/sys/class/net/$BR/bridge/stp_state\" ] && "
+		"  echo 1 > \"/sys/class/net/$BR/bridge/stp_state\" || true",
+		br);
+	(void)run_sh_cmd(g_stp_sh);
+}
+
+bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
+			      char *buf, size_t cap)
+{
+	const char *br;
+	const char *pon;
+	int n;
+
+	if (!fc || !buf || cap < 64U)
 		return false;
-	(void)run_sh_cmd(g_sh_buf);
+	br = is_safe_ifname(fc->bridge) ? fc->bridge : "br-lan";
+	pon = is_safe_ifname(fc->pon_ifname) ? fc->pon_ifname : "pon";
+
+	/*
+	 * Clean race-free FTTR slave unbind:
+	 * 1. Disarm pending 2PC deadman marker.
+	 * 2. Restore pre-adoption UCI backups if present (preserving original role/LAN config).
+	 * 3. Strip <pon> from <bridge> ports & clear fttr_slave markers; fallback to
+	 *    192.168.1.1 + DHCP server if LAN would otherwise remain DHCP-only slave.
+	 * 4. Commit dhcp/network first, then zmesh with user_disabled=1 LAST (prevents
+	 *    procd zmesh reload trigger from racing mid-unbind while ensuring agent yields).
+	 * 5. Detach <pon> from <bridge> and run dnsmasq/network/zmeshd reload in a
+	 *    1s-deferred background subshell so LuCI HTTP RPC returns cleanly first.
+	 */
+	n = snprintf(buf, cap,
+		"BR='%s'; PON='%s';"
+		"rm -f /etc/zte-mesh-net-pending;"
+		"HAD_BAK=0;"
+		"if [ -d /etc/zmesh-adopt-backup ]; then "
+		"  for f in network dhcp firewall wireless zmesh zte_mesh; do "
+		"    [ -f \"/etc/zmesh-adopt-backup/$f\" ] && "
+		"      cp -f \"/etc/zmesh-adopt-backup/$f\" \"/etc/config/$f\" && HAD_BAK=1; "
+		"  done; "
+		"  rm -rf /etc/zmesh-adopt-backup; "
+		"fi;"
+		"for i in 0 1 2 3 4 5; do "
+		"  n=$(uci -q get network.@device[$i].name); "
+		"  if [ \"$n\" = \"$BR\" ]; then "
+		"    uci -q del_list network.@device[$i].ports=\"$PON\" 2>/dev/null || true; "
+		"    break; "
+		"  fi; "
+		"done;"
+		"WAS_SLAVE=$(uci -q get network.lan.fttr_slave);"
+		"uci -q delete network.lan.fttr_slave 2>/dev/null || true;"
+		"if [ \"$(uci -q get network.lan.proto)\" = \"dhcp\" ] && "
+		"   { [ \"$HAD_BAK\" = \"0\" ] || [ \"$WAS_SLAVE\" = \"1\" ]; }; then "
+		"  uci set network.lan.proto='static'; "
+		"  uci set network.lan.ipaddr='192.168.1.1'; "
+		"  uci set network.lan.netmask='255.255.255.0'; "
+		"  uci -q delete network.lan.hostname; "
+		"  uci -q delete network.lan.reqopts; "
+		"  uci -q get network.wan >/dev/null && uci -q delete network.wan.auto; "
+		"  uci -q get network.wan6 >/dev/null && uci -q delete network.wan6.auto; "
+		"  uci set dhcp.lan.ignore='0'; "
+		"  uci set dhcp.lan.dhcpv4='server'; "
+		"  uci set dhcp.lan.dhcpv6='server'; "
+		"  uci set dhcp.lan.ra='server'; "
+		"  uci set dhcp.lan.ndp='server'; "
+		"fi;"
+		"uci commit dhcp 2>/dev/null || true;"
+		"uci commit network 2>/dev/null || true;"
+		"if [ -f /etc/config/zmesh ]; then "
+		"  uci -q delete zmesh.global.fttr_slave 2>/dev/null || true; "
+		"  uci set zmesh.global.user_disabled='1'; "
+		"  uci commit zmesh 2>/dev/null || true; "
+		"fi;"
+		"if [ -f /etc/config/zte_mesh ]; then "
+		"  uci -q delete zte_mesh.global.fttr_slave 2>/dev/null || true; "
+		"  uci set zte_mesh.global.user_disabled='1'; "
+		"  uci commit zte_mesh 2>/dev/null || true; "
+		"fi;"
+		"ip link set \"$PON\" nomaster 2>/dev/null || brctl delif \"$BR\" \"$PON\" 2>/dev/null || true;"
+		/* After nomaster: nothing re-asserts L2BR Y for an unbridged pon */
+		"P=/sys/module/npu_pon/parameters/l2br_gpon_untagged;"
+		"[ -w \"$P\" ] && echo N > \"$P\";"
+		/* dropbear/firewall/wifi follow the move to the rescue address */
+		"( sleep 1; /etc/init.d/dnsmasq restart; /etc/init.d/odhcpd reload; "
+		"  /etc/init.d/network reload; /etc/init.d/zmeshd restart; sleep 2; "
+		"  /etc/init.d/dropbear reload; /etc/init.d/firewall reload; "
+		"  /sbin/wifi reload ) >/dev/null 2>&1 </dev/null &",
+		br, pon);
+	return n > 0 && (size_t)n < cap;
+}
+
+bool zmesh_fttr_unbind(struct zmesh_fttr_adopt_ctx *fc)
+{
+	static char g_unbind_sh[3072];
+
+	if (!fc)
+		return false;
+	zmesh_fttr_adopt_close(fc);
+	if (!zmesh_fttr_unbind_script(fc, g_unbind_sh, sizeof(g_unbind_sh)))
+		return false;
+	if (fc->dry_run || fc->root_prefix[0] != '\0') {
+		char pend[160];
+		mk_path(fc, pend, sizeof(pend), "/etc/zte-mesh-net-pending");
+		(void)unlink(pend);
+		fc->state = ZMESH_FTTR_ST_YIELDED;
+		(void)snprintf(fc->last_reason, sizeof(fc->last_reason),
+			       "unbind (sandbox/dry-run)");
+		return true;
+	}
+	if (run_sh_cmd(g_unbind_sh) != 0)
+		return false;
+	fc->state = ZMESH_FTTR_ST_YIELDED;
+	(void)snprintf(fc->last_reason, sizeof(fc->last_reason), "user unbound FTTR slave");
 	return true;
 }
 
@@ -1297,136 +1467,6 @@ char zmesh_fttr_sync_l2br(const struct zmesh_fttr_adopt_ctx *fc)
 	return write_flag_file(path, want) ? want : 0;
 }
 
-/* fttr_cascade: keep STP running on the bridge that now carries pon + fttr0 */
-static __attribute__((noinline)) void ensure_cascade_stp(const struct zmesh_fttr_adopt_ctx *fc)
-{
-	char path[256];
-
-	if (!zmesh_fttr_cascade_enabled(fc))
-		return;
-	(void)snprintf(path, sizeof(path), "%.95s/sys/class/net/%.15s/bridge/stp_state",
-		       fc->root_prefix, fc->bridge);
-	(void)write_flag_file(path, '1');
-}
-
-static const char g_unbind_sh[] =
-	/*
-	 * user_disabled first: the backup files are already restored (so they
-	 * cannot clobber it) and the resident daemon's L2 guard must block
-	 * before pon leaves br-lan, or it would re-adopt at once.
-	 */
-	"if [ -f /etc/config/zmesh ]; then "
-	"  uci -q get zmesh.global >/dev/null || uci set zmesh.global=zmesh;"
-	"  uci -q delete zmesh.global.fttr_slave;"
-	"  uci set zmesh.global.user_disabled='1';"
-	"  uci commit zmesh;"
-	"fi;"
-	"if uci -q get zte_mesh.global >/dev/null; then "
-	"  uci set zte_mesh.global.user_disabled='1';"
-	"  uci commit zte_mesh;"
-	"fi;"
-	/* Was this an FTTR slave? (pon in br-lan, lan.fttr_slave, or a backup existed) */
-	"FT=${ZBK:-0};"
-	"[ \"$(uci -q get network.lan.fttr_slave)\" = 1 ] && FT=1;"
-	"[ -e /sys/class/net/br-lan/brif/pon ] && FT=1;"
-	"for i in 0 1 2 3 4 5 6 7; do "
-	"  n=$(uci -q get network.@device[$i].name) || break; "
-	"  if [ \"$n\" = br-lan ]; then "
-	"    if uci -q get network.@device[$i].ports | grep -qw pon; then "
-	"      uci -q del_list network.@device[$i].ports='pon'; FT=1; "
-	"    fi; "
-	"    break; "
-	"  fi; "
-	"done;"
-	"uci -q delete network.lan.fttr_slave;"
-	"if [ \"$FT\" = 1 ] && [ \"$(uci -q get network.lan.proto)\" = dhcp ]; then "
-	/* Rescue address: the standalone router default, DHCP server back on */
-	"  uci set network.lan.proto='static';"
-	"  uci set network.lan.ipaddr='192.168.1.1';"
-	"  uci set network.lan.netmask='255.255.255.0';"
-	"  uci -q delete network.lan.hostname;"
-	"  uci -q delete network.lan.reqopts;"
-	"  uci -q get network.wan >/dev/null && uci -q delete network.wan.auto;"
-	"  uci -q get network.wan6 >/dev/null && uci -q delete network.wan6.auto;"
-	"  if uci -q get dhcp.lan >/dev/null; then "
-	"    uci -q delete dhcp.lan.ignore;"
-	"    uci set dhcp.lan.dhcpv4='server';"
-	"    uci set dhcp.lan.dhcpv6='server';"
-	"    uci set dhcp.lan.ra='server';"
-	"    uci -q delete dhcp.lan.ndp;"
-	"    uci commit dhcp;"
-	"  fi;"
-	"fi;"
-	"uci commit network;"
-	"[ -e /sys/class/net/br-lan/brif/pon ] && ip link set pon nomaster;"
-	/* After nomaster: nothing re-asserts Y for an unbridged pon */
-	"P=/sys/module/npu_pon/parameters/l2br_gpon_untagged;"
-	"[ -w \"$P\" ] && echo N > \"$P\";"
-	"( /etc/init.d/dnsmasq reload; /etc/init.d/odhcpd reload;"
-	"  /etc/init.d/network reload; sleep 3;"
-	"  /etc/init.d/dropbear reload; /etc/init.d/firewall reload;"
-	"  /sbin/wifi reload ) </dev/null >/dev/null 2>&1 &";
-
-const char *zmesh_fttr_unbind_script(void)
-{
-	return g_unbind_sh;
-}
-
-int zmesh_fttr_unbind(struct zmesh_fttr_adopt_ctx *fc)
-{
-	static const char *const files[] = {
-		"network", "dhcp", "firewall", "wireless", "zmesh", "zte_mesh"
-	};
-	char bak[160], dst[160], path[256];
-	int restored = 0;
-	size_t i;
-
-	if (!fc)
-		return 0;
-	zmesh_fttr_adopt_close(fc);
-
-	/* Stop a pending dead-man rollback from undoing the unbind later */
-	mk_path(fc, path, sizeof(path), "/etc/zte-mesh-net-pending");
-	(void)unlink(path);
-
-	/* 1. Pre-adoption configs back, backup consumed */
-	for (i = 0U; i < sizeof(files) / sizeof(files[0]); ++i) {
-		(void)snprintf(bak, sizeof(bak), "%.95s/etc/zmesh-adopt-backup/%s",
-			       fc->root_prefix, files[i]);
-		(void)snprintf(dst, sizeof(dst), "%.95s/etc/config/%s",
-			       fc->root_prefix, files[i]);
-		if (access(bak, F_OK) != 0)
-			continue;
-		if (copy_cfg_file(bak, dst))
-			restored++;
-		(void)unlink(bak);
-	}
-
-	/* 2. Bare pon back on the CPU path */
-	mk_path(fc, path, sizeof(path), ZMESH_L2BR_PARAM);
-	(void)write_flag_file(path, 'N');
-
-	if (fc->root_prefix[0] != '\0') {
-		/* Sandbox: only the brif marker stands in for the live bridge */
-		(void)snprintf(path, sizeof(path), "%.95s/sys/class/net/%.15s/brif/%.15s",
-			       fc->root_prefix, fc->bridge, fc->pon_ifname);
-		(void)rmdir(path);
-	} else {
-		/* 3. pon out of br-lan, rescue IP + DHCP server, user_disabled, reloads */
-		int n = snprintf(g_sh_buf, sizeof(g_sh_buf), "ZBK=%d;%s",
-				 restored > 0 ? 1 : 0, g_unbind_sh);
-
-		if (n > 0 && (size_t)n < sizeof(g_sh_buf))
-			(void)run_sh_cmd(g_sh_buf);
-	}
-
-	fc->state = ZMESH_FTTR_ST_BLOCKED_L2;
-	fc->probe_rx_ctrl_cnt = 0U;
-	(void)snprintf(fc->last_reason, sizeof(fc->last_reason),
-		       "unbound by user (restored %d files)", restored);
-	return restored;
-}
-
 void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 			   struct zmesh_agent_ctx *ag,
 			   uint64_t now_ms,
@@ -1484,7 +1524,7 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 		return;
 	}
 
-	/* If `pon` is already bridged into br-lan, mark adopted and keep GPON SN synced */
+	/* If `pon` is already bridged into br-lan, mark adopted and keep GPON SN + cascade STP synced */
 	if (zmesh_fttr_is_pon_bridged(fc)) {
 		zmesh_fttr_adopt_close(fc);
 		(void)zmesh_fttr_sync_l2br(fc);

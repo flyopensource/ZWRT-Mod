@@ -372,7 +372,7 @@ return view.extend({
 						])
 					]),
 					E('div', { 'class': 'zmesh-row' }, [
-						E('label', {}, _('Allow FTTR Cascade')),
+						E('label', {}, _('FTTR Optical Cascade (Daisy-Chain)')),
 						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
 							fttrCascadeChk,
 							(' ' + _('Off by default (strict 1:N star). When on, a unit whose own FTTR port is active may still join over its PON uplink and keeps its local mini-OLT (daisy chain)'))

@@ -306,8 +306,11 @@ static void test_m3_r4_per_band_ssid_candidates(void)
 	(void)snprintf(st->intent.ssid, sizeof(st->intent.ssid), "Home");
 	(void)snprintf(st->intent.passphrase, sizeof(st->intent.passphrase), "pass-2g-123");
 	st->intent.akm_mask = 0x03U;
-	intent_set_band_cred(&st->intent, ZMESH_RF_5G, "Home-5G", "pass-5g-456", 0x02U);
-	assert((st->intent.per_band_mask & ZMESH_RF_5G) != 0U);
+	st->intent.split_band = true;
+	(void)snprintf(st->intent.ssid_5g, sizeof(st->intent.ssid_5g), "Home-5G");
+	(void)snprintf(st->intent.passphrase_5g, sizeof(st->intent.passphrase_5g), "pass-5g-456");
+	st->intent.akm_mask_5g = 0x02U;
+	assert((zmesh_intent_band_mask(&st->intent) & ZMESH_RF_5G) != 0U);
 
 	for (i = 0U; i < 4U; ++i) {
 		memset(&nd, 0, sizeof(nd));
@@ -356,10 +359,10 @@ static void test_m3_r4_per_band_ssid_candidates(void)
 	st->roam_cfg.smart_connect = true;
 	assert(strcmp(effective_radio_ssid(st, &st->nodes[idx[3]], &r5), "Home") == 0);
 	st->roam_cfg.smart_connect = false;
-	intent_set_band_cred(&st->intent, ZMESH_RF_5G, NULL, NULL, 0U);
+	st->intent.split_band = false;
 	assert(strcmp(effective_radio_ssid(st, &st->nodes[idx[3]], &r5), "Home") == 0);
 	build_host_api(st, &host);
-	assert(!zmesh_host_5g_differs(&host) && host.ssid_5g[0] == '\0');
+	assert(!zmesh_host_5g_differs(&host) && !host.split_band);
 	zmesh_host_band_cred(&host, 1U, &s, &k, &akm);
 	assert(strcmp(s, "Home") == 0 && strcmp(k, "pass-2g-123") == 0);
 

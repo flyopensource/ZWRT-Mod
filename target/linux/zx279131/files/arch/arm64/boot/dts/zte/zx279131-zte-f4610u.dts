@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Device Tree for ZTE ZXHN F4610U (ZX279131, 10G-EPON, 256 MiB SPI-NAND,
+ * 4x GbE, dual PCIe MT7916D Wi-Fi 6, USB 3.0 + USB 2.0, GN28L97 BOSA).
+ *
+ * All MTD partitions remain read-only during initial initramfs bring-up.
+ */
+
+/dts-v1/;
+
+#include "zx279131-zte-f7610-common.dtsi"
+
+/ {
+	model = "ZTE ZXHN F4610U";
+	compatible = "zte,f4610u", "zte,zx279131";
+};
+
+&leds {
+	led_phone: led-phone {
+		color = <LED_COLOR_ID_GREEN>;
+		function = "phone";
+		gpios = <&gpio4 9 GPIO_ACTIVE_LOW>;
+	};
+};
+
+&spifc {
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		spi-max-frequency = <25000000>;
+		spi-rx-bus-width = <2>;
+		spi-tx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "bootrom";
+				reg = <0x00000000 0x00020000>;
+				read-only;
+			};
+
+			partition@20000 {
+				label = "u-boot";
+				reg = <0x00020000 0x000e0000>;
+				read-only;
+			};
+
+			partition@100000 {
+				label = "others";
+				reg = <0x00100000 0x00080000>;
+				read-only;
+			};
+
+			partition@180000 {
+				label = "parameter-tags";
+				reg = <0x00180000 0x00100000>;
+				read-only;
+			};
+
+			partition@280000 {
+				label = "wlan";
+				reg = <0x00280000 0x00100000>;
+				read-only;
+			};
+
+			partition@380000 {
+				label = "usercfg";
+				reg = <0x00380000 0x00200000>;
+				read-only;
+			};
+
+			partition@580000 {
+				label = "middleware";
+				reg = <0x00580000 0x00100000>;
+				read-only;
+			};
+
+			partition@680000 {
+				label = "kernel1";
+				reg = <0x00680000 0x03000000>;
+				read-only;
+			};
+
+			partition@3680000 {
+				label = "kernel2";
+				reg = <0x03680000 0x0c980000>;
+				read-only;
+			};
+		};
+	};
+};

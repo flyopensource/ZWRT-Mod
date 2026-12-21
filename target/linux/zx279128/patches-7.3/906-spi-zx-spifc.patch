@@ -1,0 +1,38 @@
+Subject: [PATCH] spi: wire ZTE ZX SPI flash controller
+
+diff --git a/drivers/spi/Kconfig b/drivers/spi/Kconfig
+index a0f37e2df..0983b14af 100644
+--- a/drivers/spi/Kconfig
++++ b/drivers/spi/Kconfig
+@@ -1320,6 +1320,19 @@ config SPI_XTENSA_XTFPGA
+ 	  16 bit words in SPI mode 0, automatically asserting CS on transfer
+ 	  start and deasserting on end.
+ 
++config SPI_ZX
++	tristate "ZTE ZX family SPI flash controller"
++	depends on ARCH_ZTE || COMPILE_TEST
++	depends on SPI_MEM
++	help
++	  This enables support for the SPI flash controller found on ZTE ZX
++	  family SoCs (ZX297520V3, ZX279128S, etc.), through which they reach
++	  boot flash (such as SPI NAND on the ZTE ZXHN Z500).
++	  This controller operates flash transactions through a hardware FIFO
++	  or optional DMA engine.
++	  This driver does not support generic SPI. It only implements the
++	  spi-mem interface.
++
+ config SPI_ZYNQ_QSPI
+ 	tristate "Xilinx Zynq QSPI controller"
+ 	depends on ARCH_ZYNQ || COMPILE_TEST
+diff --git a/drivers/spi/Makefile b/drivers/spi/Makefile
+index a18814fbd..3e9ea1e6f 100644
+--- a/drivers/spi/Makefile
++++ b/drivers/spi/Makefile
+@@ -170,6 +170,7 @@ obj-$(CONFIG_SPI_XCOMM)		+= spi-xcomm.o
+ obj-$(CONFIG_SPI_XILINX)		+= spi-xilinx.o
+ obj-$(CONFIG_SPI_XLP)			+= spi-xlp.o
+ obj-$(CONFIG_SPI_XTENSA_XTFPGA)		+= spi-xtensa-xtfpga.o
++obj-$(CONFIG_SPI_ZX)			+= spi-zx.o
+ obj-$(CONFIG_SPI_ZYNQ_QSPI)		+= spi-zynq-qspi.o
+ obj-$(CONFIG_SPI_ZYNQMP_GQSPI)		+= spi-zynqmp-gqspi.o
+ obj-$(CONFIG_SPI_AMD)			+= spi-amd.o spi-amd-pci.o

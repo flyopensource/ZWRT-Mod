@@ -74,15 +74,23 @@ def main():
          "status": {"br-lan": {"devtype": "bridge"}, "xgpon.41": {"type": "VLAN"}},
          "lowers": {"br-lan": ["lan1"], "xgpon.41": ["xgpon"]},
          "capable": ["lan1", "xgpon"], "expected": ["lan1", "xgpon"]},
-        {"name": "tunnel_software_member", "roots": ["br-lan", "wg0", "vxlan0"],
-         "status": {"br-lan": {"devtype": "bridge"}},
-         "lowers": {"br-lan": ["lan1"]}, "types": {"wg0": "65534", "vxlan0": "1"},
-         "capable": ["lan1", "wg0", "vxlan0"], "expected": ["lan1", "vxlan0", "wg0"],
-         "sw_expected": ["lan1", "vxlan0", "wg0"]},
-        {"name": "tunnel_members_disabled", "roots": ["br-lan", "wg0", "vxlan0", "tun0"],
+        # Kernel tunnel netdevs bound as software-only members stay in the
+        # flowtable, while user-space /dev/net/tun devices stay excluded.
+        {"name": "kernel_tunnels_included_tun_excluded",
+         "roots": ["br-lan", "wg0", "xfrm0", "ovpn0", "vxlan0", "tun0", "prism0", "zt0"],
          "status": {"br-lan": {"devtype": "bridge"}},
          "lowers": {"br-lan": ["lan1"]},
-         "types": {"wg0": "65534", "vxlan0": "1", "tun0": "65534"}, "tunnels": False,
+         "types": {"wg0": "65534", "xfrm0": "65534", "ovpn0": "65534",
+                   "vxlan0": "1", "tun0": "65534", "prism0": "65534", "zt0": "1"},
+         "tun_devs": ["tun0", "prism0", "zt0"],
+         "capable": ["lan1", "wg0", "xfrm0", "ovpn0", "vxlan0", "tun0", "prism0", "zt0"],
+         "expected": ["lan1", "ovpn0", "vxlan0", "wg0", "xfrm0"],
+         "sw_expected": ["lan1", "ovpn0", "vxlan0", "wg0", "xfrm0"]},
+        {"name": "tunnels_disabled", "roots": ["br-lan", "wg0", "vxlan0", "tun0"],
+         "status": {"br-lan": {"devtype": "bridge"}},
+         "lowers": {"br-lan": ["lan1"]},
+         "types": {"wg0": "65534", "vxlan0": "1", "tun0": "65534"},
+         "tun_devs": ["tun0"], "tunnels": False,
          "capable": ["lan1", "wg0", "vxlan0", "tun0"], "expected": ["lan1"],
          "sw_expected": ["lan1"]},
         {"name": "tunnel_without_driver_bind", "roots": ["lan1", "wg0"],
@@ -104,7 +112,12 @@ def main():
     program += r"""
 let current, probes, warnings;
 let fs = {
-    access: path => true,
+    access: function(path) {
+        let m = match(path, /^\/sys\/class\/net\/([^\/]+)\/tun_flags$/);
+        if (m)
+            return index(current.tun_devs || [], m[1]) >= 0;
+        return true;
+    },
     opendir: function(path) {
         let name = substr(path, length('/sys/class/net/'));
         let entries = map(current.lowers?.[name] || [], n => 'lower_' + n);

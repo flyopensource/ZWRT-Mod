@@ -44,6 +44,7 @@ cd ZWRT
 | :--- | :--- | :--- | :--- |
 | **`ZTE SoCs`** | **`ZX279133 based boards`** | `CONFIG_TARGET_zte_zx279133_DEVICE_<slug>=y` | **`ZX279133`（双核 A53）** 与 **`ZX279132`（四核 A53）** 全部 **29 款** NPU 硬件加速路由与光猫 |
 | **`ZTE ZX279131`** | **`Generic ZX279131 boards`** | `CONFIG_TARGET_zx279131_generic_DEVICE_<slug>=y` | **`ZX279131`** 独立 PP/SW + TC flower 硬件流卸载光猫（如 `ruijie_t60g`） |
+| **`ZTE ZX279128`** | **`Generic ZX279128 boards`** | `CONFIG_TARGET_zx279128_generic_DEVICE_<slug>=y` | **`ZX279128S`**（ARMv7 双核 A9）独立 PPE + TC flower 硬件流卸载路由器（如 `zte_zxhn-z500`） |
 
 ### 2. 方式 A：交互式 `make menuconfig`（推荐）
 

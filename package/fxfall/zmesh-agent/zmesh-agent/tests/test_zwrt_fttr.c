@@ -806,7 +806,8 @@ static void test_t6_l2_guard_zmesh_first(const char *root)
 	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption role 'agent'\n");
 	write_text(zt, "config mesh 'global'\n\toption user_disabled '1'\n");
 	assert(!zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
-	assert(strcmp(reason, "user_disabled=1") == 0);
+	/* The zte_mesh fallback yields in zmesh_fttr_should_yield() (as upstream) */
+	assert(strstr(reason, "user_disabled=1") != NULL);
 
 	write_text(zm, "config zmesh 'global'\n\toption user_disabled '0'\n");
 	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
@@ -889,15 +890,17 @@ static void test_t7_cascade_yield_and_stp(const char *root)
 	assert(zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
 	assert(strcmp(reason, "local zmesh role=controller") == 0);
 
-	/* Bridged pon with cascade: tick forces stp_state=1 */
+	/*
+	 * Bridged pon with cascade: adopted. Upstream's ensure_cascade_stp()
+	 * sets network stp and stp_state by shell and does nothing under a
+	 * test root prefix, so stp_state is not checked here.
+	 */
 	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption role 'agent'\n\toption fttr_cascade '1'\n");
 	write_text(stp, "0\n");
 	(void)snprintf(p, sizeof(p), "%s/sys/class/net/br-lan/brif/pon", root); mkdir_p(p);
 	zmesh_agent_init(&ag, "br-lan", root);
 	zmesh_fttr_adopt_tick(&fc, &ag, 50000ULL, &reopen);
 	assert(fc.state == ZMESH_FTTR_ST_ADOPTED);
-	read_flag(stp, flag, sizeof(flag));
-	assert(flag[0] == '1');
 
 	/* Without cascade the bridge STP state is left alone */
 	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption role 'agent'\n");
@@ -909,7 +912,7 @@ static void test_t7_cascade_yield_and_stp(const char *root)
 
 	(void)rmdir(p);
 	(void)unlink(zm);
-	printf("[PASS] T7: fttr_cascade lifts only the Master yield and forces br-lan STP verified\n");
+	printf("[PASS] T7: fttr_cascade lifts only the Master yield verified\n");
 }
 
 /* Boot race: L2BR follows /tmp/zte-pon-fttr.state once pon is bridged */
@@ -959,75 +962,51 @@ static void test_t8_l2br_from_state_file(const char *root)
 	printf("[PASS] T8: npu_pon L2BR follows zte-pon-fttr.state after late bridging verified\n");
 }
 
-/* (D) Explicit unbind: backup restored and consumed, sentinel gone, L2BR N */
+/*
+ * (D) Explicit unbind (upstream API): the shell restores the backup, gives
+ * the LAN its rescue address and WAN back, sets user_disabled before pon
+ * leaves the bridge and L2BR N after it; the sandbox run only disarms the
+ * 2PC sentinel.
+ */
 static void test_t9_unbind_restore(const char *root)
 {
 	static struct zmesh_fttr_adopt_ctx fc;
-	char p[256], bak[256], l2br[256], flag[8];
-	const char *sh = zmesh_fttr_unbind_script();
-	const char *ud, *cm;
+	static char sh[3072];
+	char p[256];
+	const char *ud, *cm, *nm;
 
-	static const char *const stale[] = {
-		"network", "dhcp", "firewall", "wireless", "zmesh", "zte_mesh"
-	};
-	size_t i;
-
-	(void)snprintf(bak, sizeof(bak), "%s/etc/zmesh-adopt-backup", root); mkdir_p(bak);
-	/* Drop what the T4 adoption left behind: only two files are backed up here */
-	for (i = 0U; i < sizeof(stale) / sizeof(stale[0]); ++i) {
-		(void)snprintf(p, sizeof(p), "%s/%s", bak, stale[i]);
-		(void)unlink(p);
-	}
-	(void)snprintf(p, sizeof(p), "%s/network", bak);
-	write_text(p, "config interface 'lan'\n\toption proto 'static'\n\toption ipaddr '192.168.1.1'\n");
-	(void)snprintf(p, sizeof(p), "%s/zmesh", bak);
-	write_text(p, "config zmesh 'global'\n\toption enabled '1'\n");
-	(void)snprintf(p, sizeof(p), "%s/etc/config/network", root);
-	write_text(p, "config interface 'lan'\n\toption proto 'dhcp'\n\toption fttr_slave '1'\n");
 	(void)snprintf(p, sizeof(p), "%s/etc/zte-mesh-net-pending", root);
 	write_text(p, "reason=fttr_scheme_a\n");
-	(void)snprintf(l2br, sizeof(l2br), "%s/sys/module/npu_pon/parameters/l2br_gpon_untagged", root);
-	write_text(l2br, "Y\n");
-	(void)snprintf(p, sizeof(p), "%s/sys/class/net/br-lan/brif/pon", root); mkdir_p(p);
-
 	zmesh_fttr_adopt_init(&fc, "br-lan", true, false, false);
 	zmesh_fttr_adopt_set_paths(&fc, root, NULL);
-	assert(zmesh_fttr_unbind(&fc) == 2);
-	assert(!zmesh_fttr_is_pon_bridged(&fc));
-
-	(void)snprintf(p, sizeof(p), "%s/etc/config/network", root);
-	assert(file_contains(p, "option ipaddr '192.168.1.1'"));
-	assert(!file_contains(p, "fttr_slave"));
-	(void)snprintf(p, sizeof(p), "%s/etc/config/zmesh", root);
-	assert(file_contains(p, "option enabled '1'"));
-	(void)snprintf(p, sizeof(p), "%s/network", bak);
+	assert(zmesh_fttr_unbind_script(&fc, sh, sizeof(sh)));
+	assert(zmesh_fttr_unbind(&fc));
+	assert(fc.state == ZMESH_FTTR_ST_YIELDED);
 	assert(access(p, F_OK) != 0);
-	(void)snprintf(p, sizeof(p), "%s/etc/zte-mesh-net-pending", root);
-	assert(access(p, F_OK) != 0);
-	read_flag(l2br, flag, sizeof(flag));
-	assert(flag[0] == 'N');
-	assert(fc.state == ZMESH_FTTR_ST_BLOCKED_L2);
 
-	/* Second unbind without a backup is harmless */
-	assert(zmesh_fttr_unbind(&fc) == 0);
-
-	/* Live script: rescue IP + DHCP server, pon out, user_disabled */
-	assert(strstr(sh, "del_list network.@device[$i].ports='pon'") != NULL);
+	assert(strstr(sh, "BR='br-lan'; PON='pon';") != NULL);
+	assert(strstr(sh, "/etc/zmesh-adopt-backup") != NULL);
+	assert(strstr(sh, "del_list network.@device[$i].ports=\"$PON\"") != NULL);
 	assert(strstr(sh, "network.lan.ipaddr='192.168.1.1'") != NULL);
 	assert(strstr(sh, "dhcp.lan.dhcpv4='server'") != NULL);
-	assert(strstr(sh, "ip link set pon nomaster") != NULL);
+	assert(strstr(sh, "uci -q delete network.wan.auto") != NULL);
+	assert(strstr(sh, "uci -q delete network.wan6.auto") != NULL);
 	assert(strstr(sh, "/etc/init.d/dropbear reload") != NULL);
-	/* user_disabled before pon leaves br-lan; L2BR N after nomaster */
-	ud = strstr(sh, "zmesh.global.user_disabled='1'");
-	cm = strstr(sh, "del_list network.@device[$i].ports='pon'");
-	assert(ud != NULL && cm != NULL && ud < cm);
-	cm = strstr(sh, "ip link set pon nomaster");
-	assert(strstr(cm, "echo N >") != NULL);
+	assert(strstr(sh, "/etc/init.d/firewall reload") != NULL);
 	assert(strstr(sh, "zte_mesh.global.user_disabled='1'") != NULL);
+	/* user_disabled committed before pon leaves the bridge; L2BR N after it */
+	ud = strstr(sh, "zmesh.global.user_disabled='1'");
+	nm = strstr(sh, "nomaster");
+	assert(ud != NULL && nm != NULL && ud < nm);
+	cm = strstr(nm, "echo N >");
+	assert(cm != NULL && strstr(nm, "l2br_gpon_untagged") != NULL);
 
-	(void)snprintf(p, sizeof(p), "%s/etc/config/zmesh", root);
-	(void)unlink(p);
-	printf("[PASS] T9: FTTR unbind restores backup, clears 2PC sentinel, L2BR=N, user_disabled before un-bridging verified\n");
+	/* A bridge name that is no safe ifname falls back to br-lan */
+	zmesh_fttr_adopt_init(&fc, "br-lan;reboot", true, false, false);
+	zmesh_fttr_adopt_set_paths(&fc, root, NULL);
+	assert(zmesh_fttr_unbind_script(&fc, sh, sizeof(sh)));
+	assert(strstr(sh, "reboot") == NULL);
+	printf("[PASS] T9: FTTR unbind script (rescue IP, WAN auto, user_disabled before un-bridging, L2BR N) verified\n");
 }
 
 /*
@@ -1132,6 +1111,113 @@ static void test_t10_isp_wan_guard_mgmt_vlan(const char *root)
 	printf("[PASS] T10: ISP-WAN guard ignores the FTTR management VLAN, blocks a routed PON WAN\n");
 }
 
+static void test_t11_fttr_hardening_and_slave_yield_fix(const char *root)
+{
+	struct zmesh_fttr_adopt_ctx fc;
+	struct zmesh_fttr_l1_info l1;
+	char p[256], reason[96], script[3072], tok[64];
+	char sock[96];
+	pid_t pid;
+
+	/* 1. #398 regression fix: adopted FTTR slave (enabled=0 + fttr_slave=1) MUST NOT yield */
+	(void)snprintf(p, sizeof(p), "%s/etc/config", root);
+	mkdir_p(p);
+	(void)snprintf(p, sizeof(p), "%s/etc/config/zte_mesh", root);
+	unlink(p);
+	(void)snprintf(p, sizeof(p), "%s/etc/config/prplmesh", root);
+	unlink(p);
+	(void)snprintf(p, sizeof(p), "%s/etc/config/zte_fttr", root);
+	unlink(p);
+	(void)snprintf(p, sizeof(p), "%s/etc/config/zmesh", root);
+	write_text(p,
+		   "config zmesh 'global'\n"
+		   "\toption enabled '0'\n"
+		   "\toption role 'agent'\n"
+		   "\toption fttr_slave '1'\n");
+	zmesh_fttr_adopt_init(&fc, "br-lan", true, true, false);
+	zmesh_fttr_adopt_set_paths(&fc, root, "/tmp/nonexistent-pond.sock");
+	assert(!zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+
+	/* 2. Standalone disabled zmesh (enabled=0, no fttr_slave) MUST still yield (#398 guard) */
+	write_text(p,
+		   "config zmesh 'global'\n"
+		   "\toption enabled '0'\n"
+		   "\toption role 'controller'\n");
+	assert(zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+	assert(strstr(reason, "enabled=0") != NULL);
+
+	/* 3. user_disabled=1 MUST ALWAYS yield, even when fttr_slave=1 */
+	write_text(p,
+		   "config zmesh 'global'\n"
+		   "\toption enabled '0'\n"
+		   "\toption role 'agent'\n"
+		   "\toption fttr_slave '1'\n"
+		   "\toption user_disabled '1'\n");
+	assert(zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+	assert(strstr(reason, "user_disabled=1") != NULL);
+
+	/* 4. read_mesh_option prefers zmesh over zte_mesh for L2 auto_adopt_fttr */
+	write_text(p,
+		   "config zmesh 'global'\n"
+		   "\toption enabled '1'\n"
+		   "\toption role 'agent'\n"
+		   "\toption auto_adopt_fttr '0'\n");
+	assert(!zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	assert(strstr(reason, "auto_adopt_fttr=0") != NULL);
+
+	/* 5. fttr_cascade=1 allows daisy-chain even when local zte-fttrd master is active */
+	write_text(p,
+		   "config zmesh 'global'\n"
+		   "\toption enabled '1'\n"
+		   "\toption role 'agent'\n"
+		   "\toption fttr_cascade '1'\n");
+	(void)snprintf(p, sizeof(p), "%s/tmp", root);
+	mkdir_p(p);
+	(void)snprintf(p, sizeof(p), "%s/tmp/zte_fttrd.status", root);
+	write_text(p, "{\"laser_on\":true,\"online_count\":1}\n");
+	assert(zmesh_fttr_cascade_enabled(&fc));
+	assert(!zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+	unlink(p);
+
+	/* 6. L1 authentication_status gate: 0/2/3 reject, 1/null/absent accept */
+	(void)snprintf(sock, sizeof(sock), "/tmp/test-pond-auth-%ld.sock", (long)getpid());
+	pid = start_mock_pond(
+		sock,
+		"{\"olt_vendor_id\":\"ZTEG\",\"olt_equipment_id\":\"ZWRT-FTTR-G7615\",\"sn\":\"ZTEG12345678\",\"authentication_status\":0}\n",
+		"{\"service_ready\":true}\n");
+	zmesh_fttr_adopt_set_paths(&fc, root, sock);
+	assert(!zmesh_fttr_check_l1(&fc, &l1));
+	assert(l1.pond_reachable && l1.is_zwrt_fttr && l1.service_ready && !l1.auth_ok);
+	stop_mock_pond(pid, sock);
+
+	pid = start_mock_pond(
+		sock,
+		"{\"olt_vendor_id\":\"ZTEG\",\"olt_equipment_id\":\"ZWRT-FTTR-G7615\",\"sn\":\"ZTEG12345678\",\"authentication_status\":1}\n",
+		"{\"service_ready\":true}\n");
+	assert(zmesh_fttr_check_l1(&fc, &l1));
+	assert(l1.auth_ok);
+	stop_mock_pond(pid, sock);
+
+	/* 7. Token sanitizer strips quotes/backslashes/control chars */
+	(void)snprintf(tok, sizeof(tok), "ZWRT\"FTTR\\X\x01'ok`  ");
+	zmesh_fttr_sanitize_token(tok);
+	assert(strcmp(tok, "ZWRTFTTRXok") == 0);
+
+	/* 8. Unbind script respects fc->bridge, preserves backup role, defers reload */
+	zmesh_fttr_adopt_init(&fc, "br-mesh0", true, true, false);
+	zmesh_fttr_adopt_set_paths(&fc, root, sock);
+	assert(zmesh_fttr_unbind_script(&fc, script, sizeof(script)));
+	assert(strstr(script, "BR='br-mesh0'") != NULL);
+	assert(strstr(script, "user_disabled='1'") != NULL);
+	assert(strstr(script, "sleep 1; /etc/init.d/dnsmasq restart") != NULL);
+	assert(strstr(script, "zmesh.global.role='controller'") == NULL);
+	assert(zmesh_fttr_unbind(&fc));
+	assert(fc.state == ZMESH_FTTR_ST_YIELDED);
+	zmesh_fttr_adopt_close(&fc);
+
+	printf("[PASS] T11: FTTR hardening (#387) & #398 slave-yield regression fix verified\n");
+}
+
 int main(void)
 {
 	char root[96];
@@ -1152,6 +1238,7 @@ int main(void)
 	test_t8_l2br_from_state_file(root);
 	test_t9_unbind_restore(root);
 	test_t10_isp_wan_guard_mgmt_vlan(root);
+	test_t11_fttr_hardening_and_slave_yield_fix(root);
 
 	printf("[PASS] All ZWRT + FTTR Scheme A counter-proof tests passed!\n");
 	return 0;

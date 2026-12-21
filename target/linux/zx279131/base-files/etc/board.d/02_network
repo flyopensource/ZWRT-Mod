@@ -2,28 +2,26 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 . /lib/functions.sh
+. /lib/functions/system.sh
 . /lib/functions/uci-defaults.sh
+. /lib/functions/zte-paramtag.sh
 
 board_config_update
 
-board="$(board_name)"
+lan_devs=""
+for dev in /sys/class/net/lan*; do
+	[ -e "$dev" ] || continue
+	lan_devs="${lan_devs:+$lan_devs }${dev##*/}"
+done
+[ -n "$lan_devs" ] || lan_devs="lan1 lan2 lan3 lan4"
+ucidef_set_interface_lan "$lan_devs"
+[ -e /sys/class/net/pon0 ] && ucidef_set_interface_wan "pon0" "pppoe"
 
-case "$board" in
-ruijie,t60g)
-	ucidef_set_interface_lan "lan1 lan2 lan3 lan4"
-	ucidef_set_interface_wan "pon0" "pppoe"
-	;;
-*)
-	lan_devs=""
-	for dev in /sys/class/net/lan*; do
-		[ -e "$dev" ] || continue
-		lan_devs="${lan_devs:+$lan_devs }${dev##*/}"
-	done
-	[ -n "$lan_devs" ] || lan_devs="lan1 lan2 lan3 lan4"
-	ucidef_set_interface_lan "$lan_devs"
-	[ -e /sys/class/net/pon0 ] && ucidef_set_interface_wan "pon0" "pppoe"
-	;;
-esac
+lan_mac=$(zte_paramtag_read_tag 0001)
+wan_mac=$(zte_paramtag_read_tag 0180)
+[ -n "$lan_mac" ] && ucidef_set_interface_macaddr "lan" "$lan_mac"
+[ -z "$wan_mac" ] && [ -n "$lan_mac" ] && wan_mac=$(macaddr_add "$lan_mac" 8)
+[ -n "$wan_mac" ] && [ -e /sys/class/net/pon0 ] && ucidef_set_interface_macaddr "wan" "$wan_mac"
 
 board_config_flush
 

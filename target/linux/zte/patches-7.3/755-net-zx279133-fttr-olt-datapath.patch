@@ -510,7 +510,7 @@ index 3fc379c..ce21a82 100644
  	manager->netdev_nb.notifier_call = zx279133_hosts_netdev_event;
  	manager->fdb_nb.notifier_call = zx279133_hosts_fdb_event;
  	manager->bridge_nb.notifier_call = zx279133_hosts_bridge_event;
-@@ -1734,6 +1800,7 @@ free:
+@@ -1734,6 +1800,7 @@ int zx279133_hosts_start(struct zx279133_host_manager *manager)
  	cancel_delayed_work_sync(&manager->age_work);
  	cancel_work_sync(&manager->sync_work);
  	cancel_work_sync(&manager->l2_sync_work);
@@ -987,10 +987,10 @@ index a976fbf..f690fec 100644
  		zx279133_pps_agclk_put(eth, fttr_gate);
  	}
 diff --git a/drivers/net/ethernet/zte/zx279133-offload-api.c b/drivers/net/ethernet/zte/zx279133-offload-api.c
-index 2ac8984..26273ee 100644
+index 6d34fe7..ea488be 100644
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
-@@ -84,6 +84,9 @@ static LIST_HEAD(zte_nppt_quarantined);
+@@ -85,6 +85,9 @@ static LIST_HEAD(zte_nppt_quarantined);
  static const struct zte_nppt_client_ops *zte_nppt_client;
  static int zte_nppt_native_ready(struct zte_nppt *np);
  static void zx279133_l2br_sync_locked(struct zte_nppt *np, int reset_status);
@@ -1000,7 +1000,7 @@ index 2ac8984..26273ee 100644
  
  static void zte_nppt_release(struct kref *ref)
  {
-@@ -494,6 +497,80 @@ int zx279133_nppt_topology_reset(struct zte_nppt *np)
+@@ -495,6 +498,80 @@ int zx279133_nppt_topology_reset(struct zte_nppt *np)
  	return ret;
  }
  
@@ -1082,10 +1082,10 @@ index 2ac8984..26273ee 100644
  {
  	return np ? READ_ONCE(np->eth) : NULL;
 diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
-index 3c1ec64..3fab12a 100644
+index 457ec0c..9935809 100644
 --- a/drivers/net/ethernet/zte/zx279133-offload.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload.c
-@@ -110,7 +110,7 @@ MODULE_PARM_DESC(multi_port_queues, "Enable multi-queue SQM hashing on multi-por
+@@ -111,7 +111,7 @@ MODULE_PARM_DESC(multi_port_queues, "Enable multi-queue SQM hashing on multi-por
   */
  static bool lan_hairpin = true;
  module_param(lan_hairpin, bool, 0644);
@@ -1094,7 +1094,7 @@ index 3c1ec64..3fab12a 100644
  module_param_named(experimental_lan_hairpin, lan_hairpin, bool, 0644);
  MODULE_PARM_DESC(experimental_lan_hairpin, "Old name of lan_hairpin");
  static bool zcam_first;
-@@ -356,6 +356,22 @@ struct zx279133_flow_spec {
+@@ -357,6 +357,22 @@ struct zx279133_flow_spec {
  	bool wifi_sqm_qos;
  };
  
@@ -1117,7 +1117,7 @@ index 3c1ec64..3fab12a 100644
  struct zx279133_stat_group;
  
  struct zx279133_flow_entry {
-@@ -2073,7 +2089,16 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+@@ -2114,7 +2130,16 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
  		 *    upstream WANID with its own SNAT source (LAN IP one way,
  		 *    WAN IP the other, both with the LAN MAC), or it stays in
  		 *    software with "cannot allocate NPPT WAN profile".
@@ -1135,7 +1135,7 @@ index 3c1ec64..3fab12a 100644
  		 */
  		if (*ingress == ZX279133_FLOW_PORT_LAN &&
  		    *egress == ZX279133_FLOW_PORT_LAN && igemport == *gemport &&
-@@ -2084,7 +2109,14 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+@@ -2125,7 +2150,14 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
  		}
  		if (spec->multi_port && *ingress == ZX279133_FLOW_PORT_LAN &&
  		    *egress == ZX279133_FLOW_PORT_LAN && igemport == *gemport) {
@@ -1151,7 +1151,7 @@ index 3c1ec64..3fab12a 100644
  				NL_SET_ERR_MSG_MOD(f->common.extack,
  						   "non-wired same-port route kept in software");
  				return -EOPNOTSUPP;
-@@ -2105,6 +2137,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+@@ -2146,6 +2178,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
  				      spec->wan_egress_ssch) &&
  				     *gemport >= 16U && *gemport <= 46U &&
  				     zte_nppt_qos_split_enabled(offload->np);
@@ -1159,7 +1159,7 @@ index 3c1ec64..3fab12a 100644
  	}
  	if (*pppoe_sid && *ingress != ZX279133_FLOW_PORT_LAN) {
  		NL_SET_ERR_MSG_MOD(f->common.extack, "PPPoE push requires LAN ingress");
-@@ -4789,6 +4822,7 @@ static void zx279133_offload_recalc_queues_locked(
+@@ -4842,6 +4875,7 @@ static void zx279133_offload_recalc_queues_locked(
  			new_spec.data.egress_queue =
  				zx279133_companion_lan_queue(offload->np,
  							     &new_spec.data);
@@ -1167,7 +1167,7 @@ index 3c1ec64..3fab12a 100644
  		if (zx279133_flow_spec_equal(&entry->spec, &new_spec))
  			continue;
  		stat = entry->stat;
-@@ -4830,6 +4864,45 @@ static void zx279133_offload_evict_ext_meters(void *priv)
+@@ -4883,6 +4917,45 @@ static void zx279133_offload_evict_ext_meters(void *priv)
  	schedule_work(&zx279133_ft_resync_work);
  }
  
@@ -1213,7 +1213,7 @@ index 3c1ec64..3fab12a 100644
  static void zx279133_offload_resync(void *priv)
  {
  	struct zx279133_flow_offload *offload = priv;
-@@ -4852,6 +4925,7 @@ static const struct zte_nppt_client_ops zx279133_offload_ops = {
+@@ -4905,6 +4978,7 @@ static const struct zte_nppt_client_ops zx279133_offload_ops = {
  	.setup_tc = zx279133_offload_setup_tc,
  	.active = zx279133_offload_active,
  	.evict_ext_meters = zx279133_offload_evict_ext_meters,

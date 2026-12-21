@@ -225,17 +225,14 @@ struct zmesh_action_ir {
 	char                            kh_key_hex[33];
 };
 
-/* WSC RF Bands bits, also used as per-band credential selectors */
+/*
+ * WSC RF Bands bits, also used as per-band credential selectors:
+ * ZMESH_RF_5G picks ssid_5g/passphrase_5g/akm_mask_5g, ZMESH_RF_6G (the
+ * 0x04 band, as upstream's M2 does) picks the *_5gh set.
+ */
 #define ZMESH_RF_2G              0x01U
 #define ZMESH_RF_5G              0x02U
 #define ZMESH_RF_6G              0x04U
-
-/* Fronthaul credentials of one band (ssid/passphrase/akm as in the intent) */
-struct zmesh_band_cred {
-	char     ssid[33];
-	char     passphrase[65];
-	uint8_t  akm_mask;
-};
 
 struct zmesh_intent_ir {
 	uint32_t tx_id;
@@ -249,20 +246,33 @@ struct zmesh_intent_ir {
 	bool     roam_11v;
 	bool     roam_11r;
 	uint16_t mdid;
-	/*
-	 * Per-band fronthaul (dual-band unification off). ssid/passphrase/
-	 * akm_mask above are the 2.4G values and apply to every band whose
-	 * ZMESH_RF_* bit is clear in per_band_mask; per_band[1] holds 5G,
-	 * per_band[2] 6G (6G falls back to 5G when only 5G is set). Appended
-	 * so modules built against the older layout keep working.
-	 */
-	uint8_t                per_band_mask;
-	struct zmesh_band_cred per_band[3];
+	bool     split_band;
+	char     ssid_5g[33];
+	char     passphrase_5g[65];
+	uint8_t  akm_mask_5g;
+	char     ssid_5gh[33];
+	char     passphrase_5gh[65];
+	uint8_t  akm_mask_5gh;
 };
 
 /*
+ * Own fronthaul of one high band (ZMESH_RF_5G or ZMESH_RF_6G) from the
+ * split-band fields: split_band on and that band's SSID set; an empty
+ * passphrase or zero AKM takes the 2.4G one. Values equal to the 2.4G ones
+ * count as none (same result as dual-band unification). Out pointers may be
+ * NULL; false leaves them alone.
+ */
+bool zmesh_intent_band_cred(const struct zmesh_intent_ir *in, uint8_t bit,
+			    const char **ssid, const char **passphrase,
+			    uint8_t *akm_mask);
+
+/* ZMESH_RF_5G / ZMESH_RF_6G bits of the bands with own fronthaul */
+uint8_t zmesh_intent_band_mask(const struct zmesh_intent_ir *in);
+
+/*
  * Flat intent for the radios in rf_bands (ZMESH_RF_* bits): the per-band
- * credentials when exactly that band has its own, else the 2.4G ones.
+ * credentials when only high bands are asked for and one of them has its
+ * own, else the 2.4G ones. The result carries no split-band set.
  */
 void zmesh_intent_for_band(const struct zmesh_intent_ir *in, uint8_t rf_bands,
 			   struct zmesh_intent_ir *out);

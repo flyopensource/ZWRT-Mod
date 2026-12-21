@@ -36,6 +36,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **中兴 ZXSLC SR1010** | `zte_zxslc-sr1010` | <kbd>🟢 已验证</kbd> | 原厂双槽 (`41M×2` + `Plugin/.owrt`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-sr1010.md](ttl-flash-sr1010.md) |
 | **中兴 ZXSLC SR1010 Max** | `zte_zxslc-sr1010-max` | <kbd>🟢 已验证</kbd> | 合并单槽 (`16M kernel + 106M ubi`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-sr1010.md](ttl-flash-sr1010.md) |
+| **中兴 ZXHN Z500** | `zte_zxhn-z500` (`zx279128`) | <kbd>🟡 部分可用</kbd> | `kernel2(mtd8) + openwrt(mtd9) + vendor_header(mtd13)` | `sysupgrade.bin` + `initramfs.uImage` | [ttl-flash-zxhn-z500.md](ttl-flash-zxhn-z500.md) |
 | **中兴 问天 BE7200 MAX** *(SR7420)* | `zte_zxslc-sr7420` | <kbd>🟡 部分可用</kbd> | 原厂双槽 (`80M×2` + `Plugin/.owrt`，A 槽原厂回退) | 传入外部文件后出 `sysupgrade.bin` | [ttl-flash-sr7420.md](ttl-flash-sr7420.md) · [硬件说明](sr7420.md) |
 
 ### 2. 纯有线 10G 光猫（10 款，无 Wi-Fi）

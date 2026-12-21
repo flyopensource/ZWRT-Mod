@@ -128,6 +128,8 @@ struct aimesh_runtime {
 	int                      tcp_cm_lfd;   /* TCP 7788 listener */
 	uint64_t                 last_probe_ms;
 	uint32_t                 ibox_seq;
+	uint64_t                 rsa_win_ms;
+	uint32_t                 rsa_win_cnt;
 
 	uint8_t                  udp_scratch[2048];
 	char                     json_scratch[1536];
@@ -452,7 +454,7 @@ static struct aimesh_runtime *ensure_runtime(void)
 	return g_am;
 }
 
-static int open_nonblock_udp(uint16_t port, bool allow_bcast)
+static int open_nonblock_udp(uint16_t port, bool allow_bcast, const char *bind_if)
 {
 	int fd, one = 1, fl;
 	struct sockaddr_in sin;
@@ -463,6 +465,13 @@ static int open_nonblock_udp(uint16_t port, bool allow_bcast)
 	(void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, (socklen_t)sizeof(one));
 	if (allow_bcast)
 		(void)setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, (socklen_t)sizeof(one));
+#ifdef SO_BINDTODEVICE
+	if (bind_if && bind_if[0])
+		(void)setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, bind_if,
+				 (socklen_t)strlen(bind_if) + 1U);
+#else
+	(void)bind_if;
+#endif
 	fl = fcntl(fd, F_GETFL, 0);
 	if (fl >= 0)
 		(void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
@@ -477,7 +486,7 @@ static int open_nonblock_udp(uint16_t port, bool allow_bcast)
 	return fd;
 }
 
-static int open_nonblock_tcp_listener(uint16_t port)
+static int open_nonblock_tcp_listener(uint16_t port, const char *bind_if)
 {
 	int fd, one = 1, fl;
 	struct sockaddr_in sin;
@@ -486,6 +495,13 @@ static int open_nonblock_tcp_listener(uint16_t port)
 	if (fd < 0)
 		return -1;
 	(void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, (socklen_t)sizeof(one));
+#ifdef SO_BINDTODEVICE
+	if (bind_if && bind_if[0])
+		(void)setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, bind_if,
+				 (socklen_t)strlen(bind_if) + 1U);
+#else
+	(void)bind_if;
+#endif
 	fl = fcntl(fd, F_GETFL, 0);
 	if (fl >= 0)
 		(void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
@@ -501,14 +517,19 @@ static int open_nonblock_tcp_listener(uint16_t port)
 	return fd;
 }
 
-static void ensure_aimesh_sockets(struct aimesh_runtime *am)
+static void ensure_aimesh_sockets(struct aimesh_runtime *am,
+				  const struct zmesh_mod_host_api *host)
 {
+	const char *bind_if = (host && host->bridge_if[0]) ? host->bridge_if : NULL;
+
 	if (!am || am->test_mode || am->net_attempted)
 		return;
+	if (host && host->is_agent_role)
+		return;
 	am->net_attempted = true;
-	am->udp_disc_fd = open_nonblock_udp(AIMESH_PORT_DISCOVERY, true);
-	am->udp_cm_fd = open_nonblock_udp(AIMESH_PORT_CFGMNT, true);
-	am->tcp_cm_lfd = open_nonblock_tcp_listener(AIMESH_PORT_CFGMNT);
+	am->udp_disc_fd = open_nonblock_udp(AIMESH_PORT_DISCOVERY, true, bind_if);
+	am->udp_cm_fd = open_nonblock_udp(AIMESH_PORT_CFGMNT, true, bind_if);
+	am->tcp_cm_lfd = open_nonblock_tcp_listener(AIMESH_PORT_CFGMNT, bind_if);
 }
 
 /* ---- Digital-Twin Test Socket Injection Hooks (Zero Production Cost) ---- */
@@ -1065,6 +1086,16 @@ static int handle_tcp_cm_tlv(struct aimesh_runtime *am,
 
 		if (len != ZMESH_RSA2048_BYTES)
 			return -1;
+		if (!am->test_mode) {
+			if (am->rsa_win_ms == 0ULL || host->now_ms < am->rsa_win_ms ||
+			    host->now_ms - am->rsa_win_ms >= 1000ULL) {
+				am->rsa_win_ms = host->now_ms;
+				am->rsa_win_cnt = 0U;
+			}
+			if (am->rsa_win_cnt >= 4U)
+				return -1;
+			am->rsa_win_cnt++;
+		}
 		if (zmesh_rsa2048_priv_decrypt_pkcs1(&am->rsa_key, val,
 						     pt, sizeof(pt), &pt_len) != 0)
 			return -1;
@@ -1594,12 +1625,12 @@ static void aimesh_on_tick(const struct zmesh_mod_host_api *host,
 
 	(void)nodes;
 	(void)node_count;
-	if (!host)
+	if (!host || host->is_agent_role)
 		return;
 	am = ensure_runtime();
 	if (!am)
 		return;
-	ensure_aimesh_sockets(am);
+	ensure_aimesh_sockets(am, host);
 	refresh_cfg_ver(am, host);
 
 	if (am->last_probe_ms == 0ULL ||
@@ -1624,12 +1655,14 @@ static zmesh_err_t aimesh_exec_action(const struct zmesh_mod_host_api *host,
 
 	if (!host || !target || !act)
 		return ZMESH_ERR_INVAL;
+	if (host->is_agent_role)
+		return ZMESH_ERR_UNSUPPORTED;
 	if (strcmp(target->proto_id, "aimesh") != 0)
 		return ZMESH_ERR_UNSUPPORTED;
 	am = ensure_runtime();
 	if (!am)
 		return ZMESH_ERR_NOMEM;
-	ensure_aimesh_sockets(am);
+	ensure_aimesh_sockets(am, host);
 	sess = find_or_alloc_sess(am, target->al_mac);
 	jbuf = am->json_scratch;
 	jcap = sizeof(am->json_scratch);

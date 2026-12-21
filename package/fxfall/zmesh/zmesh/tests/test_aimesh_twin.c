@@ -526,6 +526,7 @@ int main(void)
 		assert(strstr(ntf_json, "\"ssid\":\"ZMesh-Updated-6E\"") != NULL);
 		/* WIRELESS1 carries 5G's own SSID/key once 5G has them */
 		assert(strstr(ntf_json, "\"WIRELESS1\":{\"ssid\":\"ZMesh-Updated-6E\"") != NULL);
+		hapi.split_band = true;
 		snprintf(hapi.ssid_5g, sizeof(hapi.ssid_5g), "ZMesh-Updated-5G");
 		snprintf(hapi.passphrase_5g, sizeof(hapi.passphrase_5g), "MeshPass5G#2026");
 		hapi.akm_mask_5g = ZMESH_AKM_PSK2;
@@ -547,6 +548,7 @@ int main(void)
 				assert(strcmp(nd->radios[r].ssid, nd->radios[r].band >= 1U ?
 					      "ZMesh-Updated-5G" : "ZMesh-Updated-6E") == 0);
 		}
+		hapi.split_band = false;
 		hapi.ssid_5g[0] = '\0';
 		hapi.passphrase_5g[0] = '\0';
 		hapi.akm_mask_5g = 0U;

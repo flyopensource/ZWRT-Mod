@@ -805,7 +805,7 @@ return view.extend({
 				])
 			]) : '',
 
-			!isEnabled ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
+			(!isEnabled && !d.fttr_slave) ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
 				E('span', {}, _('Mesh is currently disabled (background daemon stopped, using no system resources). To enable Mesh networking and wireless sync, go to Quick Setup, check “Enable Mesh”, and save.')),
 				E('a', { 'class': 'zmesh-btn zmesh-btn-primary', 'href': L.url('admin/network/zmesh/quick') }, _('Go to Enable Mesh'))
 			]) : '',

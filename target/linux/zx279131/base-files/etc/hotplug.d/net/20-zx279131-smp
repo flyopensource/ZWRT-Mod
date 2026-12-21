@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+[ "$ACTION" = "add" ] || [ "$ACTION" = "register" ] || exit 0
+[ -n "$INTERFACE" ] || exit 0
+
+for rxq in "/sys/class/net/${INTERFACE}/queues"/rx-*; do
+	[ -d "$rxq" ] || continue
+	[ -w "$rxq/rps_cpus" ] && echo 0 > "$rxq/rps_cpus" 2>/dev/null
+	[ -w "$rxq/rps_flow_cnt" ] && echo 0 > "$rxq/rps_flow_cnt" 2>/dev/null
+done
+
+exit 0

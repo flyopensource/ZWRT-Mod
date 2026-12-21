@@ -466,8 +466,11 @@ def main():
     write_conf(conf, opts)
     zconf = os.path.join(WORK, "zmeshd.json")
     with open(zconf, "w") as f:
+        # zmeshd gates on WSC enrolment by default; the slaves here are on
+        # lo, not on a trusted bridge port, so turn the gate off
         json.dump({"fttr_master": True, "bridge": "lo", "role": "controller",
-                   "ssid": "mock-mesh", "passphrase": "mock-mesh-psk1"}, f)
+                   "ssid": "mock-mesh", "passphrase": "mock-mesh-psk1",
+                   "wps_gate_1905": False}, f)
     for d in ("mods", "profiles", "hooks"):
         os.makedirs(os.path.join(WORK, d), exist_ok=True)
     if os.path.exists(SOCK):

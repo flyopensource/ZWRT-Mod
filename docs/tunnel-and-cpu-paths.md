@@ -9,7 +9,7 @@
 |---|---|---|
 | DS-Lite / 4in6 | 有（原厂双向：微码 + `dslite_*_table_set`） | 硬件转发（`zfp-tnl`） |
 | 6in4 / 6rd / IPIP / GREv0（路由器终结） | 无：原厂微码不查 6RD/GRE 表、不比较 proto 41/4，原厂驱动不写这些表（见"原厂隧道硬件卸载评估"） | 软件 `nf_flow_table` 两段式快转（319）+ `zfp-tnl-rss` 分核；按规则不做硬件 |
-| WireGuard（`wg0`） | 无（ChaCha20 在 CPU） | 隧道网卡作为 flowtable 纯软件成员，双向走软件快转（760/761/fw4 007） |
+| WireGuard（`wg0`） | 无（ChaCha20 在 CPU） | 隧道网卡作为 flowtable 纯软件成员，双向走软件快转（319/736/737/741 + fw4 007） |
 | IPsec xfrm 接口 | 加解密可走 BTTL SEC；转发无 | 同上，xfrm/vti 进 flowtable 软件快转 |
 | OpenVPN（`tun` / DCO `ovpn`）、用户态 TUN 代理 | 无 | 同上；`ovpn` 保持 NEIGH 发送（多 peer 需要路由 nexthop） |
 | VXLAN | 原厂有 VXLAN-WAN 上行封装（PC 3714..3851）；下行未核实 | 软件快转（vxlan 网卡进 flowtable） |
@@ -25,16 +25,19 @@
 间接块回调拒绝所有非 NPU vport；软件模式下 fw4 补丁 005 按名字排除；319 又按 kind 排除了 `tun`。
 所以这些流每个包都要走完整 netfilter。
 
-- `760-netfilter-flowtable-tunnel-netdev-members.patch`：`tun` 排除改为 `nf_flow_table.tun_fastpath`（默认 Y）；
-  `ovpn` 保持 NEIGH 发送；硬件规则失败原因中，带 extack 文本的错误会替换同类无文本错误，
-  `/proc/net/nf_flowtable_hw` 里看得到 NPU 的真实拒绝原因。
-- `761-net-zx279133-fnoffload-tunnel-sw-members.patch`：fnoffload 只对 `TC_SETUP_FT`（不对 tc 块）把
-  wireguard / xfrm / tun / ovpn / vti / sit / ipip / gre / gretap / erspan / ip6tnl / ip6gre / vxlan / geneve
-  等 kind 绑定为 `sw_member`：回调立刻返回 `-EOPNOTSUPP`（每条流只缓存一次，不反复重试），
-  不计入"最后一个 NPU 设备离开时清空硬件表"的判断。模块参数 `fnoffload.tunnel_sw_members`（默认 Y）。
-  CTL 摘要多一行 `members npu=N sw=M tunnel_sw_members=1` 和每个 `sw_member dev=...`。
-- firewall4 `007`：新默认选项 `firewall.@defaults[0].flow_offloading_tunnels`（默认 1）。
-  软件模式只排除 PPP 载体（它们解析到下层设备）；硬件模式下隧道网卡由驱动接纳则保留，驱动拒绝仍被试探滤掉。
+这部分现在用上游的实现（fxfall/ZWRT 14f245b501 / 2fcd4bdb1d，由我们的 #382 改写），分在 319 / 736 / 737 / 741 和 firewall4 007 里，ZWRT-Mod 原来的 760 / 761 已删除：
+
+- 319：`tun` 排除改为 `nf_flow_table.tun_fastpath`，**默认 N**：用户态 `/dev/net/tun` 网卡（ZeroTier、EasyTier、
+  Tailscale、TUN 模式代理、OpenVPN tun）默认仍走完整转发路径，要快转需手动置 1；`ovpn` 保持 NEIGH 发送。
+- 736：硬件规则失败时保留带 extack 文本的拒绝原因；xfrm 和 `IFF_NOARP` 的 NEIGH 设备（xfrm / ovpn / vti）
+  直接返回 `-EOPNOTSUPP`，每条流只记一次“不支持”，不反复重试。
+- 737 / 741：fnoffload 在端口和 iflink 解析里无条件拒绝隧道类 kind；只对 `TC_SETUP_FT` 把 wireguard / xfrm /
+  ovpn / vti / sit / ipip / gre / gretap / erspan / ip6tnl / ip6gre / vxlan / geneve 等内核隧道网卡绑定为
+  `sw_member`（回调立刻返回 `-EOPNOTSUPP`，不计入“最后一个 NPU 设备离开时清空硬件表”）。模块参数
+  `fnoffload.tunnel_sw_members`（默认 Y）；`tun` 另由 `fnoffload.tun_sw_members` 控制（**默认 N**）。
+  CTL 摘要多一行 `members npu=N sw=M tunnel_sw_members=1 tun_sw_members=0` 和每个 `sw_member dev=...`。
+- firewall4 `007`：新默认选项 `firewall.@defaults[0].flow_offloading_tunnels`（默认 1），内核隧道网卡进 flowtable；
+  用户态 `/dev/net/tun` 网卡（tun* / tap* / zt*）始终不加入。
   设为 0 恢复旧行为。
 
 注意：这是 CPU 上的软件快转，省掉的是 netfilter 逐包遍历，不是硬件转发。WireGuard / OpenVPN 的加解密

@@ -21,8 +21,10 @@ extern "C" {
 #endif
 
 /*
- * 2: zmesh_proto_ops grew ipc_call / fill_pollfds / on_pollfds, which zmeshd
- * reads out of the module: an ABI-1 module has no such fields.
+ * 2 (ZWRT-Mod): zmesh_proto_ops grew ipc_call / fill_pollfds / on_pollfds,
+ * which zmeshd reads out of the module, and zmesh_mod_host_api grew the
+ * controller AP policy, peer_admitted and daemon state fields after the
+ * split-band set: an ABI-1 module has none of them.
  */
 #define ZMESH_MOD_ABI_VERSION   2U
 #define ZMESH_MOD_ENTRY_SYMBOL  "zmesh_mod_get_desc"
@@ -100,10 +102,25 @@ struct zmesh_mod_host_api {
 			      const char *mgmt_ip, struct zmesh_node_cred *out);
 	bool (*is_node_unbound)(void *host_ctx, const uint8_t al_mac[6]);
 
+	char     bridge_if[32];
+	bool     is_agent_role;
+	/*
+	 * Split-band fronthaul as configured (#386): used only when split_band
+	 * is set and that band's ssid is not empty; an empty passphrase or a
+	 * zero akm_mask next to a set ssid means the 2.4G one. Read 5G through
+	 * zmesh_host_band_cred().
+	 */
+	bool     split_band;
+	char     ssid_5g[33];
+	char     passphrase_5g[65];
+	uint8_t  akm_mask_5g;
+	char     ssid_5gh[33];
+	char     passphrase_5gh[65];
+	uint8_t  akm_mask_5gh;
+
 	/*
 	 * Local controller AP policy, for modules that mirror it to OEM agents
-	 * (ZTE ACD replies). Appended: modules built against the older layout
-	 * never read past is_node_unbound.
+	 * (ZTE ACD replies). Appended after the fields above.
 	 */
 	bool           is_controller;
 	bool           ssid_hidden;
@@ -114,19 +131,10 @@ struct zmesh_mod_host_api {
 	const uint8_t (*acl_macs)[6];
 
 	/*
-	 * Own 5G fronthaul when dual-band unification is off (appended, same
-	 * rule as above). Empty ssid_5g: 5G runs ssid/passphrase/akm_mask.
-	 * Read through zmesh_host_band_cred().
-	 */
-	char           ssid_5g[33];
-	char           passphrase_5g[65];
-	uint8_t        akm_mask_5g;
-
-	/*
 	 * Whether the host lets src_mac see local policy in OEM query
-	 * answers (ZTE ACD): with the WSC gate, only agents it would admit
-	 * (pairing window, trusted port, enrolled on that port). NULL =
-	 * everyone. Appended after akm_mask_5g.
+	 * answers (ZTE ACD) and manage stock slaves (RoomPON): with the WSC
+	 * gate, only agents it would admit (pairing window, enrolled, or
+	 * learned on a trusted port). NULL = everyone.
 	 */
 	bool (*peer_admitted)(void *host_ctx, const uint8_t src_mac[6]);
 
@@ -154,23 +162,35 @@ static inline void zmesh_host_band_cred(const struct zmesh_mod_host_api *host,
 					uint8_t band, const char **ssid,
 					const char **passphrase, uint8_t *akm_mask)
 {
-	bool hi = (host && band >= 1U && host->ssid_5g[0] != '\0');
+	bool hi = (host && host->split_band && band >= 1U &&
+		   host->ssid_5g[0] != '\0');
 
 	if (ssid)
 		*ssid = !host ? "" : (hi ? host->ssid_5g : host->ssid);
+	/* An empty 5G passphrase or zero 5G AKM takes the 2.4G one (as #386) */
 	if (passphrase)
-		*passphrase = !host ? "" : (hi ? host->passphrase_5g : host->passphrase);
+		*passphrase = !host ? "" :
+			      ((hi && host->passphrase_5g[0]) ? host->passphrase_5g : host->passphrase);
 	if (akm_mask)
-		*akm_mask = !host ? 0U : (hi ? host->akm_mask_5g : host->akm_mask);
+		*akm_mask = !host ? 0U :
+			    ((hi && host->akm_mask_5g != 0U) ? host->akm_mask_5g : host->akm_mask);
+	/* An open 5G never inherits the 2.4G passphrase (as #386) */
+	if (passphrase && hi &&
+	    ((host->akm_mask_5g != 0U ? host->akm_mask_5g : host->akm_mask) & 0x04U) != 0U)
+		*passphrase = "";
 }
 
 /* True when 5G is pushed with other credentials than 2.4G. */
 static inline bool zmesh_host_5g_differs(const struct zmesh_mod_host_api *host)
 {
-	return host && host->ssid_5g[0] != '\0' &&
-	       (strcmp(host->ssid_5g, host->ssid) != 0 ||
-		strcmp(host->passphrase_5g, host->passphrase) != 0 ||
-		host->akm_mask_5g != host->akm_mask);
+	const char *s5, *k5;
+	uint8_t a5;
+
+	if (!host || !host->split_band || host->ssid_5g[0] == '\0')
+		return false;
+	zmesh_host_band_cred(host, 1U, &s5, &k5, &a5);
+	return strcmp(s5, host->ssid) != 0 || strcmp(k5, host->passphrase) != 0 ||
+	       a5 != host->akm_mask;
 }
 
 struct zmesh_proto_ops {

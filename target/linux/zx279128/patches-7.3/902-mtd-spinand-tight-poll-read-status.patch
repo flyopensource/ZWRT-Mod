@@ -1,0 +1,16 @@
+Subject: [PATCH] mtd: spinand: tight-poll read status on HZ=100 without hrtimers
+
+diff --git a/include/linux/mtd/spinand.h b/include/linux/mtd/spinand.h
+index 6a8fda50a..a1f12c4f1 100644
+--- a/include/linux/mtd/spinand.h
++++ b/include/linux/mtd/spinand.h
+@@ -352,7 +352,8 @@ struct spinand_device;
+  * and poll delay.
+  */
+ #define SPINAND_READ_INITIAL_DELAY_US	6
+-#define SPINAND_READ_POLL_DELAY_US	5
++/* zwrt: tight-poll; usleep_range(2,5) sleeps 10ms per page on HZ=100 without high-res timers */
++#define SPINAND_READ_POLL_DELAY_US	0
+ #define SPINAND_RESET_INITIAL_DELAY_US	5
+ #define SPINAND_RESET_POLL_DELAY_US	5
+ #define SPINAND_WRITE_INITIAL_DELAY_US	75

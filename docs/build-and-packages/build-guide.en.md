@@ -44,6 +44,7 @@ cd ZWRT
 | :--- | :--- | :--- | :--- |
 | **`ZTE SoCs`** | **`ZX279133 based boards`** | `CONFIG_TARGET_zte_zx279133_DEVICE_<slug>=y` | All **29** NPU-accelerated **`ZX279133` (dual-core A53)** and **`ZX279132` (quad-core A53)** routers & PON ONUs |
 | **`ZTE ZX279131`** | **`Generic ZX279131 boards`** | `CONFIG_TARGET_zx279131_generic_DEVICE_<slug>=y` | Standalone **`ZX279131`** PP/SW + TC flower hardware-offloaded PON ONUs (`ruijie_t60g`) |
+| **`ZTE ZX279128`** | **`Generic ZX279128 boards`** | `CONFIG_TARGET_zx279128_generic_DEVICE_<slug>=y` | Standalone **`ZX279128S`** (ARMv7 dual-core A9) PPE + TC flower hardware-offloaded gateways (`zte_zxhn-z500`) |
 
 ### 3.2 Option A: Interactive `make menuconfig` (Recommended)
 

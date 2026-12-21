@@ -102,8 +102,7 @@ static void usage(const char *prog)
 		"  --flush-sta <sta> [if]\n"
 		"  --setup-bsta <radio> <bsta_if> <ssid> [psk] [akm]\n"
 		"  --reconcile-backhaul [ctrl_mac]\n"
-		"  --fttr-adopt | --fttr-dry-run | --fttr-probe-once\n"
-		"  --fttr-unbind          Leave FTTR slave mode, restore standalone router\n",
+		"  --fttr-adopt | --fttr-dry-run | --fttr-probe-once | --fttr-unbind\n",
 		prog);
 }
 
@@ -716,20 +715,6 @@ int main(int argc, char **argv)
 		}
 	}
 
-	if (fttr_unbind) {
-		struct zmesh_fttr_adopt_ctx *fc = calloc(1U, sizeof(*fc));
-		int restored;
-
-		free(ag);
-		if (!fc)
-			return 1;
-		zmesh_fttr_adopt_init(fc, bridge, true, false, verbose);
-		restored = zmesh_fttr_unbind(fc);
-		printf("{\"ok\":true,\"restored_files\":%d,\"user_disabled\":true}\n", restored);
-		free(fc);
-		return 0;
-	}
-
 	zmesh_agent_init(ag, bridge, work_dir);
 	ag->verbose = verbose;
 	if (pair_psk && pair_psk[0])
@@ -916,11 +901,30 @@ int main(int argc, char **argv)
 #endif
 	}
 
+	if (fttr_unbind) {
+		struct zmesh_fttr_adopt_ctx *fc = calloc(1U, sizeof(*fc));
+		bool ok;
+
+		if (!fc) {
+			free(ag);
+			return 1;
+		}
+		zmesh_fttr_adopt_init(fc, bridge, true, fttr_dry_run, verbose);
+		ok = zmesh_fttr_unbind(fc);
+		printf("{\"ok\":%s,\"reason\":\"%s\"}\n",
+		       ok ? "true" : "false", ok ? "unbound" : "unbind_failed");
+		zmesh_fttr_adopt_close(fc);
+		free(fc);
+		free(ag);
+		return ok ? 0 : 1;
+	}
+
 	if (fttr_probe_once) {
 		struct zmesh_fttr_adopt_ctx *fc = calloc(1U, sizeof(*fc));
 		struct zmesh_fttr_l1_info l1;
 		char y_reason[96] = "", l2_reason[96] = "", ctrl_s[18] = "00:00:00:00:00:00";
-		bool yielded, l1_ok, l2_ok, bridged, l3_ok = false;
+		char y_esc[192], l2_esc[192], vend_esc[64], eq_esc[64];
+		bool yielded, l1_ok, l2_ok, bridged, cascade, l3_ok = false;
 
 		if (!fc) {
 			free(ag);
@@ -930,6 +934,7 @@ int main(int argc, char **argv)
 		zmesh_fttr_adopt_init(fc, bridge, true, true, verbose);
 		yielded = zmesh_fttr_should_yield(fc, y_reason, sizeof(y_reason));
 		bridged = zmesh_fttr_is_pon_bridged(fc);
+		cascade = zmesh_fttr_cascade_enabled(fc);
 		l1_ok   = zmesh_fttr_check_l1(fc, &l1);
 		l2_ok   = zmesh_fttr_check_l2(fc, l2_reason, sizeof(l2_reason));
 
@@ -954,31 +959,28 @@ int main(int argc, char **argv)
 				}
 			}
 		}
-		{
-			static char e_y[200], e_l2[200], e_ven[56], e_eq[72];
-
-			(void)zmesh_json_escape(e_y, sizeof(e_y), y_reason);
-			(void)zmesh_json_escape(e_l2, sizeof(e_l2), l2_reason);
-			(void)zmesh_json_escape(e_ven, sizeof(e_ven), l1.olt_vendor);
-			(void)zmesh_json_escape(e_eq, sizeof(e_eq), l1.olt_equipment_id);
-			printf("{\"yielded\":%s,\"yield_reason\":\"%s\",\"pon_bridged\":%s,"
-			       "\"l1_ok\":%s,\"pond\":%s,\"olt_vendor\":\"%s\",\"olt_eq\":\"%s\","
-			       "\"auth_ok\":%s,\"auth_status\":%d,"
-			       "\"service_ready\":%s,\"pon_carrier\":%s,"
-			       "\"l2_ok\":%s,\"l2_reason\":\"%s\",\"fttr_cascade\":%s,"
-			       "\"l3_ok\":%s,\"l3_tx\":%u,\"l3_ctrl_mac\":\"%s\"}\n",
-			       yielded ? "true" : "false", e_y,
-			       bridged ? "true" : "false",
-			       l1_ok ? "true" : "false",
-			       l1.pond_reachable ? "true" : "false",
-			       e_ven, e_eq,
-			       l1.auth_ok ? "true" : "false", l1.auth_status,
-			       l1.service_ready ? "true" : "false",
-			       l1.pon_carrier ? "true" : "false",
-			       l2_ok ? "true" : "false", e_l2,
-			       zmesh_fttr_cascade_enabled(fc) ? "true" : "false",
-			       l3_ok ? "true" : "false", (unsigned)fc->probe_tx_cnt, ctrl_s);
-		}
+		(void)zmesh_json_escape(y_esc, sizeof(y_esc), y_reason);
+		(void)zmesh_json_escape(l2_esc, sizeof(l2_esc), l2_reason);
+		(void)zmesh_json_escape(vend_esc, sizeof(vend_esc), l1.olt_vendor);
+		(void)zmesh_json_escape(eq_esc, sizeof(eq_esc), l1.olt_equipment_id);
+		printf("{\"yielded\":%s,\"yield_reason\":\"%s\",\"pon_bridged\":%s,"
+		       "\"fttr_cascade\":%s,"
+		       "\"l1_ok\":%s,\"pond\":%s,\"auth_ok\":%s,\"auth_status\":%d,"
+		       "\"olt_vendor\":\"%s\",\"olt_eq\":\"%s\","
+		       "\"service_ready\":%s,\"pon_carrier\":%s,"
+		       "\"l2_ok\":%s,\"l2_reason\":\"%s\","
+		       "\"l3_ok\":%s,\"l3_tx\":%u,\"l3_ctrl_mac\":\"%s\"}\n",
+		       yielded ? "true" : "false", y_esc,
+		       bridged ? "true" : "false",
+		       cascade ? "true" : "false",
+		       l1_ok ? "true" : "false",
+		       l1.pond_reachable ? "true" : "false",
+		       l1.auth_ok ? "true" : "false", l1.auth_status,
+		       vend_esc, eq_esc,
+		       l1.service_ready ? "true" : "false",
+		       l1.pon_carrier ? "true" : "false",
+		       l2_ok ? "true" : "false", l2_esc,
+		       l3_ok ? "true" : "false", (unsigned)fc->probe_tx_cnt, ctrl_s);
 		zmesh_fttr_adopt_close(fc);
 		free(fc);
 		free(ag);

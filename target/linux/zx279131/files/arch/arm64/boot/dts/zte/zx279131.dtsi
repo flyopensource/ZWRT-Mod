@@ -258,6 +258,28 @@
 			ngpios = <16>;
 		};
 
+		/*
+		 * Bank 4 covers board LEDs above GPIO 63 (e.g. Phone/PON LEDs
+		 * on ZTE F4610U/F7610U/F7610M0). Omit gpio-ranges so gpiolib
+		 * operates directly without requiring pinctrl ranges past 69.
+		 */
+		gpio4: gpio@10d10100 {
+			compatible = "zte,zx279133-gpio";
+			reg = <0x0 0x10d10100 0x0 0x40>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			ngpios = <16>;
+		};
+
+		spifc: spi@10d0f000 {
+			compatible = "zte,zx279131-spifc";
+			reg = <0x0 0x10d0f000 0x0 0x1000>;
+			interrupts = <GIC_SPI 14 IRQ_TYPE_LEVEL_HIGH>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		topcrm: clock-controller@10e10000 {
 			compatible = "zte,zx279133-topcrm", "syscon";
 			reg = <0x0 0x10e10000 0x0 0x60>,
@@ -386,6 +408,113 @@
 			clocks = <&lsp1_clk ZX279133_LSP1_CLK_MDIO0_WCLK>,
 				 <&lsp1_clk ZX279133_LSP1_CLK_MDIO0_PCLK>;
 			clock-names = "mdio_wclk", "mdio_pclk";
+			status = "disabled";
+		};
+
+		usb3: usb@16000000 {
+			compatible = "zte,zx279131-dwc3";
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges;
+			status = "disabled";
+
+			dwc3@16000000 {
+				compatible = "snps,dwc3";
+				reg = <0x0 0x16000000 0x0 0x10000>;
+				interrupts = <GIC_SPI 41 IRQ_TYPE_LEVEL_HIGH>;
+				dr_mode = "host";
+				maximum-speed = "super-speed";
+				phy_type = "utmi";
+				snps,hsphy_interface = "utmi";
+				snps,dis_u3_susphy_quirk;
+				snps,dis_u2_susphy_quirk;
+				snps,req_p1p2p3_quirk;
+				snps,del_p1p2p3_quirk;
+				snps,del_phy_power_chg_quirk;
+				snps,tx_de_emphasis_quirk;
+				snps,tx_de_emphasis = /bits/ 8 <1>;
+				tx-fifo-resize;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				usb3_port1: port@1 {
+					reg = <1>;
+					#trigger-source-cells = <0>;
+				};
+			};
+		};
+
+		usb2: usb@16100000 {
+			compatible = "zte,zx279131-dwc2";
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges;
+			status = "disabled";
+
+			dwc2@16100000 {
+				compatible = "zte,zx279131-dwc2-core", "snps,dwc2";
+				reg = <0x0 0x16100000 0x0 0x10000>;
+				interrupts = <GIC_SPI 46 IRQ_TYPE_LEVEL_HIGH>;
+				dr_mode = "host";
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				usb2_port1: port@1 {
+					reg = <1>;
+					#trigger-source-cells = <0>;
+				};
+			};
+		};
+
+		pcie0: pcie@1f000000 {
+			compatible = "zte,zx279131-pcie";
+			device_type = "pci";
+			#address-cells = <3>;
+			#size-cells = <2>;
+			#interrupt-cells = <1>;
+			zte,port-id = <0>;
+			linux,pci-domain = <0>;
+			max-link-speed = <2>;
+			num-lanes = <1>;
+			dma-coherent;
+			reg = <0x0 0x1f000000 0x0 0x4000>,
+			      <0x0 0x2c000000 0x0 0x10000>,
+			      <0x0 0x15200000 0x0 0x4000>;
+			reg-names = "dbi", "config", "phy";
+			bus-range = <0x00 0xff>;
+			ranges = <0x82000000 0x0 0x20000000 0x0 0x20000000 0x0 0x08000000>;
+			dma-ranges = <0x02000000 0x0 0x80000000 0x0 0x80000000 0x0 0x20000000>;
+			interrupt-map-mask = <0 0 0 7>;
+			interrupt-map = <0 0 0 1 &gic 0 0 GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 2 &gic 0 0 GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 3 &gic 0 0 GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 4 &gic 0 0 GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
+		pcie1: pcie@3f000000 {
+			compatible = "zte,zx279131-pcie";
+			device_type = "pci";
+			#address-cells = <3>;
+			#size-cells = <2>;
+			#interrupt-cells = <1>;
+			zte,port-id = <1>;
+			linux,pci-domain = <1>;
+			max-link-speed = <1>;
+			num-lanes = <1>;
+			dma-coherent;
+			reg = <0x0 0x3f000000 0x0 0x4000>,
+			      <0x0 0x4c000000 0x0 0x10000>,
+			      <0x0 0x15300000 0x0 0x4000>;
+			reg-names = "dbi", "config", "phy";
+			bus-range = <0x00 0xff>;
+			ranges = <0x82000000 0x0 0x40000000 0x0 0x40000000 0x0 0x08000000>;
+			dma-ranges = <0x02000000 0x0 0x80000000 0x0 0x80000000 0x0 0x20000000>;
+			interrupt-map-mask = <0 0 0 7>;
+			interrupt-map = <0 0 0 1 &gic 0 0 GIC_SPI 74 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 2 &gic 0 0 GIC_SPI 74 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 3 &gic 0 0 GIC_SPI 74 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 4 &gic 0 0 GIC_SPI 74 IRQ_TYPE_LEVEL_HIGH>;
 			status = "disabled";
 		};
 	};

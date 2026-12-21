@@ -1,0 +1,92 @@
+Subject: [PATCH] PCI: dwc: hold the outer-cache IO lock across DBI reads
+
+diff --git a/drivers/pci/controller/dwc/pcie-designware-host.c b/drivers/pci/controller/dwc/pcie-designware-host.c
+index f5a38e6fd..1cc82f9c1 100644
+--- a/drivers/pci/controller/dwc/pcie-designware-host.c
++++ b/drivers/pci/controller/dwc/pcie-designware-host.c
+@@ -24,6 +24,18 @@
+ #include "../../pci.h"
+ #include "pcie-designware.h"
+ 
++static int z500_dw_cfg_read(struct pci_bus *bus, unsigned int devfn,
++                            int where, int size, u32 *value)
++{
++	void __iomem *address = bus->ops->map_bus(bus, devfn, where);
++
++	if (!address) {
++		*value = ~0;
++		return PCIBIOS_DEVICE_NOT_FOUND;
++	}
++	return dw_pcie_read(address, size, value);
++}
++
+ static struct pci_ops dw_pcie_ops;
+ static struct pci_ops dw_pcie_ecam_ops;
+ static struct pci_ops dw_child_pcie_ops;
+@@ -775,7 +787,7 @@ static int dw_pcie_rd_other_conf(struct pci_bus *bus, unsigned int devfn,
+ 	struct dw_pcie_ob_atu_cfg atu = { 0 };
+ 	int ret;
+ 
+-	ret = pci_generic_config_read(bus, devfn, where, size, val);
++	ret = z500_dw_cfg_read(bus, devfn, where, size, val);
+ 	if (ret != PCIBIOS_SUCCESSFUL)
+ 		return ret;
+ 
+@@ -855,13 +867,13 @@ static void __iomem *dw_pcie_ecam_conf_map_bus(struct pci_bus *bus, unsigned int
+ 
+ static struct pci_ops dw_pcie_ops = {
+ 	.map_bus = dw_pcie_own_conf_map_bus,
+-	.read = pci_generic_config_read,
++	.read = z500_dw_cfg_read,
+ 	.write = pci_generic_config_write,
+ };
+ 
+ static struct pci_ops dw_pcie_ecam_ops = {
+ 	.map_bus = dw_pcie_ecam_conf_map_bus,
+-	.read = pci_generic_config_read,
++	.read = z500_dw_cfg_read,
+ 	.write = pci_generic_config_write,
+ };
+ 
+diff --git a/drivers/pci/controller/dwc/pcie-designware.c b/drivers/pci/controller/dwc/pcie-designware.c
+index 9297d0e60..92d0d7e39 100644
+--- a/drivers/pci/controller/dwc/pcie-designware.c
++++ b/drivers/pci/controller/dwc/pcie-designware.c
+@@ -21,6 +21,9 @@
+ #include <linux/platform_device.h>
+ #include <linux/sizes.h>
+ #include <linux/types.h>
++#ifdef CONFIG_OUTER_CACHE
++#include <asm/outercache.h>
++#endif
+ 
+ #include "../pci-host-common.h"
+ #include "../../pci.h"
+@@ -346,7 +349,7 @@ u16 dw_pcie_find_ptm_capability(struct dw_pcie *pci)
+ }
+ EXPORT_SYMBOL_GPL(dw_pcie_find_ptm_capability);
+ 
+-int dw_pcie_read(void __iomem *addr, int size, u32 *val)
++static int dw_pcie_raw_read(void __iomem *addr, int size, u32 *val)
+ {
+ 	if (!IS_ALIGNED((uintptr_t)addr, size)) {
+ 		*val = 0;
+@@ -366,6 +369,18 @@ int dw_pcie_read(void __iomem *addr, int size, u32 *val)
+ 
+ 	return PCIBIOS_SUCCESSFUL;
+ }
++int dw_pcie_read(void __iomem *addr, int size, u32 *val)
++{
++#ifdef CONFIG_OUTER_CACHE
++	unsigned long flags = outer_io_lock();
++	int ret = dw_pcie_raw_read(addr, size, val);
++
++	outer_io_unlock(flags);
++	return ret;
++#else
++	return dw_pcie_raw_read(addr, size, val);
++#endif
++}
+ EXPORT_SYMBOL_GPL(dw_pcie_read);
+ 
+ int dw_pcie_write(void __iomem *addr, int size, u32 val)

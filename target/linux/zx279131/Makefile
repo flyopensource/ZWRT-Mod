@@ -5,7 +5,7 @@ include $(TOPDIR)/rules.mk
 BOARD:=zx279131
 BOARDNAME:=ZTE ZX279131
 SUBTARGETS:=generic
-FEATURES:=dt gpio ramdisk cpiogz squashfs nand
+FEATURES:=dt gpio ramdisk cpiogz squashfs nand pcie usb
 KERNEL_PATCHVER:=7.3
 
 DEVICE_TYPE:=basic

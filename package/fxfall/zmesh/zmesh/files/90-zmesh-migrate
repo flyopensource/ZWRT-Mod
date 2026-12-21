@@ -3,9 +3,10 @@
 # One-time seamless migration from legacy /etc/config/zte_mesh to /etc/config/zmesh
 [ -f /etc/config/zte_mesh ] || exit 0
 if [ "$(uci -q get zmesh.global._migrated_zte_mesh 2>/dev/null || echo 0)" = "1" ]; then
-	# Already migrated: only backfill the TP-Link token history added later
+	# Already migrated: only backfill options added later (TP-Link token
+	# history, the FTTR unbind / slave state)
 	dirty=0
-	for opt in tp_token_ssid tp_token_hist; do
+	for opt in tp_token_ssid tp_token_hist user_disabled fttr_slave; do
 		[ -n "$(uci -q get "zmesh.global.${opt}" 2>/dev/null || true)" ] && continue
 		val="$(uci -q get "zte_mesh.global.${opt}" 2>/dev/null || true)"
 		[ -n "$val" ] || continue
@@ -58,17 +59,23 @@ for opt in enabled bridge network blind_plug_wan fttr_cascade oem_direct_pair \
 	   roam_rssi_2g roam_rssi_5g roam_force backhaul_mode backhaul_band \
 	   backhaul_channel fttr_slave tp_al_mac onboard_state controller_id \
 	   mesh_token mesh_key user_disabled auto_adopt_fttr auto_adopt_state \
-	   agent_disabled market_sign tp_token_ssid tp_token_hist; do
+	   agent_disabled market_sign tp_token_ssid tp_token_hist \
+	   fttr_auto_enroll roam_11r roam_11k roam_11v band_steering \
+	   roam_rssi_threshold roam_hysteresis roam_cooldown roam_auto_steer \
+	   mesh_id mesh_rssi_threshold fast_roam_offload mesh_v2; do
 	copy "$opt"
 done
 
-# Options renamed in zmesh
-copy ieee80211r roam_11r
-copy ieee80211k roam_11k
-copy ieee80211v roam_11v
-copy band_steer band_steering
-copy rssi_steer_threshold roam_rssi_threshold
-copy woe_offload fast_roam_offload
+# Options renamed in zmesh (the new name wins when both are set)
+copy_old() {
+	[ -n "$(zget "$2")" ] || copy "$1" "$2"
+}
+copy_old ieee80211r roam_11r
+copy_old ieee80211k roam_11k
+copy_old ieee80211v roam_11v
+copy_old band_steer band_steering
+copy_old rssi_steer_threshold roam_rssi_threshold
+copy_old woe_offload fast_roam_offload
 [ "$(zget arch_mode)" = "zwrt_hybrid" ] && uci set zmesh.global.arch_mode='zmesh_hybrid'
 [ -n "$(zget arch_mode)" ] && [ "$(zget arch_mode)" != "zwrt_hybrid" ] && copy arch_mode
 

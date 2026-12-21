@@ -39,6 +39,7 @@ export PATH
 
 # Stand-ins for /lib/functions.sh, reading the sandbox through uci
 config_load() { :; }
+config_list_foreach() { :; }
 config_get() {
 	local __cg
 	__cg=$(uci -q get "zmesh.$2.$3")
@@ -154,14 +155,14 @@ s=$(status_of)
 uci -q delete zmesh.global.smart_connect
 uci commit zmesh
 generate_json_config
-grep -q '"ssid_5g"' "$CONF_JSON" && ok "smart_connect unset -> per-band" ||
+grep -q '"ssid_5g": "Home-Net-5G"' "$CONF_JSON" && ok "smart_connect unset -> per-band" ||
 	bad "smart_connect unset: $(cat "$CONF_JSON")"
 
-# 5. Dual-band unification on: no 5G values, zmeshd sends one SSID
+# 5. Dual-band unification on: 5G values empty, zmeshd sends one SSID
 uci set zmesh.global.smart_connect='1'
 uci commit zmesh
 generate_json_config
-if grep -qE '"(ssid|passphrase|encryption)_5g"' "$CONF_JSON"; then
+if grep -qE '"(ssid|passphrase|encryption)_5gh?": "[^"]' "$CONF_JSON"; then
 	bad "unified JSON has 5G values: $(cat "$CONF_JSON")"
 else
 	ok "unified: JSON without 5G values"
@@ -223,7 +224,6 @@ PID=
 
 # 9. reload_service: a roaming-only change hot reloads; the Wi-Fi profile
 #    (2.4G or 5G) restarts, so agents get the Renew
-config_list_foreach() { :; }
 CLI_SIG=$T/run/zmeshd.cli
 write_cli_signature
 uci set zmesh.global.roam_hysteresis='10'

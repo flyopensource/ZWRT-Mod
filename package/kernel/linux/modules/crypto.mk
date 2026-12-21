@@ -334,8 +334,8 @@ define KernelPackage/crypto-ghash
 endef
 
 define KernelPackage/crypto-ghash/arm-ce
-  FILES+= $(LINUX_DIR)/arch/arm/crypto/ghash-arm-ce.ko
-  AUTOLOAD+=$(call AutoLoad,09,ghash-arm-ce)
+  FILES+=$(if $(call kernel_patchver_ge,7.3),,$(LINUX_DIR)/arch/arm/crypto/ghash-arm-ce.ko)
+  AUTOLOAD+=$(if $(call kernel_patchver_ge,7.3),,$(call AutoLoad,09,ghash-arm-ce))
 endef
 
 KernelPackage/crypto-ghash/imx/cortexa7=$(KernelPackage/crypto-ghash/arm-ce)
@@ -580,7 +580,7 @@ endif
 # NEON is not supported, hence all arm targets can utilize lib-chacha20/arm
 define KernelPackage/crypto-lib-chacha20/arm
   KCONFIG+=CONFIG_CRYPTO_CHACHA20_NEON
-  FILES:=$(LINUX_DIR)/arch/arm/crypto/chacha-neon.ko
+  FILES:=$(if $(K618),$(LINUX_DIR)/lib/crypto/libchacha.ko,$(LINUX_DIR)/arch/arm/crypto/chacha-neon.ko)
 endef
 
 KernelPackage/crypto-lib-chacha20/armeb=$(KernelPackage/crypto-lib-chacha20/arm)
@@ -638,7 +638,7 @@ endif
 
 define KernelPackage/crypto-lib-curve25519/arm-neon
   KCONFIG+=CONFIG_CRYPTO_CURVE25519_NEON
-  FILES+=$(LINUX_DIR)/arch/arm/crypto/curve25519-neon.ko
+  FILES+=$(if $(K618),,$(LINUX_DIR)/arch/arm/crypto/curve25519-neon.ko)
 endef
 
 ifeq ($(ARCH)-$(CONFIG_KERNEL_MODE_NEON),arm-y)
@@ -671,7 +671,7 @@ endif
 
 define KernelPackage/crypto-lib-poly1305/arm
   KCONFIG+=CONFIG_CRYPTO_POLY1305_ARM
-  FILES:=$(LINUX_DIR)/arch/arm/crypto/poly1305-arm.ko
+  FILES:=$(if $(K618),$(LINUX_DIR)/lib/crypto/libpoly1305.ko,$(LINUX_DIR)/arch/arm/crypto/poly1305-arm.ko)
 endef
 
 KernelPackage/crypto-lib-poly1305/armeb=$(KernelPackage/crypto-lib-poly1305/arm)
@@ -976,14 +976,14 @@ define KernelPackage/crypto-sha1
 endef
 
 define KernelPackage/crypto-sha1/arm
-  FILES+=$(LINUX_DIR)/arch/arm/crypto/sha1-arm.ko
-  AUTOLOAD+=$(call AutoLoad,09,sha1-arm)
+  FILES+=$(if $(K618),,$(LINUX_DIR)/arch/arm/crypto/sha1-arm.ko)
+  AUTOLOAD+=$(if $(K618),,$(call AutoLoad,09,sha1-arm))
 endef
 
 define KernelPackage/crypto-sha1/arm-neon
   $(call KernelPackage/crypto-sha1/arm)
-  FILES+=$(LINUX_DIR)/arch/arm/crypto/sha1-arm-neon.ko
-  AUTOLOAD+=$(call AutoLoad,09,sha1-arm-neon)
+  FILES+=$(if $(K618),,$(LINUX_DIR)/arch/arm/crypto/sha1-arm-neon.ko)
+  AUTOLOAD+=$(if $(K618),,$(call AutoLoad,09,sha1-arm-neon))
 endef
 
 define KernelPackage/crypto-sha1/aarch64-ce
@@ -1117,8 +1117,8 @@ define KernelPackage/crypto-sha512
 endef
 
 define KernelPackage/crypto-sha512/arm
-  FILES+=$(LINUX_DIR)/arch/arm/crypto/sha512-arm.ko
-  AUTOLOAD+=$(call AutoLoad,09,sha512-arm)
+  FILES+=$(if $(K618),,$(LINUX_DIR)/arch/arm/crypto/sha512-arm.ko)
+  AUTOLOAD+=$(if $(K618),,$(call AutoLoad,09,sha512-arm))
 endef
 
 define KernelPackage/crypto-sha512/aarch64

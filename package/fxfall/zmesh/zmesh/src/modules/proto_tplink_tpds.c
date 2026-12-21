@@ -4359,13 +4359,15 @@ static int tp_process_tlvs(const struct zmesh_mod_host_api *host,
 					if (m_cand[0])
 						tp_copy_str(node->model, sizeof(node->model), m_cand);
 				} else if (sub == 0x6AU) {
-					if (peer->sub6a_len + (size_t)sl <= sizeof(peer->sub6a_buf)) {
-						memcpy(peer->sub6a_buf + peer->sub6a_len, v + 6U, sl);
-						peer->sub6a_len += sl;
+					if (was_decrypted) {
+						if (peer->sub6a_len + (size_t)sl <= sizeof(peer->sub6a_buf)) {
+							memcpy(peer->sub6a_buf + peer->sub6a_len, v + 6U, sl);
+							peer->sub6a_len += sl;
+						}
+						handled = true;
 					}
-					handled = true;
 				} else if (sub == 0x53U || sub == 0x55U || sub == 0x57U ||
-					   sub == 0x60U || sub == 0x62U) {
+					   (was_decrypted && (sub == 0x60U || sub == 0x62U))) {
 					tp_handle_vendor_sub(host, peer, node, src_mac, mid,
 							     sub, v + 6U, sl);
 					handled = true;

@@ -1167,11 +1167,11 @@ flows using the PP classifier (CLA/OPC) and hardware egress/NH tables.
 +	{
 +		u32 phy_val = 0x18;
 +
-+		if (g->topcrm) {
++		if (g->efuse) {
 +			u32 x;
 +
-+			writel(1, g->topcrm);
-+			x = readl(g->topcrm + 0x21c);
++			writel(1, g->efuse);
++			x = readl(g->efuse + 0x21c);
 +			x = ((x >> 24) & 3);
 +			if (x >= 1 && x <= 2)
 +				phy_val = 0x1c;

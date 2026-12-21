@@ -27,10 +27,10 @@ Contents: [Features](#features) · [Supported Devices](#supported-devices) · [Q
 
 ## Supported Devices
 
-The `next` branch currently supports **30 board profiles**. Check the **Status** and **Flashing Method** columns before building or flashing:
+The `next` branch currently supports **31 board profiles**. Check the **Status** and **Flashing Method** columns before building or flashing:
 
 - <kbd>🟢 Verified</kbd> **(12 boards)**: Ready for daily persistent flash use. Configuration survives power cycles, and core Ethernet, PON (or DSA switch), and Wi-Fi paths are tested on real hardware.
-- <kbd>🟡 Partial</kbd> **(4 boards)**: Persistent boot or primary functions work on hardware, with specific peripherals still under repair or extra build requirements noted inline.
+- <kbd>🟡 Partial</kbd> **(5 boards)**: Persistent boot or primary functions work on hardware, with specific peripherals still under repair or extra build requirements noted inline.
 - <kbd>🔵 Testing</kbd> **(7 boards)**: Builds a flashable `sysupgrade.bin` based on verified OEM partition layouts and hardware dumps; community test reports are welcome.
 - <kbd>🧪 RAM-only</kbd> **(7 boards)**: Persistent flashing is intentionally disabled (`IMAGES :=`) for safety. Only `initramfs.itb` is built for temporary UART + TFTP boot in RAM; power-cycling returns cleanly to stock firmware.
 
@@ -38,13 +38,15 @@ The `next` branch currently supports **30 board profiles**. Check the **Status**
 > 1. Analog **telephone ports (POTS / VoIP) are not supported** on any model.
 > 2. Most PON ONUs require opening the case and connecting a **3.3V UART-TTL adapter** (`TX`/`RX`/`GND` only — **never connect `VCC`**, and never erase factory calibration partitions) for the initial install. Read **[`docs/flashing/README.en.md` (Flashing Safety Rules & Partition Schemes)](docs/flashing/README.en.md)** before flashing.
 
-### 1. Ethernet & Wi-Fi 7 Routers (3 Boards, No Fiber PON Port)
+### 1. Ethernet & Wi-Fi 7 Routers (4 Boards, No Fiber PON Port)
 
 | Model | Target Profile | SoC / RAM / Flash | Network & Wireless Hardware | Status & Notes | Artifacts & Flashing |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **ZTE ZXSLC SR1010** | `zte_zxslc-sr1010` | ZX279133 (2-core)<br>512M / 128M SPI-NAND | 5× 2.5G ports (`RTL8372N`) + USB | <kbd>🟢 Verified</kbd><br>Keeps stock dual-firmware slots; can switch back to stock firmware | `sysupgrade.bin` + `initramfs.itb`<br>[Dual-slot guide](docs/flashing/ttl-flash-sr1010.md) |
 | **ZTE ZXSLC SR1010 Max** | `zte_zxslc-sr1010-max` | ZX279133 (2-core)<br>512M / 128M SPI-NAND | 5× 2.5G ports (`RTL8372N`) + USB | <kbd>🟢 Verified</kbd><br>Merged single-slot layout with 106M UBI storage (no stock fallback slot) | `sysupgrade.bin` + `initramfs.itb`<br>[Single-slot guide](docs/flashing/ttl-flash-sr1010.md) |
 | **ZTE ZXSLC SR7420**<br>*(BE7200 MAX)* | `zte_zxslc-sr7420` | ZX279133 (2-core)<br>1G / 256M SPI-NAND | 1× 10G SFP+ + 4× 2.5G + USB 3.0 + **Wi-Fi 7** (`2× QCN6224` MLO) + RGB LEDs | <kbd>🟡 Partial</kbd><br>Dual-slot rollback, 10G SFP+, and Wi-Fi 7 AP/MLO verified; **requires external boot blobs when building**, 2.5G max throughput untested | `sysupgrade.bin` (with external blobs)<br>[CLI flash guide](docs/flashing/ttl-flash-sr7420.md) · [Notes](docs/flashing/sr7420.md) |
+
+| **ZTE ZXHN Z500** | `zte_zxhn-z500` (`zx279128`) | ZX279128S (2-core A9)<br>128M / 128M SPI-NAND | 3× 1G ports (PPE) + MT7613BE / MT7603E | <kbd>🟡 Partial</kbd><br>Standalone `zx279128` target; wired NAT, PPE flow offload, and single-file `sysupgrade.bin` verified; Wi-Fi drivers built, untested | `sysupgrade.bin` + `initramfs.uImage`<br>[TTL/TFTP flashing guide](docs/flashing/ttl-flash-zxhn-z500.md) |
 
 ### 2. Wired 10G PON ONUs (10 Boards, No Wi-Fi)
 

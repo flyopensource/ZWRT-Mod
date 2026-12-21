@@ -693,6 +693,8 @@ const struct zte_omci_table *zte_omci_get_table(const struct zte_pond_ctx *ctx,
 int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 			size_t rx_len, uint8_t *tx, size_t tx_cap,
 			size_t *tx_len_out);
+bool zte_olt_time_offset_ok(long long olt, long long off, bool set_before,
+			    long long build_epoch);
 size_t zte_omci_pop_avc_pdu(struct zte_pond_ctx *ctx, uint8_t dev_id,
 			    uint8_t *tx, size_t tx_cap);
 size_t zte_omci_pop_test_result_pdu(struct zte_pond_ctx *ctx,

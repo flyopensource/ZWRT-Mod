@@ -330,7 +330,10 @@ stop_service() {
 
 # Profile / roaming changes: hot reload through the JSON + SIGHUP, so the
 # node table survives. A changed command-line option, or no running daemon,
-# goes through start, which restarts the instance.
+# goes through start, which restarts the instance. As in start, this unit's
+# Wi-Fi is synced first and the profile read again (the sync may import the
+# user's SSID/key into it), so zmeshd re-reads a JSON written from the
+# profile the local APs now run.
 reload_service() {
 	local enabled role fttr_slave
 	config_load zmesh
@@ -346,13 +349,16 @@ reload_service() {
 		return 0
 	fi
 	if [ "$fttr_slave" -ne 1 ] && [ -S "$SOCK_PATH" ] && procd_running zmeshd &&
-	   [ -f "$CLI_SIG" ] && [ "$(cli_signature | md5sum)" = "$(cat "$CLI_SIG")" ]; then
-		generate_json_config
-		procd_send_signal zmeshd '*' HUP 2>/dev/null || true
+	   [ -f "$CLI_SIG" ]; then
 		if [ "$role" != "agent" ] && [ -x "$SYNC_WIFI" ]; then
 			"$SYNC_WIFI" >/dev/null 2>&1 || true
+			config_load zmesh
 		fi
-		return 0
+		if [ "$(cli_signature | md5sum)" = "$(cat "$CLI_SIG")" ]; then
+			generate_json_config
+			procd_send_signal zmeshd '*' HUP 2>/dev/null || true
+			return 0
+		fi
 	fi
 	start
 }

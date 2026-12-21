@@ -315,5 +315,36 @@ uci -q delete zmesh.global.key_5g
 uci commit zmesh
 check_wifi_keys && ok "blank key (untouched profile) left alone" || bad "blank key refused"
 
+# 11. reload_service hot path: this unit's Wi-Fi synced before zmeshd
+#     re-reads the JSON; a sync that changed a restart option restarts
+fresh_config
+uci set zmesh.global.ssid='Home-Net'
+uci set zmesh.global.passphrase='pass-2g-1234'
+uci commit zmesh
+python3 -c "import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])" "$T/fake.sock"
+SOCK_PATH=$T/fake.sock
+cat > "$T/sync" <<EOS
+#!/bin/sh
+echo sync >> "$T/order"
+[ -f "$T/sync-import" ] && uci set zmesh.global.ssid='Imported' && uci commit zmesh
+exit 0
+EOS
+chmod +x "$T/sync"
+SYNC_WIFI=$T/sync
+procd_running() { return 0; }
+procd_send_signal() { echo "hup $(sed -n 's/.*"ssid": "\([^"]*\)".*/\1/p' "$CONF_JSON" | head -1)" >> "$T/order"; }
+start() { echo start >> "$T/order"; }
+write_cli_signature
+rm -f "$T/order"
+reload_service
+[ "$(tr '\n' ' ' < "$T/order")" = "sync hup Home-Net " ] &&
+	ok "reload: sync-local-wifi before SIGHUP" || bad "reload order: $(cat "$T/order")"
+touch "$T/sync-import"
+rm -f "$T/order"
+reload_service
+[ "$(tr '\n' ' ' < "$T/order")" = "sync start " ] &&
+	ok "reload: profile imported by the sync -> restart" || bad "reload after import: $(cat "$T/order")"
+rm -f "$T/sync-import"
+
 [ "$fail" -eq 0 ] && echo "test_band_creds: all passed" || echo "test_band_creds: $fail failure(s)"
 exit "$fail"

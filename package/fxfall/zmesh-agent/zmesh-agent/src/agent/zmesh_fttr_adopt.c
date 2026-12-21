@@ -613,7 +613,7 @@ static bool net_if_active_wan(const struct fttr_net_if *it, const char *dir_path
 	char cpath[280], cbuf[16];
 	size_t j;
 
-	if (!it->name[0] || it->off || it->mgmt || net_if_reserved(it->name) ||
+	if (it->off || it->mgmt || net_if_reserved(it->name) ||
 	    !is_pon_l3_dev(it->dev))
 		return false;
 	if (strcmp(it->proto, "dhcp") != 0 && strcmp(it->proto, "static") != 0 &&

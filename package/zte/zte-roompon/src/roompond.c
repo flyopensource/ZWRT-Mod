@@ -801,8 +801,9 @@ static void push_registration(struct rp_slave *s)
 	/*
 	 * WAN LED on (user decision): lit whenever the slave can reach the
 	 * master, whatever the master's WAN state; never switched off from
-	 * here. The G1615 clears it itself when its uplink default routes go
-	 * (cspd 0x9A06/0x9A0C) and joins again (BR0_ADDRESS) once they are back.
+	 * here. The G1615 cspd clears it itself once both its 0x9A06 (route_mgr
+	 * doKernelRTEntry: route removed) and 0x9A0C (sender not read) flags
+	 * are down; it reports BR0_ADDRESS again when its LAN route is back.
 	 */
 	if (cfg.push_wanled && slave_supports(s, RP_EV_WANLEDSTATUS)) {
 		rp_build_wanled(led, 1);

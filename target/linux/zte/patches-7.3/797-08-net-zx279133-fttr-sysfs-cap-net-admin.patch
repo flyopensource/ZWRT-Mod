@@ -1,0 +1,42 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: fttr: require CAP_NET_ADMIN in the remaining sysfs stores
+
+fttr_client_isolate and fttr_mc_gem check capable(CAP_NET_ADMIN) before
+changing the FTTR datapath, but fttr_hairpin, fttr_onu_mask and
+fttr_flush_onu did not. The files are 0644/0200 on the platform device,
+so only root can open them for writing today; add the same check so all
+FTTR controls follow one rule.
+
+Compile check only; not run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-fttr.c
++++ b/drivers/net/ethernet/zte/zx279133-fttr.c
+@@ -1574,6 +1574,8 @@ static ssize_t fttr_hairpin_store(struct device *dev,
+ 	bool en;
+ 	int ret;
+ 
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
+ 	if (!eth)
+ 		return -ENODEV;
+ 	ret = kstrtobool(buf, &en);
+@@ -1815,6 +1817,8 @@ static ssize_t fttr_onu_mask_store(struct device *dev,
+ 	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
+ 	u32 mask = 0;
+ 
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
+ 	if (!eth)
+ 		return -ENODEV;
+ 	if (kstrtou32(buf, 0, &mask))
+@@ -1831,6 +1835,8 @@ static ssize_t fttr_flush_onu_store(struct device *dev,
+ 	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
+ 	u8 onu_id = 0xffU;
+ 
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
+ 	if (!eth)
+ 		return -ENODEV;
+ 	if (!sysfs_streq(buf, "all")) {

@@ -1,0 +1,108 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: fttr: do not drop SDT 0x0c rows when the GC copy fails
+
+Removing or replacing an FTTR FDB entry copies its ZCAM row with
+kmemdup(GFP_ATOMIC) onto the GC list, because the row is cleared outside
+fttr_fdb_lock. Four sites zeroed the row and freed or reused the entry
+even when that copy failed, so the hardware row was never cleared: SDT
+0x0c kept sending the DA to the old GEM and the cell stayed allocated.
+The scrub, aging and evict_mac_async paths already keep the entry in that
+case.
+
+Do the same here:
+- evict on a full table: do not evict, the learn counts fttr_fdb_full;
+- reprogram: keep the old row and treat it as a failed program, so the
+  new row is cleared after the lock and the entry is retried;
+- ONU flush and roaming flush: keep that entry; it is relearned or aged
+  out later, with its row.
+
+zx279133_fttr_hw_clear_locked() is left as it was: it only runs on
+reset with the hardware not prepared and on teardown.
+
+Compile check only; not run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-fttr.c
++++ b/drivers/net/ethernet/zte/zx279133-fttr.c
+@@ -161,12 +161,13 @@ static bool zx279133_fttr_evict_aged_locked(struct zx279133_eth *eth,
+ 	if (victim->zrow.words) {
+ 		struct zx279133_fttr_zcam_row *old;
+ 
++		/* no copy, no eviction: dropping the row would leak it */
+ 		old = kmemdup(&victim->zrow, sizeof(*old), GFP_ATOMIC);
+-		if (old) {
+-			list_add_tail(&old->gc_node, &eth->fttr_zcam_gc);
+-			if (queued_gc)
+-				*queued_gc = true;
+-		}
++		if (!old)
++			return false;
++		list_add_tail(&old->gc_node, &eth->fttr_zcam_gc);
++		if (queued_gc)
++			*queued_gc = true;
+ 		victim->zrow.words = 0;
+ 	}
+ 	hlist_del_rcu(&victim->hnode);
+@@ -344,16 +345,24 @@ void zx279133_fttr_hw_sync_locked(struct zx279133_eth *eth)
+ 			hlist_for_each_entry(e, &eth->fttr_fdb_ht[bkt], hnode) {
+ 				if (e->vid == vid &&
+ 				    ether_addr_equal(e->addr, mac)) {
++					/*
++					 * Keep the old row if it cannot be
++					 * queued for clearing: a new one is
++					 * cleared below and this is retried.
++					 */
+ 					if (e->zrow.words) {
+ 						struct zx279133_fttr_zcam_row *old;
+ 
+ 						old = kmemdup(&e->zrow,
+ 							      sizeof(*old),
+ 							      GFP_ATOMIC);
+-						if (old)
++						if (old) {
+ 							list_add_tail(&old->gc_node,
+ 								      &eth->fttr_zcam_gc);
+-						e->zrow.words = 0;
++							e->zrow.words = 0;
++						} else {
++							ret = -ENOMEM;
++						}
+ 					}
+ 					if (!ret) {
+ 						e->zrow = new_row;
+@@ -1160,13 +1169,14 @@ void zx279133_fttr_flush_onu(struct zx279133_eth *eth, u8 onu_id)
+ 				if (e->zrow.words) {
+ 					struct zx279133_fttr_zcam_row *old;
+ 
++					/* keep it for aging rather than leak the row */
+ 					old = kmemdup(&e->zrow, sizeof(*old),
+ 						      GFP_ATOMIC);
+-					if (old) {
+-						list_add_tail(&old->gc_node,
+-							      &eth->fttr_zcam_gc);
+-						need_gc = true;
+-					}
++					if (!old)
++						continue;
++					list_add_tail(&old->gc_node,
++						      &eth->fttr_zcam_gc);
++					need_gc = true;
+ 					e->zrow.words = 0;
+ 				}
+ 				hlist_del_rcu(&e->hnode);
+@@ -1212,10 +1222,12 @@ u32 zx279133_fttr_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
+ 			if (e->zrow.words) {
+ 				struct zx279133_fttr_zcam_row *old;
+ 
++				/* keep it (relearned or aged) rather than leak the row */
+ 				old = kmemdup(&e->zrow, sizeof(*old),
+ 					      GFP_ATOMIC);
+-				if (old)
+-					list_add_tail(&old->gc_node, &reap_list);
++				if (!old)
++					continue;
++				list_add_tail(&old->gc_node, &reap_list);
+ 				e->zrow.words = 0;
+ 			}
+ 			hlist_del_rcu(&e->hnode);

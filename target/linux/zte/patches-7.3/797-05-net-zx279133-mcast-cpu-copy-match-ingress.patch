@@ -1,0 +1,69 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: mcast: match the CPU-copy entry by ingress, prefer (S,G)
+
+zx279133_mcast_rx_cpu_copy() stopped at the first entry whose (vid, G
+[, S]) matched and only then compared its ingress with the receiving
+device. The RX table is published in groups[] slot order, so with two
+entries for one (vid, G) on different ingresses, or a (*,G) entry ahead
+of an (S,G) one, the right entry was never looked at: the frame went
+the normal bridge path and the wired members, already served by the
+hardware, got a second copy, or the (*,G) soft member list was used
+for an (S,G) stream.
+
+Make the ingress part of the match, take an (S,G) entry over a (*,G)
+one, and count rx_other_dev only when the group matched on some other
+ingress and nothing matched on this one.
+
+Compile check only; not run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-mcast.c
++++ b/drivers/net/ethernet/zte/zx279133-mcast.c
+@@ -465,6 +465,7 @@ bool zx279133_mcast_rx_cpu_copy(struct sk_buff *skb,
+ 	const struct zx279133_mcast_rx_entry *hit = NULL;
+ 	const struct zx279133_mcast_rx_tbl *t;
+ 	unsigned int hlen = ETH_HLEN, i;
++	bool other_dev = false;
+ 	__be16 proto;
+ 	u16 vid = 0;
+ 
+@@ -484,20 +485,29 @@ bool zx279133_mcast_rx_cpu_copy(struct sk_buff *skb,
+ 
+ 	rcu_read_lock();
+ 	t = rcu_dereference(zx279133_mcast_rx_tbl);
++	/*
++	 * Only frames from the group's own ingress (not LAN, Wi-Fi, DSA). The
++	 * ingress is part of the match, so another entry of the same (vid, G)
++	 * with a different ingress does not hide this one, and an (S,G) entry
++	 * wins over a (*,G) one whatever their order in the table.
++	 */
+ 	for (i = 0; t && i < t->count; i++) {
+-		if (zx279133_mcast_rx_match(&t->e[i].key, vid,
+-					    skb->data + hlen,
+-					    skb_headlen(skb) - hlen, proto)) {
++		if (!zx279133_mcast_rx_match(&t->e[i].key, vid,
++					     skb->data + hlen,
++					     skb_headlen(skb) - hlen, proto))
++			continue;
++		if (t->e[i].in_ifindex != rx_dev->ifindex) {
++			other_dev = true;
++			continue;
++		}
++		if (!hit || (t->e[i].key.is_sg && !hit->key.is_sg))
+ 			hit = &t->e[i];
++		if (hit->key.is_sg)
+ 			break;
+-		}
+-	}
+-	/* only frames from the group's own ingress (not LAN, Wi-Fi, DSA) */
+-	if (hit && hit->in_ifindex != rx_dev->ifindex) {
+-		atomic64_inc(&zx279133_mcast_rx_other_dev);
+-		hit = NULL;
+ 	}
+ 	if (!hit) {
++		if (other_dev)
++			atomic64_inc(&zx279133_mcast_rx_other_dev);
+ 		rcu_read_unlock();
+ 		return false;
+ 	}

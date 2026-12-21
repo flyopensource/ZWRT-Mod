@@ -1,0 +1,52 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: mcast: check the IP header before the CPU-copy fan-out
+
+zx279133_mcast_rx_cpu_copy() sends a frame of an offloaded group straight
+to its soft (Wi-Fi) members with dev_queue_xmit(), so the bridge's
+ip_mc_check_igmp()/ipv6_mc_check_mld() never sees it. zx279133_mcast_rx_match()
+only compared addresses and did not check the IPv4 version and IHL or
+the IPv6 version, so a malformed frame from the group's upstream port
+was forwarded to every Wi-Fi member instead of being dropped by the
+bridge.
+
+Require version 4 and an IHL of at least 5 that fits the data, or
+version 6. Also return early when the linear part is shorter than the
+header that is read: skb_headlen(skb) - hlen could wrap for a non-linear
+skb (RX skbs here are linear, so this is only a guard).
+
+Compile check only; not run on a device.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-mcast.c
++++ b/drivers/net/ethernet/zte/zx279133-mcast.c
+@@ -428,7 +428,9 @@ static bool zx279133_mcast_rx_match(const struct zx279133_mcast_key *k, u16 vid,
+ 	if (proto == htons(ETH_P_IP)) {
+ 		const struct iphdr *iph = (const struct iphdr *)l3;
+ 
+-		if (k->is_ipv6 || l3_len < sizeof(*iph) || iph->daddr != k->dst.ip4)
++		if (k->is_ipv6 || l3_len < sizeof(*iph) || iph->version != 4 ||
++		    iph->ihl < 5 || l3_len < iph->ihl * 4U ||
++		    iph->daddr != k->dst.ip4)
+ 			return false;
+ 		/* reports and queries to G belong to the bridge */
+ 		if (iph->protocol == IPPROTO_IGMP)
+@@ -439,7 +441,7 @@ static bool zx279133_mcast_rx_match(const struct zx279133_mcast_key *k, u16 vid,
+ 	if (proto == htons(ETH_P_IPV6)) {
+ 		const struct ipv6hdr *ip6h = (const struct ipv6hdr *)l3;
+ 
+-		if (!k->is_ipv6 || l3_len < sizeof(*ip6h) ||
++		if (!k->is_ipv6 || l3_len < sizeof(*ip6h) || ip6h->version != 6 ||
+ 		    !ipv6_addr_equal(&ip6h->daddr, &k->dst.ip6))
+ 			return false;
+ 		/* MLD rides in hop-by-hop + ICMPv6 */
+@@ -476,6 +478,9 @@ bool zx279133_mcast_rx_cpu_copy(struct sk_buff *skb,
+ 		proto = get_unaligned((__be16 *)(skb->data + ETH_HLEN + 2));
+ 		hlen = VLAN_ETH_HLEN;
+ 	}
++	/* the IP header is read from the linear part below */
++	if (skb_headlen(skb) < hlen + 20)
++		return false;
+ 
+ 	rcu_read_lock();
+ 	t = rcu_dereference(zx279133_mcast_rx_tbl);

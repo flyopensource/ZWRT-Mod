@@ -1,0 +1,103 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: pon: add xg_stock_init knob for stock XG-PON init values
+
+A static comparison of our XG-PON/XGS-PON MAC init with the stock
+zte_xgpon.ko fi_Configure_Hw_Init() (G7615AV5 V3.0.6P3N3, plus a second,
+newer stock build) found these differences:
+
+- 0x59404 BIT(2): stock sets it only in the XGS-PON branch.
+- 0x594d4[4:0]: stock writes 5/0x11 on every chip; we only on ZX279132.
+- 0x59800 BIT(5): stock sets it when g_pon_cputype == 1 (ZX279133).
+- GMAC reg 0x6100 is pon_base + 0x98400 (gmac base = pon_base + 0x80000);
+  stock sets BIT(16) there. We do not, and we set 0x84000 BIT(16), which
+  stock zte_xgpon.ko never writes.
+
+None of them is known to explain the XG-PON downstream reordering in
+vhu231/ZWRT-Mod#2 (upstream #341), and we have no XG-PON OLT to test.
+Add a boot-time bitmask module parameter so a bench can switch each one
+to the stock value and compare. The default (0) keeps the current
+behaviour.
+
+--- a/drivers/net/ethernet/zte/zx279133-pon.c
++++ b/drivers/net/ethernet/zte/zx279133-pon.c
+@@ -261,6 +261,28 @@
+ MODULE_PARM_DESC(epon_stall_recovery,
+ 		 "Enable EPON/10G-EPON offline MPCP stall L1/L2 auto-recovery (default true)");
+ 
++/*
++ * Debug knob for vhu231/ZWRT-Mod#2 (upstream #341): use the values the stock
++ * zte_xgpon.ko fi_Configure_Hw_Init() writes where our XG-PON/XGS-PON MAC
++ * init differs from it. Default 0 keeps the current behaviour. One bit per
++ * difference so a bench can bisect; set at boot (cold boot per value):
++ *   BIT(0) 0x59404 BIT(2): stock sets it only for XGS-PON (the register is
++ *          also the bwmap-record control); ours sets it for XG-PON too.
++ *   BIT(1) 0x594d4[4:0] = 5 (XG-PON) / 0x11 (XGS-PON): stock writes it on
++ *          ZX279133 too; ours only on ZX279132.
++ *   BIT(2) 0x59800 BIT(5): stock sets it when g_pon_cputype == 1 (the
++ *          mcode_133 chip, ZX279133); ours never does.
++ *   BIT(3) stock Hal_WriteGmacReg(0x6100): pon_base + 0x98400 |= BIT(16);
++ *          ours does not write 0x98400.
++ *   BIT(4) skip our 0x84000 |= BIT(16); stock zte_xgpon.ko never writes
++ *          that register.
++ * Not verified on an XG-PON OLT.
++ */
++static uint xg_stock_init;
++module_param(xg_stock_init, uint, 0444);
++MODULE_PARM_DESC(xg_stock_init,
++		 "XG/XGS-PON MAC init: bitmask of stock zte_xgpon.ko values to use (0=current; 1=0x59404 b2 XGS only, 2=0x594d4 on zx279133, 4=0x59800 b5 on zx279133, 8=set 0x98400 b16, 16=skip 0x84000 b16)");
++
+ static bool disable_tx;
+ module_param(disable_tx, bool, 0444);
+ MODULE_PARM_DESC(disable_tx,
+@@ -3425,6 +3447,7 @@
+ 		zx279133_cpu_pll_transition_unlock();
+ 	if (mode == ZTE_PON_MODE_XGPON || mode == ZTE_PON_MODE_XGSPON) {
+ 		u16 sn_alloc = (mode == ZTE_PON_MODE_XGSPON) ? 0x3fe : 0x3ff;
++		u32 stock = READ_ONCE(xg_stock_init);
+ 
+ 		val = readl(pon->pon_base + 0x58000);
+ 		writel(val | 0x1f, pon->pon_base + 0x58000);
+@@ -3489,8 +3512,10 @@
+ 		writel(val | BIT(0), pon->pon_base + 0x58004);
+ 
+ 		val = readl(pon->pon_base + 0x59404);
+-		writel((val | BIT(16) | BIT(2)) & ~BIT(17),
+-		       pon->pon_base + 0x59404);
++		val = (val | BIT(16)) & ~BIT(17);
++		if (!(stock & BIT(0)) || mode == ZTE_PON_MODE_XGSPON)
++			val |= BIT(2);
++		writel(val, pon->pon_base + 0x59404);
+ 
+ 		val = readl(pon->pon_base + 0x59008);
+ 		writel((val & ~0x3fffU) | 8U, pon->pon_base + 0x59008);
+@@ -3501,15 +3526,27 @@
+ 		val = readl(pon->pon_base + 0x598d4);
+ 		writel(val | BIT(0), pon->pon_base + 0x598d4);
+ 
+-		if (pon->is_zx279132) {
++		if (pon->is_zx279132 || (stock & BIT(1))) {
+ 			val = readl(pon->pon_base + 0x594d4);
+ 			writel((val & ~0x1fU) |
+ 			       ((mode == ZTE_PON_MODE_XGSPON) ? 0x11U : 0x05U),
+ 			       pon->pon_base + 0x594d4);
+ 		}
+ 
+-		val = readl(pon->pon_base + 0x84000);
+-		writel(val | BIT(16), pon->pon_base + 0x84000);
++		if (!(stock & BIT(4))) {
++			val = readl(pon->pon_base + 0x84000);
++			writel(val | BIT(16), pon->pon_base + 0x84000);
++		}
++
++		if (stock & BIT(3)) {
++			val = readl(pon->pon_base + 0x98400);
++			writel(val | BIT(16), pon->pon_base + 0x98400);
++		}
++
++		if (!pon->is_zx279132 && (stock & BIT(2))) {
++			val = readl(pon->pon_base + 0x59800);
++			writel(val | BIT(5), pon->pon_base + 0x59800);
++		}
+ 
+ 		val = readl(pon->pon_base + 0x59428);
+ 		writel(val & ~0xfffU, pon->pon_base + 0x59428);

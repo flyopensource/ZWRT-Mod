@@ -1,0 +1,67 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# RoomPON moved from the zte-roompon service into zmeshd (zte_oem module):
+# its settings go from zte_roompon.global to zmesh.roompon. Idempotent;
+# uci-defaults run again after every sysupgrade that keeps the config.
+#  - zte_roompon kept over the upgrade and no zmesh.roompon yet: every
+#    known option and list is copied; then /etc/config/zte_roompon goes.
+#    An existing zmesh.roompon wins (it is newer).
+#  - no zmesh.roompon at all: one with the defaults (on, FTTR master only).
+#  - wan_interface: the slaves' WAN LED no longer follows a WAN interface
+#    (it is on while the slave is registered), drop the option.
+#  - mf_timeout '10' was the old default; 6 s keeps MF plus the ZSCP
+#    fallback inside LuCI's rpc wait. Any other value stays. Done once
+#    (cfg_rev 2): a later '10' is the user's own choice.
+
+OPTS="enabled require_fttr listen_device listen_port slave_port debug
+	mesh_enable push_meshcfg push_wanled push_ouisn push_linkinfo oui sn
+	poll_interval offline_timeout mf_timeout force_channel zscp_timeout
+	out_read_ms allow_wifi_set allow_mf_set allow_reset upgrade_port
+	upgrade_model cfg_rev"
+LISTS="master_cap binary_cmpt extra_push"
+
+[ -f "${UCI_CONFIG_DIR:-/etc/config}/zmesh" ] || exit 0
+
+changed=
+
+if [ "$(uci -q get zmesh.roompon)" != "roompon" ]; then
+	uci -q delete zmesh.roompon
+	uci -q set zmesh.roompon=roompon
+	if [ "$(uci -q get zte_roompon.global)" = "roompon" ]; then
+		for o in $OPTS; do
+			v=$(uci -q get "zte_roompon.global.$o") &&
+				uci -q set "zmesh.roompon.$o=$v"
+		done
+		for o in $LISTS; do
+			v=$(uci -q get "zte_roompon.global.$o") || continue
+			for i in $v; do
+				uci -q add_list "zmesh.roompon.$o=$i"
+			done
+		done
+	fi
+	uci -q get zmesh.roompon.enabled >/dev/null || uci -q set zmesh.roompon.enabled='1'
+	uci -q get zmesh.roompon.require_fttr >/dev/null || uci -q set zmesh.roompon.require_fttr='1'
+	changed=1
+fi
+
+if uci -q get zmesh.roompon.wan_interface >/dev/null; then
+	uci -q delete zmesh.roompon.wan_interface
+	changed=1
+fi
+
+rev=$(uci -q get zmesh.roompon.cfg_rev)
+if ! [ "${rev:-0}" -ge 2 ] 2>/dev/null; then
+	[ "$(uci -q get zmesh.roompon.mf_timeout)" = "10" ] &&
+		uci -q set zmesh.roompon.mf_timeout='6'
+	uci -q set zmesh.roompon.cfg_rev='2'
+	changed=1
+fi
+
+[ -n "$changed" ] && uci -q commit zmesh
+
+# the zte-roompon package is gone: its config file too (uci-defaults run
+# from /etc/uci-defaults; the config dir follows UCI_CONFIG_DIR in tests)
+[ -f "${UCI_CONFIG_DIR:-/etc/config}/zte_roompon" ] &&
+	rm -f "${UCI_CONFIG_DIR:-/etc/config}/zte_roompon"
+
+exit 0

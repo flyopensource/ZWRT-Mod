@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zmesh
 PKG_VERSION:=1.1.0
-PKG_RELEASE:=9
+PKG_RELEASE:=10
 PKG_LICENSE:=GPL-2.0-only
 PKG_FILE_DEPENDS:=$(CURDIR)/include $(CURDIR)/src $(CURDIR)/files
 
@@ -17,6 +17,7 @@ PKG_CONFIG_DEPENDS:= \
 	CONFIG_ZMESH_BUILTIN_ZMESH_EXT \
 	CONFIG_ZMESH_BUILTIN_OWRT_UBUS \
 	CONFIG_ZMESH_BUILTIN_AIMESH \
+	CONFIG_ZMESH_ZTE_ROOMPON \
 	CONFIG_ZMESH_EDITION
 
 include $(INCLUDE_DIR)/package.mk
@@ -31,6 +32,7 @@ endef
 define Package/zmeshd-ir
   $(call Package/zmesh/Default)
   TITLE:=ZMesh Modular IR Protocol Translator (libzmeshd_ir + profiles)
+  DEPENDS:=+ZMESH_ZTE_ROOMPON:libjson-c +ZMESH_ZTE_ROOMPON:zlib
 endef
 
 define Package/zmeshd-ir/description
@@ -53,6 +55,16 @@ define Package/zmeshd-ir/config
 	config ZMESH_ENABLE_DLOPEN
 		bool "Enable runtime dlopen() loading of /usr/lib/zmesh/modules/*.so"
 		default y
+
+	config ZMESH_ZTE_ROOMPON
+		bool "ZTE OEM: RoomPON master for stock ZTE FTTR slaves"
+		default y if TARGET_zte
+		default n
+		help
+		  Stock ZTE FTTR slaves (G1615 family) register and are managed
+		  over RoomPON (TCP 23003/23002) by the zte_oem module inside
+		  zmeshd, also with Mesh off (zmeshd --mgmt-only). Settings in
+		  zmesh.roompon. Links json-c and zlib into the module.
 
 	if !ZMESH_BUILD_FULL
 	config ZMESH_BUILTIN_EASYMESH
@@ -124,7 +136,7 @@ define ZMeshModPackage
 define Package/zmesh-mod-$(1)
   $$(call Package/zmesh/Default)
   TITLE:=zmeshd-ir Dynamic Module: $(2)
-  DEPENDS:=+zmeshd-ir
+  DEPENDS:=+zmeshd-ir $(4)
 endef
 
 define Package/zmesh-mod-$(1)/install
@@ -136,7 +148,7 @@ endef
 
 $(eval $(call ZMeshModPackage,easymesh,WFA EasyMesh R1-R3+,easymesh))
 $(eval $(call ZMeshModPackage,tplink-tpds,TP-Link TPDS (00:0A:EB),tplink_tpds))
-$(eval $(call ZMeshModPackage,zte-oem,ZTE OEM 1905 (00:19:C6),zte_oem))
+$(eval $(call ZMeshModPackage,zte-oem,ZTE OEM 1905 (00:19:C6),zte_oem,+ZMESH_ZTE_ROOMPON:libjson-c +ZMESH_ZTE_ROOMPON:zlib))
 $(eval $(call ZMeshModPackage,zml2,ZMesh Native L2 (ZML2),zml2))
 $(eval $(call ZMeshModPackage,zmesh-ext,Optional ZMesh-Ext v1 Bridge (WIP),zmesh_ext))
 $(eval $(call ZMeshModPackage,owrt-ubus,Zero-Inject QWRT / OpenWrt ubus-HTTP,owrt_ubus))
@@ -185,6 +197,25 @@ ifneq ($(or $(CONFIG_ZMESH_BUILD_FULL),$(CONFIG_ZMESH_BUILTIN_AIMESH)),)
   BUILTIN_SRCS += $(PKG_BUILD_DIR)/src/modules/proto_aimesh.c
 endif
 
+# RoomPON in the zte_oem module (builtin and mod_zte_oem.so)
+RP_SRCS :=
+RP_CFLAGS :=
+RP_LIBS :=
+ifeq ($(CONFIG_ZMESH_ZTE_ROOMPON),y)
+  RP_SRCS := \
+	$(PKG_BUILD_DIR)/src/modules/zte_roompon/roompon.c \
+	$(PKG_BUILD_DIR)/src/modules/zte_roompon/rp_proto.c \
+	$(PKG_BUILD_DIR)/src/modules/zte_roompon/rp_ev.c \
+	$(PKG_BUILD_DIR)/src/modules/zte_roompon/rp_bb.c
+  RP_CFLAGS := -DZMESH_ZTE_ROOMPON -I$(PKG_BUILD_DIR)/src/modules/zte_roompon
+  RP_LIBS := -ljson-c -lz
+  ifneq ($(or $(CONFIG_ZMESH_BUILD_FULL),$(CONFIG_ZMESH_BUILTIN_ZTE_OEM)),)
+    BUILTIN_CFLAGS += $(RP_CFLAGS)
+    BUILTIN_SRCS += $(RP_SRCS)
+    BUILTIN_LIBS := $(RP_LIBS)
+  endif
+endif
+
 COMMON_SRCS := \
 	$(PKG_BUILD_DIR)/src/common/zmesh_common.c \
 	$(PKG_BUILD_DIR)/src/common/zmesh_crypto.c \
@@ -210,7 +241,7 @@ define Build/Compile
 	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(BUILTIN_CFLAGS) -fPIC -shared \
 		-Wl,-soname,libzmeshd_ir.so \
 		$(COMMON_SRCS) $(TRANS_SRCS) $(BUILTIN_SRCS) \
-		$(TARGET_LDFLAGS) $(if $(CONFIG_ZMESH_ENABLE_DLOPEN),-ldl) \
+		$(TARGET_LDFLAGS) $(BUILTIN_LIBS) $(if $(CONFIG_ZMESH_ENABLE_DLOPEN),-ldl) \
 		-o $(PKG_BUILD_DIR)/libzmeshd_ir.so
 	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(BUILTIN_CFLAGS) \
 		$(DAEMON_SRCS) \
@@ -228,7 +259,9 @@ define Build/Compile
 		-o $(PKG_BUILD_DIR)/zmesh-upgrade
 	$(foreach m,$(DYN_MODS),$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) -fPIC -shared \
 		$(PKG_BUILD_DIR)/src/modules/proto_$(m).c \
+		$(if $(filter zte_oem,$(m)),$(RP_CFLAGS) $(RP_SRCS)) \
 		-L$(PKG_BUILD_DIR) -lzmeshd_ir \
+		$(if $(filter zte_oem,$(m)),$(TARGET_LDFLAGS) $(RP_LIBS)) \
 		-o $(PKG_BUILD_DIR)/mod_$(m).so && ) true
 endef
 
@@ -260,6 +293,11 @@ define Package/zmeshd/install
 	$(INSTALL_BIN) ./files/sync-local-wifi.uc $(1)/usr/libexec/zmesh/sync-local-wifi
 	$(INSTALL_BIN) ./files/10-bridge-fdb.sh $(1)/usr/libexec/zmesh/hooks.d/roam.d/10-bridge-fdb.sh
 	$(INSTALL_DATA) ./files/zmeshd.keep $(1)/lib/upgrade/keep.d/zmeshd
+ifeq ($(CONFIG_ZMESH_ZTE_ROOMPON),y)
+	$(INSTALL_DIR) $(1)/usr/share/zmesh
+	touch $(1)/usr/share/zmesh/roompon
+	$(INSTALL_BIN) ./files/92-zmesh-roompon-migrate $(1)/etc/uci-defaults/92-zmesh-roompon-migrate
+endif
 endef
 
 define Package/zmesh-ctl/install

@@ -10,6 +10,16 @@ RUN_DIR=/var/run/zmesh
 CONF_JSON=/var/run/zmesh/zmeshd.json
 SOCK_PATH=/var/run/zmesh/zmeshd.sock
 ENROLL_FILE=/etc/zmesh/enrolled
+# RoomPON (stock ZTE FTTR slaves, in the zte_oem module): installed with
+# the build option ZMESH_ZTE_ROOMPON; its settings are zmesh.roompon
+ROOMPON_MARK=/usr/share/zmesh/roompon
+ROOMPON_CONF=/var/run/zmesh/roompon-conf.json
+ROOMPON_OPTS="enabled require_fttr listen_device listen_port slave_port debug
+	mesh_enable push_meshcfg push_wanled push_ouisn push_linkinfo oui sn
+	poll_interval offline_timeout mf_timeout force_channel zscp_timeout
+	out_read_ms allow_wifi_set allow_mf_set allow_reset upgrade_port
+	upgrade_model"
+ROOMPON_LISTS="master_cap binary_cmpt extra_push"
 
 json_escape() {
 	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
@@ -26,6 +36,7 @@ generate_json_config() {
 	local smart_connect mlo_enable band_steering roam_11k roam_11v roam_11r
 	local mobility_domain ft_over_ds roam_rssi_2g roam_rssi_5g roam_rssi_threshold
 	local roam_hysteresis roam_cooldown roam_auto_steer roam_force fast_roam_offload
+	local fttr_master
 
 	config_get role global role 'controller'
 	config_get bridge global bridge 'br-lan'
@@ -76,6 +87,7 @@ generate_json_config() {
 	config_get_bool roam_auto_steer global roam_auto_steer 1
 	config_get_bool roam_force global roam_force 0
 	config_get_bool fast_roam_offload global fast_roam_offload 1
+	fttr_master=$(fttr_master)
 
 	mkdir -p "$RUN_DIR"
 	chmod 700 "$RUN_DIR" 2>/dev/null || true
@@ -105,6 +117,7 @@ generate_json_config() {
   "roam_auto_steer": $roam_auto_steer,
   "roam_force": $roam_force,
   "fast_roam_offload": $fast_roam_offload,
+  "fttr_master": $fttr_master,
   "mod_dir": "$(json_escape "$mod_dir")",
   "profile_dir": "$(json_escape "$profile_dir")",
   "hook_dir": "$(json_escape "$hook_dir")"
@@ -113,6 +126,119 @@ EOF
 		chmod 600 "${CONF_JSON}.tmp.$$" 2>/dev/null || true
 		mv -f "${CONF_JSON}.tmp.$$" "$CONF_JSON"
 	)
+}
+
+# 0 for uci false values, else 1 (unset: $2)
+uci_bool() {
+	case "${1:-$2}" in
+	0|off|false|no|disabled) echo 0 ;;
+	*) echo 1 ;;
+	esac
+}
+
+fttr_master() {
+	[ "$(uci -q get zte_fttr.global.enabled)" = "1" ] && echo true || echo false
+}
+
+# RoomPON wanted on this unit: built in, zmesh.roompon on, and (unless
+# require_fttr is 0) an FTTR master, as the zte-roompon service started
+roompon_wanted() {
+	[ -e "$ROOMPON_MARK" ] || return 1
+	[ "$(uci -q get zmesh.roompon)" = "roompon" ] || return 1
+	[ "$(uci_bool "$(uci -q get zmesh.roompon.enabled)" 1)" = 1 ] || return 1
+	[ "$(uci_bool "$(uci -q get zmesh.roompon.require_fttr)" 1)" = 1 ] || return 0
+	[ "$(uci -q get zte_fttr.global.enabled)" = "1" ]
+}
+
+# zmesh.roompon as JSON for the module (all values as strings, lists as
+# arrays); removed when RoomPON is not wanted. zmeshd reads it at start and
+# on SIGHUP.
+generate_roompon_conf() {
+	local o v i sep sep2
+
+	mkdir -p "$RUN_DIR"
+	chmod 700 "$RUN_DIR" 2>/dev/null || true
+	if ! roompon_wanted; then
+		rm -f "$ROOMPON_CONF"
+		return 0
+	fi
+	(
+		umask 077
+		{
+			printf '{'
+			sep=
+			for o in $ROOMPON_OPTS; do
+				v=$(uci -q get "zmesh.roompon.$o") || continue
+				printf '%s\n  "%s": "%s"' "$sep" "$o" "$(json_escape "$v")"
+				sep=,
+			done
+			for o in $ROOMPON_LISTS; do
+				v=$(uci -q get "zmesh.roompon.$o") || continue
+				printf '%s\n  "%s": [' "$sep" "$o"
+				sep2=
+				for i in $v; do
+					printf '%s"%s"' "$sep2" "$(json_escape "$i")"
+					sep2=', '
+				done
+				printf ']'
+				sep=,
+			done
+			printf '\n}\n'
+		} > "${ROOMPON_CONF}.tmp.$$"
+		mv -f "${ROOMPON_CONF}.tmp.$$" "$ROOMPON_CONF"
+	)
+}
+
+# full: Mesh on; mgmt: Mesh off (or prplMesh, or no zmesh controller
+# wanted) but RoomPON wanted, zmeshd runs for it alone (--mgmt-only);
+# off: nothing to run
+zmesh_mode() {
+	local enabled fttr_slave prpl
+
+	enabled=$(uci_bool "$(uci -q get zmesh.global.enabled)" 1)
+	fttr_slave=$(uci_bool "$(uci -q get zmesh.global.fttr_slave)" 0)
+	prpl=$(uci -q get prplmesh.config.enabled 2>/dev/null || echo 0)
+	if [ "$fttr_slave" = 1 ]; then
+		echo off
+	elif [ "$enabled" = 1 ] && [ "$prpl" != 1 ]; then
+		echo full
+	elif roompon_wanted; then
+		echo mgmt
+	else
+		echo off
+	fi
+}
+
+generate_mgmt_json_config() {
+	mkdir -p "$RUN_DIR"
+	chmod 700 "$RUN_DIR" 2>/dev/null || true
+	(
+		umask 077
+		printf '{\n  "mgmt_only": true,\n  "fttr_master": %s\n}\n' "$(fttr_master)" \
+			> "${CONF_JSON}.tmp.$$"
+		mv -f "${CONF_JSON}.tmp.$$" "$CONF_JSON"
+	)
+}
+
+# Mesh off, RoomPON on: zmeshd only serves the module (no 1905, no Wi-Fi)
+start_mgmt_only() {
+	local mod_dir profile_dir
+
+	config_get mod_dir global mod_dir '/usr/lib/zmesh/modules'
+	config_get profile_dir global profile_dir '/usr/share/zmesh/profiles'
+	generate_mgmt_json_config
+	procd_open_instance zmeshd
+	procd_set_param command "$PROG" \
+		--sock "$SOCK_PATH" \
+		--config "$CONF_JSON" \
+		--mod-dir "$mod_dir" \
+		--profile-dir "$profile_dir" \
+		--mgmt-only
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+	write_cli_signature
 }
 
 append_acl_mac() {
@@ -169,6 +295,8 @@ cli_signature() {
 	config_list_foreach global acl_mac print_list_item
 	config_list_foreach global trusted_port print_list_item
 	echo "fttr=$(uci -q get zte_fttr.global.enabled)"
+	# full / mgmt-only / off; zmesh.roompon itself goes in by SIGHUP
+	echo "mode=$(zmesh_mode)"
 }
 
 write_cli_signature() {
@@ -188,14 +316,13 @@ start_service() {
 	local hidden wifi5_compat beacon_interval acl_mode wps_gate fttr_auto_enroll
 	seed_enroll_file
 	config_load zmesh
+	generate_roompon_conf
 	config_get_bool enabled global enabled 1
-	if [ "$enabled" -ne 1 ]; then
-		restore_local_wifi
-		return 0
-	fi
-	config_get_bool fttr_slave global fttr_slave 0
-	[ "$fttr_slave" -eq 1 ] && return 0
-	[ "$(uci -q get prplmesh.config.enabled 2>/dev/null || echo 0)" = "1" ] && return 0
+	[ "$enabled" -ne 1 ] && restore_local_wifi
+	case "$(zmesh_mode)" in
+	off) return 0 ;;
+	mgmt) start_mgmt_only; return 0 ;;
+	esac
 
 	config_get role global role 'controller'
 	# Take over the local Wi-Fi first: on a controller switched on through uci
@@ -270,17 +397,23 @@ stop_service() {
 # node table survives. A changed command-line option, or no running daemon,
 # goes through start, which restarts the instance.
 reload_service() {
-	local enabled role fttr_slave
+	local role mode
 	config_load zmesh
-	config_get_bool enabled global enabled 1
-	if [ "$enabled" -ne 1 ]; then
+	mode=$(zmesh_mode)
+	if [ "$mode" = off ]; then
+		generate_roompon_conf
 		stop
 		return 0
 	fi
-	config_get_bool fttr_slave global fttr_slave 0
 	config_get role global role 'controller'
-	if [ "$fttr_slave" -ne 1 ] && [ -S "$SOCK_PATH" ] && procd_running zmeshd &&
+	if [ -S "$SOCK_PATH" ] && procd_running zmeshd &&
 	   [ -f "$CLI_SIG" ] && [ "$(cli_signature | md5sum)" = "$(cat "$CLI_SIG")" ]; then
+		generate_roompon_conf
+		if [ "$mode" = mgmt ]; then
+			generate_mgmt_json_config
+			procd_send_signal zmeshd '*' HUP 2>/dev/null || true
+			return 0
+		fi
 		generate_json_config
 		procd_send_signal zmeshd '*' HUP 2>/dev/null || true
 		if [ "$role" != "agent" ] && [ -x "$SYNC_WIFI" ]; then

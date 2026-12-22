@@ -1,0 +1,10 @@
+{
+	"luci-app-lanpolicy": {
+		"description": "Manage LAN device routing and access policies",
+		"read": {
+			"uci": ["lanpolicy"],
+			"ubus": { "luci-rpc": ["getHostHints"], "lanpolicy": ["status"] }
+		},
+		"write": { "uci": ["lanpolicy"] }
+	}
+}

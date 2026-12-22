@@ -1,0 +1,112 @@
+#!/bin/sh
+# Route table 17440 and mark bit 22 are reserved for this service.
+set -eu
+cd /var/run/lanpolicy
+resolv=/tmp/resolv.conf.d/lanpolicy
+
+upstream() {
+	mkdir -p "${resolv%/*}"
+	if [ "$1" = 1 ]; then
+		printf 'nameserver %s\n' "$gateway"
+	else
+		printf 'nameserver 223.5.5.5\nnameserver 119.29.29.29\n'
+	fi > "$resolv.new"
+	if cmp -s "$resolv.new" "$resolv"; then
+		rm -f "$resolv.new"
+	else
+		mv "$resolv.new" "$resolv"
+		# Reload the main resolver only. Do not signal the per-MAC resolvers.
+		for f in /var/run/dnsmasq/dnsmasq.*.pid; do
+			[ -s "$f" ] && kill -HUP "$(cat "$f")" 2>/dev/null || :
+		done
+	fi
+}
+
+rule() {
+	ip -4 rule "$1" pref 17440 fwmark 0x400000/0x400000 lookup 17440
+}
+
+unroute() {
+	ip -4 route del default via "$1" dev br-lan table 17440 2>/dev/null || :
+}
+
+cleanup() {
+	if [ -s owner ]; then
+		unroute "$(cat owner)"
+		rule del 2>/dev/null || :
+		for dev in all br-lan; do
+			[ ! -f "redirects.$dev" ] || cat "redirects.$dev" > "/proc/sys/net/ipv4/conf/$dev/send_redirects" || :
+		done
+		rm -f owner redirects.*
+	fi
+	if nft list table inet lanpolicy >/dev/null 2>&1; then
+		nft delete table inet lanpolicy
+		fw4 reload
+	fi
+	[ ! -f "$resolv" ] || upstream 0
+	rm -f status
+}
+
+case "$1" in
+	stop) cleanup; exit 0 ;;
+esac
+gateway=$(cat current/gateway)
+
+# Do not displace another application's route or RPDB rule.
+if [ ! -s owner ]; then
+	if ip -4 rule show | grep -q '^17440:' || [ -n "$(ip -4 route show table 17440 2>/dev/null)" ]; then
+		echo 'Route table or priority 17440 occupied' >&2
+		exit 1
+	fi
+	for dev in all br-lan; do
+		cat "/proc/sys/net/ipv4/conf/$dev/send_redirects" > "redirects.$dev"
+	done
+else
+	unroute "$(cat owner)"
+fi
+echo "$gateway" > owner
+nft -f current/policy.nft
+# fw4 rebuilds the flowtable. No global conntrack flush.
+fw4 reload
+dns=0 proxy=0 last_dns=0 last_proxy=0
+upstream 0
+while :; do
+	start=$(date +%s)
+	for dev in all br-lan; do
+		file=/proc/sys/net/ipv4/conf/$dev/send_redirects
+		[ ! -e "$file" ] || echo 0 > "$file"
+	done
+	if ! ip -4 rule show | grep -q '^17440:'; then rule add; fi
+	health=''
+	if ip -4 route get "$gateway" 2>/dev/null | grep -q "^$gateway dev br-lan "; then
+		health=$(curl --noproxy '*' --interface br-lan --max-time 11 -fsS "http://$gateway:18081/health" 2>/dev/null) || health=''
+	fi
+	next_dns=0 next_proxy=0
+	[ "$(jsonfilter -s "$health" -e '@.dns' 2>/dev/null)" != true ] || next_dns=1
+	[ "$(jsonfilter -s "$health" -e '@.proxy' 2>/dev/null)" != true ] || next_proxy=1
+	# Two consecutive readings in each direction, independently.
+	if [ "$next_dns" = "$last_dns" ] && [ "$next_dns" != "$dns" ]; then
+		upstream "$next_dns"
+		dns=$next_dns
+	fi
+	if [ "$next_proxy" = "$last_proxy" ] && [ "$next_proxy" != "$proxy" ]; then
+		if [ "$next_proxy" = 1 ]; then
+			ip -4 route replace default via "$gateway" dev br-lan table 17440
+		else
+			unroute "$gateway"
+		fi
+		fw4 reload
+		proxy=$next_proxy
+	fi
+	# netifd can remove a route when the bridge is recreated.
+	if [ "$proxy" = 1 ] && ! ip -4 route show table 17440 2>/dev/null | grep -q '^default '; then
+		proxy=0
+		fw4 reload
+	fi
+	last_dns=$next_dns last_proxy=$next_proxy
+	printf '{"checked":%s,"dns":%s,"proxy":%s,"gateway":"%s"}\n' "$(date +%s)" "$dns" "$proxy" "$gateway" > status.new
+	mv status.new status
+	delay=$((start + 15 - $(date +%s)))
+	[ "$delay" -gt 0 ] && [ "$delay" -le 15 ] || delay=1
+	sleep "$delay"
+done

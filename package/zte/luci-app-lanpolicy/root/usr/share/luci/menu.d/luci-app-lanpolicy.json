@@ -1,0 +1,14 @@
+{
+	"admin/network/lanpolicy": {
+		"title": "设备分流管理",
+		"order": 37,
+		"action": { "type": "view", "path": "network/lanpolicy" },
+		"depends": { "acl": ["luci-app-lanpolicy"] }
+	},
+	"admin/network/landeny": {
+		"title": "设备访问黑名单",
+		"order": 38,
+		"action": { "type": "view", "path": "network/landeny" },
+		"depends": { "acl": ["luci-app-lanpolicy"] }
+	}
+}

@@ -1,0 +1,67 @@
+name: Build LAN policy APK
+
+on:
+  push:
+    branches: [feature/ipv6-allowlist]
+    paths:
+      - '.github/workflows/lanpolicy.yml'
+      - 'package/zte/luci-app-lanpolicy/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Prepare aarch64_cortex-a53 musl userspace SDK
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libelf-dev libncurses-dev gawk gettext rsync zstd
+          sdk=openwrt-sdk-25.12.7-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+          curl -fLSs --retry 3 "https://downloads.openwrt.org/releases/25.12.7/targets/mediatek/filogic/$sdk" -o sdk.tar.zst
+          echo 'de190954b4beff475f1b1a4dcd076ad55612a66ab3db4e01abada876ef8348bb  sdk.tar.zst' | sha256sum -c -
+          mkdir sdk
+          tar --zstd -xf sdk.tar.zst --strip-components=1 -C sdk
+
+          cp -a --parents package/zte/luci-app-lanpolicy sdk/
+          mkdir -p sdk/feeds/luci
+          luci=$(sed -n 's/^src-git luci .*\^//p' feeds.conf.default)
+          curl -fLSs --retry 3 "https://raw.githubusercontent.com/fxfall/luci/$luci/luci.mk" -o sdk/feeds/luci/luci.mk
+          echo '33271a5e2b3077207841adf42f137dd2eb3227ca6e61571303caacbbe0bec646  sdk/feeds/luci/luci.mk' | sha256sum -c -
+
+      - name: Build only the LAN policy app
+        working-directory: sdk
+        run: |
+          make defconfig
+          make NO_DEPS=1 package/zte/luci-app-lanpolicy/compile V=s
+
+      - name: Sign and verify with a per-run key
+        working-directory: sdk
+        run: |
+          mkdir ../out
+          mapfile -t files < <(find bin -type f -name 'luci-app-lanpolicy-[0-9]*.apk')
+          test "${#files[@]}" = 1
+          cp "${files[0]}" ../out/
+          key="$RUNNER_TEMP/lanpolicy.key"
+          trap 'rm -f "$key"' EXIT
+          openssl ecparam -name prime256v1 -genkey -noout -out "$key"
+          openssl pkey -in "$key" -pubout -out ../out/lanpolicy.pem
+          for pkg in ../out/*.apk; do
+            staging_dir/host/bin/apk adbsign --allow-untrusted --sign-key "$key" "$pkg"
+            staging_dir/host/bin/apk verify --keys-dir "$PWD/../out" "$pkg"
+          done
+          (cd ../out && sha256sum *.apk lanpolicy.pem > SHA256SUMS)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: lanpolicy-apks
+          path: out/
+          if-no-files-found: error
+          retention-days: 7

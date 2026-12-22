@@ -1,0 +1,18 @@
+#!/bin/sh
+# Pass only matching blocks to logd, never ordinary browsing queries.
+set -eu
+cd /var/run/lanpolicy
+mac=${1%.conf}
+fifo="$mac.$$.pipe"
+mkfifo "$fifo"
+dnsmasq -k -C "current/$1" 2>"$fifo" &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || :; rm -f "$fifo"' EXIT
+trap 'exit 0' TERM INT
+while read -r line; do
+	case "$line" in
+		*" config "*" is NXDOMAIN") logger -t lanpolicy "deny $mac ${line##* config }" ;;
+		*"failed"*|*"FAILED"*) echo "$line" >&2 ;;
+	esac
+done < "$fifo"
+wait "$pid"

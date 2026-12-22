@@ -1,0 +1,41 @@
+#!/usr/bin/ucode
+'use strict';
+
+import { cursor } from 'uci';
+import { readfile, popen } from 'fs';
+
+if (ARGV[0] == 'list') {
+	print({ status: {} });
+	exit(0);
+}
+if (ARGV[0] != 'call' || ARGV[1] != 'status')
+	exit(1);
+
+function lines(command) {
+	let fd = popen(command);
+	if (!fd)
+		return [];
+	let data = fd.read('all');
+	return fd.close() ? [] : split(trim(data || ''), '\n');
+}
+
+const uci = cursor();
+const base = '/var/run/lanpolicy/';
+const status = json(readfile(base + 'status') || '{}');
+status.enabled = uci.get('lanpolicy', 'main', 'enabled') == '1';
+status.error = readfile(base + 'error');
+status.fresh = status.checked && time() - status.checked < 45;
+status.resolver = uci.get('dhcp', '@dnsmasq[0]', 'resolvfile') == '/tmp/resolv.conf.d/lanpolicy' &&
+	uci.get('dhcp', '@dnsmasq[0]', 'noresolv') != '1';
+let rules = lines('nft -n list chain inet lanpolicy blocked 2>/dev/null');
+status.loaded = !!length(filter(rules, l => index(l, 'chain blocked') >= 0));
+status.hits = filter(rules, l => index(l, 'ether saddr') >= 0);
+status.events = filter(lines("logread -e 'lanpolicy: deny ' | tail -n 12"), l => !!length(l));
+status.bindings = {};
+uci.foreach('dhcp', 'host', h => {
+	for (let m in (type(h.mac) == 'array' ? h.mac : [h.mac]))
+		if (m && h.ip)
+			status.bindings[uc(m)] = { ip: h.ip, name: h.name };
+});
+status.ipv6 = uci.get_all('ipv6guard', 'lan');
+print(status);

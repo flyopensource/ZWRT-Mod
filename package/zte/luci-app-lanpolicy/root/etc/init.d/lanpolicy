@@ -1,0 +1,59 @@
+#!/bin/sh /etc/rc.common
+START=21
+STOP=10
+USE_PROCD=1
+base=/usr/libexec/lanpolicy
+run=/var/run/lanpolicy
+
+prepare() {
+	local file
+	rm -rf "$run/next"
+	mkdir -p "$run/next" || return 1
+	ucode "$base/render.uc" /etc/config "$run/next" || return 1
+	[ -f "$run/next/gateway" ] || return 0
+	nft -c -f "$run/next/policy.nft" || return 1
+	for file in "$run/next/"*.conf; do
+		[ -f "$file" ] || continue
+		dnsmasq --test -C "$file" || return 1
+	done
+}
+
+start_service() {
+	local file
+	mkdir -p "$run"
+	if ! prepare; then
+		echo '策略校验失败，请检查 MAC、域名、IP 网段和设备数量。' > "$run/error"
+		logger -t lanpolicy 'Invalid configuration'
+		return 1
+	fi
+	rm -f "$run/error"
+	rm -rf "$run/current"
+	mv "$run/next" "$run/current"
+	if [ ! -s "$run/current/gateway" ]; then
+		"$base/watch" stop
+		return 0
+	fi
+	for file in "$run/current/"*.conf; do
+		[ -f "$file" ] || continue
+		procd_open_instance "${file##*/}"
+		procd_set_param command "$base/filter" "${file##*/}"
+		procd_set_param file "$file"
+		procd_set_param stderr 1
+		procd_set_param respawn
+		procd_close_instance
+	done
+	procd_open_instance monitor
+	procd_set_param command "$base/watch" run
+	procd_set_param file /etc/config/lanpolicy
+	procd_set_param stderr 1
+	procd_set_param respawn
+	procd_close_instance
+}
+
+service_stopped() {
+	[ ! -d "$run" ] || "$base/watch" stop
+}
+
+service_triggers() {
+	procd_add_reload_trigger lanpolicy
+}

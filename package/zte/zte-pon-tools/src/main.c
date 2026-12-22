@@ -1461,6 +1461,7 @@ static void sync_kernel_state(struct zte_pond_ctx *ctx)
 	} else {
 		if (ctx->channel_available || ctx->last_onu_state == 5U) {
 			ctx->channel_available = false;
+			ctx->olt_reboot_due_ms = 0;
 			ctx->service_ready = false;
 			ctx->flow_count = 0;
 			ctx->active_alloc_id = 0;
@@ -1484,6 +1485,43 @@ static void sync_kernel_state(struct zte_pond_ctx *ctx)
 	net_mode = (ctx->channel_available &&
 		    (ctx->service_ready || info.service_ready)) ? 2 : 0;
 	pon_leds_apply(ctx, pon_mode, los_mode, net_mode);
+}
+
+/*
+ * The OLT asked for a reboot of the ONU-G. All it needs is the ONU gone and
+ * back with a fresh OMCI session, so only the PON link is registered again:
+ * the LAN side and the rest of the system keep running.
+ */
+static void run_olt_reboot(struct zte_pond_ctx *ctx, uint64_t now_ms)
+{
+	struct zte_pon_config rcfg;
+
+	ctx->olt_reboot_due_ms = 0;
+	if (ctx->pon_fd < 0)
+		return;
+	/* REREGISTER would undo a "laser off" given in the meantime */
+	sync_kernel_state(ctx);
+	if (!ctx->channel_available || zte_mode_is_epon(ctx->cfg.pon_mode))
+		return;
+	if (!zte_olt_reboot_allowed(&ctx->olt_reboot_guard, now_ms)) {
+		zte_pond_log_event_prio(ctx, LOG_WARNING, "omci",
+					"Reboot from the OLT not carried out: %u already within %u min",
+					ZTE_OLT_REBOOT_MAX,
+					(unsigned int)(ZTE_OLT_REBOOT_WINDOW_MS / 60000ULL));
+		return;
+	}
+	memset(&rcfg, 0, sizeof(rcfg));
+	rcfg.flags = ZTE_PON_CFG_F_REREGISTER;
+	if (ioctl(ctx->pon_fd, ZTE_PON_IOC_SET_CONFIG, &rcfg) < 0) {
+		zte_pond_log_event_prio(ctx, LOG_ERR, "omci",
+					"Reboot from the OLT: re-registration failed: %s",
+					strerror(errno));
+		return;
+	}
+	zte_pond_log_event_prio(ctx, LOG_NOTICE, "omci",
+				"Reboot from the OLT: registering the PON link again");
+	/* Leave the old session even if ranging is quicker than our next poll */
+	sync_kernel_state(ctx);
 }
 
 static void drain_omci_channel(struct zte_pond_ctx *ctx)
@@ -2116,6 +2154,16 @@ int main(int argc, char **argv)
 			ctx->next_peers_sync_ms = now_ms + ZTE_PEERS_SYNC_MS;
 			if (!zte_mode_is_epon(ctx->cfg.pon_mode))
 				(void)zte_peers_sync(ctx->pon_fd, false);
+		}
+		if (ctx->olt_reboot_due_ms) {
+			if (now_ms >= ctx->olt_reboot_due_ms) {
+				run_olt_reboot(ctx, now_ms);
+			} else {
+				int rem = (int)(ctx->olt_reboot_due_ms - now_ms);
+
+				if (rem < timeout_ms)
+					timeout_ms = rem;
+			}
 		}
 		if (ctx->datapath_dirty) {
 			if (now_ms >= ctx->datapath_due_ms) {

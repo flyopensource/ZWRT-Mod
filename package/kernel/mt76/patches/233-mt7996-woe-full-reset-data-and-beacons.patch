@@ -1,0 +1,55 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] mt76: mt7996: woe: get data and beacons back after a full reset
+
+After a full reset (firmware crash or MCU timeout) with WOE, the APs came back
+and stations finished the 4-way handshake, but no data frame was received until
+the driver was loaded again. Two causes:
+
+- mt7996_dma_reset() sets the RXDMAD_C ring up while no firmware runs. The RRO
+  block does not keep that, so the chip fills no entry. Set the ring up again
+  after the firmware load and mt7996_rro_hw_init(), as the probe does.
+
+- The default link of a vif kept its channel context. A beacon update waiting
+  for the reset was sent to the new firmware before mac80211 had added the link
+  again, and the firmware put the 5 GHz beacon on band 0. Clear the context, so
+  the update has no phy and is dropped. mac80211 sends the beacon later.
+
+Tested on a G100P together with 234: 16 forced full resets on both bands, 7 of
+them under load. A phone joined 5 GHz again at the first attempt each time and
+passed traffic, and no WOE buffer was lost.
+
+Signed-off-by: ZWRT-Mod <dev@zwrt.local>
+---
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2453,8 +2453,15 @@
+ 		goto out;
+ 
+ 	/* RRO 3.1 host mode (ZTE WOE): rro_hw_init is not WED-only here */
+-	if (mt7996_zte_woe_is_active(dev))
++	if (mt7996_zte_woe_is_active(dev)) {
+ 		mt7996_rro_hw_init(dev);
++		/*
++		 * The RRO block does not keep the setup of this ring that
++		 * mt7996_dma_reset() did without the firmware running. Do it
++		 * again, in the order of the probe.
++		 */
++		mt76_queue_reset(dev, &mdev->q_rx[MT_RXQ_RRO_RXDMAD_C], true);
++	}
+ 
+ 	if (mtk_wed_device_active(&dev->mt76.mmio.wed) &&
+ 	    mt7996_has_hwrro(dev)) {
+@@ -2549,6 +2556,13 @@
+ 		kfree_rcu(mlink, rcu_head);
+ 	}
+ 	mvif->valid_links = 0;
++	/*
++	 * The default link stays, but is not in use until mac80211 adds it
++	 * again. A beacon update that waited for the reset must not reach the
++	 * new firmware first: that one puts the beacon of any band on band 0.
++	 */
++	mlink = (struct mt76_vif_link *)vif->drv_priv;
++	mlink->ctx = NULL;
+ 	rcu_read_unlock();
+ }
+ 

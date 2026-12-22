@@ -5,7 +5,7 @@ set -eu
 exec unshare -Urn bash -eu -s -- "$(realpath "${1:?missing firewall4 source}")" <<'TEST'
 share=$1/root/usr/share
 tmp=$(mktemp -d)
-trap 'kill ${tcp:-} ${server:-} ${client:-} ${wan:-} 2>/dev/null || true; rm -rf "$tmp"' EXIT
+trap 'kill ${cudp:-} ${wudp:-} ${tcp:-} ${server:-} ${client:-} ${wan:-} 2>/dev/null || true; rm -rf "$tmp"' EXIT
 unshare -n sleep 60 & client=$!
 unshare -n sleep 60 & wan=$!
 inside() { local pid=$1; shift; nsenter -t "$pid" -n "$@"; }
@@ -40,18 +40,22 @@ for (let k in ['ipsets', 'helpers', 'zones', 'rules', 'redirects', 'includes'])
 fw4.default_option = k => index(k, 'reject') >= 0 ? 'port-unreachable' : false;
 for (let k in ['input_policy', 'output_policy', 'forward_policy'])
 	fw4[k] = () => 'accept';
+fw4.forward_policy = () => 'drop';
 include(ARGV[1], { fw4, type, exists, length, include });
 %}
 UC
 mode=start
 apply_policy() {
-	printf "config policy 'lan'\n\toption enabled '%s'\n" "$1" > "$tmp/ipv6guard"
+	local opt=mode
+	case "$1" in 0|1) opt=enabled;; esac
+	printf "config policy 'lan'\n\toption %s '%s'\n" "$opt" "$1" > "$tmp/ipv6guard"
 	shift
 	for mac; do printf "\tlist mac '%s'\n" "$mac" >> "$tmp/ipv6guard"; done
 	ucode -S -T -L "$share/ucode" "$tmp/render.uc" "$tmp" \
 		"$share/firewall4/templates/ruleset.uc" "$mode" > "$tmp/rules"
 	# Do not load any host nftables includes.
 	sed -i '/^[[:space:]]*include /d' "$tmp/rules"
+	sed -i '/Handle forwarded flows/a\    iifname "br-lan" oifname "wan0" accept' "$tmp/rules"
 	nft -f "$tmp/rules"
 	mode=reload
 }
@@ -124,9 +128,59 @@ with socket.create_connection(("2001:db8:2::2", 8080), 2) as s:
 tcp=$!
 for i in {1..150}; do [ ! -e "$tmp/connected" ] || break; sleep .02; done
 test -e "$tmp/connected"
-apply_policy 1 02:AA:BB:CC:DD:EE
+# Keep the same UDP socket through two policy updates. An unrelated removal
+# must preserve its reverse path, even without another outbound packet.
+inside "$wan" python3 -c '
+import socket, sys, time
+from pathlib import Path
+tmp=Path(sys.argv[1])
+s=socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+s.settimeout(5)
+s.bind(("2001:db8:2::2",45001))
+(tmp/"udpready").touch()
+_,peer=s.recvfrom(100)
+s.sendto(b"before",peer)
+for step in ["retained","revoked"]:
+    for _ in range(200):
+        if (tmp/step).exists(): break
+        time.sleep(.02)
+    else: sys.exit("no reload")
+    s.sendto(step.encode(),peer)
+' "$tmp" &
+wudp=$!
+for i in {1..100}; do [ ! -e "$tmp/udpready" ] || break; sleep .02; done
+inside "$client" python3 -c '
+import socket, sys
+from pathlib import Path
+tmp=Path(sys.argv[1])
+s=socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+s.settimeout(3)
+s.bind(("2001:db8:1::2",45000))
+s.sendto(b"connect",("2001:db8:2::2",45001))
+assert s.recv(100)==b"before"
+(tmp/"udpconnected").touch()
+assert s.recv(100)==b"retained"
+(tmp/"stillconnected").touch()
+try:
+    s.recv(100)
+except socket.timeout:
+    pass
+else:
+    sys.exit("UDP reply survived removal")
+' "$tmp" &
+cudp=$!
+for i in {1..150}; do [ ! -e "$tmp/udpconnected" ] || break; sleep .02; done
+test -e "$tmp/udpconnected"
+apply_policy list 02:00:00:00:00:01
+touch "$tmp/retained"
+for i in {1..150}; do [ ! -e "$tmp/stillconnected" ] || break; sleep .02; done
+test -e "$tmp/stillconnected"
+apply_policy list 02:AA:BB:CC:DD:EE
 touch "$tmp/revoked"
 wait "$tcp"
+wait "$cudp"
+wait "$wudp"
+cudp= wudp=
 tcp=
 kill "$server"
 server=
@@ -135,7 +189,11 @@ apply_policy 1
 check_blocked
 apply_policy 1 01:00:00:00:00:01 00:00:00:00:00:00 invalid
 check_blocked
-apply_policy 0
+apply_policy block 02:00:00:00:00:01
+check_blocked
+apply_policy unknown 02:00:00:00:00:01
+check_blocked
+apply_policy all
 probe 2001:db8:2::2
 echo 'IPv6 guard forwarding tests passed'
 TEST

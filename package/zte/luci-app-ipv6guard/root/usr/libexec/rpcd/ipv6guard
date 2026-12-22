@@ -1,0 +1,161 @@
+#!/usr/bin/ucode
+'use strict';
+
+import { cursor } from 'uci';
+import { connect } from 'ubus';
+import { open, popen, stdin } from 'fs';
+
+if (ARGV[0] == 'list') {
+	print({ status: {}, apply: { mode: '', mac: [], confirm_all: false } });
+	exit(0);
+}
+
+const bus = connect();
+const uci = cursor();
+const lan = uci.get_all('network', 'lan');
+const guard = uci.get_all('ipv6guard', 'lan');
+const modes = [ 'block', 'list', 'all' ];
+
+function validMac(m) {
+	return type(m) == 'string' && length(m) == 17 && m != '00:00:00:00:00:00' &&
+		match(m, /^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$/i);
+}
+
+function same(a, b) {
+	return length(a) == length(b) && !length(filter(a, v => index(b, v) < 0));
+}
+
+function firewallOK(mode, mac) {
+	let fd = popen('nft -t -n list table inet fw4 2>/dev/null');
+	if (!fd)
+		return false;
+	let rules = fd.read('all');
+	if (fd.close() != 0 || index(rules, 'chain forward {') < 0)
+		return false;
+	if (mode == 'all' || mode == 'unmanaged')
+		return index(rules, 'jump ipv6guard') < 0;
+
+	let found = [];
+	for (let line in split(rules, '\n')) {
+		let m = match(line, /ether saddr ([0-9a-f:]+) update @v6g_/i);
+		if (m)
+			push(found, uc(m[1]));
+	}
+	return same(found, mac) && index(rules, 'jump ipv6guard\n') >= 0 &&
+		index(rules, 'jump ipv6guard_reply') >= 0 &&
+		index(rules, 'IPv6 LAN reverse guard') >= 0 && index(rules, 'IPv6 LAN allowlist') >= 0;
+}
+
+function raMatches(ra, mode, mac) {
+	return ra && ra.guarded == (mode == 'block' || mode == 'list') &&
+		same(keys(ra.clients || {}), mac);
+}
+
+function status() {
+	let mode = guard?.mode || (guard?.enabled == '1' ? 'list' : 'unmanaged');
+	let mac = map(filter(type(guard?.mac) == 'array' ? guard.mac : [], validMac), uc);
+	let active = mode == 'list' ? mac : [];
+	let ra = bus.call('dhcp', 'ipv6guard');
+	let network = bus.call('network.interface', 'dump');
+	let pd = [], assigned = [], wan = false;
+	for (let net in network?.interface || []) {
+		if (net.interface == 'lan')
+			assigned = net['ipv6-prefix-assignment'] || [];
+		if (net.up && index(['wan', 'wan_6', 'wan6'], net.interface) >= 0) {
+			wan = true;
+			for (let p in net['ipv6-prefix'] || [])
+				if (match(p.address, /^[23]/) && p.valid != 0)
+					push(pd, p.mask);
+		}
+	}
+	return {
+		mode, mac, wan, pd, clients: ra?.clients || {},
+		lan_public: !!length(filter(assigned, p => match(p.address, /^[23]/) && p.valid != 0)),
+		ra: !!(ra?.server && raMatches(ra, mode, active)),
+		firewall: firewallOK(mode, active), supported: !!ra
+	};
+}
+
+function apply(args) {
+	let mode = args.mode;
+	if (index(modes, mode) < 0 || type(args.mac) != 'array' || length(args.mac) > 128 ||
+	    (mode == 'all' && args.confirm_all !== true))
+		return { error: '请确认分配模式及设备数量（最多 128 台）。' };
+	let mac = [];
+	for (let m in args.mac) {
+		if (!validMac(m))
+			return { error: '设备 MAC 地址无效。' };
+		if (index(mac, uc(m)) < 0)
+			push(mac, uc(m));
+	}
+
+	let pool;
+	uci.foreach('dhcp', 'dhcp', s => { if (s.interface == 'lan') pool = s; });
+	if (!guard || !lan || !pool || pool.master == '1' || pool.ignore == '1' ||
+	    index(['relay', 'hybrid'], pool.ra) >= 0)
+		return { error: '请检查 LAN 接口及 DHCP 服务，本功能不接管中继模式。' };
+	for (let pkg in ['ipv6guard', 'network', 'dhcp'])
+		if (length(keys(uci.changes(pkg) || {})))
+			return { error: '请先处理未提交的网络配置。' };
+
+	let current = status();
+	if (!current.supported)
+		return { error: '当前 odhcpd 不支持白名单，请检查版本并重启该服务。' };
+
+	// Apply and verify both guards before opening LAN to delegated prefixes.
+	uci.set('ipv6guard', 'lan', 'mode', mode);
+	uci.delete('ipv6guard', 'lan', 'enabled');
+	if (length(mac))
+		uci.set('ipv6guard', 'lan', 'mac', mac);
+	else
+		uci.delete('ipv6guard', 'lan', 'mac');
+	let active = mode == 'list' ? mac : [];
+	if (!uci.commit('ipv6guard') || system('fw4 reload >/dev/null 2>&1') != 0 || !firewallOK(mode, active))
+		return { error: '防火墙未按预期生效，已停止后续设置。请检查 firewall4 后重新应用。' };
+
+	if (pool.ra != 'server') {
+		uci.set('dhcp', pool['.name'], 'ra', 'server');
+		if (!uci.commit('dhcp'))
+			return { error: '无法保存 LAN 通告服务设置。' };
+	}
+	if (system('/etc/init.d/odhcpd reload >/dev/null 2>&1') != 0)
+		return { error: '无法重载 odhcpd。' };
+	let ready = false;
+	for (let i = 0; i < 15; i++) {
+		sleep(100);
+		let ra = bus.call('dhcp', 'ipv6guard');
+		if (raMatches(ra, mode, active) && ra.server) {
+			ready = true;
+			break;
+		}
+	}
+	if (!ready)
+		return { error: '通告策略尚未生效。请确认 LAN 在线并检查 odhcpd，再重新应用。' };
+
+	let classes = type(lan.ip6class) == 'array' ? lan.ip6class : (lan.ip6class ? [lan.ip6class] : []);
+	if (mode == 'block') {
+		// Keep custom class filters intact. Suppress delegated LAN prefixes on a standard LAN.
+		if (!length(classes))
+			uci.set('network', 'lan', 'ip6class', ['local']);
+	} else {
+		if (length(classes) == 1 && classes[0] == 'local')
+			uci.delete('network', 'lan', 'ip6class');
+		if (!lan.ip6assign || int(lan.ip6assign) > 64 || int(lan.ip6assign) < 1 ||
+		    (length(current.pd) && !length(filter(current.pd, mask => mask <= int(lan.ip6assign)))))
+			uci.set('network', 'lan', 'ip6assign', '64');
+	}
+	if (length(keys(uci.changes('network') || {})) &&
+	    (!uci.commit('network') || system('ubus call network reload >/dev/null 2>&1') != 0))
+		return { error: 'LAN 前缀配置未能完成，请刷新状态并重试。' };
+	return { ok: true };
+}
+
+if (ARGV[1] == 'status')
+	print(status());
+else if (ARGV[1] == 'apply') {
+	let lock = open('/var/lock/ipv6guard.lock', 'w');
+	if (!lock || !lock.lock('xn'))
+		print({ error: '另一项设置正在应用，请稍后重试。' });
+	else
+		print(apply(json(stdin.read('all'))));
+}

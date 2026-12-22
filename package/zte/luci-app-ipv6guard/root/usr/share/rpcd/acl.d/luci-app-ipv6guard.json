@@ -1,10 +1,7 @@
 {
 	"luci-app-ipv6guard": {
 		"description": "Manage the LAN IPv6 device allowlist",
-		"read": {
-			"uci": [ "ipv6guard", "network", "dhcp" ],
-			"ubus": { "luci-rpc": [ "getHostHints" ] }
-		},
-		"write": { "uci": [ "ipv6guard" ] }
+		"read": { "ubus": { "luci-rpc": [ "getHostHints" ], "ipv6guard": [ "status" ] } },
+		"write": { "ubus": { "ipv6guard": [ "apply" ] } }
 	}
 }

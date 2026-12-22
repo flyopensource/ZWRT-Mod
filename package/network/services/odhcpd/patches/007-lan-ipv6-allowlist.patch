@@ -148,7 +148,7 @@
 +
 +		avl_for_each_element(&interfaces, iface, avl)
 +			if (iface->ifindex == ndm->ndm_ifindex && iface->ra_guard)
-+				update_ra_client(iface, &event_info.neigh.dst, valid ? nla[NDA_LLADDR] : NULL);
++				update_ra_client(iface, &event_info.neigh.dst.in6, valid ? nla[NDA_LLADDR] : NULL);
 +
 +		return NL_SKIP;
 +	}

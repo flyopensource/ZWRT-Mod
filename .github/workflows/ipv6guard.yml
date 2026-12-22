@@ -63,8 +63,10 @@ jobs:
           trap 'rm -f "$key"' EXIT
           openssl ecparam -name prime256v1 -genkey -noout -out "$key"
           openssl pkey -in "$key" -pubout -out ../out/ipv6guard.pem
-          staging_dir/host/bin/apk adbsign --allow-untrusted --sign-key "$key" ../out/*.apk
-          staging_dir/host/bin/apk verify --keys-dir "$PWD/../out" ../out/*.apk
+          for pkg in ../out/*.apk; do
+            staging_dir/host/bin/apk adbsign --allow-untrusted --sign-key "$key" "$pkg"
+            staging_dir/host/bin/apk verify --keys-dir "$PWD/../out" "$pkg"
+          done
           (cd ../out && sha256sum *.apk ipv6guard.pem > SHA256SUMS)
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

@@ -1,0 +1,75 @@
+name: Build IPv6 guard APKs
+
+on:
+  push:
+    branches: [feature/ipv6-allowlist]
+    paths:
+      - '.github/workflows/ipv6guard.yml'
+      - 'package/network/services/odhcpd/**'
+      - 'package/network/config/firewall4/**'
+      - 'package/zte/luci-app-ipv6guard/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Prepare aarch64_cortex-a53 musl userspace SDK
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libelf-dev libncurses-dev gawk gettext rsync zstd
+          sdk=openwrt-sdk-25.12.7-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+          curl -fLSs --retry 3 "https://downloads.openwrt.org/releases/25.12.7/targets/mediatek/filogic/$sdk" -o sdk.tar.zst
+          echo 'de190954b4beff475f1b1a4dcd076ad55612a66ab3db4e01abada876ef8348bb  sdk.tar.zst' | sha256sum -c -
+          mkdir sdk
+          tar --zstd -xf sdk.tar.zst --strip-components=1 -C sdk
+
+          # Use ZWRT's actual userspace libraries and feeds revision. No kernel or image targets.
+          cp -a --parents package/libs/{libubox,libnl-tiny,libjson-c} package/system/{uci,ubus} \
+            package/utils/lua package/network/services/odhcpd package/network/config/firewall4 \
+            package/zte/luci-app-ipv6guard sdk/
+          mkdir -p sdk/feeds/luci
+          luci=$(sed -n 's/^src-git luci .*\^//p' feeds.conf.default)
+          curl -fLSs --retry 3 "https://raw.githubusercontent.com/fxfall/luci/$luci/luci.mk" -o sdk/feeds/luci/luci.mk
+          echo '33271a5e2b3077207841adf42f137dd2eb3227ca6e61571303caacbbe0bec646  sdk/feeds/luci/luci.mk' | sha256sum -c -
+
+      - name: Build the three packages
+        working-directory: sdk
+        run: |
+          make defconfig
+          grep -E 'CONFIG_(IPV6|USE_APK|PACKAGE_(odhcpd-ipv6only|firewall4|luci-app-ipv6guard))=' .config
+          make -j"$(nproc)" package/network/services/odhcpd/compile V=s
+          # The two data-only packages use the router's existing runtime dependencies.
+          make NO_DEPS=1 package/network/config/firewall4/compile package/zte/luci-app-ipv6guard/compile V=s
+
+      - name: Sign only the selected packages with a per-run key
+        working-directory: sdk
+        run: |
+          mkdir ../out
+          for name in odhcpd-ipv6only firewall4 luci-app-ipv6guard; do
+            mapfile -t files < <(find bin -type f -name "$name-[0-9]*.apk")
+            test "${#files[@]}" = 1
+            cp "${files[0]}" ../out/
+          done
+          key="$RUNNER_TEMP/ipv6guard.key"
+          trap 'rm -f "$key"' EXIT
+          openssl ecparam -name prime256v1 -genkey -noout -out "$key"
+          openssl pkey -in "$key" -pubout -out ../out/ipv6guard.pem
+          staging_dir/host/bin/apk adbsign --allow-untrusted --sign-key "$key" ../out/*.apk
+          staging_dir/host/bin/apk verify --keys-dir "$PWD/../out" ../out/*.apk
+          (cd ../out && sha256sum *.apk ipv6guard.pem > SHA256SUMS)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ipv6guard-apks
+          path: out/
+          if-no-files-found: error
+          retention-days: 7

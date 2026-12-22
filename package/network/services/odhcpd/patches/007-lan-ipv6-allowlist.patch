@@ -1,0 +1,208 @@
+--- a/src/odhcpd.h
++++ b/src/odhcpd.h
+@@ -354,6 +354,11 @@
+ };
+ 
+ 
++struct ra_client {
++	struct ether_addr mac;
++	struct in6_addr addr;
++};
++
+ struct interface {
+ 	struct avl_node avl;
+ 
+@@ -415,6 +420,9 @@
+ 	bool cached_linklocal_valid;
+ 
+ 	// RA
++	bool ra_guard;
++	struct ra_client *ra_clients;
++	size_t ra_clients_cnt;
+ 	uint8_t ra_flags;
+ 	bool ra_slaac;
+ 	bool ra_not_onlink;
+--- a/src/config.c
++++ b/src/config.c
+@@ -361,6 +361,7 @@
+ 	}
+ 	free(iface->dnr);
+ 	free(iface->pios);
++	free(iface->ra_clients);
+ 	memset(&iface->ra, 0, sizeof(*iface) - offsetof(struct interface, ra));
+ 	set_interface_defaults(iface);
+ }
+@@ -2013,6 +2014,64 @@
+ 	return ipv6_pxe_entry_new(arch, url) ? 0 : -1;
+ }
+ 
++/* Keep the LAN policy in one UCI section shared with firewall4. */
++static void load_ipv6guard(struct uci_context *uci)
++{
++	struct interface *iface = avl_find_element(&interfaces, "lan", iface, avl);
++	struct uci_package *pkg = NULL;
++	struct uci_section *section;
++	struct uci_option *macs;
++	struct uci_element *e;
++	const char *enabled;
++	size_t count = 0;
++
++	if (!iface || !iface->inuse)
++		return;
++
++	if (config.uci_cfgdir && uci_set_confdir(uci, config.uci_cfgdir))
++		return;
++	if (uci_load(uci, "ipv6guard", &pkg))
++		return;
++
++	section = uci_lookup_section(uci, pkg, "lan");
++	enabled = section ? uci_lookup_option_string(uci, section, "enabled") : NULL;
++	if (!enabled || strcmp(enabled, "1"))
++		goto out;
++
++	/* Empty or invalid lists must never fall back to multicast or DHCPv6. */
++	iface->ra_guard = true;
++	iface->dhcpv6 = MODE_DISABLED;
++	iface->ndp = MODE_DISABLED;
++	iface->ra_flags &= ~(ND_RA_FLAG_MANAGED | ND_RA_FLAG_OTHER);
++	iface->ra_slaac = true;
++	if (iface->ra != MODE_SERVER || iface->master) {
++		iface->ra = MODE_DISABLED;
++		goto out;
++	}
++
++	macs = uci_lookup_option(uci, section, "mac");
++	if (!macs || macs->type != UCI_TYPE_LIST)
++		goto out;
++
++	uci_foreach_element(&macs->v.list, e)
++		count++;
++	iface->ra_clients = calloc(count, sizeof(*iface->ra_clients));
++	if (!iface->ra_clients)
++		goto out;
++
++	uci_foreach_element(&macs->v.list, e) {
++		struct ether_addr mac;
++
++		if (strlen(e->name) != 17 || strspn(e->name, "0123456789abcdefABCDEF:") != 17 ||
++		    !ether_aton_r(e->name, &mac) ||
++		    (mac.ether_addr_octet[0] & 1) || !memcmp(&mac, &(struct ether_addr){0}, sizeof(mac)))
++			continue;
++		iface->ra_clients[iface->ra_clients_cnt++].mac = mac;
++	}
++out:
++	uci_unload(uci, pkg);
++}
++
+ void odhcpd_reload(void)
+ {
+ 	struct uci_context *uci = uci_alloc_context();
+@@ -2104,6 +2163,7 @@
+ 	vlist_flush(&lease_cfgs);
+ 
+ 	ubus_apply_network();
++	load_ipv6guard(uci);
+ 
+ 	bool any_dhcpv6_slave = false, any_ra_slave = false, any_ndp_slave = false;
+ 
+--- a/src/netlink.c
++++ b/src/netlink.c
+@@ -424,6 +424,28 @@
+ 	return NL_OK;
+ }
+ 
++/* Track the link-local destination for each allowed MAC. A new binding
++ * also covers a solicitation received before the kernel learned its sender. */
++static void update_ra_client(struct interface *iface, const struct in6_addr *addr,
++			     const struct nlattr *lladdr)
++{
++	for (size_t i = 0; i < iface->ra_clients_cnt; i++) {
++		struct ra_client *client = &iface->ra_clients[i];
++		bool same = IN6_ARE_ADDR_EQUAL(&client->addr, addr);
++
++		if (lladdr && nla_len(lladdr) == (int)sizeof(client->mac) &&
++		    !memcmp(nla_data(lladdr), &client->mac, sizeof(client->mac))) {
++			if (!same) {
++				client->addr = *addr;
++				if (iface->timer_rs.cb)
++					uloop_timeout_set(&iface->timer_rs, 200);
++			}
++		} else if (same) {
++			client->addr = in6addr_any;
++		}
++	}
++}
++
+ static int handle_rtm_neigh(struct nlmsghdr *hdr, bool add)
+ {
+ 	struct ndmsg *ndm = nlmsg_data(hdr);
+@@ -444,8 +466,18 @@
+ 
+ 	nla_memcpy(&event_info.neigh.dst, nla[NDA_DST], sizeof(event_info.neigh.dst));
+ 
+-	if (IN6_IS_ADDR_LINKLOCAL(&event_info.neigh.dst) ||
+-			IN6_IS_ADDR_MULTICAST(&event_info.neigh.dst))
++	if (IN6_IS_ADDR_LINKLOCAL(&event_info.neigh.dst)) {
++		bool valid = add && (ndm->ndm_state & (NUD_REACHABLE | NUD_STALE |
++				NUD_DELAY | NUD_PROBE | NUD_PERMANENT));
++
++		avl_for_each_element(&interfaces, iface, avl)
++			if (iface->ifindex == ndm->ndm_ifindex && iface->ra_guard)
++				update_ra_client(iface, &event_info.neigh.dst, valid ? nla[NDA_LLADDR] : NULL);
++
++		return NL_SKIP;
++	}
++
++	if (IN6_IS_ADDR_MULTICAST(&event_info.neigh.dst))
+ 		return NL_SKIP;
+ 
+ 	inet_ntop(AF_INET6, &event_info.neigh.dst, buf, sizeof(buf));
+--- a/src/router.c
++++ b/src/router.c
+@@ -214,6 +214,8 @@
+ 			inet_pton(AF_INET6, ALL_IPV6_NODES, &mreq.ipv6mr_multiaddr);
+ 			forward_router_solicitation(iface);
+ 		} else if (iface->ra == MODE_SERVER) {
++			if (iface->ra_clients_cnt)
++				netlink_dump_neigh_table(false);
+ 			iface->timer_rs.cb = trigger_router_advert;
+ 			uloop_timeout_set(&iface->timer_rs, 1000);
+ 		}
+@@ -1109,14 +1111,31 @@
+ 	memset(&dest, 0, sizeof(dest));
+ 	dest.sin6_family = AF_INET6;
+ 
+-	if (from && !IN6_IS_ADDR_UNSPECIFIED(from))
+-		dest.sin6_addr = *from;
+-	else
+-		inet_pton(AF_INET6, ALL_IPV6_NODES, &dest.sin6_addr);
++	/* Build the prefix and lifetime options once per advertisement round. */
++	bool sent = false;
+ 
+-	debug("Sending a RA on %s", iface->name);
++	if (iface->ra_guard) {
++		for (size_t i = 0; i < iface->ra_clients_cnt; i++) {
++			dest.sin6_addr = iface->ra_clients[i].addr;
++			if (!IN6_IS_ADDR_LINKLOCAL(&dest.sin6_addr) ||
++			    (from && !IN6_ARE_ADDR_EQUAL(from, &dest.sin6_addr)))
++				continue;
++
++			if (odhcpd_try_send_with_src(iface->router_event.uloop.fd, &dest,
++						     iov, ARRAY_SIZE(iov), iface) > 0)
++				sent = true;
++		}
++	} else {
++		if (from && !IN6_IS_ADDR_UNSPECIFIED(from))
++			dest.sin6_addr = *from;
++		else
++			inet_pton(AF_INET6, ALL_IPV6_NODES, &dest.sin6_addr);
++
++		sent = odhcpd_try_send_with_src(iface->router_event.uloop.fd, &dest,
++					       iov, ARRAY_SIZE(iov), iface) > 0;
++	}
+ 
+-	if (odhcpd_try_send_with_src(iface->router_event.uloop.fd, &dest, iov, ARRAY_SIZE(iov), iface) > 0) {
++	if (sent) {
+ 		iface->ra_sent++;
+ 
+ 		statefiles_write_prefix_information(iface);

@@ -1,0 +1,2 @@
+config policy 'lan'
+	option enabled '0'

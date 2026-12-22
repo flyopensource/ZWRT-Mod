@@ -1,0 +1,8 @@
+{
+	"admin/network/ipv6guard": {
+		"title": "IPv6 设备白名单",
+		"order": 36,
+		"action": { "type": "view", "path": "network/ipv6guard" },
+		"depends": { "acl": [ "luci-app-ipv6guard" ] }
+	}
+}

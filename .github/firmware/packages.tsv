@@ -1,0 +1,12 @@
+# Packages built with the recipe of a device repository (vhu231/<repo>), columns split by blanks:
+#   id  profile  repo  script  build function  collect function
+# Every other device in target/linux/zte/image is built with the default configuration
+# and needs no entry here, see matrix.sh.
+g7615av5-full      zte_g7615av5            ZWRT-G7615AV5    wsl_build_g7615av5_full.sh   build_full     collect_full
+g7615av5-lite      zte_g7615av5            ZWRT-G7615AV5    wsl_build_g7615av5_lite.sh   build_lite     collect_lite
+g7615av5-transit   zte_g7615av5            ZWRT-G7615AV5    wsl_build_g7615av5.sh        build_transit  collect_transit
+g100p-full         zte_g100s-17n3          ZWRT-G100P-17N3  wsl_build_g100p_full.sh      build_full     collect_full
+g100p-lite         zte_g100s-17n3          ZWRT-G100P-17N3  wsl_build_g100p_lite.sh      build_lite     collect_lite
+g100p-migrate      zte_g100s-17n3-migrate  ZWRT-G100P-17N3  wsl_build_g100p_transit.sh   build_transit  collect_transit
+f7005mv3-full      zte_f7005mv3            ZWRT-F7005MV3    wsl_build_f7005mv3_full.sh   build_full     collect_full
+f7005mv3-transit   zte_f7005mv3            ZWRT-F7005MV3    wsl_build_f7005mv3.sh        build_transit  collect_transit

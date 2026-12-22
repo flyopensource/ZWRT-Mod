@@ -44,6 +44,8 @@ ZWRT-Mod 是上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) `next` 分支�
 
 `.itb` 和 zttl 套件只随预发布提供，**G100P 的这两种文件都未实机验证**；不是每个版本都带，以 Release 的文件列表为准。F7005MV3 的 `v2026.12.18` 文件名不带标签（`zwrt-f7005mv3-full-squashfs-sysupgrade.bin`）。
 
+用 GitHub Actions 手动编译全部机型的固件包（选机型、下载产物）：见 [`docs/build-and-packages/github-actions.md`](docs/build-and-packages/github-actions.md)。编出来的包没有实机验证。
+
 **有从光猫时，先升级全部 Lite 从光猫，再升级主光猫。** 主光猫先升级时，旧 Lite 的 5G Wi-Fi 会被改成 2.4G 的名称，直到它自己也升级。
 
 升级前看对应 Release 的提示：例如 `v2026.12.19-0f16238734` 及更早的 G7615AV5 Lite、`v2026.12.19-047f5394c7` 及更早的 G100P Lite 升级到新版时必须不保留配置（`sysupgrade -n`）。
